@@ -1,0 +1,15 @@
+# The Airgap Console's file browser: one engine snapshot's disk opened read-only with libguestfs
+# (guestmount --ro -i) at /run/airgap-engine/guest/<vm>/<run>/<disk>, root only. Instance:
+# <run>_<vm>_<disk>, e.g. 20261116-005413_CertManager_disk0. Started by `airgap-console act`
+# after the snapshot's own airgap-engine-mount@ unit is up; stopped by the console's unmount.
+# Its own unit, so the guest file system outlives the oneshot action that opened it.
+[Unit]
+Description=Airgap Console read-only guest file system %i
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/airgap-console guest-serve %i
+ExecStop=-/usr/local/bin/airgap-console guest-stop %i
+TimeoutStartSec=60
+TimeoutStopSec=60

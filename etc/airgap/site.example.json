@@ -1,0 +1,42 @@
+{
+  "vcenter_fqdn": "vcenter.example.com",
+  "backups_vm_address": "198.51.100.10",
+  "forge_url": "http://192.0.2.20:3000",
+  "forge_owner": "example",
+  "vms": [
+    "app-a",
+    "app-b",
+    "secrets"
+  ],
+  "confirm_fix_vms": [
+    "secrets"
+  ],
+  "engine": {
+    "proxy_template": "ubuntu-cloud-template",
+    "guest_logins": {
+      "app-a": {
+        "user": "svc-admin",
+        "password_env": "GUEST_SVC_ADMIN_PASSWORD"
+      },
+      "app-b": {
+        "user_env": "GUEST_APP_B_USER",
+        "password_env": "GUEST_APP_B_PASSWORD"
+      },
+      "secrets": {
+        "user": "svc-admin",
+        "password_env": "GUEST_SVC_ADMIN_PASSWORD"
+      }
+    }
+  },
+  "console": {
+    "alert_to": "user@example.com",
+    "url": "https://backups.example.com/",
+    "ha_host": "root@192.0.2.30",
+    "callbacks": {
+      "backups.example.com": "https://backups.example.com/auth/callback",
+      "198.51.100.10": "https://198.51.100.10:8443/auth/callback",
+      "198.51.100.10:8443": "https://198.51.100.10:8443/auth/callback"
+    },
+    "ca_bundle": "/etc/ssl/certs/example-root-ca.pem"
+  }
+}

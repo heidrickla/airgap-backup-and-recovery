@@ -1,0 +1,14 @@
+{
+  "id": "20261116T080000-aaaaaa",
+  "kind": "stage-vm",
+  "summary": "stage-vm zabbix 20261115-110000",
+  "requested_by": "admin",
+  "requested_at": 1794816000,
+  "state": "running",
+  "started": 1794816001,
+  "finished": null,
+  "message": "",
+  "download": null,
+  "download_name": null,
+  "stage": null
+}

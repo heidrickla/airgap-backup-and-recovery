@@ -1,0 +1,911 @@
+//! `airgap-console inventory`, as root: lists every recovery point and writes inventory.json.
+
+use crate::alertmail;
+use crate::model::*;
+use crate::parse;
+use crate::paths::*;
+use crate::ratio;
+use crate::sys::{self, cmd, output};
+use crate::timefmt::{self, now};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+/// Disk figures are paired with an export only when vCenter was read within this long of the
+/// export; a later reading describes a different disk.
+pub const MEASURE_WINDOW_S: i64 = 86_400;
+
+/// What the inventory remembers about a point between runs.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+pub struct PointState {
+    pub first_seen: i64,
+    pub complete: Option<bool>,
+    pub used_bytes: Option<u64>,
+    pub provisioned_bytes: Option<u64>,
+    pub measured_at: Option<i64>,
+}
+
+pub type PointsState = BTreeMap<String, PointState>;
+
+pub fn main(args: &[String]) -> ExitCode {
+    let opts = match alertmail::Options::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("inventory: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let code = listing();
+    // Actions whose unit died without a result are written back as failed before the alerts.
+    crate::reconcile::pass(now());
+    // The alerts come from the inventory just written, or the last one if this run failed (its
+    // age then becomes an alert of its own).
+    let mailed = crate::serve::current_alerts()
+        .and_then(|(alerts, resolved)| alertmail::pass(alerts, &resolved, &opts, now()));
+    match mailed {
+        Ok(m) => println!("alert mail: {m}"),
+        Err(e) => {
+            eprintln!("alert mail: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    code
+}
+
+fn listing() -> ExitCode {
+    match run() {
+        Ok(inv) => {
+            println!(
+                "inventory: {} VM points ({} VMs), {} vCenter archives, {} mirrors, {} HA versions, {} CA backups; B2 {} bytes{}",
+                inv.b2.vms.iter().map(|v| v.points.len()).sum::<usize>(),
+                inv.b2.vms.len(),
+                inv.b2.vcenter.len(),
+                inv.mirrors
+                    .groups
+                    .iter()
+                    .map(|g| g.repos.len())
+                    .sum::<usize>(),
+                inv.ha.count,
+                inv.ca.len(),
+                inv.b2.total_bytes,
+                if inv.errors.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {} source(s) unreadable", inv.errors.len())
+                }
+            );
+            for e in &inv.errors {
+                println!("unreadable: {e}");
+            }
+            for v in &inv.b2.vms {
+                for p in &v.points {
+                    println!(
+                        "  {} {} {} bytes complete={:?} ratio={} {}",
+                        v.name,
+                        p.stamp,
+                        p.bytes,
+                        p.complete,
+                        ratio::label(p.ratio),
+                        p.ratio_note
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("inventory failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn uid_of(user: &str) -> Option<u32> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.first() == Some(&user))
+            .then(|| f.get(2)?.parse().ok())
+            .flatten()
+    })
+}
+
+pub fn ensure_layout() -> Result<Option<u32>, String> {
+    let gid = sys::gid_of(GROUP);
+    let uid = uid_of(GROUP).ok_or("user airgap does not exist")?;
+    sys::ensure_dir(STATE_DIR, 0o750, 0, gid)?;
+    sys::ensure_dir(REQUESTS, 0o750, uid, gid)?;
+    sys::ensure_dir(RESULTS, 0o750, 0, gid)?;
+    sys::ensure_dir(DOWNLOADS, 0o750, 0, gid)?;
+    sys::ensure_dir(WORK, 0o700, 0, None)?;
+    sys::ensure_dir(RESTORE, 0o700, 0, Some(0))?;
+    Ok(gid)
+}
+
+pub fn run() -> Result<Inventory, String> {
+    let gid = ensure_layout()?;
+    let mut inv = Inventory {
+        generated: now(),
+        ..Default::default()
+    };
+    let previous: Option<Inventory> = std::fs::read_to_string(INVENTORY)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let mut state: PointsState = std::fs::read_to_string(POINTS_STATE)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+
+    // A source that cannot be read keeps the last list it gave, with the time it was read.
+    match b2(&mut state) {
+        Ok(b) => {
+            inv.b2 = b;
+            inv.b2.listed_at = Some(inv.generated);
+        }
+        Err(e) => {
+            inv.errors.push(format!("B2: {e}"));
+            if let Some(p) = &previous {
+                inv.b2 = p.b2.clone();
+            }
+            inv.b2.listed = false;
+        }
+    }
+    sys::write_atomic(
+        POINTS_STATE,
+        &serde_json::to_vec_pretty(&state).unwrap_or_default(),
+        0o600,
+        None,
+    )?;
+
+    let t = inv.generated;
+    let last = previous.unwrap_or_default();
+    inv.mirrors = mirrors(&mut inv.errors, t).unwrap_or(last.mirrors);
+    inv.ha = ha_config(&mut inv.errors, t).unwrap_or(last.ha);
+    match ca_backups(&mut inv.errors) {
+        Some(c) => (inv.ca, inv.ca_listed_at) = (c, Some(t)),
+        None => (inv.ca, inv.ca_listed_at) = (last.ca, last.ca_listed_at),
+    }
+    inv.disk = disk(&mut inv.errors);
+    let (runs, vm_runs) = runs(&mut inv.errors);
+    inv.runs = runs;
+    inv.vm_runs = vm_runs;
+    inv.run_logs = run_logs();
+    inv.failed_tail = failed_tails(&inv.run_logs);
+    inv.engine = engine_inv(&mut inv.errors);
+    inv.forge_write_token = std::env::var("FORGE_TOKEN_RW").is_ok_and(|v| !v.trim().is_empty());
+    prune();
+
+    let body = serde_json::to_vec(&inv).map_err(|e| e.to_string())?;
+    sys::write_atomic(INVENTORY, &body, 0o640, gid)?;
+    Ok(inv)
+}
+
+fn lsjson(env: &[(String, String)], args: &[&str]) -> Result<Vec<parse::LsEntry>, String> {
+    let out = output(
+        cmd("rclone")?
+            .envs(env.iter().map(|(a, b)| (a, b)))
+            .arg("lsjson")
+            .args(args),
+    )?;
+    parse::lsjson(&out)
+}
+
+fn b2(state: &mut PointsState) -> Result<B2, String> {
+    let env = sys::rclone_env()?;
+    let mut b = B2 {
+        listed: true,
+        ..Default::default()
+    };
+    let top = lsjson(&env, &["vmcrypt:"])?;
+    let mut new_vms = Vec::new();
+    for dir in top.iter().filter(|e| e.is_dir) {
+        let name = dir.path.clone();
+        if name == "vcenter-dr" {
+            for f in lsjson(&env, &["vmcrypt:vcenter-dr"])? {
+                if f.is_dir {
+                    continue;
+                }
+                if let Some((version, time)) = parse::vcsa_archive(&f.path) {
+                    let bytes = f.size.max(0) as u64;
+                    b.total_bytes += bytes;
+                    b.vcenter.push(VcArchive {
+                        name: f.path.clone(),
+                        version,
+                        time,
+                        bytes,
+                    });
+                }
+            }
+            continue;
+        }
+        let entries = lsjson(&env, &["-R", &format!("vmcrypt:{name}")])?;
+        let pts = parse::vm_points(&entries);
+        if pts.is_empty() {
+            b.other.push(name);
+            continue;
+        }
+        let mut asset = VmAsset {
+            name: name.clone(),
+            points: Vec::new(),
+        };
+        for (stamp, files) in pts {
+            let key = format!("{name}/{stamp}");
+            let st = state.entry(key).or_insert_with(|| PointState {
+                first_seen: now(),
+                ..Default::default()
+            });
+            if st.complete != Some(true) {
+                st.complete = completeness(&env, &name, &stamp, &files);
+            }
+            let bytes: u64 = files.iter().map(|f| f.1).sum();
+            b.total_bytes += bytes;
+            let time = timefmt::parse_stamp(&stamp).unwrap_or(0);
+            if st.measured_at.is_none()
+                && now() - time <= MEASURE_WINDOW_S
+                && !new_vms.contains(&name)
+            {
+                new_vms.push(name.clone());
+            }
+            asset.points.push(VmPoint {
+                stamp,
+                time,
+                bytes,
+                files: files.len(),
+                complete: st.complete,
+                ..Default::default()
+            });
+        }
+        b.vms.push(asset);
+    }
+    measure(state, &new_vms);
+    // A point no longer in B2 (pruned by the imager) is forgotten with its figures.
+    let seen: std::collections::HashSet<String> = b
+        .vms
+        .iter()
+        .flat_map(|v| {
+            v.points
+                .iter()
+                .map(move |p| format!("{}/{}", v.name, p.stamp))
+        })
+        .collect();
+    state.retain(|k, _| seen.contains(k));
+    for v in &mut b.vms {
+        for p in &mut v.points {
+            let st = &state[&format!("{}/{}", v.name, p.stamp)];
+            pair(p, st);
+        }
+    }
+    b.points = b.vms.iter().map(|v| v.points.len()).sum::<usize>() + b.vcenter.len();
+    let (raw, stored, r) = ratio::total(b.vms.iter().flat_map(|v| &v.points).map(|p| {
+        if p.ratio.is_some() {
+            (p.used_bytes, Some(p.bytes))
+        } else {
+            (None, None)
+        }
+    }));
+    b.ratio_raw_bytes = raw;
+    b.ratio_stored_bytes = stored;
+    b.ratio = r;
+    Ok(b)
+}
+
+/// Fills a point's ratio from its stored disk figures, or says why there is none.
+pub fn pair(p: &mut VmPoint, st: &PointState) {
+    p.used_bytes = st.used_bytes;
+    p.provisioned_bytes = st.provisioned_bytes;
+    p.measured_at = st.measured_at;
+    match st.measured_at {
+        Some(m) if (m - p.time).abs() <= MEASURE_WINDOW_S && st.used_bytes.is_some() => {
+            p.ratio = ratio::ratio(st.used_bytes, Some(p.bytes));
+            p.saved_bytes = ratio::saved(st.used_bytes, Some(p.bytes));
+            p.ratio_note = format!(
+                "vCenter committed (used) {} bytes of {} provisioned, read {}; the export is a streamOptimized VMDK",
+                st.used_bytes.unwrap_or(0),
+                st.provisioned_bytes.unwrap_or(0),
+                timefmt::iso(m)
+            );
+        }
+        Some(m) => {
+            p.ratio_note = format!(
+                "n/a: disk usage was read {}, not within a day of this point",
+                timefmt::iso(m)
+            );
+        }
+        None => p.ratio_note = "n/a: disk usage was not read on the day of this point".into(),
+    }
+}
+
+fn completeness(
+    env: &[(String, String)],
+    vm: &str,
+    stamp: &str,
+    files: &[(String, u64)],
+) -> Option<bool> {
+    let Some(ovf) = parse::single_ovf(files) else {
+        return Some(false);
+    };
+    let text = output(
+        cmd("rclone")
+            .ok()?
+            .envs(env.iter().map(|(a, b)| (a, b)))
+            .arg("cat")
+            .arg(format!("vmcrypt:{vm}/{stamp}/{ovf}")),
+    )
+    .ok()?;
+    Some(parse::export_complete(files, &text))
+}
+
+/// Reads committed and provisioned bytes for VMs with a point not yet measured.
+fn measure(state: &mut PointsState, vms: &[String]) {
+    if vms.is_empty() {
+        return;
+    }
+    let Ok(env) = sys::govc_env() else { return };
+    let Ok(out) = cmd("govc").and_then(|mut c| {
+        output(
+            c.envs(env.iter().map(|(a, b)| (a, b)))
+                .args(["vm.info", "-json"])
+                .args(vms),
+        )
+    }) else {
+        return;
+    };
+    let sizes = parse::vm_storage(&out);
+    let t = now();
+    for (key, st) in state.iter_mut() {
+        let Some((vm, stamp)) = key.split_once('/') else {
+            continue;
+        };
+        let Some(time) = timefmt::parse_stamp(stamp) else {
+            continue;
+        };
+        if st.measured_at.is_none()
+            && t - time <= MEASURE_WINDOW_S
+            && let Some((used, prov)) = sizes.get(vm)
+        {
+            st.used_bytes = Some(*used);
+            st.provisioned_bytes = Some(*prov);
+            st.measured_at = Some(t);
+        }
+    }
+}
+
+fn mtime(path: &str) -> Option<i64> {
+    let m = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+fn git_dirs(base: &str, rel: &str, depth: usize, out: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(format!("{base}/{rel}")) else {
+        return;
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    for n in names {
+        let r = if rel.is_empty() {
+            n.clone()
+        } else {
+            format!("{rel}/{n}")
+        };
+        if n.ends_with(".git") {
+            out.push(r);
+        } else if depth > 0 && !n.starts_with('.') {
+            git_dirs(base, &r, depth - 1, out);
+        }
+    }
+}
+
+pub fn mirror_source(group: &str) -> &'static str {
+    if group.starts_with("gitea/") {
+        "forge"
+    } else if group.starts_with("platform-forge-") {
+        "archive"
+    } else {
+        "github"
+    }
+}
+
+/// The `.last-change.json` key for a mirror path: `gitea:owner/name` or `owner/name`.
+pub fn last_change_key(path: &str) -> Option<String> {
+    let p = path.strip_suffix(".git")?;
+    match p.strip_prefix("gitea/") {
+        Some(rest) => Some(format!("gitea:{rest}")),
+        None if p.split('/').count() == 2 => Some(p.to_string()),
+        None => None,
+    }
+}
+
+/// The mirrors; None when none could be found, so the last list stays with its time.
+fn mirrors(errors: &mut Vec<String>, t: i64) -> Option<Mirrors> {
+    let mut paths = Vec::new();
+    git_dirs(MIRRORS, "", 3, &mut paths);
+    if paths.is_empty() {
+        errors.push(format!("no mirrors under {MIRRORS}"));
+        return None;
+    }
+    let last: BTreeMap<String, String> =
+        std::fs::read_to_string(format!("{MIRRORS}/.last-change.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    let mut groups: BTreeMap<String, MirrorGroup> = BTreeMap::new();
+    for path in paths {
+        let (group, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let full = format!("{MIRRORS}/{path}");
+        let stored = cmd("git")
+            .and_then(|mut c| output(c.args(["-C", &full, "count-objects", "-v"])))
+            .ok()
+            .and_then(|t| parse::count_objects(&t))
+            .map(|(pack, loose)| pack + loose);
+        if stored.is_none() {
+            errors.push(format!("{path}: size unreadable (git count-objects)"));
+        }
+        let raw = cmd("git")
+            .and_then(|mut c| {
+                output(c.args([
+                    "-C",
+                    &full,
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectsize)",
+                ]))
+            })
+            .ok()
+            .and_then(|t| parse::sum_sizes(&t));
+        let m = Mirror {
+            path: path.clone(),
+            name: name.trim_end_matches(".git").to_string(),
+            last_change: last_change_key(&path).and_then(|k| last.get(&k).cloned()),
+            fetched: mtime(&format!("{full}/FETCH_HEAD")),
+            stored_bytes: stored,
+            raw_bytes: raw,
+            ratio: ratio::ratio(raw, stored),
+        };
+        let g = groups
+            .entry(group.to_string())
+            .or_insert_with(|| MirrorGroup {
+                key: group.to_string(),
+                source: mirror_source(group).into(),
+                ..Default::default()
+            });
+        g.newest_fetch = g.newest_fetch.max(m.fetched);
+        g.repos.push(m);
+    }
+    let groups: Vec<MirrorGroup> = groups.into_values().collect();
+    let all = groups.iter().flat_map(|g| &g.repos);
+    let (raw, stored, r) = ratio::total(all.clone().map(|m| (m.raw_bytes, m.stored_bytes)));
+    Some(Mirrors {
+        listed_at: Some(t),
+        pack_bytes: all.map(|m| m.stored_bytes).sum(),
+        raw_bytes: raw,
+        ratio: r.filter(|_| stored > 0),
+        groups,
+    })
+}
+
+/// The HA config history; None when git log fails, so the last one stays with its time.
+fn ha_config(errors: &mut Vec<String>, t: i64) -> Option<HaConfig> {
+    let mut h = HaConfig::default();
+    let mut log = |args: &[&str]| {
+        cmd("git")
+            .and_then(|mut c| output(c.args(["-C", HA_REPO, "log"]).args(args)))
+            .map_err(|e| errors.push(format!("HA config history: {e}")))
+            .ok()
+    };
+    for line in log(&["--format=%H%x09%ct%x09%s", "-n", "400"])?.lines() {
+        let mut f = line.splitn(3, '\t');
+        if let (Some(rev), Some(t), Some(s)) = (f.next(), f.next(), f.next()) {
+            h.commits.push(HaCommit {
+                rev: rev.into(),
+                time: t.parse().unwrap_or(0),
+                subject: s.into(),
+            });
+        }
+    }
+    // Every version's time: the count and span, and the last 31 days for any 30-day window.
+    let times: Vec<i64> = log(&["--format=%ct"])?
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    h.at = Some(t);
+    h.count = times.len();
+    h.oldest = times.iter().min().copied();
+    h.newest = times.iter().max().copied();
+    h.recent = times.into_iter().filter(|x| t - x <= 31 * 86_400).collect();
+    h.tree_bytes = sys::du(HA_REPO, true);
+    h.git_bytes = sys::du(&format!("{HA_REPO}/.git"), false);
+    h.ratio = ratio::ratio(h.tree_bytes, h.git_bytes);
+    Some(h)
+}
+
+/// The CA backups; None when the folder cannot be read, so the last list stays with its time.
+fn ca_backups(errors: &mut Vec<String>) -> Option<Vec<CaBackup>> {
+    let rd = std::fs::read_dir(CA_DIR)
+        .map_err(|e| errors.push(format!("{CA_DIR}: {e}")))
+        .ok()?;
+    let mut out = Vec::new();
+    for e in rd {
+        let Ok(e) = e.map_err(|err| errors.push(format!("{CA_DIR}: {err}"))) else {
+            return None;
+        };
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(time) = parse::ucm_backup_time(&name) {
+            let bytes = e.metadata().map(|m| m.len());
+            if let Err(err) = &bytes {
+                errors.push(format!("{CA_DIR}/{name}: size unreadable ({err})"));
+            }
+            out.push(CaBackup {
+                file: name,
+                time,
+                bytes: bytes.ok(),
+            });
+        }
+    }
+    out.sort_by_key(|c| c.time);
+    Some(out)
+}
+
+fn disk(errors: &mut Vec<String>) -> Disk {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut filesystems = Vec::new();
+    for m in ["/", BACKUP_DISK, ENGINE_SCRATCH] {
+        // Without its own mount the store or scratch path is a folder on /, whose df would mislead.
+        if m != "/" && !mountinfo.is_empty() && !crate::engine::is_mount_point(&mountinfo, m) {
+            filesystems.push(Filesystem {
+                mount: m.into(),
+                mounted: Some(false),
+                ..Default::default()
+            });
+            continue;
+        }
+        match sys::df(m) {
+            Some((total, avail)) => filesystems.push(Filesystem {
+                mount: m.into(),
+                total,
+                avail,
+                mounted: Some(true),
+            }),
+            None => errors.push(format!("{m}: free space unreadable (df)")),
+        }
+    }
+    let mut stages = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(RESTORE) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            if crate::validate::id_ok(&id) {
+                let p = format!("{RESTORE}/{id}");
+                stages.push(Stage {
+                    bytes: sys::du(&p, false).unwrap_or(0),
+                    time: mtime(&p).unwrap_or(0),
+                    id,
+                });
+            }
+        }
+    }
+    Disk {
+        filesystems,
+        mirrors_bytes: sys::du(MIRRORS, false).unwrap_or(0),
+        ca_bytes: sys::du(CA_DIR, false).unwrap_or(0),
+        restore_bytes: stages.iter().map(|s| s.bytes).sum(),
+        stages,
+    }
+}
+
+const KEEP_RUNS: usize = 40;
+
+fn runs(errors: &mut Vec<String>) -> (Vec<JobRuns>, Vec<VmRun>) {
+    let text = std::fs::read_to_string(RUNS).unwrap_or_else(|e| {
+        errors.push(format!("{RUNS}: {e}"));
+        String::new()
+    });
+    let (rows, vm_rows) = parse::runs_jsonl(&text);
+    let mut out = Vec::new();
+    for job in crate::validate::RUNNABLE_JOBS {
+        let hist = parse::history_runs(&rows, job);
+        let (source, mut runs) = if hist.is_empty() {
+            let j = cmd("journalctl")
+                .and_then(|mut c| {
+                    output(c.args([
+                        "-u",
+                        &format!("{job}.service"),
+                        "_PID=1",
+                        "-o",
+                        "json",
+                        "--output-fields=MESSAGE_ID,JOB_RESULT,EXIT_STATUS,__REALTIME_TIMESTAMP",
+                        "--since",
+                        "-90 days",
+                        "--no-pager",
+                    ]))
+                })
+                .unwrap_or_default();
+            ("journal", parse::journal_runs(&j))
+        } else {
+            ("history", hist)
+        };
+        if runs.len() > KEEP_RUNS {
+            runs.drain(..runs.len() - KEEP_RUNS);
+        }
+        out.push(JobRuns {
+            job: job.to_string(),
+            source: source.into(),
+            runs,
+        });
+    }
+    (out, parse::latest_vm_runs(&vm_rows))
+}
+
+/// Lines kept per job's newest invocation in the run history's detail box.
+const RUN_LOG_LINES: &str = "80";
+
+/// For each job, its newest invocation's state and the last lines it logged.
+fn run_logs() -> BTreeMap<String, crate::model::RunLog> {
+    let mut out = BTreeMap::new();
+    let secrets = match crate::sys::cred_values() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("inventory: run logs not read: {e}");
+            return out;
+        }
+    };
+    let jobs = crate::validate::RUNNABLE_JOBS.iter();
+    for job in jobs.chain(crate::engine::ENGINE_UNITS) {
+        let unit = format!("{job}.service");
+        let Ok(show) = cmd("systemctl").and_then(|mut c| {
+            output(c.args(["show", &unit, "-p", "ActiveState", "-p", "InvocationID"]))
+        }) else {
+            continue;
+        };
+        let props = parse::systemctl_show(&show)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let inv_id = props.get("InvocationID").cloned().unwrap_or_default();
+        if inv_id.len() != 32 || !inv_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let j = cmd("journalctl")
+            .and_then(|mut c| {
+                output(c.args([
+                    &format!("_SYSTEMD_INVOCATION_ID={inv_id}"),
+                    "-o",
+                    "short-iso",
+                    "--no-pager",
+                    "-n",
+                    RUN_LOG_LINES,
+                ]))
+            })
+            .unwrap_or_default();
+        out.insert(
+            job.to_string(),
+            crate::model::RunLog {
+                active: props.get("ActiveState").cloned().unwrap_or_default(),
+                lines: log_lines(&j, &secrets),
+            },
+        );
+    }
+    out
+}
+
+/// Journal text as display lines: blank and `-- ... --` marker lines dropped, each redacted as
+/// the alert mail is (credential values, URL userinfo) and only then cut at 300, so a cut never
+/// leaves part of a value the redaction would have caught whole.
+fn log_lines(j: &str, secrets: &[String]) -> Vec<String> {
+    j.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("-- "))
+        .map(|l| {
+            crate::alertmail::redact(l, secrets)
+                .chars()
+                .take(300)
+                .collect()
+        })
+        .collect()
+}
+
+/// For each failed job, the last lines its newest invocation logged.
+fn failed_tails(logs: &BTreeMap<String, crate::model::RunLog>) -> BTreeMap<String, Vec<String>> {
+    logs.iter()
+        .filter(|(_, l)| l.active == "failed")
+        .map(|(job, l)| {
+            // The message alone, as before: time, host and `unit[pid]:` come first.
+            let msgs: Vec<String> = l
+                .lines
+                .iter()
+                .map(|x| {
+                    x.splitn(4, ' ')
+                        .nth(3)
+                        .map_or_else(|| x.clone(), str::to_string)
+                })
+                .filter(|m| !m.starts_with("==="))
+                .map(|m| m.chars().take(200).collect())
+                .collect();
+            (job.clone(), msgs[msgs.len().saturating_sub(3)..].to_vec())
+        })
+        .collect()
+}
+
+/// The engine's snapshots as the store holds them (the file names are plain; the contents are
+/// sealed), with each snapshot's disks, the remote workers and the mounts from its state files.
+fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
+    let mut e = EngineInv::default();
+    match std::fs::read_dir(ENGINE_SNAPSHOTS) {
+        Ok(rd) => {
+            e.listed = true;
+            for d in rd.flatten() {
+                let n = d.file_name().to_string_lossy().to_string();
+                if let Some(s) = n.strip_suffix(".snap")
+                    && crate::validate::snapshot_ok(s)
+                {
+                    e.snapshots.push(s.to_string());
+                }
+            }
+            e.snapshots.sort();
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && !std::path::Path::new(ENGINE_BIN).exists() => {}
+        Err(err) => errors.push(format!("engine store {ENGINE_SNAPSHOTS}: {err}")),
+    }
+    let files = crate::engine::load(std::path::Path::new(ENGINE_STATE));
+    let v = crate::engine::view(&files, &Inventory::default(), "", vec![]);
+    for p in v.points {
+        if !p.disks.is_empty() {
+            e.disks.insert(p.snapshot, p.disks);
+        }
+    }
+    e.workers = v.workers;
+    e.mounted = v.mounts.into_iter().map(|m| m.snapshot).collect();
+    e
+}
+
+/// Downloads live two hours; action results sixty days.
+fn prune() {
+    let t = now();
+    for (dir, age) in [(DOWNLOADS, 7200), (RESULTS, 60 * 86400)] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let old = mtime(&p.to_string_lossy())
+                    .map(|m| t - m > age)
+                    .unwrap_or(false);
+                if old && e.file_type().map(|x| x.is_file()).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The detail box gets each job's newest invocation, failed or not; the alert's tail keeps
+    /// the last three messages of a failed one, without the time, host and unit prefix.
+    #[test]
+    fn run_logs_feed_the_detail_box_and_the_failed_tail() {
+        let j = "-- Boot 1 --\n2026-11-16T07:00:01-0600 backups airgap-engine[42]: run 20261116-070000: starting\n\n2026-11-16T07:00:09-0600 backups airgap-engine[42]: vault: FAILED: snapshot: busy\n";
+        let lines = log_lines(j, &[]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let mut logs = BTreeMap::new();
+        logs.insert(
+            "airgap-engine-backup".to_string(),
+            crate::model::RunLog {
+                active: "failed".into(),
+                lines,
+            },
+        );
+        logs.insert(
+            "vm-image-backup".to_string(),
+            crate::model::RunLog {
+                active: "inactive".into(),
+                lines: vec!["x".into()],
+            },
+        );
+        let t = failed_tails(&logs);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t["airgap-engine-backup"],
+            [
+                "run 20261116-070000: starting",
+                "vault: FAILED: snapshot: busy"
+            ]
+        );
+    }
+
+    /// A job's log reaches the page redacted: a minted token in a remote URL (never in the
+    /// credentials list) by its URL shape, a known value wherever it is, even across the cut.
+    #[test]
+    fn run_log_lines_carry_no_credential() {
+        let secret = "known-secret-value".to_string();
+        let j = format!(
+            "2026-11-16T07:00:01-0600 backups git-mirror-backup.sh[7]: fatal: unable to access 'https://x-access-token:{}@github.com/example/x.git/': 403\n\
+             2026-11-16T07:00:02-0600 backups run.sh[8]: {}{secret} trailing\n\
+             2026-11-16T07:00:03-0600 backups run.sh[8]: push ssh://git@forge.example/x and https://forge.example/x\n",
+            "ghs_MintedNotListed123",
+            "a".repeat(251)
+        );
+        let lines = log_lines(&j, std::slice::from_ref(&secret));
+        let all = lines.join("\n");
+        assert!(!all.contains("ghs_MintedNotListed123"), "{all}");
+        assert!(!all.contains("x-access-token"), "{all}");
+        assert!(
+            all.contains("https://[redacted]@github.com/example/x.git/"),
+            "{all}"
+        );
+        // The value straddles character 300: redacted before the cut, so none of it shows.
+        assert!(!lines[1].contains("known"), "{}", lines[1]);
+        assert!(lines[1].ends_with("[reda"), "{}", lines[1]);
+        assert_eq!(lines[1].chars().count(), 300);
+        // A URL without userinfo is left as it was.
+        assert!(all.contains("https://forge.example/x"), "{all}");
+    }
+
+    #[test]
+    fn mirror_keys() {
+        assert_eq!(
+            last_change_key("gitea/example/tool-pxe.git").as_deref(),
+            Some("gitea:example/tool-pxe")
+        );
+        assert_eq!(
+            last_change_key("example/CredVault.git").as_deref(),
+            Some("example/CredVault")
+        );
+        assert_eq!(
+            last_change_key("platform-forge-20260927/retired-org/legacy.git"),
+            None
+        );
+        assert_eq!(mirror_source("gitea/example"), "forge");
+        assert_eq!(mirror_source("example"), "github");
+        assert_eq!(
+            mirror_source("platform-forge-20260927/retired-org"),
+            "archive"
+        );
+    }
+
+    #[test]
+    fn ratio_only_for_same_day_measurement() {
+        let t = timefmt::parse_stamp("20261115-110005").unwrap();
+        let mut p = VmPoint {
+            time: t,
+            bytes: 3_254_307_804,
+            ..Default::default()
+        };
+        let st = PointState {
+            used_bytes: Some(11_371_742_736),
+            provisioned_bytes: Some(47_331_608_080),
+            measured_at: Some(t + 3600),
+            ..Default::default()
+        };
+        pair(&mut p, &st);
+        assert_eq!(ratio::label(p.ratio), "3.5:1");
+        assert_eq!(p.saved_bytes, Some(11_371_742_736 - 3_254_307_804));
+
+        let mut old = VmPoint {
+            time: t - 7 * 86400,
+            bytes: 3_227_461_084,
+            ..Default::default()
+        };
+        pair(&mut old, &st);
+        assert_eq!(old.ratio, None);
+        assert!(old.ratio_note.starts_with("n/a"));
+
+        let mut none = VmPoint {
+            time: t,
+            bytes: 0,
+            ..Default::default()
+        };
+        pair(&mut none, &st);
+        assert_eq!(none.ratio, None, "a zero-byte export gives no ratio");
+        let mut unmeasured = VmPoint {
+            time: t,
+            bytes: 5,
+            ..Default::default()
+        };
+        pair(&mut unmeasured, &PointState::default());
+        assert_eq!(unmeasured.ratio, None);
+    }
+}

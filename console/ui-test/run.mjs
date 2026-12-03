@@ -1,0 +1,517 @@
+// Behavioral test of the console page in headless Chromium, driven over the DevTools protocol.
+// The page is served as the console serves it (index.html, the four scripts joined as /app.js,
+// the same content security policy) with /api/overview from the fixture the console's own
+// `ui_fixture` test writes. Presses and clicks are real input events, so the browser decides
+// what a press on a native scrollbar does, as it does for a person.
+//
+//   node console/ui-test/run.mjs <overview.json> [assets dir]
+//
+// The assets directory defaults to console/assets; another one runs the same checks against an
+// older copy of the page (how each check is shown to fail).
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+const [fixture, assetsArg] = process.argv.slice(2);
+if (!fixture) {
+  console.error("usage: node console/ui-test/run.mjs <overview.json> [assets dir]");
+  process.exit(2);
+}
+const assets = assetsArg || path.join(import.meta.dirname, "..", "assets");
+const overview = fs.readFileSync(fixture, "utf8");
+const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
+const page = read("index.html");
+const script = [read("app.js"), read("layout.js"), read("workspace.js"), read("metrics.js")].join("\n");
+const CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const HOLD = 800; // longer than layout.js's 450 ms hold
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x");
+  const send = (code, type, body) => {
+    res.writeHead(code, { "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" });
+    res.end(body);
+  };
+  if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
+  if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
+  if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  if (/^\/api\/actions\/[^/]+\/log$/.test(url.pathname)) return send(200, "text/plain", "line one\nline two\n");
+  send(404, "application/json", JSON.stringify({ error: "not served by the UI test" }));
+});
+
+function chromiumBinary() {
+  for (const b of ["chromium", "chromium-browser", "google-chrome"]) {
+    for (const d of (process.env.PATH || "").split(":")) {
+      const p = path.join(d, b);
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.n = 0;
+    this.pending = new Map();
+    this.events = [];
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && this.pending.has(d.id)) {
+        const { ok, fail } = this.pending.get(d.id);
+        this.pending.delete(d.id);
+        if (d.error) fail(new Error(`${d.error.message} (${d.error.code})`));
+        else ok(d.result);
+      } else if (d.method) this.events.push(d);
+    };
+  }
+  send(method, params = {}, sessionId) {
+    const id = ++this.n;
+    this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+    return new Promise((ok, fail) => this.pending.set(id, { ok, fail }));
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const results = [];
+let chrome = null;
+let profile = null;
+
+async function main() {
+  const bin = chromiumBinary();
+  if (!bin) throw new Error("chromium is not installed: the UI test needs it");
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  profile = fs.mkdtempSync(path.join(os.tmpdir(), "airgap-ui-test-"));
+  const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--window-size=1400,1000", "about:blank"];
+  // Chromium refuses to run as root with its sandbox; a gate may run as root.
+  if (process.getuid && process.getuid() === 0) args.unshift("--no-sandbox");
+  // Chromium's own scratch (its singleton socket directory) goes inside the profile, which is
+  // removed after the SIGKILL that leaves Chromium no chance to remove it.
+  // Its own process group, so the teardown kills every Chromium process at once: a helper left
+  // running writes into the profile after it is removed.
+  chrome = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, TMPDIR: profile }, detached: true });
+  const wsUrl = await new Promise((ok, fail) => {
+    let err = "";
+    const t = setTimeout(() => fail(new Error("chromium gave no DevTools address in 20 seconds:\n" + err)), 20000);
+    chrome.stderr.on("data", (b) => {
+      err += b;
+      const m = err.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (m) {
+        clearTimeout(t);
+        ok(m[1]);
+      }
+    });
+    chrome.on("exit", (c) => fail(new Error(`chromium exited (${c}):\n${err}`)));
+  });
+  const ws = new WebSocket(wsUrl);
+  await new Promise((ok, fail) => {
+    ws.onopen = ok;
+    ws.onerror = () => fail(new Error("DevTools socket did not open"));
+  });
+  const cdp = new Cdp(ws);
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  const s = (m, p) => cdp.send(m, p, sessionId);
+  await s("Runtime.enable");
+  await s("Page.enable");
+
+  const evaluate = async (expression) => {
+    const r = await s("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(`page threw: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}`);
+    return r.result.value;
+  };
+  const mouse = (type, x, y) => s("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+  const click = async (x, y) => {
+    await mouse("mouseMoved", x, y);
+    await mouse("mousePressed", x, y);
+    await mouse("mouseReleased", x, y);
+    await sleep(50);
+  };
+  // Presses at (x, y), holds past the pick-up time, reads whether a card was lifted, releases.
+  const hold = async (x, y) => {
+    await mouse("mouseMoved", x, y);
+    await mouse("mousePressed", x, y);
+    await sleep(HOLD);
+    const lifted = await evaluate(`document.body.classList.contains("cards-dragging")`);
+    await mouse("mouseReleased", x, y);
+    await sleep(350);
+    return lifted;
+  };
+  // The centre of an element after it is scrolled into the middle of the viewport.
+  const centre = (sel) =>
+    evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { x: r.left + Math.min(r.width / 2, 40), y: r.top + r.height / 2 }; })()`);
+  const check = async (name, fn) => {
+    try {
+      await fn();
+      results.push([true, name]);
+    } catch (e) {
+      results.push([false, name, e.message]);
+    }
+  };
+  const expect = (cond, msg) => {
+    if (!cond) throw new Error(msg);
+  };
+
+  const pageErrors = () =>
+    cdp.events
+      .filter((e) => e.method === "Runtime.exceptionThrown" || (e.method === "Runtime.consoleAPICalled" && e.params.type === "error"))
+      .map((e) => (e.method === "Runtime.exceptionThrown" ? e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text : e.params.args.map((a) => a.value ?? a.description).join(" ")));
+  await s("Page.navigate", { url: origin + "/" });
+  const t0 = Date.now();
+  while (!(await evaluate(`typeof D !== "undefined" && D !== null && !!document.querySelector("#runs tr[data-open]")`).catch(() => false))) {
+    if (Date.now() - t0 > 15000) throw new Error("the page did not render the overview in 15 s: " + pageErrors().join(" | "));
+    await sleep(100);
+  }
+  await sleep(300);
+
+  await check("every part of the page renders the overview without an error", async () => {
+    const errs = cdp.events
+      .filter((e) => e.method === "Runtime.exceptionThrown" || (e.method === "Runtime.consoleAPICalled" && e.params.type === "error"))
+      .map((e) => (e.method === "Runtime.exceptionThrown" ? e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text : e.params.args.map((a) => a.value ?? a.description).join(" ")));
+    expect(errs.length === 0, "errors: " + errs.join(" | "));
+  });
+
+  await check("a click on a run row opens its detail box under it, a refresh keeps it, a second click closes it", async () => {
+    const sel = 'tr[data-open="run:20261117-010000"]';
+    const box = `(() => { const n = document.querySelector('${sel}')?.nextElementSibling; return n && n.classList.contains("detail") ? n.textContent : null; })()`;
+    expect((await evaluate(box)) === null, "the box is open before any click");
+    let p = await centre(sel);
+    expect(p, "no row for engine run 20261117-010000");
+    await click(p.x, p.y);
+    const text = await evaluate(box);
+    expect(text && text.includes("Failed at") && text.includes("vadp: snapshot") && text.includes("zabbix"), "the box under the row does not show zabbix failing at vadp: snapshot: " + text);
+    await evaluate("load()");
+    expect((await evaluate(box)) !== null, "the 30 s refresh closed the box");
+    p = await centre(sel);
+    await click(p.x, p.y);
+    expect((await evaluate(box)) === null, "a second click left the box open");
+  });
+
+  await check("a press and hold on a card picks the card up (the control for the scrollbar checks)", async () => {
+    const p = await centre('[data-card="run-history"] h2');
+    expect(await hold(p.x, p.y), "holding on the Run history heading did not lift the card");
+    expect(!(await evaluate(`document.body.classList.contains("cards-dragging")`)), "the card stayed lifted after the release");
+  });
+
+  await check("a press held on the scrollbar of a detail box's log never picks the card up", async () => {
+    const row = 'tr[data-open="job:vm-image-backup"]';
+    const p = await centre(row);
+    expect(p, "no row for vm-image-backup");
+    await click(p.x, p.y);
+    const g = await evaluate(`(() => { const e = document.querySelector('${row}').nextElementSibling?.querySelector("pre.log"); if (!e) return null; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, cl: e.clientLeft, ct: e.clientTop, cw: e.clientWidth, ch: e.clientHeight, sb: e.offsetWidth - e.clientWidth - 2 * e.clientLeft, tall: e.scrollHeight > e.clientHeight }; })()`);
+    expect(g, "the vm-image-backup box has no log");
+    expect(g.tall, "the log does not scroll, so there is no scrollbar to press");
+    expect(g.sb > 0, "headless Chromium drew no classic scrollbar on the log (width 0): this check cannot run");
+    const x = g.left + g.cl + g.cw + g.sb / 2;
+    const lifted = await hold(x, g.top + g.ct + 30);
+    await click(p.x, p.y); // close the box again
+    expect(!lifted, "the card was lifted while its log's scrollbar was held");
+  });
+
+  await check("a press held on a table's horizontal scrollbar never picks the card up", async () => {
+    await s("Emulation.setDeviceMetricsOverride", { width: 640, height: 900, deviceScaleFactor: 1, mobile: false });
+    try {
+      await sleep(200);
+      const g = await evaluate(`(() => { const e = document.querySelector('[data-card="run-history"] .tw'); e.scrollIntoView({ block: "end" }); const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, cl: e.clientLeft, ct: e.clientTop, cw: e.clientWidth, ch: e.clientHeight, sb: e.offsetHeight - e.clientHeight - 2 * e.clientTop, wide: e.scrollWidth > e.clientWidth }; })()`);
+      expect(g.wide, "the run history table does not scroll sideways at 640 px");
+      expect(g.sb > 0, "headless Chromium drew no classic horizontal scrollbar (height 0): this check cannot run");
+      const y = g.top + g.ct + g.ch + g.sb / 2;
+      expect(y > 0 && y < 900, "the table's scrollbar is outside the viewport at y " + y);
+      const lifted = await hold(g.left + g.cl + 30, y);
+      expect(!lifted, "the card was lifted while the table's scrollbar was held");
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
+  });
+
+  await check("the card order is as it started", async () => {
+    const o = await evaluate(`[...document.querySelector(".grid").children].map((c) => c.dataset.card).filter(Boolean).join(",")`);
+    const first = "kpi-points,kpi-vm,kpi-offsite,kpi-next,posture";
+    expect(o.startsWith(first), "the order moved: " + o);
+  });
+  await check("a failed live fix that is not pending shows as needing a person, never as a retry", async () => {
+    const card = (pending) => evaluate(`liveLine({ live: { status: "failed", at: null, step: null, error: "x", pending: ${pending}, snapshot_kept: true, reverted: false, steps: [], left: [] } })`);
+    const kept = await card(false);
+    expect(kept.includes("kept for a person to revert or remove") && !kept.includes("tries again"), "a kept snapshot did not read as needing a person: " + kept);
+    const retry = await card(true);
+    expect(retry.includes("tries again"), "a pending undo did not read as retried: " + retry);
+  });
+
+  const visible = (id) => evaluate(`!document.getElementById(${JSON.stringify(id)}).hidden`);
+  const home = async () => {
+    const p = await evaluate(`(() => { window.scrollTo(0, 0); const r = document.getElementById("nav-home").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await click(p.x, p.y);
+    expect(await evaluate(`!document.querySelector(".grid").hidden && location.hash === ""`), "Home did not return to the dashboard");
+  };
+
+  await check("the Offsite card opens the Backblaze page with every bucket, and Home returns", async () => {
+    const p = await centre('[data-card="kpi-offsite"] .l');
+    await click(p.x, p.y);
+    expect((await evaluate("location.hash")) === "#/backblaze", "the hash is " + (await evaluate("location.hash")));
+    expect(await visible("v-backblaze"), "the Backblaze page is hidden");
+    expect(await visible("nav-home"), "no Home button on the Backblaze page");
+    const n = await evaluate(`document.querySelectorAll("#b2-buckets .bkt").length`);
+    expect(n === 2, n + " bucket panels");
+    const text = await evaluate(`document.getElementById("v-backblaze").textContent`);
+    for (const want of ["lh-airgap-store", "compliance 14 days", "unknown", "the B2 API does not expose them", "/TB-month", "98.5 MB/s"])
+      expect(text.includes(want), "the page lacks " + JSON.stringify(want));
+    expect(await evaluate(`!!document.querySelector("#b2-chart polyline")`), "no storage line");
+    await home();
+  });
+
+  await check("the Backblaze B2 storage target opens the Backblaze page", async () => {
+    const p = await centre('#targets [data-goto="backblaze"] b');
+    await click(p.x, p.y);
+    expect((await evaluate("location.hash")) === "#/backblaze" && (await visible("v-backblaze")), "the tile did not open the Backblaze page");
+    await home();
+  });
+
+  await check("the Recovery points card opens the points page: an arc per sized type, folding groups, a point opens on Restore", async () => {
+    const p = await centre('[data-card="kpi-points"] .l');
+    await click(p.x, p.y);
+    expect((await evaluate("location.hash")) === "#/points" && (await visible("v-points")), "the card did not open the points page");
+    const arcs = await evaluate(`[...document.querySelectorAll("#rp-ring [data-arc]")].map((c) => c.dataset.arc).join(",")`);
+    const want = await evaluate(`D.recovery.arcs.map((a) => a.id).join(",")`);
+    expect(arcs === want && arcs.split(",").length >= 5, "arcs " + arcs + " against " + want);
+    expect((await evaluate(`document.getElementById("rp-total").textContent`)).match(/GB|TB/), "no total in the ring");
+    const rows = () => evaluate(`document.querySelectorAll("#rp-table tr:not(.grp)").length`);
+    const before = await rows();
+    let g = await centre('#rp-table tr.grp[data-rpg="vm"] td');
+    await click(g.x, g.y);
+    expect((await rows()) < before, "folding VM images hid no row");
+    g = await centre('#rp-table tr.grp[data-rpg="vm"] td');
+    await click(g.x, g.y);
+    expect((await rows()) === before, "unfolding did not bring the rows back");
+    const c = await centre('#rp-chips [data-rpt="ha"]');
+    await click(c.x, c.y);
+    expect((await evaluate(`[...document.querySelectorAll("#rp-table tr.grp")].map((r) => r.dataset.rpg).join(",")`)) === "ha", "the HA filter shows other types");
+    const all = await centre('#rp-chips [data-rpt="all"]');
+    await click(all.x, all.y);
+    const b = await centre('#rp-table tr.grp[data-rpg="vm"] + tr button[data-pt]');
+    await click(b.x, b.y);
+    expect((await evaluate("location.hash")) === "#/restore" && (await evaluate("W.kind")) === "vm", "the point did not open on Restore");
+    await home();
+  });
+
+  await check("both pages fit a phone's width without sideways scrolling", async () => {
+    await s("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    try {
+      for (const v of ["backblaze", "points"]) {
+        await evaluate(`go(${JSON.stringify(v)})`);
+        await sleep(200);
+        const w = await evaluate("document.documentElement.scrollWidth");
+        expect(w <= 390, `#/${v} is ${w} px wide at 390`);
+      }
+      await evaluate(`go("home")`);
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
+  });
+
+  await check("both pages say where each figure comes from: the key per field, the production copy, unknown and default sources", async () => {
+    await evaluate(`go("backblaze")`);
+    const b = await evaluate(`document.getElementById("v-backblaze").textContent`);
+    for (const want of ["via B2_AIRGAP_*", "airgap-lock/airgap-store/, the production copy", "Inputs from", "Listed whole by"])
+      expect(b.includes(want), "the Backblaze page lacks " + JSON.stringify(want));
+    await evaluate(`go("points")`);
+    const p = await evaluate(`document.getElementById("v-points").textContent`);
+    for (const want of ["script default", "in effect", "size unknown", "31 versions", "2 retained", "Repository mirrors: unknown (a mirror's size could not be read)"])
+      expect(p.includes(want), "the points page lacks " + JSON.stringify(want));
+    const titles = await evaluate(`[...document.querySelectorAll("#rp-types [title]")].map((e) => e.title).join("\\n")`);
+    for (const want of ["over the whole history", "points pruned since are not seen", "the effective value is not recorded"])
+      expect(titles.includes(want), "no hover says " + JSON.stringify(want));
+    expect((await evaluate(`document.getElementById("rp-total-l").textContent`)) === "KNOWN, NOT ALL CURRENT", "the ring total does not say a size is missing");
+    await evaluate(`go("home")`);
+  });
+
+  await check("past valid_until with a failed refresh the whole view says stale since then; the total says complete only with nothing left out", async () => {
+    const r = await evaluate(`(async () => {
+      go("points");
+      const fresh = document.getElementById("stale").hidden;
+      // The overview's figures expire; the next refresh fails.
+      const real = api;
+      api = async () => { throw new Error("console restarting"); };
+      D.sent = performance.now() - (D.valid_until - D.now + 1) * 1000;
+      await load();
+      api = real;
+      const banner = document.getElementById("stale");
+      const stale = { hidden: banner.hidden, text: banner.textContent };
+      const d = JSON.parse(JSON.stringify(D));
+      d.recovery.left_out = [];
+      renderPoints(d);
+      const whole = document.getElementById("rp-total-l").textContent;
+      await load();
+      return { fresh, stale, whole, after: document.getElementById("stale").hidden, gaps: document.getElementById("rp-total-l").title };
+    })()`);
+    expect(r.fresh, "a fresh overview shows the stale banner");
+    expect(!r.stale.hidden && r.stale.text.startsWith("Stale since ") && r.stale.text.includes("no newer one has arrived"), JSON.stringify(r.stale));
+    expect(r.whole === "TOTAL STORED", "with nothing left out the total says " + r.whole);
+    expect(r.after, "a fresh overview did not clear the stale banner");
+    expect(r.gaps.includes("Repository mirrors: unknown"), "the total does not name the unknown size: " + r.gaps);
+    await evaluate(`go("home")`);
+  });
+
+  await check("a reply's age starts at its request, and a reply older than the one shown is dropped", async () => {
+    const r = await evaluate(`(async () => {
+      const real = api;
+      const base = JSON.parse(JSON.stringify(D));
+      const reply = (now, life, ms) => new Promise((ok) => setTimeout(() => ok(Object.assign(JSON.parse(JSON.stringify(base)), { now, valid_until: now + life })), ms));
+      // Judged current for 0.3 s at the server, delivered 0.6 s after it was asked for.
+      api = () => reply(base.now, 0.3, 600);
+      await load();
+      const late = !document.getElementById("stale").hidden;
+      // Two polls: the first asked answers last and is dropped.
+      let n = 0;
+      api = () => (++n === 1 ? reply(base.now + 100, 3600, 400) : reply(base.now + 130, 3600, 10));
+      const first = load();
+      const second = load();
+      await Promise.all([first, second]);
+      const kept = D.now - base.now;
+      api = real;
+      await load();
+      return { late, kept, fresh: document.getElementById("stale").hidden };
+    })()`);
+    expect(r.late, "a reply that arrived after its deadline was shown as current");
+    expect(r.kept === 130, "an older reply replaced the newer one: now is base + " + r.kept);
+    expect(r.fresh, "a fresh overview did not clear the stale banner");
+  });
+
+  await check("a key that signed in counts as signed in, and a failed bucket discovery is its own line", async () => {
+    const r = await evaluate(`(() => {
+      go("backblaze");
+      const d = JSON.parse(JSON.stringify(D));
+      d.b2meta.keys = [Object.assign({}, d.b2meta.keys[0], { ok: true, error: "", discovery: "b2_list_buckets: HTTP 401" })];
+      renderBackblaze(d);
+      const out = { n: document.getElementById("b2-k-keys").textContent, card: document.getElementById("b2-keys").textContent };
+      renderBackblaze(D);
+      return out;
+    })()`);
+    expect(r.n.startsWith("1") && r.n.includes("of 1"), "the key count reads " + r.n);
+    expect(r.card.includes("signed in") && r.card.includes("Bucket discovery failed: b2_list_buckets: HTTP 401"), r.card);
+    await evaluate(`go("home")`);
+  });
+
+  await check("bucket names from Backblaze key a Map: constructor and __proto__ draw their own lines", async () => {
+    const r = await evaluate(`(() => {
+      const d = JSON.parse(JSON.stringify(D));
+      d.engine = { store_sizes: [] };
+      d.b2meta.history = ["constructor", "__proto__", "toString"].flatMap((n, i) => [{ time: 1e9, bucket: n, bucket_id: n, bytes: 10 + i }, { time: 1e9 + 86400, bucket: n, bucket_id: n, bytes: 20 + i }]);
+      const c = storageChart(d);
+      return { note: c.note, lines: (c.svg.match(/<polyline/g) || []).length, proto: Object.prototype.constructor === Object };
+    })()`);
+    expect(r.lines === 3 && r.note.startsWith("3 buckets") && r.proto, JSON.stringify(r));
+  });
+
+  await check("arcs and gaps are laid out together: every arc shows, none overlaps, the whole fits the ring", async () => {
+    const r = await evaluate(`(() => {
+      const C = 2 * Math.PI * 88;
+      const l = ringLayout([{ id: "vm", frac: 0.9998 }, { id: "ca", frac: 0.0001 }, { id: "ha", frac: 0.0001 }], C);
+      const svg = ringSvg({ arcs: [{ id: "vm", frac: 0.9998 }, { id: "ca", frac: 0.0001 }, { id: "ha", frac: 0.0001 }], types: [] });
+      const m = svg.match(/stroke-dasharray="([0-9.]+) [0-9.]+"[^>]*data-arc="ca"/);
+      const end = l[l.length - 1].start + l[l.length - 1].len + ARC_GAP;
+      const apart = l.every((a, i) => i === 0 || a.start >= l[i - 1].start + l[i - 1].len + ARC_GAP - 1e-9);
+      return { C, end, apart, min: Math.min(...l.map((a) => a.len)), ca: m && Number(m[1]), one: ringLayout([{ id: "vm", frac: 1 }], C)[0].len };
+    })()`);
+    expect(r.min >= 3 && r.ca >= 3, "a 0.01 % arc drew " + JSON.stringify(r));
+    expect(r.apart && Math.abs(r.end - r.C) < 1e-9, "arcs overlap or overrun the ring: " + JSON.stringify(r));
+    expect(Math.abs(r.one - r.C) < 1e-9, "a single arc should close the ring: " + JSON.stringify(r));
+  });
+
+  await check("the new pages raised no error", async () => {
+    const errs = pageErrors();
+    expect(errs.length === 0, "errors: " + errs.join(" | "));
+  });
+
+  await check("every action button of the engine recovery points card lies inside the card at 1280, 900 and 375 px, with no page scroll", async () => {
+    for (const w of [1280, 900, 375]) {
+      await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
+      await sleep(250);
+      const r = await evaluate(`(() => {
+        const card = document.querySelector('[data-card="engine-points"]');
+        const c = card.getBoundingClientRect();
+        const btns = [...card.querySelectorAll('#eng-points button[data-eng], #eng-points button[data-pt]')];
+        const out = btns.filter((b) => { const r = b.getBoundingClientRect(); return r.width === 0 || r.left < c.left - 0.5 || r.right > c.right + 0.5; }).map((b) => (b.textContent || "").trim());
+        return { n: btns.length, labels: [...new Set(btns.map((b) => b.textContent.trim()))], out, page: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+      })()`);
+      expect(r.n >= 4 && r.labels.includes("Restore"), `no engine recovery point with all its actions at ${w} px: ${JSON.stringify(r)}`);
+      expect(r.out.length === 0, `at ${w} px these actions lie outside the card: ${r.out.join(", ")}`);
+      expect(r.page <= 0, `at ${w} px the page scrolls sideways by ${r.page} px`);
+    }
+    await s("Emulation.clearDeviceMetricsOverride");
+  });
+
+  // With AIRGAP_UI_SHOTS=<dir>, full-page screenshots of both pages at desktop and phone width.
+  const shots = process.env.AIRGAP_UI_SHOTS;
+  if (shots) {
+    for (const w of [1280, 900, 375]) {
+      await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
+      await sleep(250);
+      const r = await evaluate(`(() => { const r = document.querySelector('[data-card="engine-points"]').getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; })()`);
+      const shot = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { ...r, scale: 1 } });
+      const file = path.join(shots, `engine-points-${w}.png`);
+      fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+      console.log("screenshot " + file);
+    }
+    await s("Emulation.clearDeviceMetricsOverride");
+  }
+  if (shots) {
+    for (const [w, h, tag] of [[1400, 1000, "desktop"], [390, 844, "phone"]]) {
+      await s("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w < 600 });
+      for (const v of ["backblaze", "points"]) {
+        await evaluate(`go(${JSON.stringify(v)})`);
+        await sleep(400);
+        const m = await s("Page.getLayoutMetrics");
+        const height = Math.ceil(m.cssContentSize.height);
+        const shot = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: w, height, scale: 1 } });
+        const file = path.join(shots, `${v}-${tag}.png`);
+        fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+        console.log("screenshot " + file);
+      }
+    }
+    await s("Emulation.clearDeviceMetricsOverride");
+  }
+
+  ws.close();
+}
+
+let code = 0;
+const guard = setTimeout(() => {
+  console.error("the UI test took over 120 s");
+  cleanup();
+  process.exit(1);
+}, 120000);
+function killChrome() {
+  if (!chrome) return;
+  try {
+    process.kill(-chrome.pid, "SIGKILL");
+  } catch {}
+}
+function cleanup() {
+  killChrome();
+  server.close();
+  if (profile) fs.rmSync(profile, { recursive: true, force: true });
+}
+try {
+  await main();
+} catch (e) {
+  console.error("not ok - setup: " + e.message);
+  code = 1;
+} finally {
+  clearTimeout(guard);
+  if (chrome && chrome.exitCode === null) {
+    const exited = new Promise((r) => chrome.once("exit", r));
+    killChrome();
+    await exited;
+  } else killChrome();
+  server.close();
+  if (profile) fs.rmSync(profile, { recursive: true, force: true });
+}
+for (const [ok, name, msg] of results) {
+  console.log(`${ok ? "ok" : "not ok"} - ${name}${ok ? "" : ": " + msg}`);
+  if (!ok) code = 1;
+}
+console.log(`${results.filter((r) => r[0]).length} of ${results.length} UI checks passed`);
+process.exit(code);

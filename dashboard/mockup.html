@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airgap Console</title>
+<style>
+:root{
+  --bg:#05080d; --bg2:#0a1018; --panel:rgba(14,22,33,.72); --line:rgba(90,200,255,.14); --line2:rgba(90,200,255,.32);
+  --text:#d7e6f3; --dim:#7f93a8; --faint:#4a5b6d;
+  --cyan:#3fd8ff; --teal:#2ef0c0; --amber:#ffb547; --red:#ff4d6a; --violet:#9a7bff;
+  --mono:ui-monospace,"JetBrains Mono","Cascadia Mono",Consolas,monospace;
+  --sans:"Inter","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 700px at 15% -10%,#0e2236 0%,transparent 60%),radial-gradient(900px 600px at 110% 10%,#1a1336 0%,transparent 55%),var(--bg);color:var(--text);font:14px/1.45 var(--sans);min-height:100vh}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(63,216,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(63,216,255,.035) 1px,transparent 1px);background-size:40px 40px;mask-image:radial-gradient(ellipse at center,#000 30%,transparent 80%)}
+.wrap{max-width:1500px;margin:0 auto;padding:20px 24px 40px;position:relative}
+header{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.logo{display:flex;align-items:center;gap:12px}
+.logo svg{filter:drop-shadow(0 0 8px var(--cyan))}
+.logo b{font:600 18px var(--mono);letter-spacing:.18em}
+.logo span{display:block;font:11px var(--mono);color:var(--dim);letter-spacing:.12em}
+.spacer{flex:1}
+.pill{font:600 11px var(--mono);letter-spacing:.12em;padding:6px 12px;border-radius:999px;border:1px solid;text-transform:uppercase}
+.pill.warn{color:var(--amber);border-color:rgba(255,181,71,.45);background:rgba(255,181,71,.08);box-shadow:0 0 18px rgba(255,181,71,.15)}
+.pill.ok{color:var(--teal);border-color:rgba(46,240,192,.4);background:rgba(46,240,192,.07)}
+.pill.bad{color:var(--red);border-color:rgba(255,77,106,.45);background:rgba(255,77,106,.08)}
+.clock{font:500 13px var(--mono);color:var(--dim)}
+.clock b{color:var(--text);font-size:15px}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.card{grid-column:span 12;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;position:relative;backdrop-filter:blur(8px);overflow:hidden}
+.card::after{content:"";position:absolute;top:0;left:18px;right:18px;height:1px;background:linear-gradient(90deg,transparent,var(--cyan),transparent);opacity:.5}
+.card h2{margin:0 0 12px;font:600 11px var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--dim);display:flex;align-items:center;gap:8px}
+.card h2 i{width:6px;height:6px;border-radius:50%;background:var(--cyan);box-shadow:0 0 8px var(--cyan)}
+.card h2 .r{margin-left:auto;color:var(--faint);letter-spacing:.08em}
+.s3{grid-column:span 3}.s4{grid-column:span 4}.s5{grid-column:span 5}.s6{grid-column:span 6}.s7{grid-column:span 7}.s8{grid-column:span 8}
+@media (max-width:1100px){.s3{grid-column:span 6}.s4,.s5,.s6,.s7,.s8{grid-column:span 12}}
+@media (max-width:620px){.s3{grid-column:span 12}.wrap{padding:16px}}
+.kpi .v{font:600 30px var(--mono);letter-spacing:-.02em}
+.kpi .v small{font-size:14px;color:var(--dim);margin-left:4px}
+.kpi .l{color:var(--dim);font-size:12px;margin-top:2px}
+.kpi .bar{height:3px;border-radius:3px;background:rgba(255,255,255,.06);margin-top:12px;overflow:hidden}
+.kpi .bar b{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));box-shadow:0 0 10px var(--cyan)}
+.posture{display:flex;gap:22px;align-items:center}
+.ring{width:150px;height:150px;flex:none;position:relative}
+.ring .c{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+.ring .c b{font:600 34px var(--mono)}
+.ring .c span{display:block;font:10px var(--mono);color:var(--dim);letter-spacing:.15em}
+.legend{display:grid;gap:8px;font-size:13px}
+.legend div{display:flex;align-items:center;gap:8px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none}
+.d-ok{background:var(--teal);box-shadow:0 0 8px var(--teal)}.d-warn{background:var(--amber);box-shadow:0 0 8px var(--amber)}.d-bad{background:var(--red);box-shadow:0 0 8px var(--red)}.d-off{background:var(--faint)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font:600 10px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:9px 8px;border-bottom:1px solid rgba(90,200,255,.06);vertical-align:middle}
+tr:hover td{background:rgba(63,216,255,.035)}
+td.m{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.tag{font:600 10px var(--mono);letter-spacing:.08em;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);color:var(--cyan)}
+.tag.v{color:var(--violet);border-color:rgba(154,123,255,.4)}.tag.a{color:var(--amber);border-color:rgba(255,181,71,.4)}.tag.t{color:var(--teal);border-color:rgba(46,240,192,.35)}
+.pts{display:flex;gap:4px}
+.pts b{width:10px;height:10px;border-radius:3px;background:var(--teal);box-shadow:0 0 6px rgba(46,240,192,.6)}
+.pts b.o{background:rgba(46,240,192,.35);box-shadow:none}
+.tl{position:relative;padding-left:120px}
+.tl .row{position:relative;height:30px;display:flex;align-items:center}
+.tl .row label{position:absolute;left:-120px;width:112px;text-align:right;font:12px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tl .track{position:absolute;left:0;right:0;height:1px;background:var(--line)}
+.tl .pt{position:absolute;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:var(--bg);border:2px solid var(--teal);box-shadow:0 0 10px var(--teal);cursor:pointer}
+.tl .pt.v{border-color:var(--violet);box-shadow:0 0 10px var(--violet)}
+.tl .pt.c{border-color:var(--cyan);box-shadow:0 0 8px var(--cyan);width:8px;height:8px;margin-left:-4px}
+.tl .pt:hover{transform:scale(1.4)}
+.tl .axis{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--faint);margin-top:6px}
+.ropts{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.ro{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(63,216,255,.05),transparent 60%)}
+.ro h3{margin:0 0 4px;font-size:14px}
+.ro p{margin:0 0 10px;color:var(--dim);font-size:12px}
+.ro code{display:block;font:11px/1.6 var(--mono);color:#9fd8ee;background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-all;margin-bottom:10px}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+button{font:600 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--cyan);background:rgba(63,216,255,.08);border:1px solid var(--line2);border-radius:8px;padding:7px 12px;cursor:pointer}
+button:hover{background:rgba(63,216,255,.16);box-shadow:0 0 14px rgba(63,216,255,.25)}
+button.g{color:var(--dim);border-color:var(--line);background:transparent}
+.tg{display:grid;gap:12px}
+.tgt{display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px}
+.tgt .ic{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;background:rgba(63,216,255,.08);border:1px solid var(--line2)}
+.tgt b{display:block;font-size:13px}
+.tgt span{font-size:12px;color:var(--dim)}
+.tgt .u{font:600 15px var(--mono);text-align:right}
+.tgt .u small{display:block;font-size:10px;color:var(--faint);font-weight:400}
+.meter{height:4px;border-radius:4px;background:rgba(255,255,255,.06);margin-top:6px;overflow:hidden}
+.meter b{display:block;height:100%;background:var(--cyan)}
+.sched{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.sched svg{flex:none}
+.wk{flex:1;min-width:220px;display:grid;gap:6px;font-size:12px}
+.wk div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px dashed var(--line);padding-bottom:5px}
+.wk span{color:var(--dim);font-family:var(--mono)}
+.alert{display:flex;gap:12px;padding:12px;border-radius:12px;border:1px solid rgba(255,77,106,.35);background:linear-gradient(90deg,rgba(255,77,106,.1),transparent);margin-bottom:10px}
+.alert.k{border-color:rgba(255,181,71,.3);background:linear-gradient(90deg,rgba(255,181,71,.08),transparent)}
+.alert b{display:block;font-size:13px}
+.alert span{font-size:12px;color:var(--dim)}
+.alert .t{margin-left:auto;font:11px var(--mono);color:var(--faint);white-space:nowrap}
+.spark{display:block}
+.note{font:11px var(--mono);color:var(--faint);margin-top:16px;text-align:center;letter-spacing:.08em}
+.scan{position:fixed;left:0;right:0;height:120px;top:-120px;background:linear-gradient(transparent,rgba(63,216,255,.04),transparent);animation:scan 9s linear infinite;pointer-events:none}
+@keyframes scan{to{top:100%}}
+@keyframes pulse{50%{opacity:.35}}
+.live{animation:pulse 2s infinite}
+</style>
+</head>
+<body>
+<div class="scan"></div>
+<div class="wrap">
+<header>
+  <div class="logo">
+    <svg width="34" height="34" viewBox="0 0 34 34" fill="none"><path d="M17 2 31 9v9c0 7.5-6 12.5-14 14C9 30.5 3 25.5 3 18V9z" stroke="#3fd8ff" stroke-width="1.6"/><path d="M11 17.5l4 4 8-9" stroke="#2ef0c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div><b>AIRGAP</b><span>BACKUP AND RECOVERY CONSOLE</span></div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill warn"><span class="live">&#9679;</span> Degraded: 1 job failing</span>
+  <div class="clock">Sun 15 Nov <b id="clk">16:59</b> CST</div>
+</header>
+
+<div class="grid">
+  <div class="card s3 kpi"><h2><i></i>Recovery points</h2><div class="v">188</div><div class="l">10 VM images, 3 vCenter archives, 116 repo mirrors, 42 HA config versions, 17 CA backups</div></div>
+  <div class="card s3 kpi"><h2><i></i>Newest VM image</h2><div class="v">6<small>h ago</small></div><div class="l">all 5 VMs exported and verified, Sun 05:00</div><div class="bar"><b style="width:100%"></b></div></div>
+  <div class="card s3 kpi"><h2><i></i>Offsite (B2, encrypted)</h2><div class="v">106.4<small>GB</small></div><div class="l">rclone crypt; 2 points per VM, 3 vCenter archives</div></div>
+  <div class="card s3 kpi"><h2><i></i>Next job</h2><div class="v">0:52<small>min</small></div><div class="l">backup-history, then metrics-check</div></div>
+
+  <div class="card s4">
+    <h2><i></i>Protection posture</h2>
+    <div class="posture">
+      <div class="ring">
+        <svg width="150" height="150" viewBox="0 0 150 150">
+          <circle cx="75" cy="75" r="62" stroke="rgba(255,255,255,.06)" stroke-width="10" fill="none"/>
+          <circle cx="75" cy="75" r="62" stroke="#2ef0c0" stroke-width="10" fill="none" stroke-dasharray="345 389.6" transform="rotate(-90 75 75)" stroke-linecap="round" style="filter:drop-shadow(0 0 6px #2ef0c0)"/>
+          <circle cx="75" cy="75" r="62" stroke="#ffb547" stroke-width="10" fill="none" stroke-dasharray="39 389.6" stroke-dashoffset="-351" transform="rotate(-90 75 75)" stroke-linecap="round"/>
+          <circle cx="75" cy="75" r="48" stroke="rgba(63,216,255,.15)" stroke-width="1" fill="none" stroke-dasharray="2 4"/>
+        </svg>
+        <div class="c"><div><b>9/10</b><span>ASSETS IN RPO</span></div></div>
+      </div>
+      <div class="legend">
+        <div><span class="dot d-ok"></span>9 assets inside their recovery point objective</div>
+        <div><span class="dot d-warn"></span>GitHub repo mirrors frozen since 26 Oct</div>
+        <div><span class="dot d-off"></span>secret store dumps retired (platform)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card s8">
+    <h2><i></i>Alerts<span class="r">systemctl --failed + run history</span></h2>
+    <div class="alert"><span class="dot d-bad" style="margin-top:5px"></span><div><b>git-mirror-backup: exit 2</b><span>GitHub leg answers HTTP 401 to GH_TOKEN; forge leg mirrored all 39 repos. GitHub mirrors frozen at the 26 Oct run.</span></div><span class="t">14 Nov 23:31</span></div>
+  </div>
+
+  <div class="card s7">
+    <h2><i></i>Protected assets<span class="r">last good / objective</span></h2>
+    <table>
+      <tr><th>Asset</th><th>Kind</th><th>Last good</th><th>Points</th><th>Target</th><th></th></tr>
+      <tr><td>web-01</td><td><span class="tag v">VM image</span></td><td class="m">15 Nov 05:00</td><td><div class="pts"><b></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>monitor-01</td><td><span class="tag v">VM image</span></td><td class="m">15 Nov 05:00</td><td><div class="pts"><b></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>ipam-01</td><td><span class="tag v">VM image</span></td><td class="m">15 Nov 05:00</td><td><div class="pts"><b></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>ca-01</td><td><span class="tag v">VM image</span></td><td class="m">15 Nov 05:00</td><td><div class="pts"><b></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>build-01</td><td><span class="tag v">VM image</span></td><td class="m">15 Nov 06:01</td><td><div class="pts"><b></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>vCenter appliance</td><td><span class="tag">VAMI archive</span></td><td class="m">08 Nov 22:05</td><td><div class="pts"><b></b><b class="o"></b><b class="o"></b></div></td><td class="m">B2 crypt</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>Forge repos (39)</td><td><span class="tag t">git mirror</span></td><td class="m">14 Nov 23:31</td><td class="m">39</td><td class="m">local /srv</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>GitHub repos (32)</td><td><span class="tag t">git mirror</span></td><td class="m">26 Oct 05:24</td><td class="m">32</td><td class="m">local /srv</td><td><span class="dot d-warn"></span></td></tr>
+      <tr><td>Home Assistant config</td><td><span class="tag a">git history</span></td><td class="m">15 Nov 02:15</td><td class="m">42</td><td class="m">GitHub + local</td><td><span class="dot d-ok"></span></td></tr>
+      <tr><td>Root CA</td><td><span class="tag a">UCM backup</span></td><td class="m">14 Nov 21:45</td><td class="m">17</td><td class="m">local</td><td><span class="dot d-ok"></span></td></tr>
+    </table>
+  </div>
+
+  <div class="card s5">
+    <h2><i></i>Storage targets</h2>
+    <div class="tg">
+      <div class="tgt"><div class="ic"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#9a7bff" stroke-width="1.5"><path d="M5 15h10a4 4 0 0 0 .5-8 5.5 5.5 0 0 0-10.6 1.5A3.3 3.3 0 0 0 5 15z"/></svg></div><div><b>Backblaze B2, vmcrypt</b><span>rclone crypt, keys delivered at run time; nothing on disk</span></div><div class="u">106.4 GB<small>13 recovery points</small></div></div>
+      <div class="tgt"><div class="ic"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#3fd8ff" stroke-width="1.5"><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/></svg></div><div><b>system disk</b><span>/srv/git-mirrors 2.8 GB, /var/backups/ucm 1.1 MB</span><div class="meter"><b style="width:37%"></b></div></div><div class="u">37%<small>6.7 of 19 GB</small></div></div>
+      <div class="tgt"><div class="ic"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#2ef0c0" stroke-width="1.5"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="15" r="2"/><circle cx="14" cy="8" r="2"/><path d="M6 7v6M14 10c0 3-8 2-8 3"/></svg></div><div><b>GitHub, example/ha-config</b><span>private; deploy key on this VM</span></div><div class="u">42<small>commits</small></div></div>
+    </div>
+  </div>
+
+  <div class="card s12">
+    <h2><i></i>Recovery points, last 30 days<span class="r">click a point to stage a restore</span></h2>
+    <div class="tl" id="tl"></div>
+  </div>
+
+  <div class="card s7">
+    <h2><i></i>Recovery options</h2>
+    <div class="ropts">
+      <div class="ro"><h3>Restore a VM from its image</h3><p>Pull an encrypted OVF export from B2 and deploy it to ESXi as a new VM beside the original.</p><code>rclone copy vmcrypt:monitor-01/20261115-110005 /restore/monitor-01
+ovftool /restore/monitor-01/*.ovf vi://vcenter/...</code><div class="btns"><button>Stage restore</button><button class="g">Verify point</button></div></div>
+      <div class="ro"><h3>Restore vCenter</h3><p>Decrypt the VAMI archive and point a fresh appliance's restore wizard at it.</p><code>rclone copy vmcrypt:vcenter-dr/vcsa-...-20261108.tar.enc .
+openssl enc -d ... | tar x</code><div class="btns"><button>Stage archive</button></div></div>
+      <div class="ro"><h3>Recover a repository</h3><p>Clone any forge or GitHub repository from its bare mirror, or push it back to a rebuilt forge.</p><code>git clone /srv/git-mirrors/gitea/example/config.git</code><div class="btns"><button>Push to forge</button><button class="g">Download bundle</button></div></div>
+      <div class="ro"><h3>Roll back Home Assistant config</h3><p>Check out any of 42 nightly versions; diff against today before copying files back.</p><code>git -C /opt/ha-config log --oneline
+git -C /opt/ha-config show &lt;rev&gt;:automations.yaml</code><div class="btns"><button>Diff with today</button></div></div>
+      <div class="ro"><h3>Restore the Root CA</h3><p>Import the newest UCM backup into a rebuilt certificate manager.</p><code>/var/backups/ucm/ucm_backup_20261114_174646.ucmbkp</code><div class="btns"><button class="g">Download</button></div></div>
+    </div>
+  </div>
+
+  <div class="card s5">
+    <h2><i></i>Schedule<span class="r">24 h, Central</span></h2>
+    <div class="sched">
+      <svg id="clock24" width="210" height="210" viewBox="0 0 210 210"></svg>
+      <div class="wk">
+        <div>Every 15 min<span>backup-history, metrics-check</span></div>
+        <div>Every 30 min<span>job-retry</span></div>
+        <div>Sun 05:00<span>vm-image-backup</span></div>
+        <div>Sun 22:00<span>vcsa-offsite</span></div>
+        <div>Mon 02:00<span>cert-expiry-check</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card s12">
+    <h2><i></i>Run history<span class="r">duration against the norm</span></h2>
+    <table>
+      <tr><th>Job</th><th>Last run</th><th>Result</th><th>Duration</th><th>Last 20 runs</th><th>Next</th></tr>
+      <tr><td>vm-image-backup</td><td class="m">15 Nov 05:00</td><td><span class="tag t">success</span></td><td class="m">61 min</td><td><svg class="spark" width="160" height="24"><polyline fill="none" stroke="#3fd8ff" stroke-width="1.5" points="0,14 20,13 40,15 60,4 80,3 100,3 120,14 140,13 160,12"/></svg></td><td class="m">22 Nov 05:00</td></tr>
+      <tr><td>git-mirror-backup</td><td class="m">14 Nov 23:31</td><td><span class="tag" style="color:var(--red);border-color:rgba(255,77,106,.4)">exit 2</span></td><td class="m">10 s</td><td><svg class="spark" width="160" height="24"><polyline fill="none" stroke="#ff4d6a" stroke-width="1.5" points="0,8 20,9 40,8 60,8 80,20 100,20 120,20 140,20 160,20"/></svg></td><td class="m">15 Nov 23:26</td></tr>
+      <tr><td>ucm-backup-pull</td><td class="m">14 Nov 21:45</td><td><span class="tag t">success</span></td><td class="m">0 s</td><td><svg class="spark" width="160" height="24"><polyline fill="none" stroke="#3fd8ff" stroke-width="1.5" points="0,18 20,18 40,18 60,18 80,18 100,18 120,18 140,18 160,18"/></svg></td><td class="m">15 Nov 21:32</td></tr>
+      <tr><td>ha-config-sync</td><td class="m">15 Nov 02:15</td><td><span class="tag t">success</span></td><td class="m">14 s</td><td><svg class="spark" width="160" height="24"><polyline fill="none" stroke="#3fd8ff" stroke-width="1.5" points="0,12 20,11 40,13 60,12 80,12 100,11 120,12 140,13 160,12"/></svg></td><td class="m">16 Nov 02:15</td></tr>
+    </table>
+  </div>
+</div>
+<div class="note">MOCKUP / sample data; buttons are placeholders</div>
+</div>
+<script>
+// Recovery-point timeline from the live listing
+const now=Date.UTC(2026,10,15,23,0), span=30*864e5, t0=now-span;
+const rows=[
+ ["web-01","v",["2026-11-08T23:11","2026-11-15T11:00"]],
+ ["monitor-01","v",["2026-11-08T23:11","2026-11-15T11:00"]],
+ ["ipam-01","v",["2026-11-08T23:11","2026-11-15T11:00"]],
+ ["ca-01","v",["2026-11-08T23:11","2026-11-15T11:00"]],
+ ["build-01","v",["2026-11-09T12:34","2026-11-15T11:00"]],
+ ["vCenter","",["2026-10-25T13:00","2026-11-01T14:00","2026-11-08T14:00"]],
+ ["HA config","c",Array.from({length:30},(_,i)=>new Date(now-(i+0.6)*864e5).toISOString())],
+ ["Root CA","c",Array.from({length:17},(_,i)=>new Date(now-(i+1.2)*864e5).toISOString())],
+];
+const tl=document.getElementById("tl");
+for(const [name,cls,pts] of rows){
+  const r=document.createElement("div");r.className="row";
+  r.innerHTML=`<label>${name}</label><div class="track"></div>`;
+  for(const p of pts){const x=(Date.parse(p+(p.endsWith("Z")?"":"Z"))-t0)/span*100; if(x<0)continue;
+    const d=document.createElement("div");d.className="pt "+cls;d.style.left=x+"%";d.title=name+"  "+p.slice(0,16).replace("T"," ")+" UTC";r.appendChild(d);}
+  tl.appendChild(r);
+}
+const ax=document.createElement("div");ax.className="axis";
+ax.innerHTML=[30,24,18,12,6,0].map(d=>`<span>${d?d+" d ago":"now"}</span>`).join("");tl.appendChild(ax);
+
+// 24 h schedule dial (Central time)
+const svg=document.getElementById("clock24"),cx=105,cy=105,NS="http://www.w3.org/2000/svg";
+function el(n,a){const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);svg.appendChild(e);return e}
+el("circle",{cx,cy,r:92,fill:"none",stroke:"rgba(90,200,255,.14)"});
+el("circle",{cx,cy,r:70,fill:"none",stroke:"rgba(90,200,255,.08)","stroke-dasharray":"2 5"});
+for(let h=0;h<24;h++){const a=(h/24)*2*Math.PI-Math.PI/2,r1=h%6?88:83;
+  el("line",{x1:cx+r1*Math.cos(a),y1:cy+r1*Math.sin(a),x2:cx+92*Math.cos(a),y2:cy+92*Math.sin(a),stroke:"rgba(127,147,168,.5)"});
+  if(h%6==0){const t=el("text",{x:cx+74*Math.cos(a),y:cy+74*Math.sin(a)+3,"text-anchor":"middle",fill:"#4a5b6d","font-size":"9","font-family":"monospace"});t.textContent=String(h).padStart(2,"0");}}
+const jobs=[["ucm-backup-pull",21.5,"#ffb547"],["git-mirror-backup",23.25,"#2ef0c0"],["ha-config-sync",2.25,"#ffb547"],["heartbeat",4.5,"#3fd8ff"],["daily-report",11,"#3fd8ff"]];
+for(const [n,h,c] of jobs){const a=(h/24)*2*Math.PI-Math.PI/2;
+  const d=el("circle",{cx:cx+92*Math.cos(a),cy:cy+92*Math.sin(a),r:5,fill:c,style:`filter:drop-shadow(0 0 4px ${c})`});
+  const tt=document.createElementNS(NS,"title");tt.textContent=n+" "+String(Math.floor(h)).padStart(2,"0")+":"+String(Math.round(h%1*60)).padStart(2,"0");d.appendChild(tt);}
+const nowH=16.98,a=(nowH/24)*2*Math.PI-Math.PI/2;
+el("line",{x1:cx,y1:cy,x2:cx+60*Math.cos(a),y2:cy+60*Math.sin(a),stroke:"#3fd8ff","stroke-width":2,"stroke-linecap":"round",style:"filter:drop-shadow(0 0 4px #3fd8ff)"});
+el("circle",{cx,cy,r:4,fill:"#3fd8ff"});
+const lbl=el("text",{x:cx,y:cy+26,"text-anchor":"middle",fill:"#7f93a8","font-size":"10","font-family":"monospace"});lbl.textContent="6 DAILY JOBS";
+</script>
+</body>
+</html>

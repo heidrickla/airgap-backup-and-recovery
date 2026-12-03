@@ -1,0 +1,679 @@
+//! Format tests: the properties a backup format must hold.
+
+use super::*;
+use crate::hash::{Cpu, pseudo_random};
+
+pub use crate::testdir::TempDir;
+
+const KEY: [u8; 32] = [42; 32];
+
+/// A small-chunk repository so tests cross many chunk and pack boundaries.
+pub fn small_repo(t: &TempDir) -> Repo {
+    Repo::init(&t.0, &KEY, 16 * 1024, 256 * 1024).unwrap();
+    Repo::open(&t.0, &KEY).unwrap()
+}
+
+/// The repository `small_repo` made, opened again.
+pub fn reopen(t: &TempDir) -> Repo {
+    Repo::open(&t.0, &KEY).unwrap()
+}
+
+pub fn backup(repo: &mut Repo, vm: &str, run: &str, files: &[(&str, &[u8])]) -> Snapshot {
+    let mut st = IngestStats::default();
+    let mut w = repo.writer();
+    let mut out = Vec::new();
+    for (name, data) in files {
+        out.push(w.ingest(name, *data, &Cpu, &mut st).unwrap());
+    }
+    let s = Snapshot {
+        vm: vm.into(),
+        run: run.into(),
+        time: "2026-11-16T07:00:00Z".into(),
+        meta: serde_json::json!({}),
+        files: out,
+    };
+    w.commit(&s).unwrap();
+    s
+}
+
+fn restore(repo: &Repo, name: &str, file: &str) -> Res<Vec<u8>> {
+    let s = repo.load_snapshot(name)?;
+    let f = s.file(file).ok_or("no file")?;
+    let mut out = Vec::new();
+    repo.restore_file(f, &mut out)?;
+    Ok(out)
+}
+
+/// A disk-like image: runs of zeros, repeated blocks and noise.
+pub fn disk_like(seed: u64, len: usize) -> Vec<u8> {
+    let mut v = vec![0u8; len];
+    let noise = pseudo_random(seed, len / 2);
+    v[len / 8..len / 8 + noise.len()].copy_from_slice(&noise);
+    let block: Vec<u8> = pseudo_random(seed + 1, 4096);
+    let mut i = 7 * len / 8;
+    while i + 4096 <= len {
+        v[i..i + 4096].copy_from_slice(&block);
+        i += 4096 * 3;
+    }
+    v
+}
+
+#[test]
+fn round_trip_random_and_disk_like_data_is_byte_identical() {
+    let t = TempDir::new("rt");
+    let mut repo = small_repo(&t);
+    let random = pseudo_random(1, 3 * 1024 * 1024 + 17);
+    let disk = disk_like(2, 4 * 1024 * 1024);
+    backup(
+        &mut repo,
+        "CertStore",
+        "20261116-070000",
+        &[("disk0.raw", &random), ("disk1.raw", &disk), ("empty", &[])],
+    );
+    let repo = Repo::open(&t.0, &KEY).unwrap();
+    assert!(repo.packs.len() > 1, "test should span packs");
+    assert_eq!(
+        restore(&repo, "20261116-070000_CertStore", "disk0.raw").unwrap(),
+        random
+    );
+    assert_eq!(
+        restore(&repo, "20261116-070000_CertStore", "disk1.raw").unwrap(),
+        disk
+    );
+    assert!(
+        restore(&repo, "20261116-070000_CertStore", "empty")
+            .unwrap()
+            .is_empty()
+    );
+    let v = repo.verify();
+    assert!(v.errors.is_empty(), "{:?}", v.errors);
+    assert_eq!(v.snapshots, 1);
+}
+
+/// Real disk data when the test machine offers some: the first 8 MiB of this machine's own
+/// executable stands in when no image is given in AIRGAP_TEST_IMAGE.
+#[test]
+fn round_trip_real_bytes() {
+    let data = match std::env::var("AIRGAP_TEST_IMAGE") {
+        Ok(p) => fs::read(p).unwrap(),
+        Err(_) => {
+            let exe = std::env::current_exe().unwrap();
+            let mut d = fs::read(exe).unwrap();
+            d.truncate(8 << 20);
+            d
+        }
+    };
+    let t = TempDir::new("real");
+    let mut repo = small_repo(&t);
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &data)]);
+    assert_eq!(
+        restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap(),
+        data
+    );
+}
+
+#[test]
+fn second_snapshot_of_a_changed_image_dedups() {
+    let t = TempDir::new("dedup");
+    let mut repo = small_repo(&t);
+    let a = disk_like(5, 8 * 1024 * 1024);
+    let mut b = a.clone();
+    // Change 64 KiB in the middle and insert 100 bytes near the start (shifts everything after).
+    let mid = b.len() / 2;
+    b[mid..mid + 65_536].copy_from_slice(&pseudo_random(9, 65_536));
+    b.splice(4096..4096, pseudo_random(10, 100));
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &a)]);
+    let after_first = repo.bytes();
+    backup(&mut repo, "vm", "20261117-070000", &[("disk0.raw", &b)]);
+    let added = repo.bytes() - after_first;
+    assert!(
+        added * 10 < after_first,
+        "second run added {added} bytes against {after_first} for the first"
+    );
+    assert_eq!(
+        restore(&repo, "20261117-070000_vm", "disk0.raw").unwrap(),
+        b
+    );
+    assert_eq!(
+        restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap(),
+        a
+    );
+}
+
+#[test]
+fn a_flipped_byte_in_a_pack_is_found_by_verify_and_refused_on_restore() {
+    let t = TempDir::new("flip");
+    let mut repo = small_repo(&t);
+    let data = pseudo_random(3, 512 * 1024);
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &data)]);
+    let p = repo.packs[0].path.clone();
+    let off = repo.packs[0].entries[0].offset as usize + 40;
+    let mut bytes = fs::read(&p).unwrap();
+    bytes[off] ^= 0x01;
+    fs::write(&p, bytes).unwrap();
+    let repo = Repo::open(&t.0, &KEY).unwrap();
+    let v = repo.verify();
+    assert_eq!(v.errors.len(), 1, "{:?}", v.errors);
+    assert!(
+        v.errors[0].contains("authentication failed"),
+        "{:?}",
+        v.errors
+    );
+    let e = restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap_err();
+    assert!(e.contains("authentication failed"), "{e}");
+}
+
+#[test]
+fn a_flipped_byte_in_a_pack_index_or_manifest_is_refused() {
+    let t = TempDir::new("flip2");
+    let mut repo = small_repo(&t);
+    backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", &pseudo_random(4, 100_000))],
+    );
+    let snap = t.0.join("snapshots/20261116-070000_vm.snap");
+    let mut s = fs::read(&snap).unwrap();
+    s[30] ^= 0x80;
+    fs::write(&snap, s).unwrap();
+    assert!(repo.load_snapshot("20261116-070000_vm").is_err());
+    let p = repo.packs[0].path.clone();
+    let mut b = fs::read(&p).unwrap();
+    let n = b.len();
+    b[n - 30] ^= 0x01;
+    fs::write(&p, b).unwrap();
+    // The pack is refused: the repository opens without it and names it as damaged.
+    let r = Repo::open(&t.0, &KEY).unwrap();
+    assert!(r.packs.is_empty());
+    assert_eq!(r.bad_packs.len(), 1);
+    assert!(r.bad_packs[0].damaged && r.bad_packs[0].error.contains("index"));
+}
+
+#[test]
+fn a_wrong_or_missing_key_is_refused() {
+    let t = TempDir::new("key");
+    let mut repo = small_repo(&t);
+    backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", b"data")],
+    );
+    let e = Repo::open(&t.0, &[43; 32]).err().unwrap();
+    assert!(e.contains("wrong store key"), "{e}");
+    let e = crypto::load_key(&t.0.join("no-such-key")).unwrap_err();
+    assert!(e.contains("unreadable"), "{e}");
+    fs::write(t.0.join("short.key"), "abcd").unwrap();
+    assert!(crypto::load_key(&t.0.join("short.key")).is_err());
+}
+
+/// The GC guard: a chunk a kept snapshot references survives deletion of every other snapshot
+/// that shared it, packs rewritten or not.
+#[test]
+fn gc_never_deletes_a_chunk_a_kept_snapshot_references() {
+    let t = TempDir::new("gc");
+    let mut repo = small_repo(&t);
+    let shared = pseudo_random(20, 600 * 1024);
+    let only_old = pseudo_random(21, 600 * 1024);
+    let only_new = pseudo_random(22, 200 * 1024);
+    let mut old = shared.clone();
+    old.extend_from_slice(&only_old);
+    let mut new = only_new.clone();
+    new.extend_from_slice(&shared);
+    backup(&mut repo, "vm", "20261101-070000", &[("disk0.raw", &old)]);
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &new)]);
+    // A second VM's snapshot made between them shares nothing.
+    backup(
+        &mut repo,
+        "other",
+        "20261110-070000",
+        &[("disk0.raw", &pseudo_random(23, 300_000))],
+    );
+    let before = repo.bytes();
+    repo.delete_snapshot("20261101-070000_vm").unwrap();
+    repo.delete_snapshot("20261110-070000_other").unwrap();
+    let r = repo.gc().unwrap();
+    assert!(r.packs_deleted > 0, "{r:?}");
+    assert!(repo.bytes() < before);
+    let repo = Repo::open(&t.0, &KEY).unwrap();
+    assert_eq!(
+        restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap(),
+        new
+    );
+    let v = repo.verify();
+    assert!(v.errors.is_empty(), "{:?}", v.errors);
+    // Every needed chunk is indexed, and every pack left is at least half live (dead chunks
+    // stay only inside packs not worth rewriting).
+    let kept = repo.load_snapshot("20261116-070000_vm").unwrap();
+    let needed: std::collections::HashSet<Id> =
+        kept.files[0].chunks.iter().map(|(id, _)| *id).collect();
+    assert!(needed.iter().all(|id| repo.index.contains_key(id)));
+    for p in &repo.packs {
+        let live: u64 = p
+            .entries
+            .iter()
+            .filter(|e| needed.contains(&e.id))
+            .map(|e| u64::from(e.sealed_len))
+            .sum();
+        assert!(
+            live * 2 >= p.bytes,
+            "pack {} is mostly dead after gc",
+            p.name
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_write_leaves_no_snapshot_and_gc_reclaims_it() {
+    let t = TempDir::new("abort");
+    let mut repo = small_repo(&t);
+    let mut st = IngestStats::default();
+    let mut w = repo.writer();
+    w.ingest("disk0.raw", &pseudo_random(30, 2 << 20)[..], &Cpu, &mut st)
+        .unwrap();
+    drop(w);
+    // Packs sealed during the aborted ingest remain, but no snapshot names them.
+    assert!(repo.list_snapshots().unwrap().is_empty());
+    let r = repo.gc().unwrap();
+    assert_eq!(repo.packs.len(), 0, "{r:?}");
+}
+
+/// Bytes under a directory, recursively: the "used" side of a test quota.
+fn du(p: &Path) -> u64 {
+    let mut n = 0;
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            let m = e.metadata().unwrap();
+            n += if m.is_dir() { du(&e.path()) } else { m.len() };
+        }
+    }
+    n
+}
+
+/// A disk of `cap` bytes holding only the repository.
+fn quota(repo: &mut Repo, cap: u64) {
+    let root = repo.root.clone();
+    repo.space.free = std::sync::Arc::new(move |_| Ok(cap.saturating_sub(du(&root))));
+    repo.space.label = "test disk".into();
+}
+
+pub fn pack_of(repo: &Repo, snap: &Snapshot) -> PathBuf {
+    let id = snap.files[0].chunks[0].0;
+    repo.packs[repo.index[&id].pack].path.clone()
+}
+
+/// A pack that fails to load does not stop the repository from opening: the snapshots needing
+/// it are reported damaged, the others restore, verify names it, and GC quarantines it.
+#[test]
+fn a_damaged_pack_is_skipped_on_open_and_quarantined_by_gc() {
+    let t = TempDir::new("quarantine");
+    let mut repo = small_repo(&t);
+    let a = backup(
+        &mut repo,
+        "vm",
+        "20261115-070000",
+        &[("disk0.raw", &pseudo_random(40, 600 * 1024))],
+    );
+    let b_data = pseudo_random(41, 600 * 1024);
+    backup(
+        &mut repo,
+        "other",
+        "20261115-070000",
+        &[("disk0.raw", &b_data)],
+    );
+    let bad = pack_of(&repo, &a);
+    let f = fs::OpenOptions::new().write(true).open(&bad).unwrap();
+    f.set_len(f.metadata().unwrap().len() / 2).unwrap();
+    drop(f);
+    let mut repo = Repo::open(&t.0, &KEY).expect("the repository opens without the bad pack");
+    assert_eq!(repo.bad_packs.len(), 1);
+    assert!(repo.bad_packs[0].damaged, "{:?}", repo.bad_packs);
+    let d = repo.damage();
+    assert_eq!(d.damaged.len(), 1);
+    assert_eq!(d.damaged[0].snapshot, "20261115-070000_vm");
+    assert_eq!(
+        restore(&repo, "20261115-070000_other", "disk0.raw").unwrap(),
+        b_data
+    );
+    assert!(
+        repo.verify()
+            .errors
+            .iter()
+            .any(|e| e.contains("could not be loaded"))
+    );
+    let r = repo.gc().unwrap();
+    let name = bad.file_stem().unwrap().to_str().unwrap().to_string();
+    assert_eq!(r.quarantined, vec![name.clone()]);
+    assert_eq!(r.damaged.len(), 1);
+    assert!(!bad.exists());
+    assert!(t.0.join("quarantine").join(format!("{name}.pack")).exists());
+    let q = repo.quarantined();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0]["name"], name.as_str());
+    assert!(Repo::open(&t.0, &KEY).unwrap().bad_packs.is_empty());
+}
+
+/// A chunk a snapshot names but no pack holds is damage on record; GC goes on and frees the rest.
+#[test]
+fn gc_records_a_missing_chunk_and_goes_on() {
+    let t = TempDir::new("missing");
+    let mut repo = small_repo(&t);
+    let a = backup(
+        &mut repo,
+        "vm",
+        "20261115-070000",
+        &[("disk0.raw", &pseudo_random(50, 600 * 1024))],
+    );
+    backup(
+        &mut repo,
+        "other",
+        "20261115-070000",
+        &[("disk0.raw", &pseudo_random(51, 600 * 1024))],
+    );
+    fs::remove_file(pack_of(&repo, &a)).unwrap();
+    let mut repo = Repo::open(&t.0, &KEY).unwrap();
+    repo.delete_snapshot("20261115-070000_other").unwrap();
+    let before = repo.bytes();
+    let r = repo.gc().expect("gc goes on past a missing chunk");
+    assert_eq!(r.damaged.len(), 1, "{r:?}");
+    assert_eq!(r.damaged[0].snapshot, "20261115-070000_vm");
+    assert!(r.packs_deleted > 0 && repo.bytes() < before, "{r:?}");
+}
+
+/// On a nearly full disk GC deletes the fully dead packs first, which needs no space, and only
+/// then compacts, when two pack targets fit. Compacting first would need space it cannot get.
+#[test]
+fn gc_frees_space_on_a_nearly_full_disk_dead_packs_first() {
+    let t = TempDir::new("full");
+    let mut repo = small_repo(&t);
+    let shared = pseudo_random(60, 600 * 1024);
+    let mut old = shared.clone();
+    old.extend_from_slice(&pseudo_random(61, 1200 * 1024));
+    let mut new = pseudo_random(62, 200 * 1024);
+    new.extend_from_slice(&shared);
+    backup(&mut repo, "vm", "20261101-070000", &[("disk0.raw", &old)]);
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &new)]);
+    repo.delete_snapshot("20261101-070000_vm").unwrap();
+    let used = du(&t.0);
+    // 100 KiB free: less than the two pack targets (512 KiB) a compacted pack needs.
+    quota(&mut repo, used + 100 * 1024);
+    assert!((repo.space.free)(&t.0).unwrap() < 2 * repo.cfg.pack_target);
+    // A new pack from a backup is refused on this disk, and says which disk.
+    let e = repo
+        .space
+        .require(&t.0, repo.cfg.pack_target, 0)
+        .unwrap_err();
+    assert!(
+        e.starts_with(crate::space::SPACE_MARK) && e.contains("test disk"),
+        "{e}"
+    );
+    let r = repo.gc().expect("gc runs on a full disk");
+    assert!(r.dead_packs_deleted > 0, "{r:?}");
+    assert!(r.bytes_freed > 0);
+    assert!(du(&t.0) < used, "nothing was freed: {r:?}");
+    let repo = Repo::open(&t.0, &KEY).unwrap();
+    assert_eq!(
+        restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap(),
+        new
+    );
+    assert!(repo.verify().errors.is_empty());
+}
+
+/// A refused pack leaves nothing in packs/ and names the disk.
+#[test]
+fn a_backup_on_a_full_store_disk_is_refused_before_writing() {
+    let t = TempDir::new("refuse");
+    let mut repo = small_repo(&t);
+    quota(&mut repo, du(&t.0) + 1024 * 1024);
+    repo.space.ingest_floor = 900 * 1024;
+    let mut st = IngestStats::default();
+    let mut w = repo.writer();
+    let e = w
+        .ingest(
+            "disk0.raw",
+            &pseudo_random(70, 600 * 1024)[..],
+            &Cpu,
+            &mut st,
+        )
+        .unwrap_err();
+    w.abandon();
+    assert!(
+        crate::space::is_space_error(&e) && e.contains("test disk"),
+        "{e}"
+    );
+    assert_eq!(du(&t.0.join("packs")), 0);
+}
+
+/// Leftovers in tmp/ older than a day are removed by GC; a fresh file (a write in progress) stays.
+#[test]
+fn gc_sweeps_old_tmp_files_only() {
+    let t = TempDir::new("sweep");
+    let mut repo = small_repo(&t);
+    let old = t.0.join("tmp").join("0123.pack");
+    let fresh = t.0.join("tmp").join("4567.pack");
+    fs::write(&old, b"half a pack").unwrap();
+    fs::write(&fresh, b"a pack being written").unwrap();
+    let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+    let r = repo.gc().unwrap();
+    assert_eq!(r.tmp_swept, 1);
+    assert!(!old.exists());
+    assert!(fresh.exists());
+}
+
+/// A mount keeps reading through the index it loaded while GC runs: every pack holding a chunk
+/// of a mounted snapshot is pinned, neither deleted nor rewritten. Packs no mount needs still go.
+#[test]
+fn a_mount_reads_on_while_gc_runs_with_its_snapshot_pinned() {
+    let t = TempDir::new("pins");
+    let mut repo = small_repo(&t);
+    let shared = pseudo_random(80, 600 * 1024);
+    let mut gone = shared.clone();
+    gone.extend_from_slice(&pseudo_random(81, 1200 * 1024));
+    let mut mounted = pseudo_random(82, 200 * 1024);
+    mounted.extend_from_slice(&shared);
+    backup(&mut repo, "vm", "20261101-070000", &[("disk0.raw", &gone)]);
+    backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", &mounted)],
+    );
+    // The mount's own view, loaded before GC as the mount unit loads it.
+    let mount_view = Repo::open(&t.0, &KEY).unwrap();
+    repo.delete_snapshot("20261101-070000_vm").unwrap();
+    let r = repo.gc_pinned(&["20261116-070000_vm".to_string()]).unwrap();
+    assert!(r.pinned_packs > 0, "{r:?}");
+    assert!(r.dead_packs_deleted > 0, "{r:?}");
+    assert_eq!(
+        restore(&mount_view, "20261116-070000_vm", "disk0.raw").unwrap(),
+        mounted
+    );
+    // A mounted snapshot whose manifest is gone defers GC: nothing is deleted.
+    let packs = repo.packs.len();
+    let r = repo.gc_pinned(&["20261001-070000_vm".to_string()]).unwrap();
+    assert!(r.deferred.is_some() && r.packs_deleted == 0, "{r:?}");
+    assert_eq!(Repo::open(&t.0, &KEY).unwrap().packs.len(), packs);
+}
+
+/// A manifest that cannot be read blocks GC before it deletes anything.
+#[test]
+fn an_unreadable_manifest_stops_gc_before_any_delete() {
+    let t = TempDir::new("badsnap");
+    let mut repo = small_repo(&t);
+    backup(
+        &mut repo,
+        "vm",
+        "20261101-070000",
+        &[("disk0.raw", &pseudo_random(90, 600 * 1024))],
+    );
+    let s = backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", &pseudo_random(91, 600 * 1024))],
+    );
+    repo.delete_snapshot("20261101-070000_vm").unwrap();
+    let p = t.0.join("snapshots").join(format!("{}.snap", s.name()));
+    let mut b = fs::read(&p).unwrap();
+    b[40] ^= 1;
+    fs::write(&p, b).unwrap();
+    let packs = repo.packs.len();
+    let r = repo.gc().unwrap();
+    let b = r.blocked.as_ref().expect("blocked");
+    assert_eq!(b.snapshot, "20261116-070000_vm", "{r:?}");
+    assert_eq!(r.packs_deleted, 0);
+    assert_eq!(Repo::open(&t.0, &KEY).unwrap().packs.len(), packs);
+}
+
+/// Verify run beside a backup: a snapshot committed after verify opened the repository names
+/// packs written since, which are read before any chunk is called missing.
+#[test]
+fn verify_reads_packs_written_after_it_opened() {
+    let t = TempDir::new("later");
+    let mut repo = small_repo(&t);
+    backup(
+        &mut repo,
+        "vm",
+        "20261115-070000",
+        &[("disk0.raw", &pseudo_random(95, 300 * 1024))],
+    );
+    let verifier = Repo::open(&t.0, &KEY).unwrap();
+    backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", &pseudo_random(96, 600 * 1024))],
+    );
+    let v = verifier.verify();
+    assert!(v.errors.is_empty(), "{:?}", v.errors);
+    assert_eq!(v.snapshots, 2);
+}
+
+/// Writes a pack holding a copy of each of `ids` and the plaintext chunks `extra`, named to sort
+/// after `after`, so the index keeps resolving each copied chunk to `after`.
+fn pack_after(repo: &Repo, after: &Path, ids: &[Id], extra: &[Vec<u8>]) -> PathBuf {
+    loop {
+        let mut w = PackWriter::create(&repo.root).unwrap();
+        for id in ids {
+            let c = repo.read_chunk(id).unwrap();
+            let s = repo.keys.seal_compressed(&c, id, ZSTD_LEVEL).unwrap();
+            w.append(*id, c.len() as u32, &s).unwrap();
+        }
+        for c in extra {
+            let id = cpu_hash(c);
+            let s = repo.keys.seal_compressed(c, &id, ZSTD_LEVEL).unwrap();
+            w.append(id, c.len() as u32, &s).unwrap();
+        }
+        let p = w.finish(&repo.keys, &repo.root).unwrap();
+        if p.path.as_path() > after {
+            return p.path;
+        }
+        fs::remove_file(&p.path).unwrap();
+    }
+}
+
+/// GC never deletes the last copy of a live chunk that reads back whole. When the copy the index
+/// resolves to is damaged, a duplicate (left by an interrupted rewrite) is the good copy: it is
+/// kept whether its pack is otherwise dead or under half live, and the damaged copy goes instead.
+/// A healthy duplicate is still reclaimed, and when no copy reads, every pack holding one is
+/// kept. Each case is judged on a fresh open after GC.
+#[test]
+fn gc_keeps_the_copy_of_a_chunk_that_reads_when_the_indexed_copy_is_damaged() {
+    let mut failed = Vec::new();
+    for case in ["only-copy", "under-half-live", "healthy", "none-reads"] {
+        let t = TempDir::new(&format!("dup-{case}"));
+        let mut repo = small_repo(&t);
+        let data = pseudo_random(100, 100 * 1024);
+        let s = backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &data)]);
+        let x = s.files[0].chunks[0].0;
+        let p = pack_of(&repo, &s);
+        // A chunk only the duplicate pack holds, named by a snapshot of its own, and dead filler.
+        let z = pseudo_random(101, 4096);
+        let (extra, filler) = if case == "under-half-live" {
+            let mut e = vec![z.clone()];
+            e.extend((0..3).map(|i| pseudo_random(102 + i, 64 * 1024)));
+            (e, true)
+        } else {
+            (Vec::new(), false)
+        };
+        let d = pack_after(&repo, &p, &[x], &extra);
+        if filler {
+            repo.save_snapshot(&Snapshot {
+                vm: "other".into(),
+                run: "20261116-070000".into(),
+                time: "2026-11-16T07:00:00Z".into(),
+                meta: serde_json::json!({}),
+                files: vec![FileEntry {
+                    name: "disk0.raw".into(),
+                    size: z.len() as u64,
+                    chunks: vec![(cpu_hash(&z), z.len() as u32)],
+                }],
+            })
+            .unwrap();
+        }
+        let mut repo = reopen(&t);
+        assert_eq!(repo.packs[repo.index[&x].pack].path, p, "{case}");
+        let flip = |path: &Path, off: u64| {
+            let mut b = fs::read(path).unwrap();
+            b[off as usize + 40] ^= 0x01;
+            fs::write(path, b).unwrap();
+        };
+        if case != "healthy" {
+            flip(&p, repo.index[&x].offset);
+        }
+        if case == "none-reads" {
+            let dp = repo.packs.iter().find(|q| q.path == d).unwrap();
+            flip(&d, dp.entries.iter().find(|e| e.id == x).unwrap().offset);
+        }
+        repo = reopen(&t);
+        if case == "none-reads" {
+            let r = repo.gc().unwrap();
+            if !(p.exists() && d.exists()) {
+                failed.push(format!("{case}: a pack holding a copy was deleted: {r:?}"));
+            }
+            continue;
+        }
+        // Reads already fall back to the copy that passes.
+        if restore(&repo, "20261116-070000_vm", "disk0.raw").as_deref() != Ok(&data[..]) {
+            failed.push(format!("{case}: the read before gc found no good copy"));
+        }
+        let r = repo.gc().unwrap();
+        let fresh = reopen(&t);
+        let mut check = |what: &str, got: Res<Vec<u8>>, want: &[u8]| match got {
+            Ok(g) if g == want => {}
+            Ok(_) => failed.push(format!("{case}: {what} restored wrong bytes")),
+            Err(e) => failed.push(format!("{case}: {what}: {e} (gc: {r:?})")),
+        };
+        check(
+            "vm",
+            restore(&fresh, "20261116-070000_vm", "disk0.raw"),
+            &data,
+        );
+        if filler {
+            check(
+                "other",
+                restore(&fresh, "20261116-070000_other", "disk0.raw"),
+                &z,
+            );
+        }
+        if case == "healthy" {
+            if d.exists() {
+                failed.push(format!("{case}: the duplicate was not reclaimed: {r:?}"));
+            }
+        } else {
+            // The damaged copy left with its pack; what remains verifies clean.
+            let v = fresh.verify();
+            if !v.errors.is_empty() {
+                failed.push(format!("{case}: verify: {:?}", v.errors));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

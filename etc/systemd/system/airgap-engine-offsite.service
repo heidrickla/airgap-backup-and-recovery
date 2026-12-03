@@ -1,0 +1,20 @@
+# Nightly copy of the engine's store to the Object Lock bucket lh-airgap-store: uploads only the
+# packs, manifests and config the bucket lacks, verifies each, and pushes the compliance
+# retention of everything a snapshot still needs back out to 14 days. Design: docs/ENGINE.md,
+# The offsite leg.
+[Unit]
+Description=Airgap engine nightly offsite copy to B2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# B2_AIRGAP_* in /etc/backups/creds.env name the Object Lock bucket and its key. Eight uploads at
+# once: about 98 MB/s on 2026-11-25, the backups VM host's 1 Gb port; one at a time ran 13 MB/s.
+ExecStart=/usr/local/bin/airgap-engine offsite --creds B2_AIRGAP --jobs 8
+# The engine lock is waited for, so a backup still running at 01:30 delays this run instead of
+# failing it: up to the backup's own 3 h 30 min, then the copy (a full one took 13 min at 8 jobs).
+TimeoutStartSec=4h30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

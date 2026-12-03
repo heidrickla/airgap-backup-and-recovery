@@ -1,0 +1,18 @@
+# Weekly automated restore test: each VM's newest snapshot is written through the host's proxy
+# into the disks of a new zz-bootcheck-<vm> on the airgap-isolated port group, read back and
+# compared with the manifest, powered on through the isolation guard, passed on a VMware Tools
+# heartbeat, then destroyed. Results: /var/lib/airgap-engine/bootchecks.json.
+[Unit]
+Description=Airgap engine weekly isolated boot checks
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/airgap-engine bootcheck
+ExecStopPost=/usr/local/bin/airgap-engine cleanup
+# Then what the journal holds for a check that died (hot-added disks, powered-on proxies).
+ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait
+TimeoutStopSec=30min
+TimeoutStartSec=10h
+Nice=10

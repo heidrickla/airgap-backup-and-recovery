@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# One named gate on the working tree, on Linux, with the cargo target outside the repo
+# (AIRGAP_GATE_TARGET, default ~/airgap-gate-target): bash tools/gate.sh <gate>
+# Gates: fmt, clippy, clippy-gpu, engine-test, engine-test-gpu, console-test, node-check,
+# ui-test. ui-test needs Chromium or Google Chrome and fails without it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# A non-login shell lacks rustup's PATH and would pick up an older system cargo.
+export PATH="$HOME/.cargo/bin:$HOME/opt/node/bin:$PATH"
+target="${AIRGAP_GATE_TARGET:-$HOME/airgap-gate-target}"
+echo "$(cargo --version); node $(node --version); $(python3 --version)"
+case "${1:-}" in
+  fmt)
+    (cd engine && cargo fmt --check)
+    (cd console && cargo fmt --check) ;;
+  clippy)
+    (cd engine && CARGO_TARGET_DIR="$target/engine" cargo clippy --offline --all-targets -- -D warnings)
+    (cd console && CARGO_TARGET_DIR="$target/console" cargo clippy --offline --all-targets -- -D warnings) ;;
+  clippy-gpu)
+    cd engine && CARGO_TARGET_DIR="$target/engine-gpu" cargo clippy --offline --all-targets --features gpu -- -D warnings ;;
+  engine-test)
+    cd engine && CARGO_TARGET_DIR="$target/engine" cargo test --offline ;;
+  engine-test-gpu)
+    cd engine && CARGO_TARGET_DIR="$target/engine-gpu" cargo test --offline --features gpu ;;
+  console-test)
+    cd console && CARGO_TARGET_DIR="$target/console" cargo test --offline ;;
+  node-check)
+    for f in console/assets/*.js console/ui-test/*.mjs; do node --check "$f"; echo "ok $f"; done ;;
+  ui-test)
+    # The page in headless Chromium, with the overview the console composes from its samples.
+    command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 \
+      || { echo "ui-test: Chromium is not installed (apt install chromium); the gate fails without it" >&2; exit 1; }
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" CARGO_TARGET_DIR="$target/console" cargo test --offline ui_fixture)
+    [ -s "$tmp/overview.json" ] || { echo "ui-test: the console wrote no fixture" >&2; exit 1; }
+    node console/ui-test/run.mjs "$tmp/overview.json" ;;
+  *)
+    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test" >&2
+    exit 2 ;;
+esac

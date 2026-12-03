@@ -1,0 +1,14 @@
+{
+  "id": "20261116T084000-dddddd",
+  "kind": "engine-backup",
+  "summary": "engine-backup Netbox",
+  "requested_by": "admin",
+  "requested_at": 1794818400,
+  "state": "running",
+  "started": 1794818401,
+  "finished": null,
+  "message": "",
+  "download": null,
+  "download_name": null,
+  "stage": null
+}

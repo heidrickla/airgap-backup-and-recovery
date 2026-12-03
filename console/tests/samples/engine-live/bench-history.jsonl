@@ -1,0 +1,4 @@
+{"end_to_end_gb_per_s":7.737,"gpu":null,"hash_gb_per_s":7.737,"host":"backups","id":"cpu","ingest_mb_per_s":null,"network_mb_per_s":null,"time":"2026-11-16T00:52:30Z"}
+{"end_to_end_gb_per_s":19.221,"gpu":null,"hash_gb_per_s":19.221,"host":"backups","id":"cpu","ingest_mb_per_s":null,"network_mb_per_s":null,"time":"2026-11-16T00:54:13Z"}
+{"end_to_end_gb_per_s":19.22,"gpu":null,"hash_gb_per_s":19.22,"host":"backups","id":"cpu","ingest_mb_per_s":12.4,"network_mb_per_s":null,"time":"2026-11-16T01:11:24Z"}
+{"end_to_end_gb_per_s":17.223,"gpu":null,"hash_gb_per_s":17.223,"host":"backups","id":"cpu","ingest_mb_per_s":null,"network_mb_per_s":null,"time":"2026-11-16T01:17:29Z"}

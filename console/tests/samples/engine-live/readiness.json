@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "target": "kvm (Proxmox)",
+  "updated": "2026-11-16T01:19:54Z",
+  "vms": {
+    "Netbox": {
+      "boot_root": "/dev/mapper/ubuntu--vg-ubuntu--lv",
+      "boot_root_stable": true,
+      "firmware": "bios",
+      "fstab_by_name": [],
+      "kernel": {
+        "initramfs": "boot/initrd.img-7.0.0-43-generic",
+        "kernel": "7.0.0-43-generic",
+        "modules": {
+          "virtio_blk": "built-in",
+          "virtio_net": "built-in",
+          "virtio_pci": "built-in",
+          "virtio_scsi": "built-in"
+        }
+      },
+      "missing": [],
+      "network_by_name": [],
+      "network_files": [
+        "/etc/netplan/00-installer-config.yaml"
+      ],
+      "os": "linux",
+      "qemu_guest_agent": false,
+      "snapshot": "20261116-011729_Netbox",
+      "verdict": "ready",
+      "vmware_packages": [
+        "open-vm-tools (harmless off VMware; it stays idle)"
+      ]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Reads Backblaze's own view of the backup keys and buckets (allowance, settings, stored bytes
+# and versions) into /var/lib/airgap-console/b2-metrics.json for the console's Backblaze page.
+# Its own unit and deadline, so a slow Backblaze never delays the inventory. Root, because the
+# keys in creds.env are root's; they reach only curl, on stdin.
+[Unit]
+Description=Airgap Console Backblaze metrics
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console b2-metrics'
+TimeoutStartSec=5min
+Nice=10
+IOSchedulingClass=idle

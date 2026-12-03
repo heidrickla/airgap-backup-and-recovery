@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airgap Console</title>
+<style>
+:root{
+  --bg:#05080d; --bg2:#0a1018; --panel:rgba(14,22,33,.72); --line:rgba(90,200,255,.14); --line2:rgba(90,200,255,.32);
+  --text:#d7e6f3; --dim:#7f93a8; --faint:#4a5b6d;
+  --cyan:#3fd8ff; --teal:#2ef0c0; --amber:#ffb547; --red:#ff4d6a; --violet:#9a7bff; --blue:#5b8cff; --pink:#ff7ad9; --lime:#b6f36b;
+  --mono:ui-monospace,"JetBrains Mono","Cascadia Mono",Consolas,monospace;
+  --sans:"Inter","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark;scrollbar-color:rgba(63,216,255,.38) #070c13}
+*{scrollbar-color:rgba(63,216,255,.32) transparent}
+.tw,.plist,pre.log,.wstabs{scrollbar-width:thin}
+::-webkit-scrollbar{width:12px;height:12px}
+::-webkit-scrollbar-track{background:#070c13}
+::-webkit-scrollbar-thumb{background:linear-gradient(180deg,rgba(63,216,255,.45),rgba(46,240,192,.3));border:3px solid #070c13;border-radius:8px}
+::-webkit-scrollbar-thumb:hover{background:var(--cyan);box-shadow:0 0 10px var(--cyan)}
+::-webkit-scrollbar-corner{background:#070c13}
+body{margin:0;background:radial-gradient(1200px 700px at 15% -10%,#0e2236 0%,transparent 60%),radial-gradient(900px 600px at 110% 10%,#1a1336 0%,transparent 55%),var(--bg);color:var(--text);font:14px/1.45 var(--sans);min-height:100vh}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(63,216,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(63,216,255,.035) 1px,transparent 1px);background-size:40px 40px;mask-image:radial-gradient(ellipse at center,#000 30%,transparent 80%)}
+.wrap{max-width:1500px;margin:0 auto;padding:20px 24px 40px;position:relative}
+header{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.logo{display:flex;align-items:center;gap:12px}
+.logo svg{filter:drop-shadow(0 0 8px var(--cyan))}
+.logo b{font:600 18px var(--mono);letter-spacing:.18em}
+.logo span{display:block;font:11px var(--mono);color:var(--dim);letter-spacing:.12em}
+.spacer{flex:1}
+.pill{font:600 11px var(--mono);letter-spacing:.12em;padding:6px 12px;border-radius:999px;border:1px solid;text-transform:uppercase}
+.pill.warn{color:var(--amber);border-color:rgba(255,181,71,.45);background:rgba(255,181,71,.08);box-shadow:0 0 18px rgba(255,181,71,.15)}
+.pill.ok{color:var(--teal);border-color:rgba(46,240,192,.4);background:rgba(46,240,192,.07)}
+.pill.bad{color:var(--red);border-color:rgba(255,77,106,.45);background:rgba(255,77,106,.08)}
+.clock{font:500 13px var(--mono);color:var(--dim)}
+.clock b{color:var(--text);font-size:15px}
+.who{font:11px var(--mono);color:var(--dim)}
+.who a{color:var(--cyan);text-decoration:none;margin-left:8px}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.card{grid-column:span 12;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;position:relative;backdrop-filter:blur(8px);overflow:hidden;min-width:0}
+.card::after{content:"";position:absolute;top:0;left:18px;right:18px;height:1px;background:linear-gradient(90deg,transparent,var(--cyan),transparent);opacity:.5}
+.card h2{margin:0 0 12px;font:600 11px var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--dim);display:flex;align-items:center;gap:8px}
+.card h2 i{width:6px;height:6px;border-radius:50%;background:var(--cyan);box-shadow:0 0 8px var(--cyan)}
+.card h2 .r{margin-left:auto;color:var(--faint);letter-spacing:.08em;text-transform:none}
+.s3{grid-column:span 3}.s4{grid-column:span 4}.s5{grid-column:span 5}.s6{grid-column:span 6}.s7{grid-column:span 7}.s8{grid-column:span 8}
+@media (max-width:1100px){.s3{grid-column:span 6}.s4,.s5,.s6,.s7,.s8{grid-column:span 12}}
+@media (max-width:620px){.s3{grid-column:span 12}.wrap{padding:16px}.posture{flex-direction:column}}
+.kpi .v{font:600 30px var(--mono);letter-spacing:-.02em}
+.kpi .v small{font-size:14px;color:var(--dim);margin-left:4px}
+.kpi .l{color:var(--dim);font-size:12px;margin-top:2px}
+.kpi .bar{height:3px;border-radius:3px;background:rgba(255,255,255,.06);margin-top:12px;overflow:hidden}
+.kpi .bar b{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));box-shadow:0 0 10px var(--cyan)}
+.posture{display:flex;gap:22px;align-items:center}
+.ring{width:150px;height:150px;flex:none;position:relative}
+.ring .c{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+.ring .c b{font:600 34px var(--mono)}
+.ring .c span{display:block;font:10px var(--mono);color:var(--dim);letter-spacing:.15em}
+.legend{display:grid;gap:8px;font-size:13px}
+.legend div{display:flex;align-items:center;gap:8px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block}
+.d-ok{background:var(--teal);box-shadow:0 0 8px var(--teal)}.d-warn{background:var(--amber);box-shadow:0 0 8px var(--amber)}.d-bad{background:var(--red);box-shadow:0 0 8px var(--red)}.d-off{background:var(--faint)}
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font:600 10px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:9px 8px;border-bottom:1px solid rgba(90,200,255,.06);vertical-align:middle}
+tr:hover td{background:rgba(63,216,255,.035)}
+/* An engine point is two rows: its figures, then its actions, so the actions wrap inside the card at any width instead of sitting in a last column the nowrap figures push out of view. */
+tr.ptmain td{border-bottom:0}
+.tw:has(#eng-points){container-type:inline-size}
+tr.ptacts>td{padding-top:0}
+tr.ptacts .btns{position:sticky;left:8px;width:max-content;max-width:calc(100cqw - 16px)}
+td.m{font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap}
+td.hint{cursor:help;text-decoration:underline dotted var(--faint)}
+.tag{font:600 10px var(--mono);letter-spacing:.08em;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);color:var(--cyan);white-space:nowrap}
+.tag.v{color:var(--violet);border-color:rgba(154,123,255,.4)}.tag.a{color:var(--amber);border-color:rgba(255,181,71,.4)}.tag.t{color:var(--teal);border-color:rgba(46,240,192,.35)}.tag.x{color:var(--red);border-color:rgba(255,77,106,.4)}.tag.g{color:var(--dim);border-color:var(--line)}
+.pts{display:flex;gap:4px;flex-wrap:wrap}
+.pts b{width:10px;height:10px;border-radius:3px;background:var(--teal);box-shadow:0 0 6px rgba(46,240,192,.6)}
+.pts b.o{background:rgba(46,240,192,.35);box-shadow:none}
+.pts b.i{background:var(--amber);box-shadow:none}
+.tl{position:relative;padding-left:120px}
+.tl .row{position:relative;height:30px;display:flex;align-items:center}
+.tl .row label{position:absolute;left:-120px;width:112px;text-align:right;font:12px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tl .track{position:absolute;left:0;right:0;height:1px;background:var(--line)}
+.tl .pt{position:absolute;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:var(--bg);border:2px solid var(--teal);box-shadow:0 0 10px var(--teal);cursor:pointer;padding:0}
+.tl .pt.v{border-color:var(--violet);box-shadow:0 0 10px var(--violet)}
+.tl .pt.i{border-color:var(--amber);box-shadow:0 0 10px var(--amber)}
+.tl .pt.c{border-color:var(--cyan);box-shadow:0 0 8px var(--cyan);width:8px;height:8px;margin-left:-4px}
+.tl .pt:hover{transform:scale(1.4)}
+.tl .axis{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--faint);margin-top:6px}
+.ropts{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+.ro{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(63,216,255,.05),transparent 60%);display:flex;flex-direction:column;gap:8px;min-width:0}
+.ro h3{margin:0;font-size:14px}
+.ro p{margin:0;color:var(--dim);font-size:12px}
+.ro .why{font:11px var(--mono);color:var(--amber)}
+select,input[type=text]{width:100%;font:12px var(--mono);color:var(--text);background:rgba(0,0,0,.35);border:1px solid var(--line2);border-radius:8px;padding:7px 8px}
+select:focus,input:focus{outline:1px solid var(--cyan)}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+button{font:600 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--cyan);background:rgba(63,216,255,.08);border:1px solid var(--line2);border-radius:8px;padding:7px 12px;cursor:pointer}
+button:hover{background:rgba(63,216,255,.16);box-shadow:0 0 14px rgba(63,216,255,.25)}
+button.g{color:var(--dim);border-color:var(--line);background:transparent}
+button.d{color:var(--red);border-color:rgba(255,77,106,.4);background:rgba(255,77,106,.07)}
+button:disabled{opacity:.4;cursor:not-allowed;box-shadow:none}
+.tg{display:grid;gap:12px}
+.tgt{display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px}
+.tgt .ic{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;background:rgba(63,216,255,.08);border:1px solid var(--line2)}
+.tgt b{display:block;font-size:13px}
+.tgt span{font-size:12px;color:var(--dim)}
+.tgt .u{font:600 15px var(--mono);text-align:right;white-space:nowrap}
+.tgt .u small{display:block;font-size:10px;color:var(--faint);font-weight:400}
+.meter{height:4px;border-radius:4px;background:rgba(255,255,255,.06);margin-top:6px;overflow:hidden}
+.meter b{display:block;height:100%;background:var(--cyan)}
+.sched{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.sched svg{flex:none}
+.wk{flex:1;min-width:220px;display:grid;gap:6px;font-size:12px}
+.wk div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px dashed var(--line);padding-bottom:5px}
+.wk span{color:var(--dim);font-family:var(--mono);text-align:right}
+.alert{display:flex;gap:12px;padding:12px;border-radius:12px;border:1px solid rgba(255,77,106,.35);background:linear-gradient(90deg,rgba(255,77,106,.1),transparent);margin-bottom:10px}
+.alert.k{border-color:rgba(255,181,71,.3);background:linear-gradient(90deg,rgba(255,181,71,.08),transparent)}
+.alert b{display:block;font-size:13px}
+.alert span{font-size:12px;color:var(--dim);word-break:break-word}
+.alert .t{margin-left:auto;font:11px var(--mono);color:var(--faint);white-space:nowrap}
+.calm{color:var(--dim);font-size:13px}
+.spark{display:block}
+tr.opens{cursor:pointer}
+tr.opens:hover td,tr.opens.on td{background:rgba(63,216,255,.05)}
+tr.detail>td{background:rgba(0,0,0,.25);border-left:2px solid var(--line);padding:10px 12px}
+tr.detail h4{font-size:12px;margin:10px 0 4px;color:var(--dim)}
+table.sub{width:100%;font-size:12px}
+pre.log{font:11px/1.5 var(--mono);color:#9fd8ee;background:rgba(0,0,0,.4);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:360px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:8px 0 0}
+.note{font:11px var(--mono);color:var(--faint);margin-top:16px;text-align:center;letter-spacing:.08em}
+.scan{position:fixed;left:0;right:0;height:120px;top:-120px;background:linear-gradient(transparent,rgba(63,216,255,.04),transparent);animation:scan 9s linear infinite;pointer-events:none}
+@keyframes scan{to{top:100%}}
+@keyframes pulse{50%{opacity:.35}}
+.live{animation:pulse 2s infinite}
+dialog{background:#0b131d;color:var(--text);border:1px solid var(--line2);border-radius:14px;padding:18px;max-width:min(560px,92vw);box-shadow:0 0 40px rgba(63,216,255,.15)}
+dialog::backdrop{background:rgba(2,5,9,.7)}
+dialog h3{margin:0 0 8px;font:600 13px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--cyan)}
+dialog p{color:var(--dim);font-size:13px;margin:0 0 12px}
+dialog code{font:12px var(--mono);color:var(--amber);word-break:break-all}
+#toast{position:fixed;right:20px;bottom:20px;max-width:420px;font:12px var(--mono);padding:10px 14px;border-radius:10px;border:1px solid var(--line2);background:#0b131d;display:none;z-index:5}
+a.dl{color:var(--teal);font:11px var(--mono)}
+.tag.e{color:#04121a;background:var(--cyan);border-color:var(--cyan)}
+.pts b.e{background:var(--cyan);box-shadow:0 0 6px rgba(63,216,255,.6);border-radius:2px;transform:rotate(45deg) scale(.8)}
+.pts b.e.o{background:rgba(63,216,255,.35);box-shadow:none}
+.tl .pt.e{border-color:var(--cyan);border-radius:2px;transform:rotate(45deg);box-shadow:0 0 10px var(--cyan);width:11px;height:11px;margin-left:-5px}
+.tl .pt.e:hover{transform:rotate(45deg) scale(1.4)}
+.tlkey{display:flex;gap:16px;flex-wrap:wrap;font:11px var(--mono);color:var(--faint);margin-top:8px}
+.tlkey i{display:inline-block;width:9px;height:9px;border:2px solid;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.tlkey i.e{border-radius:2px;transform:rotate(45deg)}
+.tl .pt.h{border-color:var(--pink);box-shadow:0 0 8px var(--pink);width:8px;height:8px;margin-left:-4px}
+.tl .pt.r{border-color:var(--lime);box-shadow:0 0 8px var(--lime);width:8px;height:8px;margin-left:-4px}
+[data-goto]{cursor:pointer}
+[data-goto]:focus-visible{outline:1px solid var(--cyan);outline-offset:2px}
+.card[data-goto] h2::after{content:"\2192";margin-left:8px;color:var(--faint);letter-spacing:0}
+.card[data-goto]:hover{border-color:var(--line2)}
+.tgt[data-goto]:hover{border-color:var(--line2);background:rgba(63,216,255,.04)}
+.mv{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.mv>.card{grid-column:span 12}
+.mv .s3{grid-column:span 3}.mv .s4{grid-column:span 4}.mv .s5{grid-column:span 5}.mv .s6{grid-column:span 6}.mv .s7{grid-column:span 7}.mv .s8{grid-column:span 8}
+@media (max-width:1100px){.mv .s3{grid-column:span 6}.mv .s4,.mv .s5,.mv .s6,.mv .s7,.mv .s8{grid-column:span 12}}
+@media (max-width:620px){.mv .s3{grid-column:span 12}}
+.vtitle{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+.vtitle h1{margin:0;font:600 15px var(--mono);letter-spacing:.22em;text-transform:uppercase;color:var(--cyan);text-shadow:0 0 12px rgba(63,216,255,.45)}
+.vtitle span{font:11px var(--mono);color:var(--faint);letter-spacing:.06em}
+.bkts{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.bkt{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(154,123,255,.07),transparent 60%);display:flex;flex-direction:column;gap:10px;min-width:0}
+.bkt h3{margin:0;font:600 14px var(--mono);display:flex;align-items:center;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+.bkt .use{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.bkt .use div{border:1px solid var(--line);border-radius:8px;padding:6px 8px;min-width:0}
+.bkt .use b{display:block;font:600 15px var(--mono)}
+.bkt .use span{font:10px var(--mono);color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+.caps{display:flex;gap:4px;flex-wrap:wrap}
+.stmt{font-size:13px;line-height:1.55;padding:10px 12px;border-left:2px solid var(--violet);background:rgba(154,123,255,.06);border-radius:4px;margin-bottom:10px}
+.links{display:grid;gap:6px;font:12px var(--mono)}
+.links a{color:var(--cyan);text-decoration:none;overflow-wrap:anywhere}
+.links a:hover{text-decoration:underline}
+.chart{width:100%;height:auto;display:block}
+.ckey{display:flex;gap:14px;flex-wrap:wrap;font:11px var(--mono);color:var(--dim);margin-top:6px}
+.ckey i{display:inline-block;width:14px;height:2px;margin-right:6px;vertical-align:3px}
+.pring{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
+.pring .ring{width:220px;height:220px}
+.pring .ring .c b{font-size:26px}
+#rp-types .vmt h3{flex-wrap:wrap}
+.kv b.hint{cursor:help;text-decoration:underline dotted var(--faint)}
+.swatch{width:10px;height:10px;border-radius:3px;flex:none;display:inline-block}
+tr.grp td{background:rgba(63,216,255,.04);cursor:pointer;font:600 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+tr.grp td::before{content:"\25BE  ";color:var(--faint)}
+tr.grp.shut td::before{content:"\25B8  "}
+td.loc{font:11px var(--mono);color:var(--dim);overflow-wrap:anywhere;min-width:180px}
+@media (max-width:620px){
+  table.ptab tr:first-child{display:none!important}
+  table.ptab tr:not(.grp){display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:10px 0;border-bottom:1px solid rgba(90,200,255,.08)}
+  table.ptab tr:not(.grp) td{border:0;padding:0}
+  table.ptab td.loc{grid-column:1/-1;min-width:0}
+  table.ptab tr:hover td{background:none}
+  .pring .ring{width:180px;height:180px}
+}
+.rb{display:flex;align-items:center;gap:8px;min-width:150px}
+.rb .meter{flex:1;margin:0;min-width:60px}
+.rb span{font:11px var(--mono);color:var(--dim);white-space:nowrap}
+.sub{font:11px var(--mono);color:var(--faint);margin:10px 0 6px;letter-spacing:.08em}
+.row2{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.row2 select{width:auto;min-width:180px;flex:1}
+.fix{font:11px/1.5 var(--mono);color:var(--teal);margin:2px 0 8px 14px;word-break:break-word}
+.miss{font-size:12px;margin-top:6px}
+.mkready{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;font-size:12px}
+.mkready button{margin-top:6px}
+.miss b{font-weight:600;color:var(--amber)}
+.crumb{font:12px var(--mono);color:var(--dim);margin:6px 0;word-break:break-all}
+.crumb a{color:var(--cyan);cursor:pointer;text-decoration:none}
+td a.nav{color:var(--cyan);cursor:pointer;text-decoration:none}
+.notice{font-size:12px;padding:8px 10px;border-left:2px solid var(--amber);background:rgba(255,181,71,.06);margin-bottom:6px;border-radius:4px}
+.card.pressing{transition:box-shadow .45s ease,border-color .45s ease;border-color:var(--line2);box-shadow:0 0 0 1px var(--cyan),0 0 26px rgba(63,216,255,.28);-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.card.dragging{z-index:60;pointer-events:none;opacity:.94;transform:scale(1.015);border-color:var(--cyan);box-shadow:0 22px 60px rgba(0,0,0,.6),0 0 0 1px var(--cyan),0 0 34px rgba(63,216,255,.32)}
+.card.card-ph{background:rgba(63,216,255,.035);border:1px dashed var(--line2);backdrop-filter:none;box-shadow:inset 0 0 30px rgba(63,216,255,.06)}
+.card.card-ph::after{display:none}
+body.cards-dragging,body.cards-dragging *{cursor:grabbing!important;-webkit-user-select:none!important;user-select:none!important}
+.views{display:flex;gap:8px}
+button.nav{font-size:12px;letter-spacing:.16em;padding:7px 14px}
+button.nav.on{color:#04121a;background:var(--cyan);border-color:var(--cyan);box-shadow:0 0 18px rgba(63,216,255,.45)}
+button.nav#nav-home{color:var(--teal);border-color:rgba(46,240,192,.45);background:rgba(46,240,192,.08)}
+button.nav#nav-home::before{content:"\2190  "}
+[hidden]{display:none!important}
+body[data-view]:not([data-view=home]) #layout-reset{display:none}
+.wstabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto}
+.wstabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:12px 20px 10px;color:var(--dim);font-size:13px;letter-spacing:.2em;text-align:left;box-shadow:none}
+.wstabs button small{display:block;font:10px var(--mono);letter-spacing:.04em;text-transform:none;color:var(--faint);margin-top:3px}
+.wstabs button[aria-selected=true]{color:var(--cyan);border-bottom-color:var(--cyan);text-shadow:0 0 12px rgba(63,216,255,.55)}
+.wsg{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.vmgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+.vmt{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(63,216,255,.06),transparent 60%);display:flex;flex-direction:column;gap:10px;min-width:0}
+.vmt h3{margin:0;font:600 14px var(--mono);display:flex;align-items:center;gap:8px}
+.vmt h3 .tag{margin-left:auto}
+button.tag{font:600 10px var(--mono);letter-spacing:.08em;text-transform:none;padding:2px 7px;border-radius:6px;background:rgba(255,181,71,.08);cursor:pointer}
+button.tag.a:hover{background:rgba(255,181,71,.2);box-shadow:0 0 12px rgba(255,181,71,.35)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:baseline}
+.kv span{color:var(--faint);font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase}
+.kv b{font:400 12px var(--mono);color:var(--text);min-width:0;overflow-wrap:anywhere}
+.kv b.old{color:var(--amber)}
+.vmt .btns{margin-top:auto}
+.rs{display:grid;grid-template-columns:minmax(220px,260px) minmax(0,1fr) minmax(280px,360px);gap:16px;align-items:start}
+.rs>.card{grid-column:auto}
+@media (max-width:1100px){.rs{grid-template-columns:1fr}}
+.num{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;border:1px solid var(--cyan);color:var(--cyan);font-size:10px;letter-spacing:0;margin-right:2px}
+.card h2 .num + *{margin-left:0}
+button.kind,button.prow{display:grid;width:100%;text-align:left;text-transform:none;letter-spacing:0;font:13px var(--sans);color:var(--text);background:rgba(0,0,0,.18);border:1px solid var(--line);border-radius:10px;box-shadow:none}
+button.kind{grid-template-columns:32px 1fr auto;gap:10px;align-items:center;padding:9px 12px;margin-bottom:8px}
+button.kind .ic{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:rgba(63,216,255,.08);border:1px solid var(--line2);font:600 10px var(--mono);color:var(--cyan)}
+button.kind small{display:block;color:var(--faint);font-size:11px}
+button.kind .n{font:11px var(--mono);color:var(--faint)}
+button.kind.on,button.prow.on{border-color:var(--cyan);background:rgba(63,216,255,.1);box-shadow:0 0 18px rgba(63,216,255,.16)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+button.chip{padding:4px 10px;font-size:10px;border-radius:999px;color:var(--dim);border-color:var(--line);background:transparent}
+button.chip.on{color:#04121a;background:var(--cyan);border-color:var(--cyan)}
+.plist{display:grid;gap:6px;max-height:620px;overflow:auto;padding-right:4px}
+button.prow{grid-template-columns:14px minmax(0,1fr) auto;gap:12px;align-items:center;padding:9px 12px}
+button.prow .rd{width:12px;height:12px;border-radius:50%;border:2px solid var(--faint)}
+button.prow.on .rd{border-color:var(--cyan);background:var(--cyan);box-shadow:0 0 8px var(--cyan)}
+button.prow b{display:block;font:600 12px var(--mono);overflow-wrap:anywhere}
+button.prow span{display:block;font-size:11px;color:var(--dim);overflow-wrap:anywhere}
+button.prow span.tag{display:inline-block;margin-right:4px}
+button.prow .tags{margin-top:5px}
+#pane-protect td button{white-space:nowrap}
+button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-space:nowrap}
+.acts{display:grid;gap:10px}
+.actx{border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:8px}
+.actx p{margin:0;font-size:12px;color:var(--dim)}
+.actx button{justify-self:start}
+.actx .why{font:11px var(--mono);color:var(--amber)}
+.selbox{border-left:2px solid var(--cyan);padding:4px 0 4px 12px;margin-bottom:12px}
+.selbox b{display:block;font:600 13px var(--mono);overflow-wrap:anywhere}
+.selbox span{font-size:12px;color:var(--dim)}
+#rs-files{margin-top:16px}
+@media (max-width:620px){
+  table.jobs tr:first-child{display:none}
+  table.jobs tr{display:grid;grid-template-columns:1fr auto;gap:6px 12px;align-items:center;padding:12px 0;border-bottom:1px solid rgba(90,200,255,.08)}
+  table.jobs td{border:0;padding:0}
+  table.jobs td:first-child{grid-column:1/-1}
+  table.jobs td[data-l]::before{content:attr(data-l) "  ";color:var(--faint);font-size:10px;letter-spacing:.1em;text-transform:uppercase}
+  table.jobs tr:hover td{background:none}
+}
+</style>
+</head>
+<body>
+<div class="scan"></div>
+<div class="wrap">
+<header>
+  <div class="logo">
+    <svg width="34" height="34" viewBox="0 0 34 34" fill="none"><path d="M17 2 31 9v9c0 7.5-6 12.5-14 14C9 30.5 3 25.5 3 18V9z" stroke="#3fd8ff" stroke-width="1.6"/><path d="M11 17.5l4 4 8-9" stroke="#2ef0c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div><b>AIRGAP</b><span>BACKUP AND RECOVERY CONSOLE</span></div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill ok" id="status"><span class="live">&#9679;</span> Loading</span>
+  <nav class="views" aria-label="Pages">
+    <button class="nav home" id="nav-home" data-view="home" hidden title="Back to the dashboard">Home</button>
+    <button class="nav" id="nav-protect" data-view="protect" title="Back up a VM or run a backup job now">Protect</button>
+    <button class="nav" id="nav-restore" data-view="restore" title="Verify, stage, deploy or download from a recovery point">Restore</button>
+  </nav>
+  <button class="g" id="refresh" title="Run the inventory now">Refresh</button>
+  <button class="g" id="layout-reset" hidden title="Put the cards back in their default order. Press and hold a card to move it.">Reset layout</button>
+  <div class="clock"><span id="clkd"></span> <b id="clk"></b> CT</div>
+  <div class="who"><span id="user"></span><a href="/auth/logout">Sign out</a></div>
+</header>
+<div class="card" id="stale" hidden style="margin:0 0 14px;padding:10px 16px;font:12px var(--mono);color:var(--amber);border-color:var(--amber)"></div>
+
+<div class="grid">
+  <div class="card s3 kpi" data-card="kpi-points" data-goto="points" tabindex="0" role="link" title="Open the recovery points page"><h2><i></i>Recovery points</h2><div class="v" id="k-points">-</div><div class="l" id="k-points-l"></div></div>
+  <div class="card s3 kpi" data-card="kpi-vm"><h2><i></i>Newest VM image</h2><div class="v" id="k-vm">-</div><div class="l" id="k-vm-l"></div><div class="bar"><b id="k-vm-bar"></b></div></div>
+  <div class="card s3 kpi" data-card="kpi-offsite" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page"><h2><i></i>Offsite (B2, encrypted)</h2><div class="v" id="k-b2">-</div><div class="l" id="k-b2-l"></div></div>
+  <div class="card s3 kpi" data-card="kpi-next"><h2><i></i>Next job</h2><div class="v" id="k-next">-</div><div class="l" id="k-next-l"></div></div>
+
+  <div class="card s4" data-card="posture">
+    <h2><i></i>Protection posture</h2>
+    <div class="posture">
+      <div class="ring"><svg width="150" height="150" viewBox="0 0 150 150" id="ring"></svg><div class="c"><div><b id="ring-n">-</b><span>ASSETS IN RPO</span></div></div></div>
+      <div class="legend" id="legend"></div>
+    </div>
+  </div>
+
+  <div class="card s8" data-card="alerts">
+    <h2><i></i>Alerts<span class="r">failed units, run history, objectives</span></h2>
+    <div id="alerts"></div>
+  </div>
+
+  <div class="card s7" data-card="assets">
+    <h2><i></i>Protected assets<span class="r">last good / objective; hover compression for its pair</span></h2>
+    <div class="tw"><table id="assets"></table></div>
+  </div>
+
+  <div class="card s5" data-card="targets">
+    <h2><i></i>Storage targets</h2>
+    <div class="tg" id="targets"></div>
+  </div>
+
+  <div class="card s12" data-card="timeline">
+    <h2><i></i>Recovery points, last 30 days<span class="r">click a point to verify, stage or restore it</span></h2>
+    <div class="tl" id="tl"></div>
+    <div class="tlkey"><span><i style="border-color:var(--violet)"></i>OVF export in B2</span><span><i class="e" style="border-color:var(--cyan)"></i>engine snapshot</span><span><i style="border-color:var(--amber)"></i>incomplete</span><span><i style="border-color:var(--teal)"></i>vCenter</span><span><i style="border-color:var(--pink)"></i>HA config</span><span><i style="border-color:var(--lime)"></i>Root CA</span></div>
+  </div>
+
+  <div class="card s12" data-card="engine-points">
+    <h2><i></i>Engine recovery points<span class="r" id="eng-store"></span></h2>
+    <div class="row2"><select id="eng-vm"></select><button id="eng-backup">Engine backup now</button><span class="calm" id="eng-timers"></span></div>
+    <div class="tw"><table id="eng-points"></table></div>
+    <div class="why" id="eng-restore" style="font:11px var(--mono);color:var(--amber);margin-top:8px"></div>
+    <div class="sub">ENGINE RUNS</div>
+    <div class="tw"><table id="eng-runs"></table></div>
+  </div>
+
+  <div class="card s7" data-card="hash-backends">
+    <h2><i></i>Hash backends and GPU workers<span class="r" id="hb-r"></span></h2>
+    <div class="tw"><table id="hb"></table></div>
+    <div class="row2" style="margin-top:10px"><select id="hb-pick"></select><button id="hb-test">Run self-test</button></div>
+    <div class="calm" id="hb-note"></div>
+  </div>
+
+  <div class="card s5" data-card="transports">
+    <h2><i></i>Read transports<span class="r" id="tr-r"></span></h2>
+    <div class="tg" id="tr"></div>
+  </div>
+
+  <div class="card s5" data-card="proxies">
+    <h2><i></i>Proxies<span class="r">one per ESXi host</span></h2>
+    <div id="px"></div>
+  </div>
+
+  <div class="card s7" data-card="boot-checks">
+    <h2><i></i>Boot checks<span class="r" id="bc-r"></span></h2>
+    <div class="tw"><table id="bc"></table></div>
+    <div class="row2" style="margin-top:10px"><select id="bc-pick"></select><button id="bc-run">Run boot check</button></div>
+  </div>
+
+  <div class="card s7" data-card="proxmox">
+    <h2><i></i>Readiness for Proxmox<span class="r" id="rd-r"></span></h2>
+    <div id="rd"></div>
+  </div>
+
+  <div class="card s5" data-card="vcenter">
+    <h2><i></i>vCenter notices<span class="r" id="vc-r"></span></h2>
+    <div id="vcn"></div>
+    <div class="tw"><table id="vcds"></table></div>
+  </div>
+
+  <div class="card s12" data-card="guest-files">
+    <h2><i></i>Guest files<span class="r">a snapshot mounted read-only, its guest file system opened with libguestfs</span></h2>
+    <div class="row2"><select id="gb-snap"></select><select id="gb-disk" style="min-width:90px;flex:0"></select><button id="gb-open">Mount and browse</button></div>
+    <div id="gb-mounts"></div>
+    <div class="crumb" id="gb-crumb"></div>
+    <div class="calm" id="gb-status"></div>
+    <div class="tw"><table id="gb-list"></table></div>
+  </div>
+
+  <div class="card s7" data-card="options">
+    <h2><i></i>Recovery options</h2>
+    <div class="ropts">
+      <div class="ro">
+        <h3>Restore a VM from its image</h3>
+        <p>Deploys the encrypted OVF export from B2 to ESXi as a new, powered-off VM beside the original, or stages it decrypted on the backup disk.</p>
+        <select id="vm-pick"></select>
+        <div class="btns"><button id="vm-verify" class="g">Verify point</button><button id="vm-stage">Stage</button><button id="vm-deploy" class="d">Deploy to ESXi</button></div>
+        <div class="why" id="vm-why"></div>
+      </div>
+      <div class="ro">
+        <h3>Restore vCenter</h3>
+        <p>Decrypts a VAMI archive onto the backup disk with the appliance's restore steps beside it.</p>
+        <select id="vc-pick"></select>
+        <div class="btns"><button id="vc-verify" class="g">Verify</button><button id="vc-stage">Stage archive</button></div>
+      </div>
+      <div class="ro">
+        <h3>Recover a repository</h3>
+        <p>Download a git bundle of any bare mirror, check it with git fsck, or push it back to a rebuilt forge.</p>
+        <select id="repo-pick"></select>
+        <div class="btns"><button id="repo-bundle">Download bundle</button><button id="repo-verify" class="g">git fsck</button><button id="repo-push" disabled>Push to forge</button></div>
+        <div class="why" id="repo-why"></div>
+      </div>
+      <div class="ro">
+        <h3>Roll back Home Assistant config</h3>
+        <p>Diff one file of a nightly version against the live file; a rollback copies the live file aside first, then runs ha core check.</p>
+        <select id="ha-rev"></select>
+        <select id="ha-file"></select>
+        <div class="btns"><button id="ha-diff" class="g">Diff with live</button><button id="ha-roll" class="d">Roll back file</button></div>
+      </div>
+      <div class="ro">
+        <h3>Restore the Root CA</h3>
+        <p>Download a UCM backup to import into a rebuilt certificate manager.</p>
+        <select id="ca-pick"></select>
+        <div class="btns"><button id="ca-dl">Download</button></div>
+      </div>
+      <div class="ro">
+        <h3>Run a job now</h3>
+        <p>Starts the job's service; its output lands in the action log.</p>
+        <select id="job-pick"></select>
+        <div class="btns"><button id="job-run">Run now</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card s5" data-card="schedule">
+    <h2><i></i>Schedule<span class="r">24 h, Central</span></h2>
+    <div class="sched"><svg id="clock24" width="210" height="210" viewBox="0 0 210 210"></svg><div class="wk" id="wk"></div></div>
+  </div>
+
+  <div class="card s12" data-card="run-history">
+    <h2><i></i>Run history<span class="r">durations of the last 20 runs, from the run history or systemd's records</span></h2>
+    <div class="tw"><table id="runs"></table></div>
+    <div class="tw"><table id="vmruns"></table></div>
+  </div>
+
+  <div class="card s12" data-card="action-log">
+    <h2><i></i>Action log<span class="r">every action is a request, a unit run and a result</span></h2>
+    <div class="tw"><table id="actions"></table></div>
+  </div>
+</div>
+<section id="ws" hidden>
+  <div class="wstabs" role="tablist" aria-label="Protect and restore">
+    <button role="tab" id="tab-protect" data-view="protect" aria-controls="pane-protect">Protect<small>create backups now</small></button>
+    <button role="tab" id="tab-restore" data-view="restore" aria-controls="pane-restore">Restore<small>bring data back from a recovery point</small></button>
+  </div>
+  <div id="pane-protect" role="tabpanel" aria-labelledby="tab-protect"></div>
+  <div id="pane-restore" role="tabpanel" aria-labelledby="tab-restore" hidden>
+    <div class="rs">
+      <div class="card"><h2><i></i><span class="num">1</span>What to restore</h2><div id="rs-kinds"></div></div>
+      <div class="card"><h2><i></i><span class="num">2</span>Recovery point<span class="r" id="rs-count"></span></h2><div id="rs-points"></div></div>
+      <div class="card"><h2><i></i><span class="num">3</span>Action</h2><div id="rs-act"></div></div>
+    </div>
+    <div id="rs-files"></div>
+  </div>
+</section>
+
+<section id="v-backblaze" class="mv" hidden>
+  <div class="vtitle card"><h1>Backblaze B2</h1><span id="b2-sub"></span></div>
+  <div class="card s3 kpi"><h2><i></i>Stored in B2</h2><div class="v" id="b2-k-bytes">-</div><div class="l" id="b2-k-bytes-l"></div></div>
+  <div class="card s3 kpi"><h2><i></i>Storage estimate</h2><div class="v" id="b2-k-cost">-</div><div class="l" id="b2-k-cost-l"></div></div>
+  <div class="card s3 kpi"><h2><i></i>Application keys</h2><div class="v" id="b2-k-keys">-</div><div class="l" id="b2-k-keys-l"></div></div>
+  <div class="card s3 kpi"><h2><i></i>Last offsite copy</h2><div class="v" id="b2-k-off">-</div><div class="l" id="b2-k-off-l"></div></div>
+  <div class="card"><h2><i></i>Buckets<span class="r">b2_list_buckets and one bounded b2_list_file_versions listing per bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
+  <div class="card s7"><h2><i></i>Storage over time<span class="r" id="b2-chart-r"></span></h2><div id="b2-chart"></div></div>
+  <div class="card s5"><h2><i></i>Caps, alerts and reports</h2><div id="b2-caps"></div></div>
+  <div class="card s7"><h2><i></i>Uploads to B2<span class="r">the engine's offsite runs, from runs.jsonl</span></h2><div class="tw"><table id="b2-uploads"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
+  <div class="card s5"><h2><i></i>Keys and allowance<span class="r">b2_authorize_account</span></h2><div id="b2-keys"></div></div>
+</section>
+<section id="v-points" class="mv" hidden>
+  <div class="vtitle card"><h1>Recovery points</h1><span id="rp-sub"></span></div>
+  <div class="card s5"><h2><i></i>Space by type<span class="r">arc sized by the bytes each type takes</span></h2><div class="pring"><div class="ring"><svg width="100%" height="100%" viewBox="0 0 220 220" id="rp-ring"></svg><div class="c"><div><b id="rp-total">-</b><span id="rp-total-l">TOTAL STORED</span></div></div></div><div class="legend" id="rp-legend"></div></div></div>
+  <div class="card s7"><h2><i></i>By type<span class="r">status against each type's objective</span></h2><div class="vmgrid" id="rp-types"></div></div>
+  <div class="card"><h2><i></i>Points<span class="r" id="rp-count"></span></h2><div class="chips" id="rp-chips"></div><div class="tw"><table class="ptab" id="rp-table"></table></div></div>
+</section>
+
+<div class="note" id="foot"></div>
+</div>
+
+<dialog id="dlg">
+  <h3 id="dlg-t"></h3>
+  <p id="dlg-b"></p>
+  <div id="dlg-x"><p>Type <code id="dlg-w"></code> to confirm.</p><input type="text" id="dlg-in" autocomplete="off" spellcheck="false"></div>
+  <div class="btns" style="margin-top:14px;justify-content:flex-end"><button class="g" id="dlg-no">Cancel</button><button id="dlg-ok">Go</button></div>
+</dialog>
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

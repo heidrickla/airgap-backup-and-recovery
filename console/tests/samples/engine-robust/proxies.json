@@ -1,0 +1,7 @@
+{
+  "schema": 1, "updated": "2026-11-15T12:05:00Z",
+  "proxies": [
+    {"vm": "airgap-proxy-192.0.2.12", "host": "192.0.2.12", "state": "broken: disks left attached", "errors": []},
+    {"vm": "airgap-proxy-192.0.2.13", "host": "192.0.2.13", "state": "off", "errors": []}
+  ]
+}

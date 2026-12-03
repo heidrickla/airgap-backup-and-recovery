@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "updated": "2026-11-16T07:02:11Z",
+  "selected": "cpu",
+  "ingest_mb_per_s": 84.0,
+  "local_only_vms": ["secrets"],
+  "backends": [
+    {
+      "id": "cpu",
+      "kind": "cpu",
+      "host": "backups",
+      "gpu": null,
+      "available": true,
+      "status": "free",
+      "reason": "the default backend",
+      "checked": "2026-11-16T07:00:01Z",
+      "bench": {"hash_gb_per_s": 3.1, "network_mb_per_s": null, "end_to_end_gb_per_s": 3.1, "measured": "2026-11-16T07:00:01Z"},
+      "last_run": {"run": "20261116-070000", "used": true, "chunks": 0},
+      "sample_checks": {"checked": 0, "mismatched": 0},
+      "self_test": null,
+      "alerts": []
+    },
+    {
+      "id": "host-a",
+      "kind": "remote-gpu",
+      "host": "198.51.100.2",
+      "gpu": "gpu:NVIDIA GeForce RTX (example)",
+      "available": false,
+      "status": "busy",
+      "reason": "busy: voice call",
+      "checked": "2026-11-16T07:00:02Z",
+      "bench": {"hash_gb_per_s": 9.8, "network_mb_per_s": 95.0, "end_to_end_gb_per_s": 0.093, "measured": "2026-11-15T19:40:00Z"},
+      "last_run": {"run": "20261116-070000", "used": false, "chunks": 0},
+      "sample_checks": {"checked": 0, "mismatched": 0},
+      "self_test": {"ok": true, "time": "2026-11-15T18:30:00Z", "detail": "35 reference vectors, 64 random chunks match; a corrupted answer was caught"},
+      "alerts": []
+    },
+    {
+      "id": "host-b",
+      "kind": "remote-gpu",
+      "host": "198.51.100.3",
+      "gpu": null,
+      "available": false,
+      "status": "busy",
+      "reason": "busy: llama-server (example-model-27B)",
+      "checked": "2026-11-16T07:00:02Z",
+      "bench": null,
+      "last_run": {"run": "20261116-070000", "used": false, "chunks": 0},
+      "sample_checks": {"checked": 0, "mismatched": 0},
+      "self_test": {"ok": null, "time": "2026-11-15T18:30:00Z", "detail": "skipped: busy: llama-server (example-model-27B)"},
+      "alerts": []
+    }
+  ]
+}

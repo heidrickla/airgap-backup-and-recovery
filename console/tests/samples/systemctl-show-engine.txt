@@ -1,0 +1,29 @@
+Id=airgap-engine-backup.timer
+TimersCalendar={ OnCalendar=*-*-* 01:00:00 America/Chicago ; next_elapse=@1794898800 }
+ActiveState=active
+UnitFileState=enabled
+
+Id=airgap-engine-backup.service
+Description=airgap-engine nightly backup
+ActiveState=failed
+Result=timeout
+ExecMainStatus=0
+ExecMainExitTimestamp=@1794812400
+
+Id=airgap-engine-bootcheck.service
+Description=airgap-engine weekly boot check
+ActiveState=inactive
+Result=success
+ExecMainStatus=0
+
+Id=airgap-engine-worker-test.service
+Description=airgap-engine worker self-test
+ActiveState=failed
+Result=core-dump
+ExecMainStatus=6
+ExecMainExitTimestamp=@1794830000
+
+Id=airgap-engine-offsite.service
+ActiveState=inactive
+Result=success
+ExecMainStatus=0

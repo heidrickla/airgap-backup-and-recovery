@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bak*
+.bak-*
+settings.local.json
+target/
+/.claude/
+CLAUDE.md
+AGENTS.md
+CONTRIBUTING.md
+.cursorrules

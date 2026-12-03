@@ -1,0 +1,47 @@
+# The gates a change passes before it lands, the same steps as tools/gate.sh and
+# .github/workflows/ci.yml. The fmt gates run on every change, since the forge takes no push
+# without a gate; the others run when a path they build from changed. The engine's tests also
+# read the console's engine samples.
+
+[[gate]]
+name = "engine-fmt"
+command = ["cargo", "fmt", "--check", "--manifest-path", "engine/Cargo.toml"]
+
+[[gate]]
+name = "console-fmt"
+command = ["cargo", "fmt", "--check", "--manifest-path", "console/Cargo.toml"]
+
+[[gate]]
+name = "engine-clippy"
+command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
+paths = ["engine/**", "gates.toml"]
+
+[[gate]]
+name = "engine-clippy-gpu"
+command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--features", "gpu", "--", "-D", "warnings"]
+paths = ["engine/**", "gates.toml"]
+
+[[gate]]
+name = "engine-test"
+command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml"]
+paths = ["engine/**", "console/tests/samples/**", "gates.toml"]
+
+[[gate]]
+name = "console-clippy"
+command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "console/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
+paths = ["console/**", "gates.toml"]
+
+[[gate]]
+name = "console-test"
+command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "console/Cargo.toml"]
+paths = ["console/**", "gates.toml"]
+
+[[gate]]
+name = "node-check"
+command = ["bash", "tools/gate.sh", "node-check"]
+paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml"]
+
+[[gate]]
+name = "ui-test"
+command = ["bash", "tools/gate.sh", "ui-test"]
+paths = ["console/**", "tools/gate.sh", "gates.toml"]

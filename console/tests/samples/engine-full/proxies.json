@@ -1,0 +1,7 @@
+{
+  "schema": 1, "updated": "2026-11-17T01:20:00Z",
+  "proxies": [
+    {"host": "192.0.2.11", "vm": "airgap-proxy-192.0.2.11", "state": "powered off", "version": "0.2.0", "last_run": {"run": "20261117-010000", "time": "2026-11-17T01:04:00Z", "read_mb_per_s": 212.5}, "errors": []},
+    {"host": "192.0.2.12", "vm": "airgap-proxy-192.0.2.12", "state": "broken", "version": "0.1.9", "last_run": null, "errors": ["health check failed: ssh refused"]}
+  ]
+}

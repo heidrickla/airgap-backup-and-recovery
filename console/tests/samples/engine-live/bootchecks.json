@@ -1,0 +1,46 @@
+{
+  "heartbeat_limit_seconds": 600,
+  "history": [
+    {
+      "datastore": "esxi-4",
+      "heartbeat_seconds": null,
+      "host": "/DC1/host/Cluster 2/192.0.2.14",
+      "reason": "datastore.upload failed: govc: flag provided but not defined: -host\n",
+      "restore_seconds": null,
+      "restored_bytes": 0,
+      "result": "fail",
+      "run": "20261116-005413",
+      "started": "2026-11-16T01:06:28Z",
+      "vm": "CertManager"
+    },
+    {
+      "datastore": "esxi-4",
+      "heartbeat_seconds": 50,
+      "host": "/DC1/host/Cluster 2/192.0.2.14",
+      "reason": null,
+      "restore_seconds": 570,
+      "restored_bytes": 42949672960,
+      "result": "pass",
+      "run": "20261116-005413",
+      "started": "2026-11-16T01:07:07Z",
+      "vm": "CertManager"
+    }
+  ],
+  "isolated_port_group": "airgap-isolated",
+  "latest": {
+    "CertManager": {
+      "datastore": "esxi-4",
+      "heartbeat_seconds": 50,
+      "host": "/DC1/host/Cluster 2/192.0.2.14",
+      "reason": null,
+      "restore_seconds": 570,
+      "restored_bytes": 42949672960,
+      "result": "pass",
+      "run": "20261116-005413",
+      "started": "2026-11-16T01:07:07Z",
+      "vm": "CertManager"
+    }
+  },
+  "schema": 1,
+  "updated": "2026-11-16T01:17:29Z"
+}

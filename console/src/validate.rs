@@ -1,0 +1,1140 @@
+//! Action requests and their validation. `serve` checks a request before writing it, and `act`
+//! checks it again as root, against the inventory, before doing anything: the request file is
+//! written by the less privileged process, so nothing in it is trusted.
+
+use crate::model::Inventory;
+use serde::{Deserialize, Serialize};
+
+/// Jobs the console may start. The enabled backup timers' services, as the README lists them.
+pub const RUNNABLE_JOBS: &[&str] = &[
+    "git-mirror-backup",
+    "vm-image-backup",
+    "vcsa-offsite",
+    "ucm-backup-pull",
+    "ha-config-sync",
+    "backup-history",
+    "heartbeat",
+    "job-retry",
+    "cert-expiry-check",
+    "daily-report",
+    "zabbix-ingest-check",
+];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Action {
+    Run {
+        job: String,
+    },
+    VerifyVm {
+        vm: String,
+        point: String,
+    },
+    VerifyVcenter {
+        archive: String,
+    },
+    VerifyMirror {
+        mirror: String,
+    },
+    StageVm {
+        vm: String,
+        point: String,
+    },
+    StageVcenter {
+        archive: String,
+    },
+    Discard {
+        stage: String,
+    },
+    DeployVm {
+        vm: String,
+        point: String,
+        confirm: String,
+    },
+    Bundle {
+        mirror: String,
+    },
+    /// Pushes a mirror's branches and tags to a new forge repository `<name>-restored-<date>`.
+    PushForge {
+        mirror: String,
+        #[serde(default)]
+        confirm: String,
+    },
+    CaDownload {
+        file: String,
+    },
+    HaDiff {
+        rev: String,
+        path: String,
+    },
+    HaRollback {
+        rev: String,
+        path: String,
+        confirm: String,
+    },
+    /// `airgap-engine backup --vms <vm>`.
+    EngineBackup {
+        vm: String,
+    },
+    /// `airgap-engine check-restore <snapshot>`: every file restored to a hash and compared.
+    EngineVerify {
+        snapshot: String,
+    },
+    /// Mounts the snapshot and its guest file system (read-only) as needed, then lists `path`.
+    EngineBrowse {
+        snapshot: String,
+        disk: String,
+        path: String,
+    },
+    /// Copies one regular guest file out for download.
+    EngineFetch {
+        snapshot: String,
+        disk: String,
+        path: String,
+    },
+    EngineUnmount {
+        snapshot: String,
+    },
+    /// `airgap-engine bootcheck --vms <vm>`: restore onto airgap-isolated, wait for a heartbeat.
+    EngineBootcheck {
+        vm: String,
+    },
+    /// `airgap-engine restore-vm <snapshot>`: a new powered-off VM `<vm>-restored-<stamp>`.
+    EngineRestore {
+        snapshot: String,
+    },
+    /// `airgap-engine instant <vm> <run>`: run the VM from the snapshot over NFS, isolated.
+    EngineInstant {
+        snapshot: String,
+    },
+    /// `airgap-engine instant-finish <vm>`: keep the instant VM, moved onto a host datastore.
+    EngineInstantKeep {
+        vm: String,
+    },
+    /// `airgap-engine instant-teardown <vm>`: destroy the instant VM, release NFS.
+    EngineInstantStop {
+        vm: String,
+    },
+    /// `airgap-engine readiness --vms <vm>`: read the newest snapshot for a KVM move; writes nothing.
+    EngineReadiness {
+        vm: String,
+    },
+    /// `airgap-engine ready-fix <vm> [--confirm <vm>]`: fix readiness in the running guest under
+    /// a vCenter snapshot. A VM the site file lists needs its name typed.
+    EngineReadyFix {
+        vm: String,
+        #[serde(default)]
+        confirm: String,
+    },
+    /// `airgap-engine ready-mark <vm> convert|none`: mark for virt-v2v-in-place at restore, or clear.
+    EngineReadyMark {
+        vm: String,
+        mark: String,
+    },
+    /// `airgap-engine worker-test <worker|all>`.
+    WorkerTest {
+        worker: String,
+    },
+    /// `airgap-engine cbt-enable <vm>`: changed block tracking on, primed with a snapshot.
+    EnableCbt {
+        vm: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Request {
+    pub id: String,
+    pub requested_by: String,
+    pub requested_at: i64,
+    pub action: Action,
+}
+
+impl Action {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Action::Run { .. } => "run",
+            Action::VerifyVm { .. } => "verify-vm",
+            Action::VerifyVcenter { .. } => "verify-vcenter",
+            Action::VerifyMirror { .. } => "verify-mirror",
+            Action::StageVm { .. } => "stage-vm",
+            Action::StageVcenter { .. } => "stage-vcenter",
+            Action::Discard { .. } => "discard",
+            Action::DeployVm { .. } => "deploy-vm",
+            Action::Bundle { .. } => "bundle",
+            Action::PushForge { .. } => "push-forge",
+            Action::CaDownload { .. } => "ca-download",
+            Action::HaDiff { .. } => "ha-diff",
+            Action::HaRollback { .. } => "ha-rollback",
+            Action::EngineBackup { .. } => "engine-backup",
+            Action::EngineVerify { .. } => "engine-verify",
+            Action::EngineBrowse { .. } => "engine-browse",
+            Action::EngineFetch { .. } => "engine-fetch",
+            Action::EngineUnmount { .. } => "engine-unmount",
+            Action::EngineBootcheck { .. } => "engine-bootcheck",
+            Action::EngineReadiness { .. } => "engine-readiness",
+            Action::EngineReadyFix { .. } => "engine-ready-fix",
+            Action::EngineReadyMark { .. } => "engine-ready-mark",
+            Action::EngineRestore { .. } => "engine-restore",
+            Action::EngineInstant { .. } => "engine-instant",
+            Action::EngineInstantKeep { .. } => "engine-instant-keep",
+            Action::EngineInstantStop { .. } => "engine-instant-stop",
+            Action::WorkerTest { .. } => "worker-test",
+            Action::EnableCbt { .. } => "enable-cbt",
+        }
+    }
+
+    /// A short line for the action log.
+    pub fn summary(&self) -> String {
+        match self {
+            Action::Run { job } => format!("run {job}"),
+            Action::VerifyVm { vm, point } | Action::StageVm { vm, point } => {
+                format!("{} {vm} {point}", self.kind())
+            }
+            Action::DeployVm { vm, point, .. } => {
+                format!("deploy {vm} {point} as {}", restored_name(vm, point))
+            }
+            Action::VerifyVcenter { archive } | Action::StageVcenter { archive } => {
+                format!("{} {archive}", self.kind())
+            }
+            Action::VerifyMirror { mirror } | Action::Bundle { mirror } => {
+                format!("{} {mirror}", self.kind())
+            }
+            Action::PushForge { mirror, .. } => {
+                format!(
+                    "push {mirror} to the forge as {}-restored-<date>",
+                    repo_name(mirror)
+                )
+            }
+            Action::Discard { stage } => format!("discard staged {stage}"),
+            Action::CaDownload { file } => format!("download {file}"),
+            Action::HaDiff { rev, path } => format!("diff {path} at {}", short(rev)),
+            Action::HaRollback { rev, path, .. } => format!("roll back {path} to {}", short(rev)),
+            Action::EngineBackup { vm } => format!("engine backup of {vm}"),
+            Action::EngineVerify { snapshot } => format!("verify engine snapshot {snapshot}"),
+            Action::EngineBrowse {
+                snapshot,
+                disk,
+                path,
+            } => format!("browse {snapshot} {disk}:{path}"),
+            Action::EngineFetch {
+                snapshot,
+                disk,
+                path,
+            } => format!("copy out {snapshot} {disk}:{path}"),
+            Action::EngineUnmount { snapshot } => format!("unmount {snapshot}"),
+            Action::EngineBootcheck { vm } => format!("boot check of {vm}"),
+            Action::EngineReadiness { vm } => format!("readiness of {vm}"),
+            Action::EngineReadyFix { vm, .. } => format!("live readiness fix of {vm}"),
+            Action::EngineReadyMark { vm, mark } if mark == "convert" => {
+                format!("mark {vm} for conversion at restore")
+            }
+            Action::EngineReadyMark { vm, .. } => format!("clear {vm}'s conversion mark"),
+            Action::EngineRestore { snapshot } => format!("restore {snapshot} as a new VM"),
+            Action::EngineInstant { snapshot } => format!("instant recovery of {snapshot}"),
+            Action::EngineInstantKeep { vm } => format!("keep the instant VM of {vm}"),
+            Action::EngineInstantStop { vm } => format!("stop the instant VM of {vm}"),
+            Action::WorkerTest { worker } => format!("self-test of hash worker {worker}"),
+            Action::EnableCbt { vm } => format!("enable CBT on {vm}"),
+        }
+    }
+}
+
+fn short(rev: &str) -> &str {
+    &rev[..rev.len().min(8)]
+}
+
+/// Why Push to forge is off when the inventory found no forge write token.
+pub const FORGE_PUSH_DISABLED: &str =
+    "needs a forge write token (creds.env holds only FORGE_TOKEN_RO)";
+
+/// A mirror's repository name: `gitea/example/tool-pxe.git` is `tool-pxe`.
+pub fn repo_name(mirror: &str) -> String {
+    mirror
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn forge_target(mirror: &str, at: i64) -> String {
+    format!(
+        "{}-restored-{}",
+        repo_name(mirror),
+        &crate::timefmt::stamp(at)[..8]
+    )
+}
+
+/// The name a deployed copy gets: never the original's.
+pub fn restored_name(vm: &str, point: &str) -> String {
+    format!("{vm}-restored-{point}")
+}
+
+/// Whether a live readiness fix of `vm` needs the VM's name typed: the VMs in the site file's
+/// `confirm_fix_vms`. When the file or key cannot be read, every VM does, the stricter
+/// answer. The engine checks its own list and refuses on its own without `--confirm`.
+pub fn fix_needs_confirm(vm: &str) -> bool {
+    crate::site::string_list("confirm_fix_vms").map_or(true, |l| l.iter().any(|v| v == vm))
+}
+
+/// What the person must type to confirm, for actions that need it.
+#[cfg(test)]
+pub fn expected_confirmation(a: &Action) -> Option<String> {
+    expected_confirmation_at(a, crate::timefmt::now())
+}
+
+pub fn expected_confirmation_at(a: &Action, at: i64) -> Option<String> {
+    match a {
+        Action::DeployVm { vm, point, .. } => Some(restored_name(vm, point)),
+        Action::HaRollback { path, .. } => Some(path.clone()),
+        Action::PushForge { mirror, .. } => Some(forge_target(mirror, at)),
+        Action::EngineReadyFix { vm, .. } if fix_needs_confirm(vm) => Some(vm.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub fn confirmation_ok(a: &Action) -> bool {
+    confirmation_ok_at(a, crate::timefmt::now())
+}
+
+fn confirmation_ok_at(a: &Action, at: i64) -> bool {
+    let given = match a {
+        Action::DeployVm { confirm, .. }
+        | Action::HaRollback { confirm, .. }
+        | Action::PushForge { confirm, .. }
+        | Action::EngineReadyFix { confirm, .. } => Some(confirm.as_str()),
+        _ => None,
+    };
+    match (expected_confirmation_at(a, at), given) {
+        (None, _) => true,
+        (Some(want), Some(got)) => want == got,
+        (Some(_), None) => false,
+    }
+}
+
+/// `20261115T231500-a1b2c3`: also the systemd instance name, so the charset is closed.
+pub fn id_ok(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 22
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'T'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'-'
+        && b[16..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+fn name_ok(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// A relative path of plain components: no `..`, no `.`, no empty or hidden-root parts.
+fn rel_path_ok(p: &str, max: usize) -> bool {
+    !p.is_empty()
+        && p.len() <= max
+        && !p.starts_with('/')
+        && p.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-+@ ".contains(&b))
+        })
+}
+
+/// A Home Assistant config path the rollback may touch: relative to /homeassistant, plain
+/// components, and not inside the rollback copies themselves.
+pub fn ha_path_ok(p: &str) -> bool {
+    rel_path_ok(p, 255)
+        && !p.starts_with(".airgap-rollback")
+        && !p.ends_with(' ')
+        && !p.starts_with(' ')
+}
+
+pub fn rev_ok(r: &str) -> bool {
+    r.len() == 40
+        && r.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn mirror_ok(m: &str) -> bool {
+    rel_path_ok(m, 200) && m.ends_with(".git") && !m.contains(' ') && m.split('/').count() <= 4
+}
+
+pub fn ca_file_ok(f: &str) -> bool {
+    crate::parse::ucm_backup_time(f).is_some() && name_ok(f, 64)
+}
+
+/// `disk0` .. `disk99`: a snapshot's disk part.
+pub fn disk_ok(d: &str) -> bool {
+    d.strip_prefix("disk")
+        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `<run>_<vm>`: a stamp, then a VM name of the safe shape.
+pub fn snapshot_ok(s: &str) -> bool {
+    crate::engine::split_snapshot(s).is_some_and(|(_, vm)| name_ok(vm, 64))
+}
+
+/// Checks the request's shape and that what it names exists in the inventory.
+pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
+    if !id_ok(&r.id) {
+        return Err("request id is malformed".into());
+    }
+    if !confirmation_ok_at(&r.action, r.requested_at) {
+        return Err(format!(
+            "confirmation does not match: type {}",
+            expected_confirmation_at(&r.action, r.requested_at).unwrap_or_default()
+        ));
+    }
+    let vm_point = |vm: &str, point: &str, need_complete: bool| -> Result<(), String> {
+        if !name_ok(vm, 64) || !crate::parse::is_stamp(point) {
+            return Err("VM name or point is malformed".into());
+        }
+        let asset = inv
+            .b2
+            .vms
+            .iter()
+            .find(|v| v.name == vm)
+            .ok_or(format!("no VM {vm} in the B2 listing"))?;
+        let p = asset
+            .points
+            .iter()
+            .find(|p| p.stamp == point)
+            .ok_or(format!("no point {point} for {vm}"))?;
+        if need_complete && p.complete != Some(true) {
+            return Err(format!("{vm} {point} is not a complete export"));
+        }
+        Ok(())
+    };
+    let archive = |a: &str| -> Result<(), String> {
+        if crate::parse::vcsa_archive(a).is_none() || !name_ok(a, 80) {
+            return Err("archive name is malformed".into());
+        }
+        if !inv.b2.vcenter.iter().any(|x| x.name == a) {
+            return Err(format!("no archive {a} in B2"));
+        }
+        Ok(())
+    };
+    let mirror = |m: &str| -> Result<(), String> {
+        if !mirror_ok(m) {
+            return Err("mirror path is malformed".into());
+        }
+        if !inv
+            .mirrors
+            .groups
+            .iter()
+            .flat_map(|g| &g.repos)
+            .any(|x| x.path == m)
+        {
+            return Err(format!("no mirror {m}"));
+        }
+        Ok(())
+    };
+    let ha = |rev: &str, path: &str| -> Result<(), String> {
+        if !rev_ok(rev) {
+            return Err("revision must be a full commit hash".into());
+        }
+        if !ha_path_ok(path) {
+            return Err("path must be a plain relative path inside /homeassistant".into());
+        }
+        if !inv.ha.commits.iter().any(|c| c.rev == rev) {
+            return Err("revision is not a listed HA configuration version".into());
+        }
+        Ok(())
+    };
+    match &r.action {
+        Action::Run { job } => {
+            if RUNNABLE_JOBS.contains(&job.as_str()) {
+                Ok(())
+            } else {
+                Err(format!("{job} is not a job the console runs"))
+            }
+        }
+        Action::VerifyVm { vm, point } => vm_point(vm, point, false),
+        Action::StageVm { vm, point } | Action::DeployVm { vm, point, .. } => {
+            vm_point(vm, point, true)
+        }
+        Action::VerifyVcenter { archive: a } | Action::StageVcenter { archive: a } => archive(a),
+        Action::VerifyMirror { mirror: m }
+        | Action::Bundle { mirror: m }
+        | Action::PushForge { mirror: m, .. } => mirror(m),
+        Action::Discard { stage } => {
+            if id_ok(stage) && inv.disk.stages.iter().any(|s| &s.id == stage) {
+                Ok(())
+            } else {
+                Err("no such staged copy".into())
+            }
+        }
+        Action::CaDownload { file } => {
+            if ca_file_ok(file) && inv.ca.iter().any(|c| &c.file == file) {
+                Ok(())
+            } else {
+                Err("no such CA backup".into())
+            }
+        }
+        Action::HaDiff { rev, path } | Action::HaRollback { rev, path, .. } => ha(rev, path),
+        Action::EngineBackup { vm } | Action::EnableCbt { vm } => covered_vm(inv, vm),
+        Action::EngineVerify { snapshot }
+        | Action::EngineRestore { snapshot }
+        | Action::EngineInstant { snapshot } => engine_snapshot(inv, snapshot),
+        Action::EngineBrowse {
+            snapshot,
+            disk,
+            path,
+        }
+        | Action::EngineFetch {
+            snapshot,
+            disk,
+            path,
+        } => {
+            engine_snapshot(inv, snapshot)?;
+            if !disk_ok(disk) {
+                return Err("disk must be disk0, disk1, ...".into());
+            }
+            if let Some(d) = inv.engine.disks.get(snapshot)
+                && !d.is_empty()
+                && !d.contains(disk)
+            {
+                return Err(format!("{snapshot} has no {disk}"));
+            }
+            if !crate::browse::guest_path_ok(path) {
+                return Err("guest path must be absolute, without . or .. parts".into());
+            }
+            if matches!(r.action, Action::EngineFetch { .. }) && path == "/" {
+                return Err("name a file to copy out".into());
+            }
+            Ok(())
+        }
+        Action::EngineUnmount { snapshot } => {
+            if !snapshot_ok(snapshot) {
+                return Err("snapshot name is malformed".into());
+            }
+            if inv.engine.snapshots.contains(snapshot) || inv.engine.mounted.contains(snapshot) {
+                Ok(())
+            } else {
+                Err(format!("no engine snapshot {snapshot}"))
+            }
+        }
+        Action::EngineReadyMark { mark, .. } if mark != "convert" && mark != "none" => {
+            Err("mark is convert or none".into())
+        }
+        Action::EngineBootcheck { vm }
+        | Action::EngineReadiness { vm }
+        | Action::EngineReadyFix { vm, .. }
+        | Action::EngineReadyMark { vm, .. }
+        | Action::EngineInstantKeep { vm }
+        | Action::EngineInstantStop { vm } => {
+            if !name_ok(vm, 64) {
+                return Err("VM name is malformed".into());
+            }
+            if inv.engine.snapshots.iter().any(|s| snap_vm(s) == Some(vm)) {
+                Ok(())
+            } else {
+                Err(format!("{vm} has no engine snapshot to read"))
+            }
+        }
+        Action::WorkerTest { worker } => {
+            let known = inv.engine.workers.contains(worker)
+                || (worker == "all" && !inv.engine.workers.is_empty());
+            if name_ok(worker, 64) && known {
+                Ok(())
+            } else {
+                Err(format!("{worker} is not a deployed remote hash worker"))
+            }
+        }
+    }
+}
+
+/// A VM the image job covers or one with engine snapshots.
+fn covered_vm(inv: &Inventory, vm: &str) -> Result<(), String> {
+    if !name_ok(vm, 64) {
+        return Err("VM name is malformed".into());
+    }
+    let known = inv.b2.vms.iter().any(|v| v.name == vm)
+        || inv.engine.snapshots.iter().any(|s| snap_vm(s) == Some(vm));
+    if known {
+        Ok(())
+    } else {
+        Err(format!("{vm} is not a VM the backups cover"))
+    }
+}
+
+fn snap_vm(s: &str) -> Option<&str> {
+    crate::engine::split_snapshot(s).map(|(_, vm)| vm)
+}
+
+fn engine_snapshot(inv: &Inventory, s: &str) -> Result<(), String> {
+    if !snapshot_ok(s) {
+        return Err("snapshot name is malformed".into());
+    }
+    if inv.engine.snapshots.iter().any(|x| x == s) {
+        Ok(())
+    } else {
+        Err(format!("no engine snapshot {s} in the store"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site file listing `vault` as the VM whose live fix needs its name typed.
+    const SITE: &str = r#"{"confirm_fix_vms": ["vault"]}"#;
+
+    /// Without the site file's list, every VM's live fix needs its name typed.
+    #[test]
+    fn without_the_list_every_live_fix_needs_the_name_typed() {
+        let fix = |vm: &str| Action::EngineReadyFix {
+            vm: vm.into(),
+            confirm: String::new(),
+        };
+        let _site = crate::site::TestSite::new(None);
+        assert_eq!(
+            expected_confirmation(&fix("Netbox")).as_deref(),
+            Some("Netbox")
+        );
+        drop(_site);
+        let _site = crate::site::TestSite::new(Some(SITE));
+        assert_eq!(expected_confirmation(&fix("Netbox")), None);
+        assert_eq!(
+            expected_confirmation(&fix("vault")).as_deref(),
+            Some("vault")
+        );
+    }
+    use crate::model::*;
+
+    const REV: &str = "20e1d36f495f3ebf87a91de49a12fa3da65252fc";
+
+    fn inv() -> Inventory {
+        let mut i = Inventory::default();
+        i.b2.vms.push(VmAsset {
+            name: "CertManager".into(),
+            points: vec![
+                VmPoint {
+                    stamp: "20261115-110005".into(),
+                    complete: Some(true),
+                    ..Default::default()
+                },
+                VmPoint {
+                    stamp: "20261108-231112".into(),
+                    complete: Some(false),
+                    ..Default::default()
+                },
+            ],
+        });
+        i.mirrors.groups.push(MirrorGroup {
+            key: "gitea/example".into(),
+            repos: vec![Mirror {
+                path: "gitea/example/tool-pxe.git".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        i.ha.commits.push(HaCommit {
+            rev: REV.into(),
+            time: 0,
+            subject: "s".into(),
+        });
+        i.ca.push(CaBackup {
+            file: "ucm_backup_20261114_174646.ucmbkp".into(),
+            time: 0,
+            bytes: Some(1),
+        });
+        i.engine.listed = true;
+        i.engine.snapshots = vec![
+            "20261116-005413_CertManager".into(),
+            "20261116-011729_Netbox".into(),
+        ];
+        i.engine
+            .disks
+            .insert("20261116-011729_Netbox".into(), vec!["disk0".into()]);
+        i.engine.workers = vec!["worker-a".into()];
+        i
+    }
+
+    fn req(a: Action) -> Request {
+        Request {
+            id: "20261115T231500-a1b2c3".into(),
+            requested_by: "t".into(),
+            requested_at: crate::timefmt::now(),
+            action: a,
+        }
+    }
+
+    #[test]
+    fn forge_confirmation_uses_the_submission_date_after_utc_midnight() {
+        let at = crate::timefmt::now().div_euclid(86400) * 86400 - 1;
+        let action = Action::PushForge {
+            mirror: "gitea/example/tool-pxe.git".into(),
+            confirm: forge_target("gitea/example/tool-pxe.git", at),
+        };
+        let mut request = req(action);
+        request.requested_at = at;
+        request.id = format!("{}T235959-a1b2c3", &crate::timefmt::stamp(at)[..8]);
+        assert!(validate(&request, &inv()).is_ok());
+    }
+
+    #[test]
+    fn ids() {
+        assert!(id_ok("20261115T231500-a1b2c3"));
+        for bad in [
+            "20261115T231500-A1B2C3",
+            "20261115T231500-a1b2c",
+            "../../etc/passwd",
+            "20261115T231500-a1b2c3x",
+            "",
+        ] {
+            assert!(!id_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ha_paths_refuse_traversal() {
+        for good in [
+            "automations.yaml",
+            "packages/lights.yaml",
+            "custom_components/x/manifest.json",
+            "airgap-test.txt",
+        ] {
+            assert!(ha_path_ok(good), "{good}");
+        }
+        for bad in [
+            "../etc/shadow",
+            "packages/../../root/.ssh/authorized_keys",
+            "/homeassistant/automations.yaml",
+            "./automations.yaml",
+            "a//b",
+            "",
+            ".airgap-rollback/x/automations.yaml",
+            "a;rm -rf /",
+            "$(id)",
+            "a\nb",
+            "a'b",
+            " lead",
+        ] {
+            assert!(!ha_path_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn requests_against_inventory() {
+        let i = inv();
+        let ok = |a: Action| validate(&req(a), &i);
+        assert!(
+            ok(Action::Run {
+                job: "backup-history".into()
+            })
+            .is_ok()
+        );
+        assert!(ok(Action::Run { job: "sshd".into() }).is_err());
+        assert!(
+            ok(Action::StageVm {
+                vm: "CertManager".into(),
+                point: "20261115-110005".into()
+            })
+            .is_ok()
+        );
+        // An incomplete export is never staged or deployed, but may be verified.
+        assert!(
+            ok(Action::StageVm {
+                vm: "CertManager".into(),
+                point: "20261108-231112".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::VerifyVm {
+                vm: "CertManager".into(),
+                point: "20261108-231112".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::StageVm {
+                vm: "../CertManager".into(),
+                point: "20261115-110005".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::StageVm {
+                vm: "zabbix".into(),
+                point: "20261115-110005".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::Bundle {
+                mirror: "gitea/example/tool-pxe.git".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::Bundle {
+                mirror: "gitea/example/../../../etc.git".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::CaDownload {
+                file: "ucm_backup_20261114_174646.ucmbkp".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::CaDownload {
+                file: "../ucm_backup_20261114_174646.ucmbkp".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::HaDiff {
+                rev: REV.into(),
+                path: "automations.yaml".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::HaDiff {
+                rev: REV.into(),
+                path: "../../etc/passwd".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::HaDiff {
+                rev: "HEAD".into(),
+                path: "automations.yaml".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::Discard {
+                stage: "20261115T231500-a1b2c3".into()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn confirmations() {
+        let i = inv();
+        let deploy = |c: &str| Action::DeployVm {
+            vm: "CertManager".into(),
+            point: "20261115-110005".into(),
+            confirm: c.into(),
+        };
+        assert!(validate(&req(deploy("CertManager-restored-20261115-110005")), &i).is_ok());
+        assert!(validate(&req(deploy("CertManager")), &i).is_err());
+        assert!(validate(&req(deploy("")), &i).is_err());
+        let rb = |c: &str| Action::HaRollback {
+            rev: REV.into(),
+            path: "automations.yaml".into(),
+            confirm: c.into(),
+        };
+        assert!(validate(&req(rb("automations.yaml")), &i).is_ok());
+        assert!(validate(&req(rb("automations.yml")), &i).is_err());
+        // Push to forge: the repository's name typed, and only a listed mirror.
+        let push = |m: &str, c: &str| Action::PushForge {
+            mirror: m.into(),
+            confirm: c.into(),
+        };
+        assert!(validate(&req(push("gitea/example/tool-pxe.git", "tool-pxe")), &i).is_err());
+        let target = format!(
+            "tool-pxe-restored-{}",
+            &crate::timefmt::stamp(crate::timefmt::now())[..8]
+        );
+        assert!(validate(&req(push("gitea/example/tool-pxe.git", &target)), &i).is_ok());
+        for c in ["", "tool-pxe.git", "Tool-pxe", "gitea/example/tool-pxe.git"] {
+            assert!(
+                validate(&req(push("gitea/example/tool-pxe.git", c)), &i).is_err(),
+                "{c:?}"
+            );
+        }
+        assert!(validate(&req(push("gitea/example/other.git", "other")), &i).is_err());
+        let r: Action =
+            serde_json::from_str(r#"{"kind":"push-forge","mirror":"gitea/example/tool-pxe.git"}"#)
+                .unwrap();
+        assert!(validate(&req(r), &i).is_err());
+        assert!(confirmation_ok(&Action::Run { job: "x".into() }));
+    }
+
+    /// The site file's VMs whose live fix needs the name typed: no confirmation, a wrong one or
+    /// one in another case is refused here, and the engine refuses again without `--confirm`.
+    #[test]
+    fn a_live_fix_of_a_listed_vm_needs_its_name_typed() {
+        let _site = crate::site::TestSite::new(Some(SITE));
+        let mut i = inv();
+        i.engine.snapshots.push("20261116-020000_vault".into());
+        let fix = |c: &str| Action::EngineReadyFix {
+            vm: "vault".into(),
+            confirm: c.into(),
+        };
+        for c in ["", "Vault", "VAULT", "vault ", "Netbox"] {
+            let e = validate(&req(fix(c)), &i).unwrap_err();
+            assert!(e.contains("type vault"), "{c:?}: {e}");
+        }
+        assert!(validate(&req(fix("vault")), &i).is_ok());
+        let r: Action =
+            serde_json::from_str(r#"{"kind":"engine-ready-fix","vm":"vault"}"#).unwrap();
+        assert!(validate(&req(r), &i).is_err());
+        // Marking for conversion changes nothing in the guest and needs no typing.
+        assert!(
+            validate(
+                &req(Action::EngineReadyMark {
+                    vm: "vault".into(),
+                    mark: "convert".into()
+                }),
+                &i
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn engine_actions_against_inventory() {
+        let _site = crate::site::TestSite::new(Some(SITE));
+        let i = inv();
+        let ok = |a: Action| validate(&req(a), &i);
+        let snap = "20261116-005413_CertManager";
+        let browse = |s: &str, d: &str, p: &str| Action::EngineBrowse {
+            snapshot: s.into(),
+            disk: d.into(),
+            path: p.into(),
+        };
+        let fetch = |s: &str, d: &str, p: &str| Action::EngineFetch {
+            snapshot: s.into(),
+            disk: d.into(),
+            path: p.into(),
+        };
+        // Backups: a VM the image job covers or one with engine snapshots.
+        assert!(
+            ok(Action::EngineBackup {
+                vm: "CertManager".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::EngineBackup {
+                vm: "Netbox".into()
+            })
+            .is_ok()
+        );
+        for vm in ["zabbix", "../CertManager", "-x", "a b", ""] {
+            assert!(ok(Action::EngineBackup { vm: vm.into() }).is_err(), "{vm}");
+        }
+        // Enabling CBT: the same VMs, and nothing else reaches the engine's argument list.
+        assert!(
+            ok(Action::EnableCbt {
+                vm: "CertManager".into()
+            })
+            .is_ok()
+        );
+        for vm in ["zabbix", "../CertManager", "-x", "--vms", "a b", ""] {
+            assert!(ok(Action::EnableCbt { vm: vm.into() }).is_err(), "{vm}");
+        }
+        // Verify, unmount: a snapshot in the store.
+        assert!(
+            ok(Action::EngineVerify {
+                snapshot: snap.into()
+            })
+            .is_ok()
+        );
+        for s in [
+            "20261116-005230_CertManager",
+            "20261116-005413_CertManager/../x",
+            "latest",
+            "20261116-005413_",
+            "2026111-005413_CertManager",
+        ] {
+            assert!(
+                ok(Action::EngineVerify { snapshot: s.into() }).is_err(),
+                "{s}"
+            );
+            assert!(
+                ok(Action::EngineUnmount { snapshot: s.into() }).is_err(),
+                "{s}"
+            );
+        }
+        assert!(
+            ok(Action::EngineUnmount {
+                snapshot: snap.into()
+            })
+            .is_ok()
+        );
+        // Browse and fetch: a listed snapshot, a disk it has, a plain absolute guest path.
+        assert!(ok(browse(snap, "disk0", "/")).is_ok());
+        assert!(ok(browse(snap, "disk0", "/etc/netplan")).is_ok());
+        assert!(
+            ok(browse(snap, "disk1", "/")).is_ok(),
+            "disks unknown: the engine decides"
+        );
+        assert!(ok(browse("20261116-011729_Netbox", "disk1", "/")).is_err());
+        for p in ["etc", "/etc/../..", "/../../etc/shadow", "/etc/", "/a\nb"] {
+            assert!(ok(browse(snap, "disk0", p)).is_err(), "{p:?}");
+            assert!(ok(fetch(snap, "disk0", p)).is_err(), "{p:?}");
+        }
+        for d in ["disk", "disk100", "sda", "disk0/../x", "../disk0"] {
+            assert!(ok(browse(snap, d, "/")).is_err(), "{d}");
+        }
+        assert!(ok(fetch(snap, "disk0", "/etc/hostname")).is_ok());
+        assert!(ok(fetch(snap, "disk0", "/")).is_err());
+        assert!(
+            ok(fetch(
+                "20261116-005230_CertManager",
+                "disk0",
+                "/etc/hostname"
+            ))
+            .is_err()
+        );
+        // Boot checks: a VM with an engine snapshot.
+        assert!(
+            ok(Action::EngineBootcheck {
+                vm: "Netbox".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::EngineBootcheck {
+                vm: "zabbix".into()
+            })
+            .is_err()
+        );
+        // Restores and instant recovery: a snapshot in the store; keep and stop: a VM with one.
+        assert!(
+            ok(Action::EngineRestore {
+                snapshot: "20261116-011729_Netbox".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::EngineInstant {
+                snapshot: "20261116-011729_Netbox".into()
+            })
+            .is_ok()
+        );
+        for vm in ["zabbix", "-x", "--vms", "../Netbox", ""] {
+            assert!(
+                ok(Action::EngineInstantKeep { vm: vm.into() }).is_err(),
+                "{vm}"
+            );
+            assert!(
+                ok(Action::EngineInstantStop { vm: vm.into() }).is_err(),
+                "{vm}"
+            );
+        }
+        assert!(
+            ok(Action::EngineInstantStop {
+                vm: "Netbox".into()
+            })
+            .is_ok()
+        );
+        for s in [
+            "",
+            "-x",
+            "../20261116-070000_Netbox",
+            "20261116-070000_zabbix",
+        ] {
+            assert!(
+                ok(Action::EngineRestore { snapshot: s.into() }).is_err(),
+                "{s}"
+            );
+            assert!(
+                ok(Action::EngineInstant { snapshot: s.into() }).is_err(),
+                "{s}"
+            );
+        }
+        // Readiness: a VM with an engine snapshot, and a name that cannot become an option.
+        assert!(
+            ok(Action::EngineReadiness {
+                vm: "Netbox".into()
+            })
+            .is_ok()
+        );
+        for vm in ["zabbix", "-x", "--vms", "../Netbox", ""] {
+            assert!(
+                ok(Action::EngineReadiness { vm: vm.into() }).is_err(),
+                "{vm}"
+            );
+        }
+        // Make ready: a live fix or a conversion mark, for a VM with an engine snapshot.
+        let fix = |vm: &str, c: &str| Action::EngineReadyFix {
+            vm: vm.into(),
+            confirm: c.into(),
+        };
+        assert!(ok(fix("Netbox", "")).is_ok());
+        assert!(ok(fix("zabbix", "")).is_err());
+        assert!(ok(fix("--vms", "")).is_err());
+        let mark = |vm: &str, m: &str| Action::EngineReadyMark {
+            vm: vm.into(),
+            mark: m.into(),
+        };
+        assert!(ok(mark("Netbox", "convert")).is_ok());
+        assert!(ok(mark("Netbox", "none")).is_ok());
+        assert!(ok(mark("Netbox", "--confirm")).is_err());
+        assert!(ok(mark("zabbix", "convert")).is_err());
+        // A request without `confirm` (any VM not listed) parses.
+        let r: Action =
+            serde_json::from_str(r#"{"kind":"engine-ready-fix","vm":"Netbox"}"#).unwrap();
+        assert_eq!(r, fix("Netbox", ""));
+        // Worker self-tests: a deployed remote worker, or all of them when any exists.
+        assert!(
+            ok(Action::WorkerTest {
+                worker: "worker-a".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::WorkerTest {
+                worker: "all".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            ok(Action::WorkerTest {
+                worker: "cpu".into()
+            })
+            .is_err()
+        );
+        assert!(
+            ok(Action::WorkerTest {
+                worker: "worker-b".into()
+            })
+            .is_err()
+        );
+        let none = Inventory::default();
+        assert!(
+            validate(
+                &req(Action::WorkerTest {
+                    worker: "all".into()
+                }),
+                &none
+            )
+            .is_err()
+        );
+        // None of them asks for a typed confirmation.
+        assert!(expected_confirmation(&browse(snap, "disk0", "/")).is_none());
+    }
+
+    #[test]
+    fn disks_and_snapshots() {
+        assert!(disk_ok("disk0") && disk_ok("disk12"));
+        assert!(!disk_ok("disk") && !disk_ok("disk123") && !disk_ok("disk-1"));
+        assert!(snapshot_ok("20261116-005413_zz-airgap.x_y"));
+        assert!(!snapshot_ok("20261116-005413_.."));
+        assert!(!snapshot_ok("20261116-005413_a/b"));
+    }
+
+    #[test]
+    fn unknown_fields_refused() {
+        let t = r#"{"id":"20261115T231500-a1b2c3","requested_by":"x","requested_at":0,"action":{"kind":"run","job":"heartbeat","extra":1}}"#;
+        assert!(serde_json::from_str::<Request>(t).is_err());
+    }
+}

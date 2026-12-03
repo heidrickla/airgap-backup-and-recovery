@@ -1,0 +1,30 @@
+{
+  "default": "http-range",
+  "schema": 1,
+  "transports": {
+    "base-disk-range": {
+      "reason": "the running VM's base disk answers NFC_FILE_LOCKED through vCenter's and the host's /folder",
+      "status": "refused"
+    },
+    "hotadd": {
+      "reason": "the backups VM's host (192.0.2.14) sees only esxi-4 and Prod-4-local; every backed-up VM is on another host's local VMFS",
+      "status": "unavailable"
+    },
+    "http-range": {
+      "how": "vCenter /folder Range reads of a full clone of the engine's snapshot",
+      "last": {
+        "mb_per_s": 76.60770009484966,
+        "read_bytes": 8430551040,
+        "requests": 676,
+        "seconds": 110.048350617,
+        "time": "2026-11-16T01:19:29Z",
+        "vm": "Netbox"
+      },
+      "status": "works"
+    },
+    "nbdssl": {
+      "status": "not built"
+    }
+  },
+  "updated": "2026-11-16T01:19:29Z"
+}

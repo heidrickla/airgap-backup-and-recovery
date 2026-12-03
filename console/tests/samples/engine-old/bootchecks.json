@@ -1,0 +1,4 @@
+{"schema": 1, "updated": "2026-11-16T01:17:29Z", "history": [
+  {"vm": "CertManager", "run": "20261116-005413", "result": "fail", "reason": "datastore.upload failed", "started": "2026-11-16T01:06:28Z"},
+  {"vm": "CertManager", "run": "20261116-005413", "result": "pass", "started": "2026-11-16T01:07:07Z", "heartbeat_seconds": 50, "restore_seconds": 570}
+]}

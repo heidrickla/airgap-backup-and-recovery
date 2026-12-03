@@ -1,0 +1,19 @@
+{
+  "accountId": "5f00daccount",
+  "apiInfo": {
+    "storageApi": {
+      "absoluteMinimumPartSize": "5000000",
+      "apiUrl": "https://api004.backblazeb2.com",
+      "allowed": {
+        "buckets": [{"id": "bucket-vmimages", "name": "lh-vmimages"}],
+        "capabilities": ["listBuckets", "listFiles", "readFiles", "shareFiles", "writeFiles", "deleteFiles"],
+        "namePrefix": null
+      },
+      "downloadUrl": "https://f004.backblazeb2.com",
+      "recommendedPartSize": 100000000,
+      "s3ApiUrl": "https://s3.us-west-004.backblazeb2.com"
+    }
+  },
+  "applicationKeyExpirationTimestamp": null,
+  "authorizationToken": "4_planted_auth_token_value_9876"
+}

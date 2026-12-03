@@ -1,0 +1,140 @@
+{
+  "last_run": {
+    "dedup_ratio": 18.04,
+    "finished": "2026-11-16T01:19:31Z",
+    "logical_bytes": 42949672960,
+    "ok": true,
+    "repo_bytes": 5181898036,
+    "repo_bytes_before": 2801161744,
+    "retention": {
+      "deleted": [],
+      "gc": null,
+      "gc_deferred_for": [
+        "20261116-005413_CertManager"
+      ]
+    },
+    "run": "20261116-011729",
+    "seconds": 122,
+    "started": "2026-11-16T01:17:29Z",
+    "stored_bytes": 2380433892,
+    "vms": [
+      {
+        "chunks": 8044,
+        "error": null,
+        "hash_backend": "cpu",
+        "ingest_bytes_per_s": 76588085.10233268,
+        "logical_bytes": 42949672960,
+        "new_bytes": 6549427585,
+        "new_chunks": 6249,
+        "ok": true,
+        "seconds": 121,
+        "snapshot": "20261116-011729_Netbox",
+        "stored_bytes": 2380433892,
+        "vm": "Netbox"
+      }
+    ]
+  },
+  "schema": 1,
+  "store": {
+    "bytes_at": "2026-11-16T01:19:31Z",
+    "bytes": 5181898036,
+    "chunker": {
+      "avg": 1048576,
+      "max": 4194304,
+      "min": 262144
+    },
+    "chunks": 12130,
+    "cipher": "xchacha20poly1305",
+    "compression": "zstd-3",
+    "format": "airgap-store v1",
+    "packs": 79,
+    "path": "/var/backups/vmimages/airgap-store",
+    "policy": {
+      "annual": 1,
+      "daily": 7,
+      "monthly": 6,
+      "weekly": 4
+    }
+  },
+  "updated": "2026-11-16T01:19:31Z",
+  "vms": {
+    "CertManager": [
+      {
+        "files": [
+          {
+            "bytes": 42949672960,
+            "chunks": 40960,
+            "name": "disk0.raw"
+          },
+          {
+            "bytes": 622,
+            "chunks": 1,
+            "name": "manifest.json"
+          },
+          {
+            "bytes": 3220,
+            "chunks": 1,
+            "name": "CertManager.vmx"
+          },
+          {
+            "bytes": 8684,
+            "chunks": 1,
+            "name": "CertManager.nvram"
+          }
+        ],
+        "hash_backend": "cpu",
+        "ingest_bytes_per_s": null,
+        "logical_bytes": 42949685486,
+        "run": "20261116-005413",
+        "snapshot": "20261116-005413_CertManager",
+        "stats": {
+          "bytes": 12595438,
+          "chunks": 15,
+          "new_bytes": 10489602,
+          "new_chunks": 12,
+          "stored_bytes": 1746639
+        },
+        "time": "2026-11-16T01:01:10Z"
+      }
+    ],
+    "Netbox": [
+      {
+        "files": [
+          {
+            "bytes": 42949672960,
+            "chunks": 40960,
+            "name": "disk0.raw"
+          },
+          {
+            "bytes": 805,
+            "chunks": 1,
+            "name": "manifest.json"
+          },
+          {
+            "bytes": 12400,
+            "chunks": 1,
+            "name": "Netbox.vmx"
+          },
+          {
+            "bytes": 8684,
+            "chunks": 1,
+            "name": "Netbox.nvram"
+          }
+        ],
+        "hash_backend": "cpu",
+        "ingest_bytes_per_s": null,
+        "logical_bytes": 42949694849,
+        "run": "20261116-011729",
+        "snapshot": "20261116-011729_Netbox",
+        "stats": {
+          "bytes": 8431621505,
+          "chunks": 8044,
+          "new_bytes": 6549427585,
+          "new_chunks": 6249,
+          "stored_bytes": 2380433892
+        },
+        "time": "2026-11-16T01:19:31Z"
+      }
+    ]
+  }
+}

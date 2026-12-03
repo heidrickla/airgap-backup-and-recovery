@@ -1,0 +1,8 @@
+{
+  "schema": 1, "updated": "2026-11-17T04:00:00Z", "isolated_port_group": "airgap-isolated", "heartbeat_limit_seconds": 600,
+  "latest": {
+    "CertManager": {"vm": "CertManager", "run": "20261116-005413", "result": "pass", "reason": null, "host": "/DC1/host/Cluster 2/192.0.2.14", "datastore": "esxi-4", "started": "2026-11-17T03:30:00Z", "restore_seconds": 570, "heartbeat_seconds": 50, "restored_bytes": 42949672960},
+    "zabbix": {"vm": "zabbix", "run": "20261116-010000", "result": "fail", "reason": "no VMware Tools heartbeat within 600 s", "host": "/DC1/host/Cluster 2/192.0.2.14", "datastore": "esxi-4", "started": "2026-11-17T03:45:00Z", "restore_seconds": 300, "heartbeat_seconds": null, "restored_bytes": 21474836480}
+  },
+  "history": []
+}

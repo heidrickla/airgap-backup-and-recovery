@@ -1,0 +1,585 @@
+//! airgap-engine: deduplicated, encrypted image backups of vSphere VMs (VADP reads with
+//! CBT, a full clone download as the fallback), read-only mounts, single-file restores, isolated
+//! boot checks and instant recovery. Design: docs/ENGINE.md.
+
+mod backup;
+mod bootcheck;
+mod exec;
+mod fusefs;
+mod govc;
+#[cfg(feature = "gpu")]
+mod gpu;
+mod guest;
+mod hash;
+mod hashsel;
+mod health;
+mod instant;
+mod inventory;
+mod isolation;
+mod journal;
+mod kvm;
+mod mount;
+mod nfc;
+mod offsite;
+mod paths;
+mod proxy;
+mod proxyproto;
+mod readiness;
+mod readyfix;
+mod remote;
+mod restore;
+mod site;
+mod space;
+mod store;
+#[cfg(test)]
+mod testdir;
+mod util;
+mod vadp;
+mod winreg;
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use crate::guest::Source;
+use crate::util::{Res, gb, log};
+
+const USAGE: &str = "\
+airgap-engine init                        create the store key (if absent) and the repository
+airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
+airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
+airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
+airgap-engine gc                          apply retention and collect garbage
+airgap-engine check-restore <snapshot>    restore every file to a hash and compare
+airgap-engine restore <snapshot> <file> <dest>
+airgap-engine mount <vm> <run|latest>     mount a snapshot read-only under /run/airgap-engine/mnt
+airgap-engine unmount <vm> <run|latest>
+airgap-engine mounts                      what is mounted now
+airgap-engine ls <vm> <run|latest> <guest-dir> [--disk diskN] [--keep]
+airgap-engine cp <vm> <run|latest> <guest-file> [<dest-dir>] [--disk diskN] [--keep]
+airgap-engine ls-image <image> <guest-dir> [--keep]
+airgap-engine cp-image <image> <guest-file> [<dest-dir>] [--keep]
+airgap-engine bootcheck [--vms a,b]       restore each VM onto airgap-isolated and wait for a heartbeat
+airgap-engine instant <vm> <run|latest> [--host <ip>]   run the VM from the snapshot over NFS, isolated; --host picks the ESXi host
+airgap-engine instant-teardown <vm>
+airgap-engine instant-finish <vm>         keep the instant VM: move it onto a host datastore while it runs, drop NFS
+airgap-engine restore-vm <snapshot>       restore as a new powered-off VM <vm>-restored-<stamp>, NIC isolated
+airgap-engine restore-kvm <snapshot> <dir>   raw images and libvirt XML in <dir>/<vm>-kvm-<stamp> for a KVM host;
+                          a VM marked for conversion is run through virt-v2v-in-place first
+airgap-engine readiness [--vms a,b] [--no-save]   read-only KVM readiness of each newest snapshot; --no-save only prints it
+airgap-engine ready-fix <vm> [--confirm <vm>]   fix readiness in the running guest under a vCenter snapshot; a VM in
+                                          the site file's confirm_fix_vms needs --confirm <vm>
+airgap-engine ready-mark <vm> convert|none   mark the VM for virt-v2v-in-place at restore-kvm, or clear the mark
+airgap-engine cleanup                     destroy stale zz- engine VMs, unmount the engine jobs' leftover mounts
+airgap-engine bench-hash                  each hash backend's GB/s beside the ingest rate
+airgap-engine hash-worker [--gate none|status-command|gpumonitor] [--gate-command PATH --gate-host NAME]
+                          [--gpumonitor URL --card N] [--voice URL]
+                          [--backend cpu|gpu|auto] [--adapter NAME] [--corrupt-one]
+                                          remote hash worker on stdin/stdout (an ssh forced command)
+airgap-engine gpu-adapters                the GPU adapters this build can open
+airgap-engine worker-test <worker|all>    reference vectors, random chunks, a corrupted answer caught
+airgap-engine proxies                     each per-host proxy's state into proxies.json
+airgap-engine proxy-ensure <host-ip|all>  deploy, power on, update and health-check proxies
+airgap-engine proxy-cleanup               under the engine lock: detach every foreign disk from every proxy, power off
+airgap-engine reconcile [--dry-run] [--no-wait] [--sweep]
+                                          remove what jobs that died left (journal.jsonl) and end them;
+                                          --sweep also what no journal knows; --dry-run only prints
+airgap-engine cbt-enable <vm>             turn CBT on for one VM (under the engine lock), then refresh vcenter.json
+airgap-engine restore-guard-check <vm>   read-only: whether the restore write guard would refuse each disk of a VM
+airgap-engine proxy-serve                 the proxy's side, on stdin and stdout (forced command)
+airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
+                                          copy new packs and manifests to B2 (S3 API), verify each,
+                                          lock them when the bucket has Object Lock; never deletes
+<snapshot> is <run>_<vm>, e.g. 20261116-070000_CertStore.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("airgap-engine: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+/// Splits `--flag value` options and `--switch`es from positional arguments.
+struct Args<'a> {
+    pos: Vec<&'a str>,
+    opts: Vec<(&'a str, &'a str)>,
+    switches: Vec<&'a str>,
+}
+
+fn split<'a>(args: &'a [String], with_value: &[&str]) -> Args<'a> {
+    let mut a = Args {
+        pos: vec![],
+        opts: vec![],
+        switches: vec![],
+    };
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        if with_value.contains(&x.as_str()) {
+            if let Some(v) = it.next() {
+                a.opts.push((x, v));
+            }
+        } else if x.starts_with("--") && x != "--all" {
+            a.switches.push(x);
+        } else {
+            a.pos.push(x);
+        }
+    }
+    a
+}
+
+impl Args<'_> {
+    fn opt(&self, k: &str) -> Option<&str> {
+        self.opts.iter().find(|(n, _)| *n == k).map(|(_, v)| *v)
+    }
+    fn has(&self, k: &str) -> bool {
+        self.switches.contains(&k)
+    }
+}
+
+fn vm_list(a: &Args) -> Result<Vec<String>, String> {
+    match a.opt("--vms") {
+        Some(v) => Ok(v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()),
+        None => paths::default_vms(),
+    }
+}
+
+/// Every `--flag` that takes a value; `a.opt` reads only these, and a flag missing here is
+/// taken as a switch and its value as a positional argument.
+const VALUE_FLAGS: &[&str] = &[
+    "--vms",
+    "--disk",
+    "--transport",
+    "--gate",
+    "--gate-command",
+    "--gate-host",
+    "--read",
+    "--prefix",
+    "--creds",
+    "--state-dir",
+    "--gpumonitor",
+    "--card",
+    "--voice",
+    "--backend",
+    "--adapter",
+    "--host",
+    "--confirm",
+    "--jobs",
+];
+
+fn dispatch(args: &[String]) -> Res<bool> {
+    let Some(cmd) = args.first() else {
+        println!("{USAGE}");
+        return Ok(false);
+    };
+    let a = split(&args[1..], VALUE_FLAGS);
+    let disk = a.opt("--disk").unwrap_or("disk0");
+    let keep = a.has("--keep");
+    match (cmd.as_str(), a.pos.as_slice()) {
+        ("init", []) => init().map(|_| true),
+        ("backup", []) => {
+            let transport = match a.opt("--transport").unwrap_or("auto") {
+                "auto" => backup::Transport::Auto,
+                "vadp" => backup::Transport::Vadp,
+                "clone" => backup::Transport::Clone,
+                t => return Err(format!("unknown transport {t}")),
+            };
+            backup::run(
+                &vm_list(&a)?,
+                &backup::Options {
+                    transport,
+                    verify_full: a.has("--verify-full"),
+                    via: match a.opt("--read").unwrap_or("auto") {
+                        "auto" => vadp::ReadVia::Auto,
+                        "hotadd" => vadp::ReadVia::HotAdd,
+                        "nbdssl" => vadp::ReadVia::Nbdssl,
+                        "http" => vadp::ReadVia::Http,
+                        r => return Err(format!("unknown read transport {r}")),
+                    },
+                },
+            )
+        }
+        // Store readers hold the GC lock shared, so GC never deletes a pack under them.
+        ("list", rest) => {
+            let _gc = util::gc_lock(true)?;
+            let repo = store::open_default()?;
+            backup::write_state(&repo, None)?;
+            for n in repo.list_snapshots()? {
+                if !rest.is_empty() && !rest.iter().any(|v| n.ends_with(&format!("_{v}"))) {
+                    continue;
+                }
+                let s = repo.load_snapshot(&n)?;
+                println!(
+                    "{n:<40} {:>9} GB  {}",
+                    gb(s.logical_bytes()),
+                    s.meta["transport"].as_str().unwrap_or("clone download")
+                );
+            }
+            Ok(true)
+        }
+        ("verify", []) => {
+            let _gc = util::gc_lock(true)?;
+            let repo = store::open_default()?;
+            let r = repo.verify();
+            println!(
+                "{} packs, {} chunks, {} GB plain, {} snapshots, {} errors",
+                r.packs,
+                r.chunks,
+                gb(r.plain_bytes),
+                r.snapshots,
+                r.errors.len()
+            );
+            for e in &r.errors {
+                println!("ERROR {e}");
+            }
+            Ok(r.errors.is_empty())
+        }
+        ("gc", []) => {
+            // The engine lock, reconcile of what a dead job left, and a journaled job.
+            let _job = journal::job("gc", None)?;
+            let mut repo = store::open_default()?;
+            // backups.json is written either way, so a GC that stopped shows on the console.
+            let v = backup::apply_retention(&mut repo);
+            backup::write_state(&repo, None)?;
+            let v = v?;
+            println!("{v}");
+            Ok(true)
+        }
+        ("check-restore", [name]) => {
+            let _gc = util::gc_lock(true)?;
+            let repo = store::open_default()?;
+            let mut all = true;
+            for c in backup::check_restore(&repo, name)? {
+                let rate = c.bytes as f64 / c.seconds.max(1e-9) / 1e6;
+                if c.compared {
+                    println!("{}: {} bytes identical, {rate:.0} MB/s", c.file, c.bytes);
+                } else {
+                    all = false;
+                    println!(
+                        "{}: {} bytes restored, every chunk matched its hash; no whole-file hash was recorded, so the comparison could not be made, {rate:.0} MB/s",
+                        c.file, c.bytes
+                    );
+                }
+            }
+            Ok(all)
+        }
+        ("restore", [name, file, dest]) => {
+            let _gc = util::gc_lock(true)?;
+            let repo = store::open_default()?;
+            let s = repo.load_snapshot(name)?;
+            let f = s
+                .file(file)
+                .ok_or_else(|| format!("{name} has no {file}"))?;
+            let out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .map_err(|e| format!("{dest}: {e}"))?;
+            let mut w = std::io::BufWriter::with_capacity(8 << 20, out);
+            let n = repo.restore_file(f, &mut w)?;
+            std::io::Write::flush(&mut w).map_err(|e| e.to_string())?;
+            println!("{dest}: {n} bytes");
+            Ok(true)
+        }
+        ("mount", [vm, run]) => {
+            println!("{}", mount::mount(vm, run)?.display());
+            Ok(true)
+        }
+        ("unmount", [vm, run]) => mount::unmount(vm, run).map(|_| true),
+        ("mounts", []) => {
+            mount::write_state();
+            for (n, d) in mount::active()? {
+                println!("{n} {}", d.display());
+            }
+            Ok(true)
+        }
+        ("mount-serve", [name]) => mount::serve(name).map(|_| true),
+        ("mount-stop", [name]) => mount::stop(name, a.has("--post")).map(|_| true),
+        ("ls", [vm, run, path]) => guest::cmd_ls(
+            Source::Snapshot {
+                vm,
+                run,
+                part: disk,
+            },
+            path,
+            keep,
+        )
+        .map(|_| true),
+        ("cp", [vm, run, path, rest @ ..]) if rest.len() <= 1 => guest::cmd_cp(
+            Source::Snapshot {
+                vm,
+                run,
+                part: disk,
+            },
+            path,
+            rest.first().map(Path::new),
+            keep,
+        )
+        .map(|_| true),
+        ("ls-image", [img, path]) => {
+            guest::cmd_ls(Source::Image(Path::new(img)), path, keep).map(|_| true)
+        }
+        ("cp-image", [img, path, rest @ ..]) if rest.len() <= 1 => guest::cmd_cp(
+            Source::Image(Path::new(img)),
+            path,
+            rest.first().map(Path::new),
+            keep,
+        )
+        .map(|_| true),
+        ("bootcheck", []) => bootcheck::run(&vm_list(&a)?),
+        ("instant", [vm, run]) => instant::start(vm, run, a.opt("--host")).map(|_| true),
+        ("instant-teardown", [vm]) => instant::teardown(vm).map(|_| true),
+        ("instant-finish", [vm]) => instant::finish(vm).map(|_| true),
+        ("restore-vm", [snapshot]) => bootcheck::restore_vm(snapshot),
+        ("restore-kvm", [snapshot, dest]) => kvm::restore_kvm(snapshot, dest),
+        ("readiness", []) => readiness::run(&vm_list(&a)?, !a.has("--no-save")),
+        ("ready-fix", [vm]) => readyfix::live(vm, a.opt("--confirm")),
+        ("ready-mark", [vm, mark]) => readyfix::mark(vm, mark),
+        ("cleanup", []) => bootcheck::cleanup().map(|_| true),
+        ("bench-hash", []) => hashsel::bench_command().map(|_| true),
+        ("hash-worker", []) => {
+            let gate = match a.opt("--gate").unwrap_or("none") {
+                "none" => remote::Gate::None,
+                // No default: the command and the host it reports on are this host's own.
+                "status-command" => {
+                    let need = |flag: &str, var: &str| {
+                        a.opt(flag)
+                            .map(str::to_string)
+                            .or_else(|| std::env::var(var).ok())
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| format!("--gate status-command needs {flag} or {var}"))
+                    };
+                    remote::Gate::Command {
+                        command: need("--gate-command", "AIRGAP_GATE_COMMAND")?,
+                        host: need("--gate-host", "AIRGAP_GATE_HOST")?,
+                    }
+                }
+                "gpumonitor" => remote::Gate::Rack {
+                    gpumonitor: a
+                        .opt("--gpumonitor")
+                        .unwrap_or("http://127.0.0.1:8790/v1/snapshot")
+                        .to_string(),
+                    card: a
+                        .opt("--card")
+                        .unwrap_or("0")
+                        .parse()
+                        .map_err(|_| "--card takes a number")?,
+                    voice: a.opt("--voice").map(str::to_string),
+                },
+                g => return Err(format!("unknown gate {g}")),
+            };
+            // Under the forced command the client may name the backend, and nothing else.
+            let original = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+            let requested = remote::requested_backend(original.as_deref())?;
+            let (backend, measured) = hashsel::worker_backend(
+                requested.unwrap_or(a.opt("--backend").unwrap_or("cpu")),
+                a.opt("--adapter"),
+                gate.check().0,
+            )?;
+            remote::serve(&*backend, &measured, &gate, a.has("--corrupt-one")).map(|_| true)
+        }
+        ("gpu-adapters", []) => {
+            #[cfg(feature = "gpu")]
+            for (name, kind, backend) in gpu::adapters() {
+                println!("{name} ({kind}, {backend})");
+            }
+            #[cfg(not(feature = "gpu"))]
+            println!("built without the gpu feature");
+            Ok(true)
+        }
+        ("worker-test", [which]) => hashsel::worker_test(which),
+        ("proxies", []) => {
+            let g = govc::Govc::from_creds()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&proxy::refresh_state(&g)?)
+                    .map_err(|e| e.to_string())?
+            );
+            Ok(true)
+        }
+        ("proxy-ensure", [which]) => {
+            // Journaled: a proxy it powers on and then dies with is powered off by reconcile.
+            let _job = journal::job("proxy-ensure", None)?;
+            let g = govc::Govc::from_creds()?;
+            let inv = inventory::refresh(&g, &paths::default_vms()?)?;
+            let mut hosts: Vec<String> = inv["hosts"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, h)| h["path"].as_str().map(str::to_string))
+                .filter(|p| *which == "all" || p.ends_with(&format!("/{which}")))
+                .collect();
+            hosts.sort();
+            if hosts.is_empty() {
+                return Err(format!("no host {which}"));
+            }
+            let mut ok = true;
+            for h in hosts {
+                match proxy::ensure(&g, &inv, &h) {
+                    Ok(p) => println!("{} ready at {} on [{}]", p.name, p.ip, p.ds),
+                    Err(e) => {
+                        ok = false;
+                        println!("{}: {e}", proxy::name_for(&h));
+                    }
+                }
+            }
+            proxy::cleanup_all(&g)?;
+            proxy::refresh_state(&g)?;
+            Ok(ok)
+        }
+        ("cbt-enable", [vm]) => vadp::cbt_enable(vm),
+        ("offsite", []) => offsite::run(&offsite::Options {
+            prefix: a
+                .opt("--prefix")
+                .unwrap_or(offsite::DEFAULT_PREFIX)
+                .to_string(),
+            creds: a
+                .opt("--creds")
+                .unwrap_or(offsite::DEFAULT_CREDS)
+                .to_string(),
+            test_subset: a.has("--test-subset"),
+            state_dir: Path::new(a.opt("--state-dir").unwrap_or(paths::STATE_DIR)).to_path_buf(),
+            jobs: match a.opt("--jobs") {
+                None => offsite::DEFAULT_JOBS,
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if (1..=32).contains(&n) => n,
+                    _ => return Err(format!("--jobs {v:?}: a number from 1 to 32")),
+                },
+            },
+        }),
+        ("restore-guard-check", [vm]) => {
+            // Read-only: asks the write guard about each disk of a live VM, as if this restore
+            // had created it (the worst case), and with an empty list. Nothing is attached.
+            let g = govc::Govc::from_creds()?;
+            let info = g.vm_info(vm)?.ok_or_else(|| format!("{vm} not found"))?;
+            let stamp = util::stamp(util::unix_now());
+            let mut all_refused = true;
+            for d in govc::disks(&info) {
+                for created in [vec![vm.to_string()], Vec::new()] {
+                    let r = restore::check_write_target(&created, &stamp, vm, &info, &d.file);
+                    all_refused &= r.is_err();
+                    println!(
+                        "{} (listed as created: {}): {}",
+                        d.file,
+                        !created.is_empty(),
+                        match r {
+                            Ok(()) => "WRITABLE".to_string(),
+                            Err(e) => e,
+                        }
+                    );
+                }
+            }
+            Ok(all_refused)
+        }
+        ("reconcile", []) => {
+            journal::command(a.has("--dry-run"), a.has("--no-wait"), a.has("--sweep"))
+        }
+        ("proxy-cleanup", []) => {
+            // Under the lock: a job's restore target may be attached to a proxy right now.
+            let _lock = util::engine_lock()?;
+            let g = govc::Govc::from_creds()?;
+            proxy::cleanup_all(&g)?;
+            proxy::refresh_state(&g)?;
+            Ok(true)
+        }
+        ("proxy-serve", []) => {
+            proxyproto::harden();
+            proxyproto::serve(
+                &proxyproto::SysBlock,
+                std::path::Path::new(proxyproto::PROXY_BIN),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )
+            .map(|_| true)
+        }
+        _ => Err(format!("unknown command or arguments\n{USAGE}")),
+    }
+}
+
+/// Creates the store key on first use (hex, root 600, never printed) and the repository.
+fn init() -> Res<()> {
+    let key_path = Path::new(paths::STORE_KEY);
+    if !key_path.exists() {
+        let dir = key_path.parent().ok_or("key dir")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let key: [u8; 32] = store::crypto::random();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(key_path)
+            .map_err(|e| format!("{}: {e}", key_path.display()))?;
+        std::io::Write::write_all(
+            &mut f,
+            format!("{}\n", store::crypto::to_hex(&key)).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        log(&format!(
+            "store key created at {} (64 hex digits)",
+            key_path.display()
+        ));
+    }
+    let key = store::crypto::load_key(key_path)?;
+    let root = Path::new(paths::STORE_ROOT);
+    if root.join("config.json").exists() {
+        store::Repo::open(root, &key)?;
+        log("repository exists and opens with the key");
+        return Ok(());
+    }
+    store::Repo::init(root, &key, 1 << 20, 64 << 20)?;
+    log(&format!("repository created at {}", root.display()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_flag_read_as_an_option_takes_a_value() {
+        let src = include_str!("main.rs");
+        let mut read = Vec::new();
+        for (i, _) in src.match_indices(".opt(\"--") {
+            let rest = &src[i + 6..];
+            read.push(&rest[..rest.find('"').unwrap()]);
+        }
+        assert!(read.contains(&"--jobs"), "the scan found {read:?}");
+        for f in read {
+            assert!(
+                VALUE_FLAGS.contains(&f),
+                "{f} is read by a.opt but not in VALUE_FLAGS"
+            );
+        }
+    }
+
+    #[test]
+    fn arguments_split() {
+        let v: Vec<String> = ["app-a", "latest", "/etc", "--disk", "disk1", "--keep"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let a = split(&v, &["--disk"]);
+        assert_eq!(a.pos, ["app-a", "latest", "/etc"]);
+        assert_eq!(a.opt("--disk"), Some("disk1"));
+        assert!(a.has("--keep"));
+        let w: Vec<String> = ["--vms", "app-b, app-c,"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(vm_list(&split(&w, &["--vms"])).unwrap(), ["app-b", "app-c"]);
+        let site = r#"{"vms": ["app-a", "app-b", "app-c"]}"#;
+        let all = crate::site::tests::with_site("vm-list", Some(site), || {
+            vm_list(&split(&[], &["--vms"]))
+        });
+        assert_eq!(all.unwrap().len(), 3);
+    }
+}

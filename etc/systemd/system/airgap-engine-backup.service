@@ -1,0 +1,24 @@
+# Daily image backup into the engine's own store: VADP reads (CBT on a snapshot, only changed
+# 1 MiB blocks) through each host's proxy (HotAdd), then NBDSSL, then HTTP Range on a clone, and
+# the full clone download as the last fallback. Design: docs/ENGINE.md.
+[Unit]
+Description=Airgap engine daily image backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/airgap-engine backup
+# A killed or crashed run is reconciled from the job journal: its source snapshot, clone,
+# hot-added disks and powered-on proxies are removed and its runs.jsonl line written. It takes
+# the engine lock without waiting: a job that already holds it reconciled at its own start.
+# --sweep also removes what no journal knows. "-": a failure here is recorded, not the unit's.
+ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait --sweep
+# Reconcile may consolidate a snapshot or power off a proxy; the 90 s default is too short.
+TimeoutStopSec=30min
+# Incrementals read megabytes per VM. Started at 01:00 Central, 3 h 30 min ends the run by
+# 04:30, before the weekly OVF job (Sunday 05:00 Central, 11:00 UTC) can start.
+TimeoutStartSec=3h30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

@@ -1,0 +1,10 @@
+{
+  "files": [
+    {"action": "upload", "fileName": "airgap-store/config", "fileId": "id-cfg-1", "contentLength": 100, "uploadTimestamp": 1795500000000},
+    {"action": "hide", "fileName": "airgap-store/index/x", "fileId": "id-x-2", "contentLength": 0, "uploadTimestamp": 1795500000000},
+    {"action": "upload", "fileName": "airgap-store/index/x", "fileId": "id-x-1", "contentLength": 200, "uploadTimestamp": 1795400000000},
+    {"action": "start", "fileName": "packs/aa.pack", "fileId": "id-aa-1", "contentLength": 0, "uploadTimestamp": 1795500000000}
+  ],
+  "nextFileId": "id-bb-1",
+  "nextFileName": "packs/bb.pack"
+}

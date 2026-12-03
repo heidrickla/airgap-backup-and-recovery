@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "updated": "2026-11-16T03:09:00Z",
+  "bucket": "airgap-lock",
+  "prefix": "airgap-store/",
+  "lock": "unreadable",
+  "local_objects": 40,
+  "remote_objects": 36,
+  "pending": 4,
+  "pending_since": "2026-11-13T22:00:00Z",
+  "last_run": {"kind": "offsite", "run": "20261116-030000", "started": "2026-11-16T03:00:00Z", "finished": "2026-11-16T03:09:00Z", "ok": false, "bucket": "airgap-lock", "prefix": "airgap-store/", "production": true, "test_subset": false, "uploaded": 1, "errors": ["PUT packs/ab/ab12.pack: HTTP 503"]},
+  "objects": {}
+}

@@ -1,0 +1,1 @@
+{"changes":["ctkEnabled=TRUE","scsi0:0.ctkEnabled=TRUE","changeTrackingEnabled=true (task-3086)"],"reversal":"vm.change -e ctkEnabled=FALSE and each <slot>.ctkEnabled=FALSE, ReconfigVM changeTrackingEnabled=false, then a snapshot create and remove","time":"2026-11-16T01:17:30Z","vm":"Netbox"}

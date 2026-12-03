@@ -1,0 +1,1679 @@
+//! The page, the read API and action requests.
+
+use super::auth::{self, user};
+use super::{PAGE, Shared};
+use crate::act::ActResult;
+use crate::alertmail;
+use crate::engine;
+use crate::model::{Alert, Asset, Inventory};
+use crate::parse;
+use crate::paths::*;
+use crate::ratio;
+use crate::timefmt::{self, now};
+use crate::validate::{self, Action, RUNNABLE_JOBS, Request};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::os::unix::fs::OpenOptionsExt;
+
+const DAY: i64 = 86_400;
+/// Recovery point objectives (DESIGN.md).
+pub const RPO_VM: i64 = 8 * DAY;
+pub const RPO_VCENTER: i64 = 8 * DAY;
+pub const RPO_MIRRORS: i64 = 2 * DAY;
+pub const RPO_HA: i64 = 2 * DAY;
+pub const RPO_CA: i64 = 2 * DAY;
+const INVENTORY_STALE_S: i64 = 40 * 60;
+
+/// Set to a reason to switch the VM deploy off on the page; None when the measured route works.
+pub const DEPLOY_DISABLED: Option<&str> = None;
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error": "sign in at /auth/login"})),
+    )
+        .into_response()
+}
+
+fn guard(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    user(state, headers).ok_or_else(|| Box::new(unauthorized()))
+}
+
+/// A state-changing request must come from the page: a custom header (which a cross-site form
+/// cannot send) and, when the browser names one, an Origin matching the Host.
+fn guard_write(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    let u = guard(state, headers)?;
+    if headers
+        .get("x-airgap-request")
+        .and_then(|v| v.to_str().ok())
+        != Some("1")
+    {
+        return Err(Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "missing request header"})),
+            )
+                .into_response(),
+        ));
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if origin != format!("https://{host}") {
+            return Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "cross-origin request refused"})),
+                )
+                    .into_response(),
+            ));
+        }
+    }
+    Ok(u)
+}
+
+fn bad(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
+}
+
+pub async fn page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if user(&state, &headers).is_none() {
+        return Redirect::to("/auth/login").into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], PAGE).into_response()
+}
+
+fn load_inventory() -> Option<Inventory> {
+    serde_json::from_str(&std::fs::read_to_string(INVENTORY).ok()?).ok()
+}
+
+#[derive(Serialize, Default, Clone, Debug)]
+pub struct UnitInfo {
+    pub job: String,
+    pub description: String,
+    pub calendars: Vec<String>,
+    pub monotonic: Vec<String>,
+    pub next: Option<i64>,
+    pub last_trigger: Option<i64>,
+    pub timer_active: String,
+    pub enabled: String,
+    pub active: String,
+    pub result: String,
+    pub exit: String,
+    pub started: Option<i64>,
+    pub exited: Option<i64>,
+}
+
+const PROPS: &[&str] = &[
+    "Id",
+    "Description",
+    "TimersCalendar",
+    "TimersMonotonic",
+    "NextElapseUSecRealtime",
+    "LastTriggerUSec",
+    "ActiveState",
+    "UnitFileState",
+    "Result",
+    "ExecMainStatus",
+    "ExecMainStartTimestamp",
+    "ExecMainExitTimestamp",
+];
+
+/// One row per name in `names`, each from its `<name>.timer` and `<name>.service` blocks.
+pub fn units_from_show(text: &str, names: &[&str]) -> Vec<UnitInfo> {
+    let blocks = parse::systemctl_show(text);
+    let find = |id: &str| {
+        blocks
+            .iter()
+            .find(|b| b.get("Id").map(String::as_str) == Some(id))
+    };
+    names
+        .iter()
+        .map(|job| {
+            let t = find(&format!("{job}.timer"));
+            let s = find(&format!("{job}.service"));
+            let g = |m: Option<&std::collections::HashMap<String, String>>, k: &str| {
+                m.and_then(|m| m.get(k)).cloned().unwrap_or_default()
+            };
+            UnitInfo {
+                job: job.to_string(),
+                description: g(s, "Description"),
+                calendars: parse::calendars(&g(t, "TimersCalendar")),
+                monotonic: parse::monotonic(&g(t, "TimersMonotonic")),
+                next: parse::systemd_time(&g(t, "NextElapseUSecRealtime")),
+                last_trigger: parse::systemd_time(&g(t, "LastTriggerUSec")),
+                timer_active: g(t, "ActiveState"),
+                enabled: g(t, "UnitFileState"),
+                active: g(s, "ActiveState"),
+                result: g(s, "Result"),
+                exit: g(s, "ExecMainStatus"),
+                started: parse::systemd_time(&g(s, "ExecMainStartTimestamp")),
+                exited: parse::systemd_time(&g(s, "ExecMainExitTimestamp")),
+            }
+        })
+        .collect()
+}
+
+/// systemctl without the credentials: the alert mail gathers the page's data inside the root
+/// inventory, whose environment holds creds.env.
+fn systemctl() -> Result<tokio::process::Command, String> {
+    crate::sys::tokio_cmd("systemctl")
+}
+
+/// The jobs' units and the engine's, read in one call: (jobs, engine units).
+async fn units() -> (Vec<UnitInfo>, Vec<UnitInfo>) {
+    let out = match systemctl() {
+        Ok(mut c) => {
+            c.arg("show").arg("--timestamp=unix");
+            for p in PROPS {
+                c.arg("-p").arg(p);
+            }
+            for j in RUNNABLE_JOBS.iter().chain(engine::ENGINE_UNITS) {
+                c.arg(format!("{j}.timer")).arg(format!("{j}.service"));
+            }
+            c.output()
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default()
+        }
+        Err(e) => {
+            eprintln!("units: {e}");
+            String::new()
+        }
+    };
+    (
+        units_from_show(&out, RUNNABLE_JOBS),
+        units_from_show(&out, engine::ENGINE_UNITS),
+    )
+}
+
+fn age_state(last: Option<i64>, objective: i64, t: i64) -> &'static str {
+    match last {
+        Some(l) if t - l <= objective => "ok",
+        _ => "bad",
+    }
+}
+
+fn gib(b: u64) -> String {
+    format!("{:.2} GB", b as f64 / 1e9)
+}
+
+/// `out_of_scope_groups` from the console's config file: groups whose backups are kept but no
+/// longer watched (a decommissioned system's repositories). None when the file or the key is
+/// absent or unreadable.
+pub fn out_of_scope() -> Vec<String> {
+    std::fs::read_to_string(CONSOLE_CONFIG)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v["out_of_scope_groups"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// A group key (`gitea/retired-org`, `retired-org`) or VM name one of whose parts is listed.
+fn is_out_of_scope(key: &str, out_of_scope: &[String]) -> bool {
+    key.split('/')
+        .any(|part| out_of_scope.iter().any(|o| o == part))
+}
+
+/// An out-of-scope asset is shown, with no objective, so it raises no objective alert.
+fn set_out_of_scope(a: &mut Asset) {
+    a.objective_s = None;
+    a.state = "off".into();
+    a.note = format!(
+        "out of scope (console.json out_of_scope_groups); {}",
+        a.note
+    );
+}
+
+pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[String]) -> Vec<Asset> {
+    let mut out = Vec::new();
+    for vm in &inv.b2.vms {
+        let complete: Vec<_> = vm
+            .points
+            .iter()
+            .filter(|p| p.complete == Some(true))
+            .collect();
+        let last = complete.iter().map(|p| p.time).max();
+        let newest = vm.points.iter().max_by_key(|p| p.time);
+        let mut state = age_state(last, RPO_VM, t).to_string();
+        let mut note = format!("{} complete of {} points", complete.len(), vm.points.len());
+        if let Some(n) = newest
+            && n.complete != Some(true)
+        {
+            note = format!("newest point {} is incomplete; {note}", n.stamp);
+            if state == "ok" {
+                state = "warn".into();
+            }
+        }
+        let measured = vm
+            .points
+            .iter()
+            .filter(|p| p.ratio.is_some())
+            .max_by_key(|p| p.time);
+        out.push(Asset {
+            name: vm.name.clone(),
+            kind: "VM image".into(),
+            last_good: last,
+            points: vm.points.len(),
+            target: "B2 crypt".into(),
+            objective_s: Some(RPO_VM),
+            state,
+            note,
+            compression: ratio::label(measured.and_then(|p| p.ratio)),
+            compression_note: measured
+                .map(|p| {
+                    format!(
+                        "{}: {} used on disk, {} exported; {}",
+                        p.stamp,
+                        gib(p.used_bytes.unwrap_or(0)),
+                        gib(p.bytes),
+                        p.ratio_note
+                    )
+                })
+                .unwrap_or_else(|| {
+                    vm.points
+                        .iter()
+                        .max_by_key(|p| p.time)
+                        .map(|p| p.ratio_note.clone())
+                        .unwrap_or_default()
+                }),
+        });
+        if is_out_of_scope(&vm.name, out_of_scope)
+            && let Some(a) = out.last_mut()
+        {
+            set_out_of_scope(a);
+        }
+    }
+    let vc_last = inv.b2.vcenter.iter().map(|a| a.time).max();
+    out.push(Asset {
+        name: "vCenter appliance".into(),
+        kind: "VAMI archive".into(),
+        last_good: vc_last,
+        points: inv.b2.vcenter.len(),
+        target: "B2 crypt".into(),
+        objective_s: Some(RPO_VCENTER),
+        state: age_state(vc_last, RPO_VCENTER, t).into(),
+        note: inv.b2.vcenter.iter().max_by_key(|a| a.time).map(|a| format!("{} ({})", a.name, gib(a.bytes))).unwrap_or_default(),
+        compression: "n/a".into(),
+        compression_note: "n/a: the VAMI set is already gzip-compressed by vCenter and the job records no uncompressed size; the tar adds no compression".into(),
+    });
+    for g in &inv.mirrors.groups {
+        let (label, objective) = match g.source.as_str() {
+            "forge" => (
+                format!("Forge repos, {}", g.key.trim_start_matches("gitea/")),
+                Some(RPO_MIRRORS),
+            ),
+            "github" => (format!("GitHub repos, {}", g.key), Some(RPO_MIRRORS)),
+            _ => (format!("Archive, {}", g.key), None),
+        };
+        let source_has_objective = objective.is_some();
+        let (raw, stored, r) = ratio::total(g.repos.iter().map(|m| (m.raw_bytes, m.stored_bytes)));
+        out.push(Asset {
+            name: format!("{label} ({})", g.repos.len()),
+            kind: "git mirror".into(),
+            last_good: g.newest_fetch,
+            points: g.repos.len(),
+            target: "local /srv".into(),
+            objective_s: objective,
+            state: match objective {
+                Some(o) => age_state(g.newest_fetch, o, t).into(),
+                None => "off".into(),
+            },
+            note: if objective.is_none() {
+                "frozen archive, not refreshed".into()
+            } else {
+                "newest fetch in the group".into()
+            },
+            compression: ratio::label(r),
+            compression_note: if r.is_some() {
+                format!(
+                    "{} of objects stored in {} of packs and loose objects",
+                    gib(raw),
+                    gib(stored)
+                )
+            } else {
+                "n/a: object sizes unreadable".into()
+            },
+        });
+        if source_has_objective
+            && is_out_of_scope(&g.key, out_of_scope)
+            && let Some(a) = out.last_mut()
+        {
+            set_out_of_scope(a);
+        }
+    }
+    let sync = units.iter().find(|u| u.job == "ha-config-sync");
+    let ha_last = sync
+        .filter(|u| u.result == "success")
+        .and_then(|u| u.exited)
+        .or(inv.ha.commits.first().map(|c| c.time));
+    out.push(Asset {
+        name: "Home Assistant config".into(),
+        kind: "git history".into(),
+        last_good: ha_last,
+        points: inv.ha.count,
+        target: "GitHub + local".into(),
+        objective_s: Some(RPO_HA),
+        state: age_state(ha_last, RPO_HA, t).into(),
+        note: "last successful ha-config-sync".into(),
+        compression: ratio::label(inv.ha.ratio),
+        compression_note: match (inv.ha.tree_bytes, inv.ha.git_bytes) {
+            (Some(a), Some(b)) if inv.ha.ratio.is_some() => {
+                format!(
+                    "working tree {} against .git {} holding {} versions",
+                    gib(a),
+                    gib(b),
+                    inv.ha.count
+                )
+            }
+            _ => "n/a: sizes unreadable".into(),
+        },
+    });
+    let ca_last = inv.ca.iter().map(|c| c.time).max();
+    out.push(Asset {
+        name: "Root CA".into(),
+        kind: "UCM backup".into(),
+        last_good: ca_last,
+        points: inv.ca.len(),
+        target: "local".into(),
+        objective_s: Some(RPO_CA),
+        state: age_state(ca_last, RPO_CA, t).into(),
+        note: inv.ca.last().map(|c| c.file.clone()).unwrap_or_default(),
+        compression: "n/a".into(),
+        compression_note:
+            "n/a: UCM writes an encrypted archive and no uncompressed size is recorded".into(),
+    });
+    out
+}
+
+/// A job or engine unit taken out of service: its timer disabled (or masked) and not running.
+/// Such a unit raises no alert, whatever its last run left.
+pub fn out_of_service(u: &UnitInfo) -> bool {
+    matches!(u.enabled.as_str(), "disabled" | "masked") && u.timer_active != "active"
+}
+
+/// Whether a unit's failure stands now: systemd holds it failed, or the newest history row
+/// failed and systemd, when it can be read, has not since recorded success (a later good run or
+/// `systemctl reset-failed` both leave Result=success).
+fn unit_failure_stands(u: &UnitInfo, row_failed: bool) -> bool {
+    !out_of_service(u)
+        && (u.active == "failed" || (row_failed && (u.active.is_empty() || u.result != "success")))
+}
+
+pub fn alerts(inv: &Inventory, units: &[UnitInfo], assets: &[Asset], t: i64) -> Vec<Alert> {
+    let mut out = Vec::new();
+    for u in units {
+        let hist = inv
+            .runs
+            .iter()
+            .find(|r| r.job == u.job)
+            .and_then(|r| r.runs.last());
+        let failed_unit = u.active == "failed";
+        let row_failed = hist.is_some_and(|r| r.result != "success" && r.result != "running");
+        if !unit_failure_stands(u, row_failed) {
+            continue;
+        }
+        let tail = inv
+            .failed_tail
+            .get(&u.job)
+            .map(|l| l.join(" / "))
+            .unwrap_or_default();
+        let what = unit_failure(u);
+        out.push(Alert {
+            level: "bad".into(),
+            title: format!(
+                "{}: {}",
+                u.job,
+                if failed_unit {
+                    format!("failed ({what})")
+                } else {
+                    "last run not successful".into()
+                }
+            ),
+            detail: if tail.is_empty() {
+                u.description.clone()
+            } else {
+                tail
+            },
+            time: u.exited.or(hist.map(|h| h.started)),
+            key: format!("unit:{}", u.job),
+        });
+    }
+    for a in assets {
+        match a.state.as_str() {
+            "bad" => out.push(Alert {
+                level: "bad".into(),
+                title: format!("{}: older than its objective", a.name),
+                detail: format!(
+                    "last good {}; objective {} days",
+                    a.last_good
+                        .map(timefmt::iso)
+                        .unwrap_or_else(|| "never".into()),
+                    a.objective_s.unwrap_or(0) / DAY
+                ),
+                time: a.last_good,
+                key: format!("objective:{}", a.name),
+            }),
+            "warn" => out.push(Alert {
+                level: "warn".into(),
+                title: a.name.clone(),
+                detail: a.note.clone(),
+                time: a.last_good,
+                key: format!("asset:{}", a.name),
+            }),
+            _ => {}
+        }
+    }
+    for e in &inv.errors {
+        // The source is the text before the first colon ("B2: ...", "/var/backups/ucm: ...").
+        let source = e.split(':').next().unwrap_or(e).trim();
+        out.push(Alert {
+            level: "warn".into(),
+            title: "inventory source unreadable".into(),
+            detail: e.clone(),
+            time: Some(inv.generated),
+            key: format!("inventory-source:{source}"),
+        });
+    }
+    if t - inv.generated > INVENTORY_STALE_S {
+        out.push(Alert {
+            level: "warn".into(),
+            title: "inventory is stale".into(),
+            detail: format!("last written {}", timefmt::iso(inv.generated)),
+            time: Some(inv.generated),
+            key: "inventory-stale".into(),
+        });
+    }
+    out
+}
+
+/// How a failed unit ended: its exit status, or systemd's result (signal, timeout, core-dump).
+fn unit_failure(u: &UnitInfo) -> String {
+    if u.exit.is_empty() || u.exit == "0" {
+        u.result.clone()
+    } else {
+        format!("exit {}", u.exit)
+    }
+}
+
+/// An engine unit in the failed state (killed, timed out, a panic or a nonzero exit) is an alert
+/// whatever its state files say, since a run that dies writes no row.
+pub fn engine_unit_alerts(inv: &Inventory, units: &[UnitInfo]) -> Vec<Alert> {
+    units
+        .iter()
+        .filter(|u| unit_failure_stands(u, false))
+        .map(|u| Alert {
+            level: "bad".into(),
+            title: format!("{}: failed ({})", u.job, unit_failure(u)),
+            detail: inv
+                .failed_tail
+                .get(&u.job)
+                .map(|l| l.join(" / "))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| u.description.clone()),
+            time: u.exited,
+            key: format!("unit:{}", u.job),
+        })
+        .collect()
+}
+
+/// A personal access token this close to expiry is a warning.
+pub const GITHUB_TOKEN_WARN_S: i64 = 14 * DAY;
+
+/// The backup jobs' GitHub credential, from `github-token.json` (absent: no alert; present but
+/// unreadable: a warning). A failed last answer is bad; a personal access token within 14 days
+/// of expiry is a warning.
+pub fn github_token_alert(read: Result<Option<&str>, &str>, t: i64) -> Option<Alert> {
+    let alert = |level: &str, title: String, detail: String, time: Option<i64>| Alert {
+        level: level.into(),
+        title,
+        detail,
+        time,
+        key: "github-token".into(),
+    };
+    let text = match read {
+        Ok(text) => text?,
+        Err(e) => {
+            return Some(alert(
+                "warn",
+                "GitHub token state unreadable".into(),
+                format!("{GITHUB_TOKEN_STATE}: {e}"),
+                None,
+            ));
+        }
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Some(alert(
+            "warn",
+            "GitHub token state unreadable".into(),
+            format!("{GITHUB_TOKEN_STATE} is not JSON"),
+            None,
+        ));
+    };
+    let get = |k: &str| v[k].as_str().filter(|s| !s.is_empty());
+    let checked = get("checked_at").and_then(timefmt::parse_iso);
+    if let Some(st) = get("last_status")
+        && st != "ok"
+    {
+        let detail = get("detail").map(|d| format!("{d}; ")).unwrap_or_default();
+        return Some(alert(
+            "bad",
+            format!("GitHub token: {st}"),
+            format!("{detail}replace the token in machine/github/GH_TOKEN or fix the GitHub App"),
+            checked,
+        ));
+    }
+    if get("kind") == Some("pat")
+        && let Some(exp) = get("expires_at").and_then(timefmt::parse_iso)
+        && exp - t <= GITHUB_TOKEN_WARN_S
+    {
+        let left = exp - t;
+        return Some(alert(
+            "warn",
+            if left <= 0 {
+                format!("GitHub token expired {}", timefmt::iso(exp))
+            } else {
+                format!("GitHub token expires in {} days", (left + DAY - 1) / DAY)
+            },
+            format!(
+                "personal access token expiring {}; replace the token in machine/github/GH_TOKEN or set up the GitHub App",
+                timefmt::iso(exp)
+            ),
+            Some(exp),
+        ));
+    }
+    None
+}
+
+/// A console action that failed within this long is an alert; after that it is only in the log.
+pub const ACTION_ALERT_S: i64 = DAY;
+
+/// Requests made by tests on the live console; their failures are never alerts.
+pub const TEST_REQUESTER: &str = "automated-test";
+
+/// A failed action that can alert: not refused at validation, not a test's, and not followed by
+/// a successful action of the same kind and target (the same summary).
+fn failure_open(a: &ActResult, actions: &[ActResult]) -> bool {
+    a.state == "failed"
+        && !a.refused
+        && a.requested_by != TEST_REQUESTER
+        && !actions.iter().any(|b| {
+            b.state == "ok"
+                && b.kind == a.kind
+                && b.summary == a.summary
+                && (b.requested_at, &b.id) > (a.requested_at, &a.id)
+        })
+}
+
+/// Keys of failed actions a later success resolved: their cleared line is mailed, unlike an
+/// action that only aged off the page.
+pub fn resolved_action_keys(actions: &[ActResult]) -> Vec<String> {
+    actions
+        .iter()
+        .filter(|a| {
+            a.state == "failed"
+                && !a.refused
+                && a.requested_by != TEST_REQUESTER
+                && !failure_open(a, actions)
+        })
+        .map(|a| format!("action:{}", a.id))
+        .collect()
+}
+
+pub fn action_alerts(actions: &[ActResult], t: i64) -> Vec<Alert> {
+    actions
+        .iter()
+        .filter(|a| failure_open(a, actions))
+        .filter(|a| t - a.finished.unwrap_or(a.started) <= ACTION_ALERT_S)
+        .map(|a| Alert {
+            level: "bad".into(),
+            title: format!("action failed: {}", a.summary),
+            detail: a.message.clone(),
+            time: a.finished.or(Some(a.started)),
+            key: format!("action:{}", a.id),
+        })
+        .collect()
+}
+
+/// The alert mail's own trouble, from its state file: the last mail could not be sent.
+fn mail_alert(path: &str) -> Option<Alert> {
+    let st = alertmail::load(path).ok()?;
+    let m = st.last_mail?;
+    (!m.ok).then(|| Alert {
+        level: "warn".into(),
+        title: "alert mail not delivered".into(),
+        detail: m.error,
+        time: Some(m.time),
+        key: format!("{}failed", alertmail::MAIL_KEY_PREFIX),
+    })
+}
+
+/// What the page and the alert mail both read, gathered once.
+pub struct Gathered {
+    pub t: i64,
+    pub inv: Inventory,
+    pub units: Vec<UnitInfo>,
+    pub engine_units: Vec<UnitInfo>,
+    pub ev: engine::EngineView,
+    pub assets: Vec<Asset>,
+    pub actions: Vec<ActResult>,
+    pub alerts: Vec<Alert>,
+    /// Keys of failed actions a later success resolved, for the alert mail's cleared line.
+    pub resolved: Vec<String>,
+    /// The B2 metrics file, read on its own: a file that does not decode is not read.
+    pub b2: crate::b2meta::B2Meta,
+    /// Each job's default retention, read from its installed script.
+    pub retention: crate::recovery::Retention,
+}
+
+pub async fn gather() -> Gathered {
+    let inv = load_inventory().unwrap_or_default();
+    let (units, engine_units) = units().await;
+    let t = now();
+    let ev = engine_view(&inv).await;
+    let mut assets = assets(&inv, &units, t, &out_of_scope());
+    engine::merge_assets(&mut assets, &ev, t);
+    let actions = list_actions().await;
+    let mut alerts = alerts(&inv, &units, &assets, t);
+    alerts.extend(engine_unit_alerts(&inv, &engine_units));
+    alerts.extend(engine::alerts(&ev, t));
+    alerts.extend(action_alerts(&actions, t));
+    let resolved = resolved_action_keys(&actions);
+    let token = match std::fs::read_to_string(GITHUB_TOKEN_STATE) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    alerts.extend(github_token_alert(
+        token.as_ref().map(Option::as_deref).map_err(String::as_str),
+        t,
+    ));
+    alerts.extend(mail_alert(ALERT_STATE));
+    Gathered {
+        b2: crate::b2meta::load(crate::b2meta::B2_METRICS),
+        t,
+        inv,
+        units,
+        engine_units,
+        ev,
+        assets,
+        actions,
+        alerts,
+        resolved,
+        retention: crate::recovery::retention(&crate::recovery::INSTALLED),
+    }
+}
+
+pub async fn overview(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    match guard(&state, &headers) {
+        Ok(who) => Json(build_overview(&who).await).into_response(),
+        Err(r) => *r,
+    }
+}
+
+/// The read-only summary another service polls (Mission Control's Backups tile): each asset's
+/// newest good point and its verdict, the production offsite copy, and the open alerts with the
+/// keys the alert mail uses, judged here so no reader recomputes them. A bearer token whose
+/// SHA-256 is in `STATUS_TOKEN_SHA256` reads it; no session, no write.
+pub async fn status(headers: HeaderMap) -> Response {
+    let expected = std::fs::read_to_string(STATUS_TOKEN_SHA256).unwrap_or_default();
+    if !status_reader(&headers, expected.trim()) {
+        return unauthorized();
+    }
+    Json(status_doc(&gather().await)).into_response()
+}
+
+/// A bearer token whose SHA-256, in hex, is `expected`; an empty `expected` admits nobody.
+pub fn status_reader(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.trim().as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    !expected.is_empty() && hex == expected.to_ascii_lowercase()
+}
+
+pub fn status_doc(g: &Gathered) -> serde_json::Value {
+    // The verdicts hold until the first in-objective asset leaves its objective or the inventory
+    // turns stale, whichever comes first.
+    let valid_until = g
+        .assets
+        .iter()
+        .filter(|a| a.state == "ok")
+        .filter_map(|a| Some(a.last_good? + a.objective_s?))
+        .chain([g.inv.generated + INVENTORY_STALE_S])
+        .min();
+    let copy_alert = g
+        .alerts
+        .iter()
+        .any(|a| a.key == "offsite-run:copy" || a.key == "offsite-pending");
+    let offsite = g.ev.offsite_production.as_ref().map(|r| {
+        json!({
+            "finished": r.started.map(|s| s + r.seconds.unwrap_or(0.0) as i64),
+            "ok": r.ok,
+            "in_objective": r.ok.map(|ok| ok && !copy_alert),
+        })
+    });
+    json!({
+        "now": g.t,
+        "valid_until": valid_until,
+        "assets": g.assets.iter().map(|a| json!({
+            "name": a.name, "kind": a.kind, "last_good": a.last_good,
+            "objective_s": a.objective_s, "state": a.state,
+        })).collect::<Vec<_>>(),
+        "offsite": offsite,
+        "alerts": g.alerts.iter().map(|a| json!({
+            "key": a.key, "level": a.level, "title": a.title, "time": a.time,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Everything the page shows, in one document.
+pub async fn build_overview(who: &str) -> serde_json::Value {
+    overview_doc(&gather().await, who)
+}
+
+/// The overview document from what was gathered: the one shape the page reads, which the UI
+/// test's fixture is built with too.
+pub fn overview_doc(g: &Gathered, who: &str) -> serde_json::Value {
+    let backblaze = crate::b2meta::estimate(&g.b2, g.t);
+    let recovery = crate::recovery::summary(&g.inv, &g.ev, &g.assets, g.t, &g.retention);
+    // Freshness is judged once, here: the page shows the whole overview as stale from the
+    // first moment a figure it shows as current would stop being so.
+    let valid_until = recovery
+        .types
+        .iter()
+        .flat_map(|x| [x.count.expires(g.t), x.bytes.expires(g.t)])
+        .chain([crate::b2meta::expires(&g.b2, g.t), backblaze.valid_until])
+        .flatten()
+        .min();
+    json!({
+        "valid_until": valid_until,
+        "engine": g.ev,
+        "now": g.t,
+        "user": who,
+        "inventory": g.inv,
+        "units": g.units,
+        "engine_units": g.engine_units,
+        "assets": g.assets,
+        "alerts": g.alerts,
+        "actions": g.actions,
+        "jobs": RUNNABLE_JOBS,
+        "deploy_disabled": DEPLOY_DISABLED,
+        "forge_push_disabled": (!g.inv.forge_write_token).then_some(crate::validate::FORGE_PUSH_DISABLED),
+        "b2meta": g.b2,
+        "backblaze": backblaze,
+        "recovery": recovery,
+    })
+}
+
+async fn engine_view(inv: &Inventory) -> engine::EngineView {
+    let show = match systemctl() {
+        Ok(mut c) => {
+            c.arg("show").arg("--timestamp=unix");
+            for p in [
+                "Id",
+                "LoadState",
+                "UnitFileState",
+                "TimersCalendar",
+                "NextElapseUSecRealtime",
+                "LastTriggerUSec",
+            ] {
+                c.arg("-p").arg(p);
+            }
+            c.args(engine::TIMERS);
+            c.output()
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default()
+        }
+        Err(e) => {
+            eprintln!("engine timers: {e}");
+            String::new()
+        }
+    };
+    let files = engine::load(std::path::Path::new(ENGINE_STATE));
+    let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    engine::view(&files, inv, &mi, engine::timers_from_show(&show))
+}
+
+/// Every action with each dead running or queued one settled (in memory: the web process
+/// cannot write results; the root inventory pass writes them back).
+async fn settled_actions() -> Vec<ActResult> {
+    tokio::task::spawn_blocking(|| {
+        crate::reconcile::settle(RESULTS, REQUESTS, now(), crate::reconcile::query).0
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn list_actions() -> Vec<ActResult> {
+    let mut out: Vec<ActResult> = settled_actions()
+        .await
+        .into_iter()
+        // Listings travel with the single result only; the log stays light.
+        .map(|r| ActResult { listing: None, ..r })
+        .collect();
+    out.truncate(40);
+    out
+}
+
+pub async fn actions(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    Json(list_actions().await).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct NewAction {
+    action: Action,
+}
+
+pub fn new_id(t: i64) -> String {
+    let s = timefmt::stamp(t).replace('-', "T");
+    format!("{s}-{}", auth::random_hex(3))
+}
+
+async fn start_unit(unit: &str) -> Result<(), String> {
+    let out = crate::sys::tokio_cmd("systemctl")?
+        .args(["start", "--no-block", unit])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("systemctl failed")
+            .to_string())
+    }
+}
+
+pub async fn create_action(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let who = match guard_write(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    let Ok(n) = serde_json::from_slice::<NewAction>(&body) else {
+        return bad("unknown or malformed action");
+    };
+    if matches!(n.action, Action::DeployVm { .. })
+        && let Some(why) = DEPLOY_DISABLED
+    {
+        return bad(why);
+    }
+    let t = now();
+    let req = Request {
+        id: new_id(t),
+        requested_by: who,
+        requested_at: t,
+        action: n.action,
+    };
+    let inv = load_inventory().unwrap_or_default();
+    if let Err(e) = validate::validate(&req, &inv) {
+        return bad(e);
+    }
+    let path = format!("{REQUESTS}/{}.json", req.id);
+    let write = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&path)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &serde_json::to_vec(&req).unwrap_or_default())
+        });
+    if let Err(e) = write {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("cannot write request: {e}")})),
+        )
+            .into_response();
+    }
+    if let Err(e) = start_unit(&format!("airgap-act@{}.service", req.id)).await {
+        let _ = std::fs::remove_file(&path);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("cannot start the action: {e}")})),
+        )
+            .into_response();
+    }
+    println!(
+        "action {} {} by {}",
+        req.id,
+        req.action.summary(),
+        req.requested_by
+    );
+    Json(json!({"id": req.id, "summary": req.action.summary()})).into_response()
+}
+
+pub async fn refresh(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard_write(&state, &headers) {
+        return *r;
+    }
+    match start_unit("airgap-inventory.service").await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+/// One action's result, with a browser listing when it has one.
+pub async fn action_result(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    if !validate::id_ok(&id) {
+        return bad("bad id");
+    }
+    match settled_actions().await.into_iter().find(|r| r.id == id) {
+        Some(r) => Json(r).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no such action"})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn action_log(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    if !validate::id_ok(&id) {
+        return bad("bad id");
+    }
+    let text = std::fs::read(crate::act::log_path(&id)).unwrap_or_default();
+    let start = text.len().saturating_sub(256 * 1024);
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        String::from_utf8_lossy(&text[start..]).to_string(),
+    )
+        .into_response()
+}
+
+fn safe_filename(s: &str) -> String {
+    let f: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
+        .collect();
+    if f.is_empty() { "download".into() } else { f }
+}
+
+pub async fn download(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    if !validate::id_ok(&id) {
+        return bad("bad id");
+    }
+    let Some(r) = std::fs::read_to_string(crate::act::result_path(&id))
+        .ok()
+        .and_then(|t| serde_json::from_str::<ActResult>(&t).ok())
+    else {
+        return (StatusCode::NOT_FOUND, "no such action").into_response();
+    };
+    let Some(file) = r.download.filter(|f| {
+        f == &format!("{id}.bundle") || f == &format!("{id}.ucmbkp") || f == &format!("{id}.file")
+    }) else {
+        return (StatusCode::NOT_FOUND, "nothing to download").into_response();
+    };
+    let Ok(f) = tokio::fs::File::open(format!("{DOWNLOADS}/{file}")).await else {
+        return (
+            StatusCode::GONE,
+            "the download has expired; run the action again",
+        )
+            .into_response();
+    };
+    let len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let name = safe_filename(&r.download_name.unwrap_or(file));
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct FilesQuery {
+    rev: String,
+}
+
+pub async fn ha_files(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<FilesQuery>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    let inv = load_inventory().unwrap_or_default();
+    if !validate::rev_ok(&q.rev) || !inv.ha.commits.iter().any(|c| c.rev == q.rev) {
+        return bad("not a listed version");
+    }
+    let Ok(mut git) = crate::sys::tokio_cmd("git") else {
+        return Json(Vec::<String>::new()).into_response();
+    };
+    let out = git
+        .args([
+            "-c",
+            &format!("safe.directory={HA_REPO}"),
+            "-C",
+            HA_REPO,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &q.rev,
+        ])
+        .output()
+        .await;
+    let files: Vec<String> = out
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| validate::ha_path_ok(l))
+                .take(5000)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(files).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+
+    fn inv(t: i64) -> Inventory {
+        let mut i = Inventory {
+            generated: t,
+            ..Default::default()
+        };
+        i.b2.vms.push(VmAsset {
+            name: "zabbix".into(),
+            points: vec![
+                VmPoint {
+                    stamp: "a".into(),
+                    time: t - 10 * DAY,
+                    complete: Some(true),
+                    ..Default::default()
+                },
+                VmPoint {
+                    stamp: "b".into(),
+                    time: t - DAY,
+                    complete: Some(false),
+                    ..Default::default()
+                },
+            ],
+        });
+        i.ca.push(CaBackup {
+            file: "c".into(),
+            time: t - DAY,
+            bytes: Some(1),
+        });
+        i
+    }
+
+    #[test]
+    fn objective_and_incomplete_points() {
+        let t = 2_000_000_000;
+        let a = assets(&inv(t), &[], t, &[]);
+        let z = a.iter().find(|x| x.name == "zabbix").unwrap();
+        // The newest complete point is 10 days old: outside the 8-day objective.
+        assert_eq!(z.state, "bad");
+        assert_eq!(z.last_good, Some(t - 10 * DAY));
+        assert!(z.note.starts_with("newest point b is incomplete"));
+        assert_eq!(a.iter().find(|x| x.name == "Root CA").unwrap().state, "ok");
+        let al = alerts(&inv(t), &[], &a, t);
+        assert!(al.iter().any(|x| x.title.starts_with("zabbix: older than")));
+        assert!(
+            al.iter()
+                .any(|x| x.title.starts_with("vCenter appliance: older")),
+            "no archive at all is outside the objective"
+        );
+    }
+
+    #[test]
+    fn failed_units_alert() {
+        let t = 2_000_000_000;
+        let u = UnitInfo {
+            job: "heartbeat".into(),
+            active: "failed".into(),
+            result: "exit-code".into(),
+            exit: "1".into(),
+            ..Default::default()
+        };
+        let mut i = inv(t);
+        i.failed_tail
+            .insert("heartbeat".into(), vec!["NOT-CHECKED=7".into()]);
+        let al = alerts(&i, &[u], &[], t);
+        assert_eq!(al[0].title, "heartbeat: failed (exit 1)");
+        assert_eq!(al[0].detail, "NOT-CHECKED=7");
+        let stale = alerts(&i, &[], &[], t + 3600);
+        assert!(stale.iter().any(|x| x.title == "inventory is stale"));
+        // The mail keys on the job, so another exit code is the same alert.
+        assert_eq!(al[0].key, "unit:heartbeat");
+        i.errors = vec!["B2: timeout".into(), "/var/backups/ucm: gone".into()];
+        let keys: Vec<String> = alerts(&i, &[], &[], t)
+            .into_iter()
+            .map(|a| a.key)
+            .filter(|k| k.starts_with("inventory-source:"))
+            .collect();
+        assert_eq!(
+            keys,
+            ["inventory-source:B2", "inventory-source:/var/backups/ucm"]
+        );
+    }
+
+    #[test]
+    fn failed_actions_alert_for_a_day() {
+        let t = 2_000_000_000;
+        let r = |id: &str, state: &str, finished: i64| ActResult {
+            id: id.into(),
+            summary: format!("stage {id}"),
+            state: state.into(),
+            started: finished - 60,
+            finished: Some(finished),
+            message: "rclone check: 1 differences".into(),
+            ..Default::default()
+        };
+        let al = action_alerts(
+            &[
+                r("a", "failed", t - 3600),
+                r("b", "ok", t - 3600),
+                r("c", "failed", t - ACTION_ALERT_S - 1),
+                r("d", "running", t),
+            ],
+            t,
+        );
+        assert_eq!(al.len(), 1);
+        assert_eq!(al[0].title, "action failed: stage a");
+        assert_eq!(al[0].key, "action:a");
+    }
+
+    #[test]
+    fn ids_are_valid() {
+        let id = new_id(timefmt::parse_stamp("20261115-231500").unwrap());
+        assert!(validate::id_ok(&id), "{id}");
+        assert!(id.starts_with("20261115T231500-"));
+    }
+
+    #[test]
+    fn filenames() {
+        assert_eq!(safe_filename("a\"; b/../c.bundle"), "ab..c.bundle");
+        assert_eq!(safe_filename("\"\""), "download");
+    }
+
+    fn sample(name: &str) -> String {
+        std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/samples")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_engine_units_alert() {
+        let show = sample("systemctl-show-engine.txt");
+        let units = units_from_show(&show, engine::ENGINE_UNITS);
+        assert_eq!(units.len(), 4);
+        let mut i = inv(2_000_000_000);
+        i.failed_tail.insert(
+            "airgap-engine-backup".into(),
+            vec!["Main process killed: timeout".into()],
+        );
+        let al = engine_unit_alerts(&i, &units);
+        let keys: Vec<&str> = al.iter().map(|a| a.key.as_str()).collect();
+        // Killed by its time limit, and a panic's abort; inactive and not installed are no alert.
+        assert_eq!(
+            keys,
+            [
+                "unit:airgap-engine-backup",
+                "unit:airgap-engine-worker-test"
+            ]
+        );
+        assert_eq!(al[0].title, "airgap-engine-backup: failed (timeout)");
+        assert_eq!(al[0].detail, "Main process killed: timeout");
+        assert_eq!(al[1].title, "airgap-engine-worker-test: failed (exit 6)");
+        assert_eq!(al[1].detail, "airgap-engine worker self-test");
+        // The engine units stay out of the jobs list, whose Run buttons are for the jobs.
+        assert!(
+            units_from_show(&show, RUNNABLE_JOBS)
+                .iter()
+                .all(|u| u.active.is_empty())
+        );
+    }
+
+    #[test]
+    fn github_token_alerts() {
+        let t = timefmt::parse_iso("2026-11-16T12:00:00Z").unwrap();
+        assert_eq!(github_token_alert(Ok(None), t), None, "no file, no alert");
+        let a = github_token_alert(Ok(Some(&sample("github-token-app-failed.json"))), t).unwrap();
+        assert_eq!(
+            (a.level.as_str(), a.title.as_str(), a.key.as_str()),
+            ("bad", "GitHub token: http-404", "github-token")
+        );
+        assert!(a.detail.contains("uninstalled"));
+        assert!(
+            a.detail
+                .ends_with("replace the token in machine/github/GH_TOKEN or fix the GitHub App")
+        );
+        let w = github_token_alert(Ok(Some(&sample("github-token-pat-expiring.json"))), t).unwrap();
+        assert_eq!(
+            (w.level.as_str(), w.title.as_str(), w.key.as_str()),
+            ("warn", "GitHub token expires in 9 days", "github-token")
+        );
+        assert_eq!(
+            github_token_alert(Ok(Some(&sample("github-token-pat-ok.json"))), t),
+            None
+        );
+        let rejected =
+            r#"{"kind": "pat", "last_status": "rejected", "expires_at": "2026-11-20T00:00:00Z"}"#;
+        assert_eq!(
+            github_token_alert(Ok(Some(rejected)), t).unwrap().level,
+            "bad"
+        );
+        let gone = github_token_alert(
+            Ok(Some(&sample("github-token-pat-expiring.json"))),
+            t + 10 * DAY,
+        )
+        .unwrap();
+        assert!(
+            gone.title.starts_with("GitHub token expired"),
+            "{}",
+            gone.title
+        );
+        // A file the web process cannot read is a warning, never silence.
+        let denied = github_token_alert(Err("Permission denied (os error 13)"), t).unwrap();
+        assert_eq!(
+            (denied.level.as_str(), denied.key.as_str()),
+            ("warn", "github-token")
+        );
+    }
+
+    fn unit(job: &str, active: &str, result: &str) -> UnitInfo {
+        UnitInfo {
+            job: job.into(),
+            active: active.into(),
+            result: result.into(),
+            enabled: "enabled".into(),
+            timer_active: "active".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_alert_clears_with_its_cause() {
+        let t = 2_000_000_000;
+        let mut i = inv(t);
+        i.runs.push(JobRuns {
+            job: "git-mirror-backup".into(),
+            source: "history".into(),
+            runs: vec![Run {
+                started: t - 3600,
+                result: "exit-code".into(),
+                ..Default::default()
+            }],
+        });
+        let has = |u: UnitInfo| {
+            alerts(&i, &[u], &[], t)
+                .iter()
+                .any(|a| a.key == "unit:git-mirror-backup")
+        };
+        assert!(has(unit("git-mirror-backup", "failed", "exit-code")));
+        // systemd cannot be read: the history row stands.
+        assert!(has(unit("git-mirror-backup", "", "")));
+        // A later good run, or reset-failed, leaves Result=success: the failed row is history.
+        assert!(!has(unit("git-mirror-backup", "inactive", "success")));
+        // Engine units clear the same way.
+        let e = unit("airgap-engine-backup", "inactive", "success");
+        assert!(engine_unit_alerts(&i, &[e]).is_empty());
+    }
+
+    #[test]
+    fn an_out_of_service_unit_is_no_alert() {
+        let t = 2_000_000_000;
+        let i = inv(t);
+        // heartbeat with its timer disabled and inactive and its last run failed.
+        let mut u = unit("heartbeat", "failed", "exit-code");
+        u.enabled = "disabled".into();
+        u.timer_active = "inactive".into();
+        assert!(
+            !alerts(&i, std::slice::from_ref(&u), &[], t)
+                .iter()
+                .any(|a| a.key.starts_with("unit:"))
+        );
+        let mut e = unit("airgap-engine-bootcheck", "failed", "exit-code");
+        e.enabled = "disabled".into();
+        e.timer_active = "inactive".into();
+        assert!(engine_unit_alerts(&i, &[e]).is_empty());
+        // Enabled again, its failure alerts.
+        u.enabled = "enabled".into();
+        assert!(
+            alerts(&i, &[u], &[], t)
+                .iter()
+                .any(|a| a.key == "unit:heartbeat")
+        );
+    }
+
+    #[test]
+    fn refused_test_and_resolved_actions_raise_no_alert() {
+        let t = 1_794_830_400;
+        let acts: Vec<ActResult> = serde_json::from_str(&sample("actions-history.json")).unwrap();
+        let keys: Vec<String> = action_alerts(&acts, t).into_iter().map(|a| a.key).collect();
+        // Netbox's stage of 20261115 failed and nothing staged that point since; the zabbix
+        // failure was followed by the same stage succeeding; the deploy was refused at its
+        // confirmation; the engine backup was a test's.
+        assert_eq!(keys, ["action:20261116T091000-c3c3c3"]);
+        assert_eq!(
+            resolved_action_keys(&acts),
+            ["action:20261116T080000-a1a1a1"]
+        );
+        // A refused request still shows in the action log.
+        assert!(acts.iter().any(|a| a.refused && a.state == "failed"));
+    }
+
+    #[test]
+    fn out_of_scope_groups_raise_no_objective_alert() {
+        let t = 2_000_000_000;
+        let mut i = inv(t);
+        for (key, source) in [
+            ("gitea/retired-org", "forge"),
+            ("retired-org", "github"),
+            ("gitea/example", "forge"),
+        ] {
+            i.mirrors.groups.push(MirrorGroup {
+                key: key.into(),
+                source: source.into(),
+                newest_fetch: Some(t - 10 * DAY),
+                ..Default::default()
+            });
+        }
+        let scope = vec!["retired-org".to_string()];
+        let a = assets(&i, &[], t, &scope);
+        let keys: Vec<String> = alerts(&i, &[], &a, t)
+            .into_iter()
+            .map(|x| x.key)
+            .filter(|k| k.starts_with("objective:") && k.contains("repos"))
+            .collect();
+        assert_eq!(keys, ["objective:Forge repos, example (0)"]);
+        let m = a
+            .iter()
+            .find(|x| x.name == "GitHub repos, retired-org (0)")
+            .unwrap();
+        assert_eq!((m.state.as_str(), m.objective_s), ("off", None));
+        assert!(m.note.starts_with("out of scope"));
+        // An empty list puts them back in scope.
+        let a = assets(&i, &[], t, &[]);
+        assert_eq!(
+            alerts(&i, &[], &a, t)
+                .iter()
+                .filter(|x| x.key.starts_with("objective:") && x.key.contains("repos"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn status_reader_needs_the_token_whose_hash_is_configured() {
+        let mut h = HeaderMap::new();
+        // SHA-256 of "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!status_reader(&h, abc));
+        h.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+        assert!(status_reader(&h, abc));
+        assert!(!status_reader(&h, ""));
+        h.insert(header::AUTHORIZATION, "Bearer abd".parse().unwrap());
+        assert!(!status_reader(&h, abc));
+    }
+
+    /// The overview the headless UI test (`tools/gate.sh ui-test`) loads: the console's own
+    /// composition (`overview_doc`) over the sample unit, engine and action files, so its shape
+    /// is the page's. A job's newest log is long enough that its box scrolls. With
+    /// `AIRGAP_UI_FIXTURE` set it is written there.
+    #[test]
+    fn ui_fixture() {
+        let t = timefmt::parse_iso("2026-11-17T02:00:00Z").unwrap();
+        let _site = crate::site::TestSite::new(Some(r#"{"confirm_fix_vms": ["vault"]}"#));
+        // The jobs' scripts as installed, for the retention the recovery points page states.
+        let d = crate::testdir::TempDir::new("ui-scripts");
+        let scripts = [
+            (
+                "vm_image_backup.py",
+                "p.add_argument(\"--keep\", type=int, default=2)\n",
+            ),
+            ("vcsa_offsite.py", "KEEP = 3\n"),
+            ("ucm-backup-pull.sh", "KEEP=\"${UCM_KEEP:-14}\"\n"),
+        ]
+        .map(|(name, body)| {
+            let p = d.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().to_string()
+        });
+        let mut i = inv(t);
+        // Two days of Backblaze readings, so the page's storage chart has a line.
+        let earlier = crate::b2meta::testing::meta(t - 3 * DAY);
+        let b2 = crate::b2meta::testing::collect(
+            &crate::b2meta::testing::keys(),
+            &mut crate::b2meta::testing::files(&[]),
+            &earlier,
+            t,
+        );
+        // Sizes and points of every type, so the recovery points ring has each arc.
+        for (n, p) in i.b2.vms[0].points.iter_mut().enumerate() {
+            p.bytes = 3_400_000_000 + n as u64 * 120_000_000;
+        }
+        i.b2.vcenter.push(VcArchive {
+            name: "vcsa-20261115-030000.tar.gz.enc".into(),
+            version: "8.0.3".into(),
+            time: t - 2 * DAY,
+            bytes: 1_900_000_000,
+        });
+        i.mirrors.groups.push(MirrorGroup {
+            key: "gitea/example".into(),
+            source: "gitea".into(),
+            repos: ["repo-a", "repo-b"]
+                .iter()
+                .enumerate()
+                .map(|(n, r)| Mirror {
+                    path: format!("gitea/example/{r}.git"),
+                    name: (*r).into(),
+                    fetched: Some(t - 3600 * (n as i64 + 1)),
+                    // The second mirror's size could not be read.
+                    stored_bytes: (n == 0).then_some(182_000_000),
+                    ..Default::default()
+                })
+                .collect(),
+            newest_fetch: Some(t - 3600),
+        });
+        i.ha = HaConfig {
+            commits: (0..6)
+                .map(|n| HaCommit {
+                    rev: format!("{n}abcdef0123456789"),
+                    time: t - n * DAY,
+                    subject: format!("nightly {n}"),
+                })
+                .collect(),
+            // The whole history is longer than the list: the span and 30-day count come from it.
+            count: 412,
+            at: Some(t - 600),
+            oldest: Some(t - 400 * DAY),
+            newest: Some(t),
+            recent: (0..31).map(|n| t - n * DAY).collect(),
+            tree_bytes: Some(40_000_000),
+            git_bytes: Some(260_000_000),
+            ratio: None,
+        };
+        // Every source read this pass but the engine store's listing, so its membership is
+        // inferred.
+        i.b2.listed_at = Some(t - 600);
+        i.mirrors.listed_at = Some(t - 600);
+        i.ca_listed_at = Some(t - 600);
+        i.runs.push(JobRuns {
+            job: "vm-image-backup".into(),
+            source: "history".into(),
+            runs: (0..6)
+                .map(|n| Run {
+                    started: t - (6 - n) * DAY,
+                    duration_s: Some(3600 + n * 60),
+                    result: if n == 5 { "failed" } else { "success" }.into(),
+                    exit: if n == 5 { "1" } else { "0" }.into(),
+                })
+                .collect(),
+        });
+        i.vm_runs.push(VmRun {
+            vm: "Netbox".into(),
+            run_epoch: t - DAY,
+            outcome: "failed".into(),
+            detail: "export: the host refused the NFC lease".into(),
+        });
+        i.run_logs.insert(
+            "vm-image-backup".into(),
+            RunLog {
+                active: "failed".into(),
+                lines: (0..200)
+                    .map(|n| format!("Nov 17 01:{:02}:00 backups vm-image-backup[4242]: line {n} of the newest run's log", n % 60))
+                    .collect(),
+            },
+        );
+        let units = units_from_show(&sample("systemctl-show.txt"), RUNNABLE_JOBS);
+        let engine_units =
+            units_from_show(&sample("systemctl-show-engine.txt"), engine::ENGINE_UNITS);
+        let samples = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
+        let ev = engine::view(
+            &engine::load(&samples.join("engine-full")),
+            &i,
+            "",
+            engine::timers_from_show(&sample("systemctl-show-engine.txt")),
+        );
+        let mut assets = assets(&i, &units, t, &[]);
+        engine::merge_assets(&mut assets, &ev, t);
+        let mut actions: Vec<ActResult> = std::fs::read_dir(samples.join("actions/results"))
+            .unwrap()
+            .map(|e| {
+                serde_json::from_str(&std::fs::read_to_string(e.unwrap().path()).unwrap()).unwrap()
+            })
+            .collect();
+        actions.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
+        let mut al = alerts(&i, &units, &assets, t);
+        al.extend(engine_unit_alerts(&i, &engine_units));
+        al.extend(engine::alerts(&ev, t));
+        al.extend(action_alerts(&actions, t));
+        let g = Gathered {
+            t,
+            inv: i,
+            units,
+            engine_units,
+            ev,
+            assets,
+            actions,
+            alerts: al,
+            resolved: vec![],
+            b2,
+            retention: crate::recovery::retention(&crate::recovery::Scripts {
+                vm: &scripts[0],
+                vcenter: &scripts[1],
+                ca: &scripts[2],
+            }),
+        };
+        let doc = overview_doc(&g, "ui-test");
+        // The status summary carries the alert mail's keys and each asset's own verdict.
+        let st = status_doc(&g);
+        assert_eq!(st["alerts"].as_array().unwrap().len(), g.alerts.len());
+        assert!(
+            st["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["key"].as_str().is_some_and(|k| !k.is_empty()))
+        );
+        assert_eq!(st["assets"][0]["state"], g.assets[0].state.as_str());
+        assert!(st["valid_until"].as_i64().unwrap() <= g.inv.generated + INVENTORY_STALE_S);
+        // What the UI test opens: a job row with a scrolling log, and an engine run with a
+        // failed VM and the step it failed at.
+        assert!(
+            doc["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["job"] == "vm-image-backup")
+        );
+        let failed = doc["engine"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["run"] == "20261117-010000")
+            .unwrap();
+        assert!(
+            failed["vms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["step"] == "vadp: snapshot"),
+            "{failed}"
+        );
+        assert!(!doc["actions"].as_array().unwrap().is_empty());
+        // The Backblaze and recovery points pages have data, and no B2 key or token is in it.
+        assert_eq!(doc["b2meta"]["buckets"].as_array().unwrap().len(), 2);
+        assert!(doc["recovery"]["arcs"].as_array().unwrap().len() >= 3);
+        assert!(doc["backblaze"]["usd_per_month"].is_number());
+        // The first figure to expire is the inventory's, read 10 minutes before, current for an hour.
+        assert_eq!(doc["valid_until"], t - 600 + 3600);
+        let text = doc.to_string();
+        for k in crate::b2meta::testing::keys() {
+            assert!(!text.contains(&k.key_id) && !text.contains(&k.app_key));
+        }
+        assert!(!text.contains(crate::b2meta::testing::TOKEN));
+        assert!(!text.contains(crate::b2meta::testing::TOKEN2));
+        assert!(!text.contains(crate::b2meta::testing::ACCOUNT));
+        if let Ok(out) = std::env::var("AIRGAP_STATUS_FIXTURE") {
+            std::fs::write(&out, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+        }
+        if let Ok(out) = std::env::var("AIRGAP_UI_FIXTURE") {
+            std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        }
+    }
+}

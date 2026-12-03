@@ -1,0 +1,8 @@
+{
+  "files": [
+    {"action": "upload", "fileName": "packs/bb.pack", "fileId": "id-bb-1", "contentLength": 300, "uploadTimestamp": 1795500000000},
+    {"action": "upload", "fileName": "packs/cc.pack", "fileId": "id-cc-1", "contentLength": 400, "uploadTimestamp": 1795500000000}
+  ],
+  "nextFileId": null,
+  "nextFileName": null
+}

@@ -1,0 +1,13 @@
+// The Airgap Console web process (user airgap) may start its own action and inventory units,
+// and nothing else.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "airgap") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (verb == "start" &&
+            (unit == "airgap-inventory.service" ||
+             /^airgap-act@[0-9]{8}T[0-9]{6}-[0-9a-f]{6}\.service$/.test(unit))) {
+            return polkit.Result.YES;
+        }
+    }
+});

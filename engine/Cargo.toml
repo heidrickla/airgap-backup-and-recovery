@@ -1,0 +1,38 @@
+[package]
+name = "airgap-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Deduplicating image backups, mounts, single-file restores and isolated boot checks for the backups VM"
+
+[features]
+default = []
+# BLAKE3 as a wgpu compute shader; chosen at run time only when an adapter exists and wins the
+# startup benchmark.
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fastcdc = "3"
+blake3 = { version = "1", features = ["rayon"] }
+zstd = "0.13"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+getrandom = "0.3"
+rayon = "1"
+fuser = { version = "0.16", default-features = false }
+libc = "0.2"
+# NBDSSL: TLS to ESXi port 902, pinned to the host thumbprint vCenter gives.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+# The Linux worker runs the WGSL compute shader over Vulkan.
+wgpu = { version = "25", default-features = false, features = ["vulkan", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

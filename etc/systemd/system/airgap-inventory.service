@@ -1,0 +1,14 @@
+# Lists every recovery point (B2 with the jobs' own rclone remotes, mirrors, HA config history,
+# CA backups, disks, run history) into /var/lib/airgap-console/inventory.json. Root, because the
+# credentials in creds.env are root's; they reach only rclone and govc.
+[Unit]
+Description=Airgap Console inventory of recovery points
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console inventory'
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle

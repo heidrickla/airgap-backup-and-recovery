@@ -1,0 +1,18 @@
+{
+  "buckets": [
+    {
+      "accountId": "5f00daccount",
+      "bucketId": "bucket-vmimages",
+      "bucketName": "lh-vmimages",
+      "bucketType": "allPrivate",
+      "bucketInfo": {"purpose": "vm images"},
+      "corsRules": [{"corsRuleName": "downloadFromAnyOrigin", "allowedOrigins": ["https"], "allowedOperations": ["b2_download_file_by_name"], "maxAgeSeconds": 3600}],
+      "defaultServerSideEncryption": {"isClientAuthorizedToRead": false, "value": null},
+      "fileLockConfiguration": {"isClientAuthorizedToRead": false, "value": null},
+      "lifecycleRules": [{"daysFromHidingToDeleting": 1, "daysFromUploadingToHiding": null, "fileNamePrefix": ""}],
+      "replicationConfiguration": {"isClientAuthorizedToRead": true, "value": null},
+      "options": ["s3"],
+      "revision": 7
+    }
+  ]
+}

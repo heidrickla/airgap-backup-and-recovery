@@ -1,0 +1,7 @@
+{
+  "schema": 1, "updated": "2026-11-17T01:00:00Z",
+  "hosts": {"host-10": {"path": "/DC1/host/Cluster 2/192.0.2.11", "memory_mb": 64858, "memory_used_mb": 28464, "cpu_used_mhz": 3913, "datastores": ["esxi-1"]}},
+  "datastores": {"esxi-1": {"type": "VMFS", "capacity": 1910723575808, "free": 1473278640128, "hosts": ["host-10"]}, "Shared-NFS": {"type": "NFS", "capacity": 4000000000000, "free": 3000000000000, "hosts": ["host-10"]}},
+  "vms": {"Netbox": {"host": "host-10", "datastore": "esxi-1", "power": "poweredOn", "cbt": true, "guest": {"tools": "guestToolsRunning"}}},
+  "notices": ["Netbox moved from host-1023 (esxi-2) to host-10 (esxi-1)", "datastore Shared-NFS appeared"]
+}

@@ -1,0 +1,10 @@
+{
+  "schema": 1, "updated": "2026-11-17T01:30:00Z", "target": "kvm (Proxmox)",
+  "vms": {
+    "CertManager": {"os": "linux", "firmware": "bios", "snapshot": "20261117-010000_CertManager",
+      "kernel": {"kernel": "7.0.0-43-generic", "initramfs": "boot/initrd.img-7.0.0-43-generic", "modules": {"virtio_blk": "built-in", "virtio_net": "built-in", "virtio_pci": "built-in", "virtio_scsi": "built-in"}},
+      "fstab_by_name": [], "boot_root": "/dev/mapper/ubuntu--vg-ubuntu--lv", "boot_root_stable": true, "network_by_name": ["/etc/netplan/50-cloud-init.yaml: ens160"], "vmware_packages": ["open-vm-tools (harmless off VMware; it stays idle)"], "qemu_guest_agent": false,
+      "verdict": "not ready", "missing": [{"item": "netplan matches ens160 by name", "fix": "add match: {macaddress: 02:00:5e:00:53:cc} with set-name: ens160 to /etc/netplan/50-cloud-init.yaml"}]},
+    "Netbox": {"os": "linux", "firmware": "bios", "snapshot": "20261117-010000_Netbox", "kernel": {"kernel": "7.0.0-43-generic", "modules": {}}, "fstab_by_name": [], "network_by_name": [], "verdict": "ready", "missing": []}
+  }
+}

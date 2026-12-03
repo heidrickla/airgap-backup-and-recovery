@@ -1,0 +1,12 @@
+# Daily self-test of each configured remote hash worker (reference vectors, random chunks
+# against the CPU, a corrupted answer caught). Busy workers are skipped. Results: workers.json.
+[Unit]
+Description=Airgap engine hash worker self-test
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/airgap-engine worker-test all
+TimeoutStartSec=15min
+Nice=10

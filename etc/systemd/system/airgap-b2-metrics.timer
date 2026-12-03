@@ -1,0 +1,11 @@
+[Unit]
+Description=Airgap Console Backblaze metrics hourly
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,143 @@
+{
+  "datastores": {
+    "esxi-1": {
+      "capacity": 1910723575808,
+      "free": 1473278640128,
+      "hosts": [
+        "host-10"
+      ],
+      "type": "VMFS"
+    },
+    "esxi-2": {
+      "capacity": 1862673629184,
+      "free": 1679709700096,
+      "hosts": [
+        "host-1023"
+      ],
+      "type": "VMFS"
+    },
+    "esxi-3": {
+      "capacity": 1910723575808,
+      "free": 1635933749248,
+      "hosts": [
+        "host-1017"
+      ],
+      "type": "VMFS"
+    },
+    "esxi-4": {
+      "capacity": 2000112582656,
+      "free": 1619741638656,
+      "hosts": [
+        "host-1127"
+      ],
+      "type": "VMFS"
+    },
+    "esxi-4-local": {
+      "capacity": 118380036096,
+      "free": 116864843776,
+      "hosts": [
+        "host-1127"
+      ],
+      "type": "VMFS"
+    },
+    "esxi-5": {
+      "capacity": 1862673629184,
+      "free": 1634971156480,
+      "hosts": [
+        "host-1206"
+      ],
+      "type": "VMFS"
+    }
+  },
+  "hosts": {
+    "host-10": {
+      "cpu_used_mhz": 3913,
+      "datastores": [
+        "esxi-1"
+      ],
+      "memory_mb": 64858,
+      "memory_used_mb": 28464,
+      "path": "/DC1/host/Cluster 2/192.0.2.11"
+    },
+    "host-1017": {
+      "cpu_used_mhz": 2502,
+      "datastores": [
+        "esxi-3"
+      ],
+      "memory_mb": 65306,
+      "memory_used_mb": 17350,
+      "path": "/DC1/host/Cluster 2/192.0.2.13"
+    },
+    "host-1023": {
+      "cpu_used_mhz": 592,
+      "datastores": [
+        "esxi-2"
+      ],
+      "memory_mb": 65306,
+      "memory_used_mb": 13483,
+      "path": "/DC1/host/Cluster 2/192.0.2.12"
+    },
+    "host-1127": {
+      "cpu_used_mhz": 3090,
+      "datastores": [
+        "esxi-4-local",
+        "esxi-4"
+      ],
+      "memory_mb": 65306,
+      "memory_used_mb": 10717,
+      "path": "/DC1/host/Cluster 2/192.0.2.14"
+    },
+    "host-1206": {
+      "cpu_used_mhz": 782,
+      "datastores": [
+        "esxi-5"
+      ],
+      "memory_mb": 65299,
+      "memory_used_mb": 35362,
+      "path": "/DC1/host/192.0.2.15/192.0.2.15"
+    }
+  },
+  "notices": [],
+  "schema": 1,
+  "updated": "2026-11-16T01:17:29Z",
+  "vms": {
+    "Netbox": {
+      "cbt": false,
+      "datastore": "esxi-2",
+      "guest": {
+        "disk": [
+          {
+            "capacity": 39973224448,
+            "filesystem": "ext4",
+            "free": 27880022016,
+            "path": "/"
+          },
+          {
+            "capacity": 2040373248,
+            "filesystem": "ext4",
+            "free": 1724727296,
+            "path": "/boot"
+          }
+        ],
+        "family": "linuxGuest",
+        "full_name": "Ubuntu Linux (64-bit)",
+        "guest_id": "ubuntu64Guest",
+        "net": [
+          {
+            "device_key": 4000,
+            "ip": [
+              "203.0.113.253",
+              "fe80::20c:29ff:fe8f:3ee6"
+            ],
+            "mac": "02:00:5e:00:53:e6",
+            "network": "IoT-VLAN52"
+          }
+        ],
+        "tools": "guestToolsRunning",
+        "tools_version": "guestToolsUnmanaged"
+      },
+      "host": "host-1023",
+      "power": "poweredOn"
+    }
+  }
+}

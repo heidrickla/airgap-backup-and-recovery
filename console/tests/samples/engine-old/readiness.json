@@ -1,0 +1,4 @@
+{"schema": 1, "updated": "2026-11-16T01:00:00Z", "target": "kvm",
+ "vms": {"CertManager": {"os": "linux", "firmware": "bios", "snapshot": "20261116-005230_CertManager",
+   "kernel": {"kernel": "6.8.0-40-generic", "modules": {"virtio_blk": "initramfs", "virtio_net": "missing", "virtio_pci": "built-in", "virtio_scsi": "built-in"}},
+   "fstab_by_name": ["/dev/sda2 /boot ext4"], "network_by_name": ["/etc/netplan/50-cloud-init.yaml: ens160"], "verdict": "not ready"}}}

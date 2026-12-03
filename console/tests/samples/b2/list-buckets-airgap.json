@@ -1,0 +1,18 @@
+{
+  "buckets": [
+    {
+      "accountId": "5f00daccount",
+      "bucketId": "bucket-airgap",
+      "bucketName": "lh-airgap-store",
+      "bucketType": "allPrivate",
+      "bucketInfo": {},
+      "corsRules": [],
+      "defaultServerSideEncryption": {"isClientAuthorizedToRead": true, "value": {"algorithm": "AES256", "mode": "SSE-B2"}},
+      "fileLockConfiguration": {"isClientAuthorizedToRead": true, "value": {"defaultRetention": {"mode": "compliance", "period": {"duration": 14, "unit": "days"}}, "isFileLockEnabled": true}},
+      "lifecycleRules": [],
+      "replicationConfiguration": {"isClientAuthorizedToRead": true, "value": {"asReplicationSource": {"replicationRules": [{"replicationRuleName": "toSecondRegion", "destinationBucketId": "bucket-replica", "fileNamePrefix": "", "includeExistingFiles": false, "isEnabled": true, "priority": 1}], "sourceApplicationKeyId": "0045f00dkeyid0000000002"}, "asReplicationDestination": null}},
+      "options": ["s3"],
+      "revision": 2
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "id": "20261116T053000-cccccc",
+  "kind": "deploy-vm",
+  "summary": "deploy-vm CertManager 20261115-110000",
+  "requested_by": "admin",
+  "requested_at": 1794807000,
+  "state": "running",
+  "started": 1794807001,
+  "finished": null,
+  "message": "",
+  "download": null,
+  "download_name": null,
+  "stage": null
+}

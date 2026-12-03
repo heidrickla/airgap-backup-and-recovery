@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "updated": "2026-11-15T09:30:00Z",
+  "latest": {
+    "zabbix": {
+      "vm": "zabbix",
+      "run": "20261113-070000",
+      "result": "pass",
+      "started": "2026-11-15T09:30:00Z"
+    },
+    "Netbox": {
+      "vm": "Netbox",
+      "run": "20261113-070000",
+      "result": "pass",
+      "started": "2026-11-15T09:00:00Z"
+    }
+  },
+  "history": []
+}

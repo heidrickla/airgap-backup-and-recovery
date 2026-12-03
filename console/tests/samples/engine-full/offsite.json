@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "updated": "2026-11-16T20:00:41Z",
+  "bucket": "airgap-lock",
+  "prefix": "airgap-store/",
+  "endpoint": "https://s3.us-west-004.backblazeb2.com",
+  "creds": "B2_VMIMAGES_*",
+  "lock": "unreadable",
+  "lock_detail": "the bucket's Object Lock setting could not be read (HTTP 403 AccessDenied); uploads carry no lock headers",
+  "local_objects": 3,
+  "local_bytes": 134217728,
+  "remote_objects": 3,
+  "remote_bytes": 134217728,
+  "pending": 0,
+  "last_run": {
+    "kind": "offsite",
+    "run": "20261116-200000",
+    "bucket": "airgap-lock",
+    "prefix": "airgap-store/",
+    "production": true,
+    "test_subset": false,
+    "started": "2026-11-16T20:00:00Z",
+    "finished": "2026-11-16T20:00:41Z",
+    "ok": true,
+    "uploaded": 3,
+    "uploaded_bytes": 134217728,
+    "mb_per_s": 41.2
+  },
+  "objects": {}
+}

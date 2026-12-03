@@ -1,0 +1,479 @@
+//! A small S3 client for B2 over curl. Every request is signed here (sigv4.rs); curl gets its
+//! whole configuration, signature included, on stdin (`-q -K -`), so no key, signature or bucket
+//! name is on a command line. Path-style URLs: `https://<endpoint>/<bucket>/<key>`.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use super::digest::base64;
+use super::sigv4::{self, Creds, EMPTY_SHA256};
+use crate::util::{Res, log, unix_now};
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    /// The S3 error code and message, for an error line.
+    pub fn why(&self) -> String {
+        let t = self.text();
+        let code = xml_tag(&t, "Code").unwrap_or("");
+        let msg = xml_tag(&t, "Message").unwrap_or("");
+        format!("HTTP {} {code} {msg}", self.status)
+            .trim()
+            .to_string()
+    }
+}
+
+pub enum Body<'a> {
+    Empty,
+    /// A file streamed by curl, with its SHA-256 (hex) for the signature.
+    File(&'a Path, &'a str),
+    /// A small body held in memory (the retention XML).
+    Bytes(&'a [u8]),
+}
+
+pub struct Client {
+    host: String,
+    region: String,
+    bucket: String,
+    key_id: String,
+    secret: String,
+}
+
+/// A string inside double quotes in a curl config file.
+fn cfg_quote(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Splits curl's `--include` output: header blocks (1xx ones skipped), then the body.
+pub fn parse_response(raw: &[u8]) -> Res<Response> {
+    let mut rest = raw;
+    loop {
+        let end = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("no HTTP header block in the reply")?;
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 4..];
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("bad status line {status_line:?}"))?;
+        if (100..200).contains(&status) {
+            continue;
+        }
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        return Ok(Response {
+            status,
+            headers,
+            body: rest.to_vec(),
+        });
+    }
+}
+
+pub fn xml_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let i = xml.find(&open)? + open.len();
+    let j = xml[i..].find(&format!("</{name}>"))? + i;
+    Some(&xml[i..j])
+}
+
+pub fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Runs curl with `config` on stdin and returns its `--include` output.
+fn curl(config: &str) -> Result<Vec<u8>, String> {
+    let mut c = Command::new("curl")
+        .args(["-q", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start curl: {e}"))?;
+    {
+        let mut si = c.stdin.take().ok_or("curl stdin")?;
+        si.write_all(config.as_bytes())
+            .map_err(|e| format!("curl config: {e}"))?;
+    }
+    let o = c.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "curl exit {}: {}",
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
+    }
+    Ok(o.stdout)
+}
+
+/// The region from an S3 endpoint host, `s3.us-west-004.backblazeb2.com` to `us-west-004`.
+pub fn region_of(host: &str) -> Option<String> {
+    let rest = host.strip_prefix("s3.")?;
+    let (region, _) = rest.split_once('.')?;
+    (!region.is_empty()).then(|| region.to_string())
+}
+
+impl Client {
+    pub fn new(endpoint: &str, bucket: &str, key_id: &str, secret: &str) -> Res<Self> {
+        let host = endpoint
+            .trim_start_matches("https://")
+            .trim_end_matches('/')
+            .to_string();
+        if host.is_empty() || host.contains('/') {
+            return Err(format!("bad S3 endpoint {endpoint}"));
+        }
+        let region = region_of(&host).ok_or_else(|| format!("no region in {host}"))?;
+        Ok(Client {
+            host,
+            region,
+            bucket: bucket.to_string(),
+            key_id: key_id.to_string(),
+            secret: secret.to_string(),
+        })
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("https://{}", self.host)
+    }
+
+    /// Takes the bucket name and the key out of an error before it is shown.
+    pub fn redact(&self, s: &str) -> String {
+        let mut s = s.to_string();
+        for (secret, name) in [
+            (&self.secret, "<app key>"),
+            (&self.key_id, "<key id>"),
+            (&self.bucket, "<bucket>"),
+        ] {
+            if !secret.is_empty() {
+                s = s.replace(secret.as_str(), name);
+            }
+        }
+        s
+    }
+
+    /// One signed request. `key` is the object key ("" for the bucket); curl failures, 5xx,
+    /// 429 and 408 are tried three times with a growing pause.
+    pub fn send(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: Body,
+    ) -> Res<Response> {
+        let mut last = String::new();
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(2u64 << attempt));
+            }
+            match self.send_once(method, key, query, extra, &body) {
+                Ok(r) if r.status >= 500 || r.status == 429 || r.status == 408 => {
+                    last = r.why();
+                }
+                Ok(r) => return Ok(r),
+                Err(e) => last = e,
+            }
+            log(&format!(
+                "{method} {} attempt {} failed: {}",
+                if key.is_empty() { "<bucket>" } else { key },
+                attempt + 1,
+                self.redact(&last)
+            ));
+        }
+        Err(self.redact(&last))
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: &Body,
+    ) -> Result<Response, String> {
+        let path = if key.is_empty() {
+            format!("/{}", self.bucket)
+        } else {
+            format!("/{}/{key}", self.bucket)
+        };
+        let q: Vec<(String, String)> = query
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let payload = match body {
+            Body::Empty => EMPTY_SHA256.to_string(),
+            Body::File(_, sha) => sha.to_string(),
+            Body::Bytes(b) => sigv4::sha256_hex(b),
+        };
+        let mut headers = vec![
+            ("host".to_string(), self.host.clone()),
+            ("x-amz-date".to_string(), sigv4::amz_date(unix_now())),
+            ("x-amz-content-sha256".to_string(), payload.clone()),
+        ];
+        headers.extend(extra.iter().cloned());
+        let req = sigv4::Request {
+            method,
+            path: &path,
+            query: &q,
+            headers: &headers,
+            payload_sha256: &payload,
+        };
+        let auth = sigv4::authorization(
+            &Creds {
+                key_id: &self.key_id,
+                secret: &self.secret,
+            },
+            &self.region,
+            "s3",
+            &req,
+        )?;
+        let qs = sigv4::canonical_query(&q);
+        let url = format!(
+            "https://{}{}{}{qs}",
+            self.host,
+            sigv4::uri_encode(&path, true),
+            if qs.is_empty() { "" } else { "?" }
+        );
+        let mut cfg = format!(
+            "url = {}\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nspeed-limit = 10240\nspeed-time = 120\n",
+            cfg_quote(&url)
+        );
+        for (k, v) in headers.iter().filter(|(k, _)| k != "host") {
+            cfg.push_str(&format!("header = {}\n", cfg_quote(&format!("{k}: {v}"))));
+        }
+        cfg.push_str(&format!(
+            "header = {}\n",
+            cfg_quote(&format!("Authorization: {auth}"))
+        ));
+        match body {
+            Body::Empty if method == "HEAD" => cfg.push_str("head\n"),
+            Body::Empty => cfg.push_str(&format!("request = {}\n", cfg_quote(method))),
+            Body::File(p, _) => {
+                cfg.push_str(&format!(
+                    "upload-file = {}\n",
+                    cfg_quote(&p.to_string_lossy())
+                ));
+                cfg.push_str(&format!("request = {}\n", cfg_quote(method)));
+            }
+            Body::Bytes(b) => {
+                let text = std::str::from_utf8(b).map_err(|_| "body is not text")?;
+                cfg.push_str(&format!("data-binary = {}\n", cfg_quote(text)));
+                cfg.push_str("header = \"Content-Type:\"\n");
+                cfg.push_str(&format!("request = {}\n", cfg_quote(method)));
+            }
+        }
+        parse_response(&curl(&cfg)?)
+    }
+
+    /// Every object under `prefix`: (key, size).
+    pub fn list(&self, prefix: &str) -> Res<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut q = vec![("list-type", "2"), ("prefix", prefix), ("max-keys", "1000")];
+            if let Some(t) = &token {
+                q.push(("continuation-token", t.as_str()));
+            }
+            let r = self.send("GET", "", &q, &[], Body::Empty)?;
+            if r.status != 200 {
+                return Err(format!("list {prefix}: {}", self.redact(&r.why())));
+            }
+            let t = r.text();
+            out.extend(parse_list(&t)?);
+            if xml_tag(&t, "IsTruncated") == Some("true") {
+                token = Some(xml_unescape(
+                    xml_tag(&t, "NextContinuationToken").ok_or("truncated list without a token")?,
+                ));
+            } else {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// The bucket's Object Lock setting, as `GetObjectLockConfiguration` reports it.
+    pub fn lock_state(&self) -> super::Lock {
+        match self.send("GET", "", &[("object-lock", "")], &[], Body::Empty) {
+            Ok(r) => super::lock_from_reply(r.status, &r.text()),
+            Err(e) => super::Lock::Unreadable(format!("request failed: {e}")),
+        }
+    }
+
+    pub fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        md5: &[u8; 16],
+        sha256: &str,
+        extra: &[(String, String)],
+    ) -> Res<Response> {
+        let mut h = vec![("content-md5".to_string(), base64(md5))];
+        h.extend(extra.iter().cloned());
+        self.send("PUT", key, &[], &h, Body::File(path, sha256))
+    }
+
+    pub fn head(&self, key: &str) -> Res<Response> {
+        self.send("HEAD", key, &[], &[], Body::Empty)
+    }
+
+    pub fn get_range(&self, key: &str, from: u64, to: u64) -> Res<Response> {
+        self.send(
+            "GET",
+            key,
+            &[],
+            &[("range".to_string(), format!("bytes={from}-{to}"))],
+            Body::Empty,
+        )
+    }
+
+    /// `PutObjectRetention` in compliance mode until `until` (RFC 3339).
+    pub fn put_retention(&self, key: &str, until: &str) -> Res<Response> {
+        let xml = retention_xml(until);
+        let h = vec![(
+            "content-md5".to_string(),
+            base64(&super::digest::md5(xml.as_bytes())),
+        )];
+        self.send(
+            "PUT",
+            key,
+            &[("retention", "")],
+            &h,
+            Body::Bytes(xml.as_bytes()),
+        )
+    }
+}
+
+pub fn retention_xml(until: &str) -> String {
+    format!(
+        "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>COMPLIANCE</Mode><RetainUntilDate>{until}</RetainUntilDate></Retention>"
+    )
+}
+
+/// The (key, size) pairs of one ListObjectsV2 page.
+pub fn parse_list(xml: &str) -> Res<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    for part in xml.split("<Contents>").skip(1) {
+        let key = xml_tag(part, "Key").ok_or("list entry without a Key")?;
+        let size = xml_tag(part, "Size")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or("list entry without a Size")?;
+        out.push((xml_unescape(key), size));
+    }
+    Ok(out)
+}
+
+/// B2's native authorize call, for the S3 endpoint of the key's account. Basic auth goes in the
+/// curl config on stdin; the reply's token is not kept.
+pub fn b2_s3_endpoint(key_id: &str, secret: &str) -> Res<String> {
+    let cfg = format!(
+        "url = \"https://api.backblazeb2.com/b2api/v3/b2_authorize_account\"\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nmax-time = 60\nheader = {}\n",
+        cfg_quote(&format!(
+            "Authorization: Basic {}",
+            base64(format!("{key_id}:{secret}").as_bytes())
+        ))
+    );
+    let r = parse_response(&curl(&cfg)?)?;
+    let v: serde_json::Value = serde_json::from_slice(&r.body)
+        .map_err(|_| format!("b2_authorize_account: HTTP {}, reply not JSON", r.status))?;
+    if r.status != 200 {
+        return Err(format!(
+            "b2_authorize_account: HTTP {} {}",
+            r.status,
+            v["code"].as_str().unwrap_or("")
+        ));
+    }
+    v["apiInfo"]["storageApi"]["s3ApiUrl"]
+        .as_str()
+        .or(v["s3ApiUrl"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "b2_authorize_account: no s3ApiUrl in the reply".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_split_skips_continue() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 2\r\n\r\nhi";
+        let r = parse_response(raw).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("etag"), Some("\"abc\""));
+        assert_eq!(r.body, b"hi");
+        let r = parse_response(b"HTTP/2 404 \r\nx: y\r\n\r\n").unwrap();
+        assert_eq!(r.status, 404);
+        assert!(parse_response(b"garbage").is_err());
+    }
+
+    #[test]
+    fn list_page() {
+        let x = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>p/a&amp;b.pack</Key><Size>12</Size></Contents><Contents><Key>p/c.snap</Key><LastModified>x</LastModified><Size>7</Size></Contents><NextContinuationToken>t</NextContinuationToken></ListBucketResult>";
+        assert_eq!(
+            parse_list(x).unwrap(),
+            vec![("p/a&b.pack".to_string(), 12), ("p/c.snap".to_string(), 7)]
+        );
+        assert!(parse_list("<Contents><Key>k</Key></Contents>").is_err());
+    }
+
+    #[test]
+    fn regions_and_redaction() {
+        assert_eq!(
+            region_of("s3.us-west-004.backblazeb2.com").as_deref(),
+            Some("us-west-004")
+        );
+        assert_eq!(region_of("example.com"), None);
+        let c = Client::new(
+            "https://s3.eu-central-003.backblazeb2.com",
+            "bkt-name",
+            "KEYID",
+            "SECRETVALUE",
+        )
+        .unwrap();
+        assert_eq!(
+            c.redact("bkt-name KEYID SECRETVALUE"),
+            "<bucket> <key id> <app key>"
+        );
+        assert!(Client::new("https://h/x", "b", "k", "s").is_err());
+    }
+}

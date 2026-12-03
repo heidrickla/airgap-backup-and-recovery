@@ -1,0 +1,1 @@
+{"virtualMachines":[{"name":"Wiki","guest":{"toolsRunningStatus":"guestToolsRunning"},"snapshot":{"rootSnapshotList":[{"name":"airgap-readyfix-20261117-010000","snapshot":{"type":"VirtualMachineSnapshot","value":"snapshot-67"},"childSnapshotList":[]}],"currentSnapshot":{"type":"VirtualMachineSnapshot","value":"snapshot-67"}}}]}

@@ -1,0 +1,8 @@
+[
+  {"id": "20261116T080000-a1a1a1", "kind": "stage-vm", "summary": "stage-vm zabbix 20261115-110000", "requested_by": "admin", "requested_at": 1794816000, "state": "failed", "started": 1794816001, "finished": 1794816300, "message": "rclone check: 1 differences"},
+  {"id": "20261116T090000-b2b2b2", "kind": "stage-vm", "summary": "stage-vm zabbix 20261115-110000", "requested_by": "admin", "requested_at": 1794819600, "state": "ok", "started": 1794819601, "finished": 1794820000, "message": "staged"},
+  {"id": "20261116T091000-c3c3c3", "kind": "stage-vm", "summary": "stage-vm Netbox 20261115-110000", "requested_by": "admin", "requested_at": 1794820200, "state": "failed", "started": 1794820201, "finished": 1794820500, "message": "rclone check: 2 differences"},
+  {"id": "20261116T092000-d4d4d4", "kind": "deploy-vm", "summary": "deploy-vm CertManager 20261115-110000", "requested_by": "admin", "requested_at": 1794820800, "state": "failed", "started": 1794820801, "finished": 1794820802, "message": "refused: confirmation does not match: type CertManager-restored", "refused": true},
+  {"id": "20261116T093000-e5e5e5", "kind": "engine-backup", "summary": "engine-backup vault", "requested_by": "automated-test", "requested_at": 1794821400, "state": "failed", "started": 1794821401, "finished": 1794821500, "message": "engine lock held"},
+  {"id": "20261116T094000-f6f6f6", "kind": "stage-vm", "summary": "stage-vm Netbox 20261114-110000", "requested_by": "admin", "requested_at": 1794822000, "state": "ok", "started": 1794822001, "finished": 1794822300, "message": "staged"}
+]

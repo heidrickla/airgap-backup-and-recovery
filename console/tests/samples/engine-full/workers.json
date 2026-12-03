@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "updated": "2026-11-17T07:02:11Z",
+  "selected": "cpu",
+  "ingest_mb_per_s": 84.0,
+  "local_only_vms": ["vault"],
+  "backends": [
+    {"id": "cpu", "kind": "cpu", "host": "backups", "gpu": null, "available": true, "status": "free", "reason": "the default backend", "checked": "2026-11-17T07:00:01Z",
+     "bench": {"hash_gb_per_s": 19.2, "network_mb_per_s": null, "end_to_end_gb_per_s": 19.2, "measured": "2026-11-17T07:00:01Z"},
+     "last_run": {"run": "20261117-010000", "used": true, "chunks": 50}, "sample_checks": {"checked": 0, "mismatched": 0}, "self_test": null, "alerts": []},
+    {"id": "worker-a", "kind": "remote-gpu", "host": "198.51.100.2", "gpu": "gpu:NVIDIA GeForce RTX (example)", "available": false, "status": "busy", "reason": "busy: voice call", "checked": "2026-11-17T07:00:02Z",
+     "bench": {"hash_gb_per_s": 9.8, "network_mb_per_s": 95.0, "end_to_end_gb_per_s": 0.093, "measured": "2026-11-15T19:40:00Z"},
+     "last_run": {"run": "20261117-010000", "used": true, "chunks": 100}, "sample_checks": {"checked": 25, "mismatched": 0},
+     "self_test": {"ok": true, "time": "2026-11-17T06:30:00Z", "detail": "35 reference vectors, 64 random chunks match; a corrupted answer was caught"}, "alerts": []},
+    {"id": "worker-b", "kind": "remote-gpu", "host": "198.51.100.219", "gpu": null, "available": true, "status": "free", "reason": "free: no process on the card", "checked": "2026-11-17T07:00:02Z",
+     "bench": null, "last_run": {"run": "20261117-010000", "used": false, "chunks": 0}, "sample_checks": {"checked": 0, "mismatched": 0},
+     "self_test": {"ok": false, "time": "2026-11-17T06:30:00Z", "detail": "random chunk 12 hashed wrong"}, "alerts": []},
+    {"id": "worker-c", "kind": "remote-gpu", "host": "198.51.100.230", "gpu": null, "available": false, "status": "unreachable", "reason": "ssh: connection timed out", "checked": "2026-11-17T07:00:03Z",
+     "bench": null, "last_run": null, "sample_checks": null, "self_test": null, "alerts": []}
+  ]
+}

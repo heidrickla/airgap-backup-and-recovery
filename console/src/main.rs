@@ -1,0 +1,53 @@
+//! Airgap Console: the administrator dashboard for the backup and recovery jobs on the backups VM.
+//!
+//!   airgap-console serve        HTTPS, sign-in, the page and the API (user airgap)
+//!   airgap-console inventory    lists every recovery point into inventory.json, then mails
+//!                               new and cleared alerts (root); [--test-alert] [--alert-state <path>]
+//!   airgap-console act <id>     carries out one action request (root)
+//!   airgap-console overview     prints the page's data as JSON
+//!   airgap-console guest-serve|guest-stop <run>_<vm>_<disk>
+//!                               the read-only guest file system unit (root)
+
+mod act;
+mod alertmail;
+mod b2meta;
+mod browse;
+mod engine;
+mod engine_act;
+mod health;
+mod inventory;
+mod measure;
+mod model;
+mod parse;
+mod paths;
+mod ratio;
+mod reconcile;
+mod recovery;
+mod serve;
+mod site;
+mod sys;
+#[cfg(test)]
+mod testdir;
+mod timefmt;
+mod validate;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("serve") => serve::main(),
+        Some("b2-metrics") => b2meta::main(),
+        Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
+        Some("overview") => serve::print_overview(),
+        Some("act") => act::main(args.get(2)),
+        Some("guest-serve") => engine_act::guest_serve(args.get(2)),
+        Some("guest-stop") => engine_act::guest_stop(args.get(2)),
+        _ => {
+            eprintln!(
+                "usage: airgap-console serve | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | guest-serve <instance> | guest-stop <instance>"
+            );
+            ExitCode::from(2)
+        }
+    }
+}

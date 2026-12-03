@@ -1,0 +1,60 @@
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794135600, "ts": "2026-11-08T11:30:56Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "DONE (4.41 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794135600, "ts": "2026-11-08T12:00:06Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794135600, "ts": "2026-11-08T12:00:06Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (6.32 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794135600, "ts": "2026-11-08T12:45:02Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794135600, "ts": "2026-11-08T12:45:02Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794135600, "ts": "2026-11-08T13:45:50Z", "unit": "vm-image-backup", "vm": "androiddev"}
+{"detail": "DONE (8.2 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794135600, "ts": "2026-11-08T13:45:50Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"duration_s": null, "exit": "0", "job": "vm-image-backup", "name": "VM image backup (whole-VM DR -> B2)", "result": "success", "started_epoch": 1794150132, "ts": "2026-11-08T15:15:49Z", "type": "vm-image"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794150132, "ts": "2026-11-08T15:15:49Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "DONE (3.01 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794150132, "ts": "2026-11-08T15:30:04Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794150132, "ts": "2026-11-08T15:30:04Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "DONE (4.41 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794150132, "ts": "2026-11-08T16:00:33Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794150132, "ts": "2026-11-08T16:00:33Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (6.32 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794150132, "ts": "2026-11-08T16:45:17Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794150132, "ts": "2026-11-08T16:45:17Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794150132, "ts": "2026-11-08T18:00:07Z", "unit": "vm-image-backup", "vm": "androiddev"}
+{"detail": "DONE (8.2 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794150132, "ts": "2026-11-08T18:00:07Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"duration_s": null, "exit": "0", "job": "vm-image-backup", "name": "VM image backup (whole-VM DR -> B2)", "result": "success", "started_epoch": 1794164832, "ts": "2026-11-08T19:15:25Z", "type": "vm-image"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794164832, "ts": "2026-11-08T19:15:25Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "DONE (3.01 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794164832, "ts": "2026-11-08T19:45:38Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794164832, "ts": "2026-11-08T19:45:38Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "DONE (4.48 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794164832, "ts": "2026-11-08T20:15:19Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794164832, "ts": "2026-11-08T20:15:19Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (6.32 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794164832, "ts": "2026-11-08T21:00:09Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794164832, "ts": "2026-11-08T21:00:09Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794164832, "ts": "2026-11-08T22:00:02Z", "unit": "vm-image-backup", "vm": "androiddev"}
+{"detail": "DONE (8.2 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794164832, "ts": "2026-11-08T22:00:02Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"duration_s": null, "exit": "0", "job": "vm-image-backup", "name": "VM image backup (whole-VM DR -> B2)", "result": "success", "started_epoch": 1794179472, "ts": "2026-11-08T23:15:12Z", "type": "vm-image"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794179472, "ts": "2026-11-08T23:15:12Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "DONE (3.01 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794179472, "ts": "2026-11-08T23:45:33Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794179472, "ts": "2026-11-08T23:45:33Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "DONE (4.48 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794179472, "ts": "2026-11-09T00:45:19Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794179472, "ts": "2026-11-09T00:45:19Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (6.32 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794179472, "ts": "2026-11-09T01:45:18Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794179472, "ts": "2026-11-09T01:45:18Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794179472, "ts": "2026-11-09T03:00:34Z", "unit": "vm-image-backup", "vm": "androiddev"}
+{"detail": "DONE (6.65 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794179472, "ts": "2026-11-09T03:00:34Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794195282, "ts": "2026-11-09T03:46:12Z", "type": "app"}
+{"duration_s": 1, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794201825, "ts": "2026-11-09T05:30:45Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794281712, "ts": "2026-11-10T03:45:12Z", "type": "app"}
+{"duration_s": 1, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794288058, "ts": "2026-11-10T05:30:22Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794367905, "ts": "2026-11-11T03:46:12Z", "type": "app"}
+{"duration_s": 1, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794374865, "ts": "2026-11-11T05:31:12Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794454452, "ts": "2026-11-12T03:45:45Z", "type": "app"}
+{"duration_s": 2, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794461112, "ts": "2026-11-12T05:30:42Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794540645, "ts": "2026-11-13T03:30:52Z", "type": "app"}
+{"duration_s": 3, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794547572, "ts": "2026-11-13T05:31:02Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794627025, "ts": "2026-11-14T03:31:06Z", "type": "app"}
+{"duration_s": 2, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794633885, "ts": "2026-11-14T05:30:25Z", "type": "git-mirror"}
+{"duration_s": 0, "exit": "0", "job": "ucm-backup-pull", "name": "UCM backup pull (Root CA)", "result": "success", "started_epoch": 1794713585, "ts": "2026-11-15T03:45:25Z", "type": "app"}
+{"duration_s": 10, "exit": "2", "job": "git-mirror-backup", "name": "git mirror backup (all repos)", "result": "exit-code", "started_epoch": 1794719845, "ts": "2026-11-15T05:31:05Z", "type": "git-mirror"}
+{"duration_s": null, "exit": "0", "job": "vm-image-backup", "name": "VM image backup (whole-VM DR -> B2)", "result": "success", "started_epoch": 1794740405, "ts": "2026-11-15T11:00:29Z", "type": "vm-image"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794740405, "ts": "2026-11-15T11:00:29Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "DONE (3.03 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794740405, "ts": "2026-11-15T11:15:32Z", "unit": "vm-image-backup", "vm": "CertManager"}
+{"detail": "DONE (4.02 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794740405, "ts": "2026-11-15T11:15:32Z", "unit": "vm-image-backup", "vm": "Netbox"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794740405, "ts": "2026-11-15T11:15:32Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (7.8 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794740405, "ts": "2026-11-15T11:15:32Z", "unit": "vm-image-backup", "vm": "zabbix"}
+{"detail": "clone started; no terminal line seen", "kind": "vm", "outcome": "started", "run_epoch": 1794740405, "ts": "2026-11-15T11:30:14Z", "unit": "vm-image-backup", "vm": "androiddev"}
+{"detail": "DONE (6.55 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794740405, "ts": "2026-11-15T11:30:14Z", "unit": "vm-image-backup", "vm": "authentik"}
+{"detail": "DONE (27.59 GB)", "kind": "vm", "outcome": "success", "run_epoch": 1794740405, "ts": "2026-11-15T12:01:25Z", "unit": "vm-image-backup", "vm": "androiddev"}

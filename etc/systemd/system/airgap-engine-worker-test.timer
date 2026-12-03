@@ -1,0 +1,9 @@
+[Unit]
+Description=Airgap engine hash worker self-test, daily 12:30 Central
+
+[Timer]
+OnCalendar=*-*-* 12:30:00 America/Chicago
+Persistent=true
+
+[Install]
+WantedBy=timers.target

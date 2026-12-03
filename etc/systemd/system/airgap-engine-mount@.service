@@ -1,0 +1,15 @@
+# One read-only FUSE mount of a store snapshot. Instance: <run>_<vm>, e.g. 20261116-070000_CertManager.
+# Mounted at /run/airgap-engine/mnt/<vm>/<run>; started by `airgap-engine mount`, stopped by `unmount`.
+[Unit]
+Description=airgap-engine read-only mount of snapshot %i
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/airgap-engine mount-serve %i
+# A busy mount (a reader still closing) is not a failure: ExecStopPost unmounts it lazily.
+ExecStop=-/usr/local/bin/airgap-engine mount-stop %i
+ExecStopPost=/usr/local/bin/airgap-engine mount-stop %i --post
+TimeoutStartSec=180
+TimeoutStopSec=60

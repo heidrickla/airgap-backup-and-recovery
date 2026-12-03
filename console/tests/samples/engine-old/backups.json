@@ -1,0 +1,8 @@
+{
+  "updated": "2026-11-16T00:54:07Z",
+  "store": {"path": "/var/backups/vmimages/airgap-store", "bytes": 2799414461, "packs": 43},
+  "vms": {
+    "CertManager": {"snapshot": "20261116-005230_CertManager", "run": "20261116-005230", "time": "2026-11-16T00:54:07Z", "logical_bytes": 42949685486,
+      "stats": {"bytes": 6990000000, "new_bytes": 6150959342, "stored_bytes": 2799129893}}
+  }
+}

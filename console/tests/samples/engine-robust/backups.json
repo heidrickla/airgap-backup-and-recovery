@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "updated": "2026-11-15T12:05:00Z",
+  "store": {
+    "bytes_at": "2026-11-15T12:05:00Z",
+    "path": "/var/backups/vmimages/airgap-store",
+    "bytes": 7600000000,
+    "packs": 120,
+    "chunks": 90000
+  },
+  "last_run": null,
+  "vms": {},
+  "health": {
+    "space": {
+      "store": {"label": "store disk /var/backups/vmimages", "path": "/var/backups/vmimages", "mounted": true, "free_bytes": 20000000000, "total_bytes": 300000000000, "floor_bytes": 15000000000, "warn_bytes": 30000000000, "level": "low"},
+      "root": {"label": "root disk / (holds /var/lib/airgap-engine)", "path": "/", "mounted": true, "free_bytes": 5000000000, "total_bytes": 19700000000, "floor_bytes": 512000000, "warn_bytes": 2000000000, "level": "ok"},
+      "scratch": {"label": "scratch disk /srv/airgap-scratch", "path": "/srv/airgap-scratch", "mounted": false, "level": "unmounted", "floor_bytes": 20000000000, "warn_bytes": 40000000000}
+    },
+    "gc": {
+      "last_finished": "2026-11-12T20:00:00Z",
+      "age_seconds": 320100,
+      "deferred_since": "2026-11-13T20:00:00Z",
+      "deferred_seconds": 233700,
+      "deferred_reason": "20261113-070000_Netbox is mounted but its manifest is gone",
+      "failing_since": null,
+      "last_error": null,
+      "mounted": ["20261113-070000_Netbox"],
+      "compaction_skipped": null
+    },
+    "quarantined_packs": [
+      {"name": "ef56", "from": "/var/backups/vmimages/airgap-store/packs/ef/ef56.pack", "path": "/var/backups/vmimages/airgap-store/quarantine/ef56.pack", "error": "pack ef56: index does not authenticate", "time": "2026-11-15T12:03:00Z"}
+    ],
+    "unreadable_packs": [],
+    "damaged_snapshots": [
+      {"snapshot": "20261113-070000_Netbox", "missing_chunks": 3},
+      {"snapshot": "20261113-070000_zabbix", "missing_chunks": 1}
+    ],
+    "unreadable_snapshots": [],
+    "alerts": [
+      "the store disk /var/backups/vmimages has 20 GB free (low; refused below 15 GB)",
+      "the scratch disk /srv/airgap-scratch is not mounted",
+      "garbage collection has not finished for 3 days",
+      "garbage collection deferred for 2 days: 20261113-070000_Netbox is mounted but its manifest is gone",
+      "1 pack(s) in quarantine: ef56",
+      "snapshot 20261113-070000_Netbox is damaged: 3 chunk(s) missing",
+      "snapshot 20261113-070000_zabbix is damaged: 1 chunk(s) missing"
+    ]
+  },
+  "leftovers": [
+    {"job": "backup-20261115-120000-4242", "cmd": "backup", "kind": "proxy-disk", "what": "[ds1] vault/vault.vmdk attached to airgap-proxy-192.0.2.12", "since": "2026-11-15T12:01:00Z", "attempts": 2, "last_error": "[unknown] device.remove: connection reset"}
+  ]
+}

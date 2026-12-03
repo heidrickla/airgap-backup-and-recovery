@@ -1,0 +1,11 @@
+[Unit]
+Description=Airgap engine nightly offsite copy at 01:30 Central
+
+[Timer]
+# Half an hour after airgap-engine-backup (01:00 Central), in the same time zone so the gap holds
+# across daylight saving.
+OnCalendar=*-*-* 01:30:00 America/Chicago
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "updated": "2026-11-16T05:43:16Z",
+  "vms": {
+    "CertManager": {
+      "datastore": "",
+      "datastores": [],
+      "exports": [],
+      "host": "",
+      "run": "",
+      "since": "2026-11-16T05:43:16Z",
+      "status": "removed",
+      "vm": "zz-instant-CertManager"
+    }
+  }
+}

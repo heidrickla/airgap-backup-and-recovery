@@ -1,0 +1,58 @@
+[
+ {
+  "Path": "20261115-110005/zz-imgexport-CertManager/zz-imgexport-CertManager.ovf",
+  "Name": "zz-imgexport-CertManager.ovf",
+  "Size": 10716,
+  "ModTime": "2026-11-15T11:01:51.966Z",
+  "IsDir": false
+ },
+ {
+  "Path": "20261115-110005/zz-imgexport-CertManager/zz-imgexport-CertManager-disk-0.vmdk",
+  "Name": "zz-imgexport-CertManager-disk-0.vmdk",
+  "Size": 3254297088,
+  "ModTime": "2026-11-15T11:01:51.943Z",
+  "IsDir": false
+ },
+ {
+  "Path": "20261108-231112/zz-imgexport-CertManager/zz-imgexport-CertManager.ovf",
+  "Name": "zz-imgexport-CertManager.ovf",
+  "Size": 10716,
+  "ModTime": "2026-11-08T23:24:47.594Z",
+  "IsDir": false
+ },
+ {
+  "Path": "20261108-231112/zz-imgexport-CertManager/zz-imgexport-CertManager-disk-0.vmdk",
+  "Name": "zz-imgexport-CertManager-disk-0.vmdk",
+  "Size": 3227450368,
+  "ModTime": "2026-11-08T23:24:47.577Z",
+  "IsDir": false
+ },
+ {
+  "Path": "20261108-231112",
+  "Name": "20261108-231112",
+  "Size": -1,
+  "ModTime": "2026-11-15T23:20:15.157Z",
+  "IsDir": true
+ },
+ {
+  "Path": "20261108-231112/zz-imgexport-CertManager",
+  "Name": "zz-imgexport-CertManager",
+  "Size": -1,
+  "ModTime": "2026-11-15T23:20:15.157Z",
+  "IsDir": true
+ },
+ {
+  "Path": "20261115-110005",
+  "Name": "20261115-110005",
+  "Size": -1,
+  "ModTime": "2026-11-15T23:20:15.157Z",
+  "IsDir": true
+ },
+ {
+  "Path": "20261115-110005/zz-imgexport-CertManager",
+  "Name": "zz-imgexport-CertManager",
+  "Size": -1,
+  "ModTime": "2026-11-15T23:20:15.157Z",
+  "IsDir": true
+ }
+]

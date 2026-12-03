@@ -1,0 +1,1 @@
+{"schema": 2, "updated": "2026-11-16T00:54:13Z", "selected": "cpu", "backends": [{"id": "cpu", "available": true, "bench": {"hash_gb_per_s": 19.2}}]}

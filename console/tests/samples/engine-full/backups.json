@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "updated": "2026-11-17T01:20:00Z",
+  "store": {"bytes_at": "2026-11-17T01:20:00Z", "path": "/var/backups/vmimages/airgap-store", "bytes": 7600000000, "packs": 110, "chunks": 15000, "format": "airgap-store v1", "compression": "zstd-3", "cipher": "xchacha20poly1305", "policy": {"daily": 7, "weekly": 4, "monthly": 6, "annual": 1}},
+  "last_run": null,
+  "vms": {
+    "CertManager": [
+      {"snapshot": "20261117-010000_CertManager", "run": "20261117-010000", "time": "2026-11-17T01:03:00Z", "logical_bytes": 42949685486,
+       "files": [{"name": "disk0.raw", "bytes": 42949672960, "chunks": 40960}, {"name": "manifest.json", "bytes": 622, "chunks": 1}],
+       "stats": {"bytes": 52428800, "chunks": 50, "new_bytes": 31457280, "new_chunks": 30, "stored_bytes": 9437184},
+       "ingest_bytes_per_s": 80000000.0, "hash_backend": "cpu", "consistency": "quiesced", "transport": "vadp-http-range"},
+      {"snapshot": "20261116-005413_CertManager", "run": "20261116-005413", "time": "2026-11-16T01:01:10Z", "logical_bytes": 42949685486,
+       "files": [{"name": "disk0.raw", "bytes": 42949672960, "chunks": 40960}],
+       "stats": {"bytes": 12595438, "chunks": 15, "new_bytes": 10489602, "new_chunks": 12, "stored_bytes": 1746639},
+       "ingest_bytes_per_s": null, "hash_backend": "cpu"}
+    ],
+    "Netbox": [
+      {"snapshot": "20261117-010000_Netbox", "run": "20261117-010000", "time": "2026-11-17T01:05:00Z", "logical_bytes": 42949694849,
+       "files": [{"name": "disk0.raw", "bytes": 42949672960, "chunks": 40960}, {"name": "disk1.raw", "bytes": 1073741824, "chunks": 1024}],
+       "stats": {"bytes": 104857600, "chunks": 100, "new_bytes": 41943040, "new_chunks": 40, "stored_bytes": 15728640},
+       "ingest_bytes_per_s": 79000000.0, "hash_backend": "worker-a", "meta": {"consistency": "crash-consistent", "transport": "vadp-http-range"}}
+    ]
+  }
+}

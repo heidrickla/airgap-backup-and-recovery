@@ -1,0 +1,29 @@
+TimersCalendar={ OnCalendar=*-*-* 05:15:00 ; next_elapse=@1794806100 }
+NextElapseUSecRealtime=Mon 2026-11-16 05:26:44 UTC
+LastTriggerUSec=Sun 2026-11-15 05:17:25 UTC
+Id=git-mirror-backup.timer
+ActiveState=active
+UnitFileState=enabled
+
+Result=exit-code
+ExecMainStartTimestamp=@1794719845
+ExecMainExitTimestamp=@1794719855
+ExecMainStatus=2
+Id=git-mirror-backup.service
+Description=Bare-mirror backup of every GitHub repo (ADR-0005 made GitHub the only copy)
+ActiveState=failed
+SubState=failed
+InvocationID=5b8fbb377ffe4dd88f8bf8db7777ee46
+
+TimersCalendar={ OnCalendar=Sun *-*-* 05:00:00 America/Chicago ; next_elapse=@1795345200 }
+NextElapseUSecRealtime=Sun 2026-11-22 11:00:00 UTC
+Id=vm-image-backup.timer
+
+TimersCalendar={ OnCalendar=*-*-* *:00/15:00 ; next_elapse=@1794785400 }
+NextElapseUSecRealtime=Sun 2026-11-15 23:30:44 UTC
+Id=backup-history.timer
+
+TimersMonotonic={ OnUnitActiveUSec=30min ; next_elapse=3month 4d 21h 15min 45.052242s }
+TimersMonotonic={ OnBootUSec=5min ; next_elapse=5min }
+NextElapseUSecRealtime=
+Id=job-retry.timer

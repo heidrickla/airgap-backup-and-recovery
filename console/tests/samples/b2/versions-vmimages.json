@@ -1,0 +1,10 @@
+{
+  "files": [
+    {"action": "upload", "fileName": "a/export.ovf", "fileId": "id-a-2", "contentLength": 3000, "uploadTimestamp": 1795500000000},
+    {"action": "upload", "fileName": "a/export.ovf", "fileId": "id-a-1", "contentLength": 2000, "uploadTimestamp": 1795400000000},
+    {"action": "upload", "fileName": "b/disk.vmdk", "fileId": "id-b-1", "contentLength": 500, "uploadTimestamp": 1795400000000},
+    {"action": "hide", "fileName": "c/old.vmdk", "fileId": "id-c-2", "contentLength": 0, "uploadTimestamp": 1795300000000}
+  ],
+  "nextFileId": null,
+  "nextFileName": null
+}

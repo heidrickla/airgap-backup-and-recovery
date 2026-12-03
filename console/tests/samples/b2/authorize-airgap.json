@@ -1,0 +1,19 @@
+{
+  "accountId": "5f00daccount",
+  "apiInfo": {
+    "storageApi": {
+      "absoluteMinimumPartSize": 5000000,
+      "apiUrl": "https://api004.backblazeb2.com",
+      "allowed": {
+        "buckets": [{"id": "bucket-airgap", "name": "lh-airgap-store"}],
+        "capabilities": ["listBuckets", "listFiles", "readFiles", "writeFiles", "readBucketRetentions", "writeBucketRetentions", "readFileRetentions", "writeFileRetentions", "readBucketEncryption", "bypassGovernance"],
+        "namePrefix": null
+      },
+      "downloadUrl": "https://f004.backblazeb2.com",
+      "recommendedPartSize": "100000000",
+      "s3ApiUrl": "https://s3.us-west-004.backblazeb2.com"
+    }
+  },
+  "applicationKeyExpirationTimestamp": 1830000000000,
+  "authorizationToken": "4_planted_airgap_token_5555"
+}

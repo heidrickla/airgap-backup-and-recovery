@@ -1,0 +1,66 @@
+{
+ "virtualMachines": [
+  {
+   "name": "CertManager",
+   "summary": {
+    "storage": {
+     "committed": 11371742736,
+     "uncommitted": 35959865344,
+     "unshared": 6989808170,
+     "timestamp": "2026-11-15T23:10:31.630787Z"
+    }
+   },
+   "config": {
+    "files": {
+     "vmPathName": "[esxi-3] CertManager/CertManager.vmx"
+    }
+   },
+   "runtime": {
+    "host": {
+     "type": "HostSystem",
+     "value": "host-1017"
+    },
+    "powerState": "poweredOn"
+   },
+   "resourcePool": {
+    "type": "ResourcePool",
+    "value": "resgroup-1007"
+   },
+   "parent": {
+    "type": "Folder",
+    "value": "group-v9"
+   }
+  },
+  {
+   "name": "zabbix",
+   "summary": {
+    "storage": {
+     "committed": 22349007256,
+     "uncommitted": 24983371776,
+     "unshared": 17966301733,
+     "timestamp": "2026-11-15T23:10:31.633525Z"
+    }
+   },
+   "config": {
+    "files": {
+     "vmPathName": "[esxi-3] zabbix/zabbix.vmx"
+    }
+   },
+   "runtime": {
+    "host": {
+     "type": "HostSystem",
+     "value": "host-1017"
+    },
+    "powerState": "poweredOn"
+   },
+   "resourcePool": {
+    "type": "ResourcePool",
+    "value": "resgroup-1007"
+   },
+   "parent": {
+    "type": "Folder",
+    "value": "group-v9"
+   }
+  }
+ ]
+}

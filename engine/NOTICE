@@ -1,0 +1,16 @@
+airgap-engine
+
+src/nfc.rs (the NBDSSL client) follows the NFC wire layout documented by OpenVDDK:
+the connection sequence, the classic and AIO frame layouts, the open, read and close
+payloads, and the zero-skip encoding. The code is our own; no OpenVDDK code is linked.
+OpenVDDK's notice follows.
+
+OpenVDDK
+Copyright 2026 Andrija Panić and the OpenVDDK contributors
+OpenVDDK was originally written by Andrija Panić.
+Licensed under the Apache License, Version 2.0 (see
+https://www.apache.org/licenses/LICENSE-2.0). The third-party modules compiled into binary
+builds, and their licences, are listed in THIRD-PARTY-NOTICES.
+VMware, vSphere, vCenter, ESXi and VDDK are trademarks of Broadcom Inc. or its subsidiaries.
+OpenVDDK is independent and is not affiliated with or endorsed by Broadcom Inc. or its
+subsidiaries.

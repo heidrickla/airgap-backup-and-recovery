@@ -1,0 +1,14 @@
+{
+  "id": "20261116T070000-999999",
+  "kind": "verify-mirror",
+  "summary": "verify-mirror gitea/example/airgap-backup-and-recovery",
+  "requested_by": "admin",
+  "requested_at": 1794812400,
+  "state": "ok",
+  "started": 1794812401,
+  "finished": 1794812460,
+  "message": "git fsck clean",
+  "download": null,
+  "download_name": null,
+  "stage": null
+}

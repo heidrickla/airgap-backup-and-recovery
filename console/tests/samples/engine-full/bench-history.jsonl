@@ -1,0 +1,4 @@
+{"end_to_end_gb_per_s":19.221,"gpu":null,"hash_gb_per_s":19.221,"host":"backups","id":"cpu","ingest_mb_per_s":null,"network_mb_per_s":null,"time":"2026-11-16T00:54:13Z"}
+{"end_to_end_gb_per_s":0.091,"gpu":"gpu:NVIDIA GeForce RTX (example)","hash_gb_per_s":9.6,"host":"198.51.100.2","id":"worker-a","ingest_mb_per_s":84.0,"network_mb_per_s":93.0,"time":"2026-11-15T18:40:00Z"}
+{"end_to_end_gb_per_s":0.093,"gpu":"gpu:NVIDIA GeForce RTX (example)","hash_gb_per_s":9.8,"host":"198.51.100.2","id":"worker-a","ingest_mb_per_s":84.0,"network_mb_per_s":95.0,"time":"2026-11-15T19:40:00Z"}
+{"end_to_end_gb_per_s":19.2,"gpu":null,"hash_gb_per_s":19.2,"host":"backups","id":"cpu","ingest_mb_per_s":84.0,"network_mb_per_s":null,"time":"2026-11-17T07:00:01Z"}

@@ -1,0 +1,38 @@
+{
+  "backends": [
+    {
+      "alerts": [],
+      "available": true,
+      "bench": {
+        "end_to_end_gb_per_s": 17.223,
+        "hash_gb_per_s": 17.223,
+        "measured": "2026-11-16T01:17:29Z",
+        "network_mb_per_s": null
+      },
+      "checked": "2026-11-16T01:17:29Z",
+      "gpu": null,
+      "host": "backups",
+      "id": "cpu",
+      "kind": "cpu",
+      "last_run": {
+        "chunks": 0,
+        "run": "20261116-011729",
+        "used": true
+      },
+      "reason": "the default backend",
+      "sample_checks": {
+        "checked": 0,
+        "mismatched": 0
+      },
+      "self_test": null,
+      "status": "free"
+    }
+  ],
+  "ingest_mb_per_s": 76.6,
+  "local_only_vms": [
+    "vault"
+  ],
+  "schema": 1,
+  "selected": "cpu",
+  "updated": "2026-11-16T01:19:31Z"
+}
