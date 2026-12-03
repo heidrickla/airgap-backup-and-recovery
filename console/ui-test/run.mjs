@@ -77,6 +77,9 @@ class Cdp {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 let chrome = null;
+// Settles when Chromium has exited, however it ended: made at the spawn, so a Chromium that died
+// before the teardown (by a signal, with exitCode still null) is not waited for again.
+let chromeExited = null;
 let profile = null;
 
 async function main() {
@@ -93,6 +96,10 @@ async function main() {
   // Its own process group, so the teardown kills every Chromium process at once: a helper left
   // running writes into the profile after it is removed.
   chrome = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, TMPDIR: profile }, detached: true });
+  chromeExited = new Promise((r) => {
+    chrome.once("exit", r);
+    chrome.once("error", r); // a spawn that failed has no exit to wait for
+  });
   const wsUrl = await new Promise((ok, fail) => {
     let err = "";
     const t = setTimeout(() => fail(new Error("chromium gave no DevTools address in 20 seconds:\n" + err)), 20000);
@@ -104,7 +111,8 @@ async function main() {
         ok(m[1]);
       }
     });
-    chrome.on("exit", (c) => fail(new Error(`chromium exited (${c}):\n${err}`)));
+    chrome.on("exit", (c, sig) => fail(new Error(`chromium exited (${c ?? sig}):\n${err}`)));
+    chrome.on("error", (e) => fail(new Error(`chromium did not start: ${e.message}`)));
   });
   const ws = new WebSocket(wsUrl);
   await new Promise((ok, fail) => {
@@ -501,11 +509,8 @@ try {
   code = 1;
 } finally {
   clearTimeout(guard);
-  if (chrome && chrome.exitCode === null) {
-    const exited = new Promise((r) => chrome.once("exit", r));
-    killChrome();
-    await exited;
-  } else killChrome();
+  killChrome();
+  if (chromeExited) await chromeExited;
   server.close();
   if (profile) fs.rmSync(profile, { recursive: true, force: true });
 }

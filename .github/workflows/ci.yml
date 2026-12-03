@@ -74,5 +74,10 @@ jobs:
       - name: Script syntax
         run: bash tools/gate.sh node-check
 
+      # The runner's AppArmor blocks unprivileged user namespaces, so Chrome's sandbox cannot
+      # start ("No usable sandbox!"). Allowing them on this throwaway VM keeps the sandbox on.
+      - name: Allow user namespaces for Chrome's sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: The page in headless Chrome
         run: bash tools/gate.sh ui-test
