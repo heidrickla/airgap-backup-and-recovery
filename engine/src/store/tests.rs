@@ -677,3 +677,72 @@ fn gc_keeps_the_copy_of_a_chunk_that_reads_when_the_indexed_copy_is_damaged() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Chunk lengths `ingest` cuts `data` into, with the repository's chunk size `avg`.
+fn cut_lengths(avg: u32, data: &[u8]) -> Vec<u32> {
+    let t = TempDir::new("cdc-pin");
+    Repo::init(&t.0, &KEY, avg, 64 << 20).unwrap();
+    let mut repo = Repo::open(&t.0, &KEY).unwrap();
+    let mut w = repo.writer();
+    let e = w
+        .ingest("f", data, &Cpu, &mut IngestStats::default())
+        .unwrap();
+    e.chunks.iter().map(|c| c.1).collect()
+}
+
+/// A digest of a boundary list, so long lists are pinned too.
+fn lengths_digest(lens: &[u32]) -> String {
+    let bytes: Vec<u8> = lens.iter().flat_map(|n| n.to_le_bytes()).collect();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+/// Chunk boundaries are part of the format: a different cut for the same bytes would stop new
+/// backups deduplicating against old ones. These were recorded under fastcdc 3.2.1.
+#[test]
+fn chunk_boundaries_are_pinned_for_fixed_input() {
+    let random = pseudo_random(0xC0FFEE, 8 << 20);
+    let disk = disk_like(7, 8 << 20);
+    let prod = cut_lengths(1 << 20, &random);
+    assert_eq!(prod, PINNED_PROD_RANDOM, "1 MiB average, random");
+    for (what, avg, data, count, digest) in [
+        (
+            "16 KiB random",
+            16 << 10,
+            &random,
+            PINNED_SMALL_RANDOM.0,
+            PINNED_SMALL_RANDOM.1,
+        ),
+        (
+            "16 KiB disk-like",
+            16 << 10,
+            &disk,
+            PINNED_SMALL_DISK.0,
+            PINNED_SMALL_DISK.1,
+        ),
+        (
+            "1 MiB disk-like",
+            1 << 20,
+            &disk,
+            PINNED_PROD_DISK.0,
+            PINNED_PROD_DISK.1,
+        ),
+    ] {
+        let lens = cut_lengths(avg, data);
+        assert_eq!(lens.len(), count, "{what}: chunk count");
+        assert_eq!(lengths_digest(&lens), digest, "{what}: boundaries");
+    }
+}
+
+const PINNED_PROD_RANDOM: [u32; 5] = [1606096, 2796461, 1691715, 1191500, 1102836];
+const PINNED_SMALL_RANDOM: (usize, &str) = (
+    412,
+    "ad7cba2eb8c62767a3d5248eb9185e29ac85d7b95280b959dd99c5fb08f7fbe1",
+);
+const PINNED_SMALL_DISK: (usize, &str) = (
+    268,
+    "27ba29c9d0b2f1004b6f74eb2d5731060bbfd83d49fd96e0e48d44a5471e481d",
+);
+const PINNED_PROD_DISK: (usize, &str) = (
+    5,
+    "806af06f42eb8ab45eb9fdecf7e2b9d8d7bfce8607be9831904474593b0283ab",
+);

@@ -999,7 +999,8 @@ impl Writer<'_> {
             self.repo.cfg.chunk_avg,
             self.repo.cfg.chunk_max,
         );
-        let mut cdc = fastcdc::v2020::StreamCDC::new(input, min, avg, max);
+        let mut cdc =
+            fastcdc::v2020::StreamCDC::new(input, min as usize, avg as usize, max as usize);
         let mut entry = FileEntry {
             name: name.to_string(),
             size: 0,
