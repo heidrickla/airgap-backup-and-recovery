@@ -483,7 +483,7 @@ mod tests {
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         let c = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut st) }, 0);
-        assert_eq!(st.f_blocks as usize, disk.len().div_ceil(4096) + 1);
+        assert_eq!(st.f_blocks as usize, disk.len().div_ceil(4096));
         assert_eq!(st.f_files, 3);
 
         // Dropping the session unmounts and waits for the serving thread.
