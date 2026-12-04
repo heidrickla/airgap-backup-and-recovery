@@ -106,7 +106,7 @@ pub fn serve(name: &str) -> Res<()> {
     let (vm, run) = split(name)?;
     let dir = dir_of(&vm, &run);
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let mut session = {
+    let session = {
         // Shared GC lock while the pack index is loaded and until the mount shows in mountinfo:
         // GC cannot move chunks meanwhile, and from then on it pins every pack holding a chunk
         // of this snapshot.
@@ -123,7 +123,6 @@ pub fn serve(name: &str) -> Res<()> {
     sd_notify("READY=1");
     write_state();
     let served = session.run();
-    drop(session);
     let _ = fs::remove_dir(&dir);
     let _ = fs::remove_dir(dir.parent().unwrap_or(&dir));
     write_state();

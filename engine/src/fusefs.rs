@@ -6,11 +6,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
-    FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyData,
-    ReplyDirectory, ReplyEntry, ReplyOpen, ReplyStatfs, Request,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    KernelConfig, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyEntry, ReplyOpen, ReplyStatfs, Request, SessionACL,
 };
 
 use crate::hash::Id;
@@ -110,13 +112,20 @@ fn made_files(files: &[FileReader], controller: &str) -> Vec<Made> {
         .collect()
 }
 
+/// Decrypted chunks with their insertion order, evicted oldest first.
+#[derive(Default)]
+struct Cache {
+    chunks: HashMap<Id, std::sync::Arc<Vec<u8>>>,
+    order: VecDeque<Id>,
+}
+
 pub struct SnapFs {
     repo: Repo,
     files: Vec<FileReader>,
     made: Vec<Made>,
     time: SystemTime,
-    cache: HashMap<Id, std::sync::Arc<Vec<u8>>>,
-    order: VecDeque<Id>,
+    /// Behind a lock because the file system trait takes `&self`.
+    cache: Mutex<Cache>,
 }
 
 impl SnapFs {
@@ -131,8 +140,7 @@ impl SnapFs {
             made: made_files(&files, &controller),
             files,
             time,
-            cache: HashMap::new(),
-            order: VecDeque::new(),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
@@ -164,7 +172,7 @@ impl SnapFs {
             (FileType::RegularFile, self.size_of(ino)?, 0o444, 1)
         };
         Some(FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size,
             blocks: size.div_ceil(512),
             atime: self.time,
@@ -182,7 +190,7 @@ impl SnapFs {
         })
     }
 
-    fn read_range(&mut self, ino: u64, offset: u64, size: usize) -> Res<Vec<u8>> {
+    fn read_range(&self, ino: u64, offset: u64, size: usize) -> Res<Vec<u8>> {
         let idx = ino.checked_sub(2).ok_or("no such file")? as usize;
         if let Some(m) = idx
             .checked_sub(self.files.len())
@@ -192,101 +200,107 @@ impl SnapFs {
             let to = from.saturating_add(size).min(m.data.len());
             return Ok(m.data[from..to].to_vec());
         }
-        let SnapFs {
-            repo,
-            files,
-            cache,
-            order,
-            ..
-        } = self;
-        let f = files.get(idx).ok_or("no such file")?;
+        let f = self.files.get(idx).ok_or("no such file")?;
+        // Held for the whole read, so concurrent reads never fetch one chunk twice.
+        let mut guard = self.cache.lock().map_err(|_| "chunk cache lock poisoned")?;
+        let Cache { chunks, order } = &mut *guard;
         f.read(offset, size, |id| {
-            if let Some(d) = cache.get(id) {
+            if let Some(d) = chunks.get(id) {
                 return Ok(d.clone());
             }
-            let d = std::sync::Arc::new(repo.read_chunk(id)?);
+            let d = std::sync::Arc::new(self.repo.read_chunk(id)?);
             if order.len() >= CACHE_CHUNKS
                 && let Some(old) = order.pop_front()
             {
-                cache.remove(&old);
+                chunks.remove(&old);
             }
             order.push_back(*id);
-            cache.insert(*id, d.clone());
+            chunks.insert(*id, d.clone());
             Ok(d)
         })
     }
 }
 
 impl Filesystem for SnapFs {
-    fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), libc::c_int> {
+    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
         Ok(())
     }
 
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        if parent != ROOT {
-            return reply.error(libc::ENOENT);
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if parent.0 != ROOT {
+            return reply.error(Errno::ENOENT);
         }
         let found = self
             .names()
             .find(|(_, n)| OsStr::new(n) == name)
             .map(|(ino, _)| ino);
         match found.and_then(|ino| self.attr(ino)) {
-            Some(a) => reply.entry(&TTL, &a, 0),
-            None => reply.error(libc::ENOENT),
+            Some(a) => reply.entry(&TTL, &a, Generation(0)),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match self.attr(ino) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.attr(ino.0) {
             Some(a) => reply.attr(&TTL, &a),
-            None => reply.error(libc::ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        if ino == ROOT || self.attr(ino).is_none() {
-            return reply.error(libc::ENOENT);
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        if ino.0 == ROOT || self.attr(ino.0).is_none() {
+            return reply.error(Errno::ENOENT);
         }
-        if flags & libc::O_ACCMODE != libc::O_RDONLY {
-            return reply.error(libc::EROFS);
+        if flags.acc_mode() != OpenAccMode::O_RDONLY {
+            return reply.error(Errno::EROFS);
         }
-        // FOPEN_KEEP_CACHE: the content never changes.
-        reply.opened(0, 1 << 1);
+        // The content never changes, so the kernel keeps its cache across opens.
+        reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if ino == ROOT || offset < 0 {
-            return reply.error(libc::EINVAL);
+        if ino.0 == ROOT {
+            return reply.error(Errno::EINVAL);
         }
-        match self.read_range(ino, offset as u64, size as usize) {
+        match self.read_range(ino.0, offset, size as usize) {
             Ok(d) => reply.data(&d),
             Err(e) => {
-                log(&format!("read refused (ino {ino}, offset {offset}): {e}"));
-                reply.error(libc::EIO)
+                log(&format!(
+                    "read refused (ino {}, offset {offset}): {e}",
+                    ino.0
+                ));
+                reply.error(Errno::EIO)
             }
         }
     }
 
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        if ino != ROOT {
-            return reply.error(libc::ENOTDIR);
+        if ino.0 != ROOT {
+            return reply.error(Errno::ENOTDIR);
         }
         let mut entries: Vec<(u64, FileType, String)> = vec![
             (ROOT, FileType::Directory, ".".into()),
@@ -296,14 +310,14 @@ impl Filesystem for SnapFs {
             entries.push((ino, FileType::RegularFile, name.to_string()));
         }
         for (i, (ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(ino, (i + 1) as i64, kind, name) {
+            if reply.add(INodeNo(ino), (i + 1) as u64, kind, name) {
                 break;
             }
         }
         reply.ok();
     }
 
-    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let total: u64 = self.files.iter().map(FileReader::size).sum();
         reply.statfs(
             total.div_ceil(4096),
@@ -319,16 +333,19 @@ impl Filesystem for SnapFs {
 }
 
 /// Mount options: read-only, visible to root's other tools (libguestfs, knfsd).
-pub fn options(name: &str) -> Vec<MountOption> {
-    vec![
+pub fn options(name: &str) -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![
         MountOption::RO,
         MountOption::FSName(format!("airgap:{name}")),
         MountOption::Subtype("airgap".into()),
-        MountOption::AllowOther,
         MountOption::NoExec,
         MountOption::NoSuid,
         MountOption::NoDev,
-    ]
+    ];
+    // allow_other: libguestfs and knfsd run as other users.
+    config.acl = SessionACL::All;
+    config
 }
 
 #[cfg(test)]
@@ -348,7 +365,7 @@ mod tests {
         let mut restored = Vec::new();
         repo.restore_file(&s.files[0], &mut restored).unwrap();
         assert_eq!(restored, disk);
-        let mut fs = SnapFs::new(repo, s);
+        let fs = SnapFs::new(repo, s);
         assert_eq!(fs.attr(2).unwrap().size, disk.len() as u64);
         // Sequential 128 KiB reads, as the kernel issues them.
         let mut whole = Vec::new();
@@ -389,7 +406,6 @@ mod tests {
         let s = backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &disk)]);
         let fs = SnapFs::new(repo, s);
         let (ino, _) = fs.names().find(|(_, n)| *n == "disk0.vmdk").unwrap();
-        let mut fs = fs;
         let size = fs.attr(ino).unwrap().size as usize;
         let text = String::from_utf8(fs.read_range(ino, 0, size + 10).unwrap()).unwrap();
         let sectors = disk.len() / 512;
@@ -404,5 +420,74 @@ mod tests {
         assert_eq!(fs.attr(2).unwrap().size, disk.len() as u64);
         assert!(fs.attr(ino + 1).is_none());
         assert_eq!(fs.names().count(), 2);
+    }
+
+    /// The callbacks answer a real kernel mount: lookup, getattr, open (read-only), read,
+    /// readdir and statfs, through `fuser`'s session. Skipped where `/dev/fuse` is unusable.
+    #[test]
+    fn a_real_mount_serves_the_snapshot_read_only() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_err()
+        {
+            eprintln!("skipped: /dev/fuse is not usable here");
+            return;
+        }
+        let t = TempDir::new("fusemount");
+        let mut repo = small_repo(&t);
+        let disk = disk_like(43, 2 * 1024 * 1024 + 77);
+        let s = backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &disk)]);
+        let at = t.0.join("mnt");
+        std::fs::create_dir(&at).unwrap();
+        let mut config = options("test");
+        config.acl = SessionACL::Owner;
+        let session = match fuser::Session::new(SnapFs::new(repo, s), &at, &config) {
+            Ok(s) => s.spawn().unwrap(),
+            Err(e) => {
+                eprintln!("skipped: cannot mount here: {e}");
+                return;
+            }
+        };
+
+        let mut names: Vec<String> = std::fs::read_dir(&at)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["disk0.raw", "disk0.vmdk"]);
+
+        let raw = at.join("disk0.raw");
+        let md = std::fs::metadata(&raw).unwrap();
+        assert_eq!(md.len(), disk.len() as u64);
+        assert_eq!(md.mode() & 0o777, 0o444);
+        assert!(std::fs::metadata(at.join("absent")).is_err());
+
+        let mut f = std::fs::File::open(&raw).unwrap();
+        let mut whole = Vec::new();
+        f.read_to_end(&mut whole).unwrap();
+        assert_eq!(whole, disk);
+        f.seek(SeekFrom::Start(1_000_003)).unwrap();
+        let mut some = vec![0u8; 70_000];
+        f.read_exact(&mut some).unwrap();
+        assert_eq!(some, &disk[1_000_003..1_070_003]);
+        drop(f);
+
+        let rw = std::fs::OpenOptions::new().write(true).open(&raw);
+        assert_eq!(rw.unwrap_err().raw_os_error(), Some(libc::EROFS));
+
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let c = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut st) }, 0);
+        assert_eq!(st.f_blocks as usize, disk.len().div_ceil(4096) + 1);
+        assert_eq!(st.f_files, 3);
+
+        // Dropping the session unmounts and waits for the serving thread.
+        drop(session);
+        assert!(std::fs::read_dir(&at).unwrap().next().is_none());
     }
 }
