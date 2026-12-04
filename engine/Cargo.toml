@@ -21,7 +21,7 @@ zstd = "0.14"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 getrandom = "0.4"
 rayon = "1"
-fuser = { version = "0.16", default-features = false }
+fuser = { version = "0.19", default-features = false }
 libc = "0.2"
 # NBDSSL: TLS to ESXi port 902, pinned to the host thumbprint vCenter gives.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
