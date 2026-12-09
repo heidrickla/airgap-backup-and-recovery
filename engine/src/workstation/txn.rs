@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsString};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     b2::Publisher,
     commit_point::{self, Object},
-    key::StoreKey,
+    key::{self, StoreKey},
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
     staging::Owner,
     zfs,
@@ -39,7 +39,9 @@ pub struct Config {
     pub bucket: String,
     pub prefix: String,
     pub endpoint: String,
+    #[serde(default)]
     pub app_key_file: PathBuf,
+    #[serde(default)]
     pub store_key_file: PathBuf,
     #[serde(default = "default_staging")]
     pub staging: PathBuf,
@@ -103,26 +105,27 @@ impl Config {
             .collect()
     }
 
+    fn app_key_path(&self) -> PathBuf {
+        key::credential_path(&self.app_key_file, key::APP_CREDENTIAL)
+    }
+
+    fn store_key_path(&self) -> PathBuf {
+        key::credential_path(&self.store_key_file, key::STORE_CREDENTIAL)
+    }
+
+    pub fn store_key(&self) -> Res<StoreKey> {
+        StoreKey::load(&self.store_key_path())
+    }
+
     pub fn publisher(&self) -> Res<Publisher> {
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.app_key_file)
-            .map_err(|e| format!("B2 app key file: {e}"))?;
-        let m = f.metadata().map_err(|e| e.to_string())?;
-        if m.uid() != 0 || m.mode() & 0o777 != 0o600 {
-            return Err("B2 app key file must be root owned and mode 0600".into());
-        }
-        let mut b = String::new();
-        f.take(8192)
-            .read_to_string(&mut b)
-            .map_err(|e| e.to_string())?;
+        let contents = key::read_private(&self.app_key_path(), "B2 application key", 8192)?;
         #[derive(Deserialize)]
         struct Creds {
             key_id: String,
             secret: String,
         }
-        let c: Creds = serde_json::from_str(&b).map_err(|e| format!("B2 app key file: {e}"))?;
+        let c: Creds = serde_json::from_str(&contents)
+            .map_err(|_| "workstation B2 application key must contain key_id and secret strings")?;
         Publisher::new(
             &self.endpoint,
             &self.bucket,
@@ -540,8 +543,8 @@ struct Protected {
 
 fn protected_sources(cfg: &Config) -> Res<Vec<Protected>> {
     let paths = [
-        ("store key", cfg.store_key_file.clone()),
-        ("B2 key", cfg.app_key_file.clone()),
+        ("store key", cfg.store_key_path()),
+        ("B2 key", cfg.app_key_path()),
         ("engine config", PathBuf::from("/etc/airgap-engine")),
         ("engine staging", cfg.staging.clone()),
     ];
@@ -882,9 +885,7 @@ pub fn backup(
     };
     let plan = cp.plan.clone();
     let other_publisher = (cfg != &plan).then(|| plan.publisher()).transpose()?;
-    let other_key = (cfg != &plan)
-        .then(|| StoreKey::load(&plan.store_key_file))
-        .transpose()?;
+    let other_key = (cfg != &plan).then(|| plan.store_key()).transpose()?;
     let publisher = other_publisher.as_ref().unwrap_or(publisher);
     let key = other_key.as_ref().unwrap_or(key);
     let cfg = &plan;
@@ -1074,7 +1075,7 @@ mod tests {
     use crate::store::pack;
     use crate::testdir::TempDir;
     use std::ffi::OsStr;
-    use std::io::Seek;
+    use std::io::{Read, Seek};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 

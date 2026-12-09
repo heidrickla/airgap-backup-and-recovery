@@ -77,7 +77,7 @@ pub fn backup() -> Res<()> {
     }
     txn::retire_expired(&zfs, &stage)?;
     let plan = txn::planned_config(&stage, &cfg)?;
-    let key = key::StoreKey::load(&plan.store_key_file)?;
+    let key = plan.store_key()?;
     let publisher = plan.publisher()?;
     let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage)?;
     println!("tree backup committed: {run}");
@@ -89,7 +89,7 @@ pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
         return Err("tree-restore requires root".into());
     }
     let cfg = txn::Config::load(Path::new(CONFIG))?;
-    let key = key::StoreKey::load(&cfg.store_key_file)?;
+    let key = cfg.store_key()?;
     let keys = key.keys();
     let publisher = cfg.publisher()?;
     let (record, _) = commit_point::read(&publisher, &cfg.repository, run)?;
@@ -185,4 +185,8 @@ fn staging_and_b2_requests_have_single_call_sites() {
 fn service_has_bounded_resume_attempt() {
     let unit = include_str!("../../../etc/systemd/system/airgap-engine-tree-backup.service");
     assert!(unit.lines().any(|line| line == "TimeoutStartSec=12h"));
+    for name in [key::APP_CREDENTIAL, key::STORE_CREDENTIAL] {
+        let setting = format!("LoadCredentialEncrypted={name}");
+        assert!(unit.lines().any(|line| line == setting));
+    }
 }
