@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Read, Write};
@@ -81,16 +81,26 @@ impl Config {
                 .collect::<HashSet<_>>()
                 .len()
                 != c.roots.len()
-            || c.roots
-                .iter()
-                .map(|r| &r.dataset)
-                .collect::<HashSet<_>>()
-                .len()
-                != c.roots.len()
+            || c.roots.iter().enumerate().any(|(index, root)| {
+                c.roots[..index].iter().any(|prior| {
+                    root.dataset == prior.dataset
+                        && (root.path.starts_with(&prior.path)
+                            || prior.path.starts_with(&root.path))
+                })
+            })
         {
             return Err("invalid workstation configuration".into());
         }
         Ok(c)
+    }
+
+    fn datasets(&self) -> Vec<String> {
+        self.roots
+            .iter()
+            .map(|root| root.dataset.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub fn publisher(&self) -> Res<Publisher> {
@@ -815,9 +825,9 @@ fn previous(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<Option<
 }
 
 fn finish_snapshots(zfs: &zfs::Owner, cfg: &Config, cp: &Checkpoint) -> Res<()> {
-    for r in &cfg.roots {
-        zfs.release_owned(&r.dataset, &cp.snapshot)?;
-        zfs.destroy_owned(&r.dataset, &cp.snapshot)?;
+    for dataset in cfg.datasets() {
+        zfs.release_owned(&dataset, &cp.snapshot)?;
+        zfs.destroy_owned(&dataset, &cp.snapshot)?;
     }
     Ok(())
 }
@@ -890,13 +900,7 @@ pub fn backup(
     stage.sweep_recorded(&cp.owned_names, &keep)?;
     cp.owned_names.retain(|name| keep.contains(&name.as_str()));
     cp.migrate_receipts(stage)?;
-    let datasets: Vec<String> = cfg
-        .roots
-        .iter()
-        .map(|r| r.dataset.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let datasets = cfg.datasets();
     zfs.ensure_snapshots(&datasets, &cp.snapshot)?;
     for d in &datasets {
         zfs.ensure_hold(d, &cp.snapshot)?;

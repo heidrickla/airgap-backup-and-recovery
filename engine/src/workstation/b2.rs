@@ -1059,6 +1059,10 @@ mod tests {
         let mount = t.join("mount");
         std::fs::create_dir(&mount).unwrap();
         std::fs::create_dir(mount.join("data")).unwrap();
+        std::fs::create_dir(mount.join("app-copy")).unwrap();
+        std::fs::create_dir(mount.join("out-of-scope")).unwrap();
+        std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
+        std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
         let mut bytes = vec![0u8; 9 << 20];
         let mut seed = 1u64;
         for byte in &mut bytes {
@@ -1078,7 +1082,7 @@ mount='{}'
 case "$1" in
   get) echo "$mount" ;;
   list) for p in "$mount"/.zfs/snapshot/*; do test -d "$p" && echo "pool/files@${{p##*/}}"; done; exit 0 ;;
-  snapshot) snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount/data" "$mount/.zfs/snapshot/$snap/data" ;;
+  snapshot) test "$#" -eq 2; snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount/data" "$mount/app-copy" "$mount/out-of-scope" "$mount/.zfs/snapshot/$snap/" ;;
   holds) : ;;
   hold|release) : ;;
   destroy) snap="${{2#*@}}"; rm -r "$mount/.zfs/snapshot/$snap" ;;
@@ -1105,15 +1109,32 @@ esac
             endpoint: format!("http://{}", server.addr),
             app_key_file: t.join("unused"),
             store_key_file: t.join("unused"),
-            staging: t.join("stage"),
-            roots: vec![Root {
-                name: "files".into(),
-                dataset: "pool/files".into(),
-                path: mount.join("data"),
-            }],
-            retention_days: 30,
+            staging: "/var/lib/airgap-engine/workstation-staging".into(),
+            roots: vec![
+                Root {
+                    name: "files".into(),
+                    dataset: "pool/files".into(),
+                    path: mount.join("data"),
+                },
+                Root {
+                    name: "app".into(),
+                    dataset: "pool/files".into(),
+                    path: mount.join("app-copy"),
+                },
+            ],
+            retention_days: 14,
             pack_target: 1 << 20,
         };
+        let config_path = t.join("workstation.json");
+        let mut overlap = cfg.clone();
+        overlap.roots[1].path = mount.join("data/child");
+        std::fs::write(&config_path, serde_json::to_vec(&overlap).unwrap()).unwrap();
+        assert!(
+            Config::load(&config_path).is_err(),
+            "overlapping roots must be rejected"
+        );
+        std::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let cfg = Config::load(&config_path).unwrap();
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);
         let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage).unwrap();
@@ -1158,6 +1179,22 @@ esac
             &second,
         )
         .unwrap();
+        let names = second_manifest
+            .entries
+            .iter()
+            .map(|entry| (entry.dataset.as_str(), entry.path.as_slice()))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            names,
+            [
+                ("app", b"".as_slice()),
+                ("app", b"application".as_slice()),
+                ("files", b"".as_slice()),
+                ("files", b"file".as_slice()),
+            ]
+            .into_iter()
+            .collect()
+        );
         assert_eq!(
             serde_json::to_value(&second_record.packs).unwrap(),
             serde_json::to_value(&second_manifest.packs).unwrap(),

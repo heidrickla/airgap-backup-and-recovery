@@ -551,4 +551,5 @@ The last two, `a_forged_row_naming_production_is_refused`, and the console's `le
 - Workstation restores preserve Linux extended attributes along with the existing ownership, permissions, timestamps and links. The restore applies directory attributes before publishing the destination.
 - Each successful workstation pack appends its receipt to the local staging journal. The atomic checkpoint publishes the readable byte count after the journal sync. Restart ignores any later bytes and reconciles an in-flight upload by its exact version and digest.
 - The workstation B2 application key is restricted to one bucket and the workstation prefix. It needs file listing, file reads and writes, and object retention reads and writes. It has no authority to delete files, bypass governance, or change bucket retention.
+- Workstation configuration can name disjoint directory roots within a single ZFS dataset. All roots on that dataset share one held snapshot and each retains its own name for restores.
 - A fresh staged seal reopens its name within the root-owned 0700 staging directory; a same-privilege replacement between creation and sealing is outside the source boundary.
