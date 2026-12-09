@@ -1,0 +1,164 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::b2::{Publisher, Retained, Verified};
+use super::manifest::{Kind, Manifest, PackRef};
+use crate::store::crypto::Keys;
+use crate::util::Res;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Object {
+    pub version: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl From<&Verified> for Object {
+    fn from(v: &Verified) -> Self {
+        Self {
+            version: v.version().to_string(),
+            size: v.size(),
+            sha256: v.digest().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub schema: u32,
+    pub repository: String,
+    pub run: String,
+    pub deadline: String,
+    pub descriptor: Object,
+    pub manifest: Object,
+    pub packs: Vec<PackRef>,
+    pub retained: Vec<Retained>,
+}
+
+pub struct Success {
+    record: Record,
+}
+
+impl Success {
+    pub(super) fn bytes(&self) -> Res<Vec<u8>> {
+        serde_json::to_vec(&self.record).map_err(|e| e.to_string())
+    }
+}
+
+pub fn build(
+    publisher: &Publisher,
+    m: &Manifest,
+    keys: &Keys,
+    descriptor: &Verified,
+    manifest: &Verified,
+    deadline: &str,
+    verified_packs: &BTreeMap<String, PackRef>,
+) -> Res<Success> {
+    m.validate()?;
+    publisher.check_receipt("repository.json", descriptor)?;
+    publisher.check_receipt(&format!("runs/{}/tree.manifest", m.run), manifest)?;
+    let desc_data = publisher.read("repository.json", descriptor.version())?;
+    descriptor.check_bytes(&desc_data)?;
+    super::txn::check_descriptor(&desc_data, keys, &m.repository)?;
+    let manifest_data =
+        publisher.read(&format!("runs/{}/tree.manifest", m.run), manifest.version())?;
+    manifest.check_bytes(&manifest_data)?;
+    let opened = Manifest::open(&manifest_data, keys, &m.repository, &m.run)?;
+    if serde_json::to_vec(&opened).map_err(|e| e.to_string())?
+        != serde_json::to_vec(m).map_err(|e| e.to_string())?
+    {
+        return Err("commit manifest differs from verified exact version".into());
+    }
+    let mut needed: BTreeMap<&str, Vec<&super::manifest::Chunk>> = BTreeMap::new();
+    for e in &m.entries {
+        if let Kind::File { chunks, .. } = &e.kind {
+            for chunk in chunks {
+                needed.entry(&chunk.pack).or_default().push(chunk);
+            }
+        }
+    }
+    let mut actual_refs = Vec::new();
+    let mut retained = Vec::new();
+    for p in &m.packs {
+        let admitted = verified_packs
+            .get(&p.name)
+            .ok_or("pack has no upload or prior-point proof")?;
+        if serde_json::to_vec(admitted).map_err(|e| e.to_string())?
+            != serde_json::to_vec(p).map_err(|e| e.to_string())?
+        {
+            return Err("pack identity differs from verified set".into());
+        }
+        let rel = format!("packs/{}.pack", p.name);
+        let verified = publisher.verify_existing(&rel, p, &super::txn::pack_deadline(deadline)?)?;
+        let entries = publisher.read_index(p, keys)?;
+        let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
+        for c in needed
+            .remove(p.name.as_str())
+            .ok_or("pack has no named chunks")?
+        {
+            let entry = index
+                .get(&c.id)
+                .ok_or("chunk absent from authenticated pack index")?;
+            if entry.offset != c.offset
+                || entry.sealed_len != c.sealed_len
+                || entry.plain_len != c.len
+            {
+                return Err("manifest extent differs from authenticated pack index".into());
+            }
+        }
+        actual_refs.push(verified.pack_ref(p.name.clone()));
+        retained.push(verified.retained());
+    }
+    if !needed.is_empty() {
+        return Err("manifest names an unverified pack".into());
+    }
+    Ok(Success {
+        record: Record {
+            schema: 1,
+            repository: m.repository.clone(),
+            run: m.run.clone(),
+            deadline: deadline.to_string(),
+            descriptor: descriptor.into(),
+            manifest: manifest.into(),
+            packs: actual_refs,
+            retained,
+        },
+    })
+}
+
+pub fn read(publisher: &Publisher, repo: &str, run: &str) -> Res<(Record, String)> {
+    let rel = format!("runs/{run}/success.json");
+    let versions = publisher.list_versions(&rel)?;
+    let version = versions.first().ok_or("run has no terminal version")?;
+    let data = publisher.read(&rel, version)?;
+    for other in versions.iter().skip(1) {
+        if publisher.read(&rel, other)? != data {
+            return Err("conflicting terminal versions".into());
+        }
+    }
+    let r: Record = serde_json::from_slice(&data).map_err(|e| format!("terminal record: {e}"))?;
+    if r.schema != 1 || r.repository != repo || r.run != run {
+        return Err("terminal identity mismatch".into());
+    }
+    let pack_deadline = crate::offsite::parse_rfc3339(&super::txn::pack_deadline(&r.deadline)?)
+        .ok_or("invalid pack deadline")?;
+    if r.packs.len() != r.retained.len()
+        || r.packs.iter().zip(&r.retained).any(|(pack, proof)| {
+            pack.version != proof.version
+                || crate::offsite::parse_rfc3339(&proof.until)
+                    .is_none_or(|until| until < pack_deadline)
+        })
+    {
+        return Err("terminal pack retention proof is incomplete".into());
+    }
+    let actual = publisher.retention(&rel, version)?;
+    if crate::offsite::parse_rfc3339(&actual).ok_or("invalid terminal retention")?
+        < crate::offsite::parse_rfc3339(&r.deadline).ok_or("invalid terminal deadline")?
+    {
+        return Err("terminal version retention is short".into());
+    }
+    Ok((r, version.clone()))
+}

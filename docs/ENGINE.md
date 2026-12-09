@@ -544,3 +544,7 @@ Robustness guard tests, each shown red with its fix reverted on 2026-11-16 and g
 - `a_damaged_snapshot_is_never_the_cbt_base`: red when a snapshot with a missing chunk may be the base.
 
 The last two, `a_forged_row_naming_production_is_refused`, and the console's `leftovers_alert_until_reconcile_removes_them` and `gc_deferred_stale_and_failing_from_the_health_block` were shown red again on the merged tree (a clean `git archive` extract, 2026-11-16) and green restored. `health::tests::the_console_fixture_holds_only_fields_the_engine_writes` builds the `health` block and `leftovers` through the engine's own code and fails when the console's fixture names a field the engine does not write.
+
+## Workstation design limits
+
+- A fresh staged seal reopens its name within the root-owned 0700 staging directory; a same-privilege replacement between creation and sealing is outside the source boundary.

@@ -1,0 +1,285 @@
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use super::manifest::{Chunk, Entry, Kind, Manifest, PackRef, safe_path};
+use crate::store::{authenticate_chunk, crypto::Keys};
+use crate::util::Res;
+
+fn cpath(path: &Path) -> Res<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())
+}
+
+fn metadata(path: &Path, e: &Entry, symlink_entry: bool) -> Res<()> {
+    let c = cpath(path)?;
+    let rc = unsafe { libc::lchown(c.as_ptr(), e.uid, e.gid) };
+    if rc != 0 {
+        return Err(format!(
+            "ownership {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if !symlink_entry {
+        fs::set_permissions(path, fs::Permissions::from_mode(e.mode & 0o7777))
+            .map_err(|e| format!("mode: {e}"))?;
+    }
+    let times = [
+        libc::timespec {
+            tv_sec: e.atime_sec,
+            tv_nsec: e.atime_nsec,
+        },
+        libc::timespec {
+            tv_sec: e.mtime_sec,
+            tv_nsec: e.mtime_nsec,
+        },
+    ];
+    let flags = if symlink_entry {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), flags) };
+    if rc != 0 {
+        return Err(format!(
+            "times {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn cleanup(&mut self) -> Res<()> {
+        fs::remove_dir_all(&self.0).map_err(|e| format!("restore cleanup: {e}"))?;
+        Ok(())
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn restore(
+    m: &Manifest,
+    selected: &OsStr,
+    dest: &Path,
+    keys: &Keys,
+    mut read: impl FnMut(&Chunk, &PackRef) -> Res<Vec<u8>>,
+) -> Res<()> {
+    m.validate()?;
+    if dest.exists() {
+        return Err("restore destination already exists".into());
+    }
+    let selected = selected.as_bytes();
+    let (dataset, raw) = selected
+        .iter()
+        .position(|b| *b == b'/')
+        .map(|n| (&selected[..n], &selected[n + 1..]))
+        .unwrap_or((selected, b"".as_slice()));
+    let dataset = std::str::from_utf8(dataset).map_err(|_| "dataset name is not UTF-8")?;
+    if dataset.is_empty() || !safe_path(raw) {
+        return Err("unsafe restore path".into());
+    }
+    let root = m
+        .entries
+        .iter()
+        .find(|e| e.dataset == dataset && e.path == raw)
+        .ok_or("restore path absent from tree")?;
+    let parent = dest.parent().ok_or("destination has no parent")?;
+    let meta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("destination parent is not a directory".into());
+    }
+    let tmp = parent.join(format!(
+        ".airgap-restore-{}",
+        crate::store::crypto::to_hex(&crate::store::crypto::random::<16>())
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp)
+        .map_err(|e| format!("restore staging: {e}"))?;
+    let mut guard = Scratch(tmp.clone());
+    let payload = tmp.join("payload");
+    let result = (|| -> Res<()> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&payload)
+            .map_err(|e| format!("restore payload: {e}"))?;
+        let entries: Vec<&Entry> = if matches!(root.kind, Kind::Directory) {
+            m.entries
+                .iter()
+                .filter(|e| {
+                    e.dataset == dataset
+                        && (e.path == root.path
+                            || e.path.starts_with(&[root.path.as_slice(), b"/"].concat())
+                            || root.path.is_empty())
+                })
+                .collect()
+        } else {
+            vec![root]
+        };
+        let packs: BTreeMap<_, _> = m.packs.iter().map(|p| (p.name.as_str(), p)).collect();
+        let originals: BTreeMap<_, _> = m
+            .entries
+            .iter()
+            .filter(|e| e.dataset == dataset)
+            .map(|e| (e.path.as_slice(), e))
+            .collect();
+        let mut directories = Vec::new();
+        let mut linked: BTreeMap<Vec<u8>, PathBuf> = BTreeMap::new();
+        for e in entries {
+            let rel = if matches!(root.kind, Kind::Directory) {
+                if root.path.is_empty() {
+                    e.path.as_slice()
+                } else if e.path == root.path {
+                    b"".as_slice()
+                } else {
+                    &e.path[root.path.len() + 1..]
+                }
+            } else {
+                e.path
+                    .rsplit(|b| *b == b'/')
+                    .next()
+                    .ok_or("empty file name")?
+            };
+            let path = payload.join(std::ffi::OsStr::from_bytes(rel));
+            match &e.kind {
+                Kind::Directory => {
+                    if path != payload {
+                        fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&path)
+                            .map_err(|e| format!("restore mkdir: {e}"))?;
+                    }
+                    directories.push((path, e));
+                }
+                Kind::Symlink { target } => {
+                    symlink(std::ffi::OsStr::from_bytes(target), &path)
+                        .map_err(|e| format!("restore symlink: {e}"))?;
+                    metadata(&path, e, true)?;
+                }
+                Kind::File { .. } => {
+                    write_file(&path, e, &packs, keys, &mut read)?;
+                    metadata(&path, e, false)?;
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOATIME)
+                        .open(&path)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|e| format!("sync restored file: {e}"))?;
+                    linked.insert(e.path.clone(), path);
+                }
+                Kind::Hardlink { first } => {
+                    if let Some(source) = linked.get(first) {
+                        fs::hard_link(source, &path)
+                            .map_err(|e| format!("restore hard link: {e}"))?;
+                    } else {
+                        let original = originals
+                            .get(first.as_slice())
+                            .ok_or("hard link source missing")?;
+                        write_file(&path, original, &packs, keys, &mut read)?;
+                        metadata(&path, original, false)?;
+                        OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOATIME)
+                            .open(&path)
+                            .and_then(|f| f.sync_all())
+                            .map_err(|e| format!("sync restored hard link source: {e}"))?;
+                        linked.insert(first.clone(), path.clone());
+                    }
+                }
+            }
+        }
+        for (path, e) in directories.into_iter().rev() {
+            if path != payload {
+                metadata(&path, e, false)?;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOATIME)
+                    .open(&path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("sync restore directory: {e}"))?;
+            }
+        }
+        let a = cpath(&payload)?;
+        let b = cpath(dest)?;
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "publish restore: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if matches!(root.kind, Kind::Directory) {
+            metadata(dest, root, false)?;
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOATIME)
+            .open(dest)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("sync published restore: {e}"))?;
+        Ok(())
+    })();
+    let cleanup = guard.cleanup();
+    if let Err(error) = result {
+        return Err(match cleanup {
+            Ok(()) => error,
+            Err(cleanup_error) => format!("{error}; {cleanup_error}"),
+        });
+    }
+    cleanup?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_file(
+    path: &Path,
+    e: &Entry,
+    packs: &BTreeMap<&str, &PackRef>,
+    keys: &Keys,
+    read: &mut impl FnMut(&Chunk, &PackRef) -> Res<Vec<u8>>,
+) -> Res<()> {
+    let Kind::File { size, hash, chunks } = &e.kind else {
+        return Err("hard link target is not a file".into());
+    };
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    for c in chunks {
+        let p = packs.get(c.pack.as_str()).ok_or("missing pack")?;
+        let sealed = read(c, p)?;
+        let plain = authenticate_chunk(keys, &c.id, c.len, &sealed)?;
+        out.write_all(&plain).map_err(|e| e.to_string())?;
+        hasher.update(&plain);
+        total += plain.len() as u64;
+    }
+    if total != *size || hasher.finalize().as_bytes() != hash {
+        return Err("restored file hash mismatch".into());
+    }
+    out.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+}

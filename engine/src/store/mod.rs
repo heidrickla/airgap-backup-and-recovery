@@ -430,18 +430,8 @@ impl Repo {
     fn read_chunk_at(&self, id: &Id, loc: &Loc) -> Res<Vec<u8>> {
         let p = &self.packs[loc.pack];
         let sealed = pack::read_at(&p.path, loc.offset, loc.sealed_len as usize)?;
-        let plain = self
-            .keys
-            .open_compressed(&sealed, id, loc.plain_len as usize)
-            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))?;
-        if plain.len() != loc.plain_len as usize || cpu_hash(&plain) != *id {
-            return Err(format!(
-                "chunk {} in pack {} does not match its hash",
-                to_hex(id),
-                p.name
-            ));
-        }
-        Ok(plain)
+        authenticate_chunk(&self.keys, id, loc.plain_len, &sealed)
+            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))
     }
 
     /// A chunk's zstd frame, authenticated but not decompressed, with its plain length: what a
@@ -901,6 +891,14 @@ impl Repo {
         }
         true
     }
+}
+
+pub fn authenticate_chunk(keys: &Keys, id: &Id, len: u32, sealed: &[u8]) -> Res<Vec<u8>> {
+    let plain = keys.open_compressed(sealed, id, len as usize)?;
+    if plain.len() != len as usize || cpu_hash(&plain) != *id {
+        return Err(format!("chunk {} does not match its hash", to_hex(id)));
+    }
+    Ok(plain)
 }
 
 /// A manifest that cannot be read, which keeps GC from deleting anything.

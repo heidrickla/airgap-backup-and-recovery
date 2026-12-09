@@ -1,0 +1,189 @@
+mod b2;
+mod commit_point;
+mod key;
+mod manifest;
+mod restore;
+mod staging;
+mod txn;
+mod zfs;
+
+#[cfg(test)]
+mod fault {
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct State {
+        target: Option<(&'static str, usize)>,
+        counts: std::collections::BTreeMap<&'static str, usize>,
+    }
+    thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+
+    pub fn arm(target: Option<(&'static str, usize)>) {
+        STATE.with(|s| {
+            *s.borrow_mut() = State {
+                target,
+                ..Default::default()
+            }
+        });
+    }
+    pub fn counts() -> std::collections::BTreeMap<&'static str, usize> {
+        STATE.with(|s| s.borrow().counts.clone())
+    }
+    pub fn hit(kind: &'static str) -> crate::util::Res<()> {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let n = {
+                let n = s.counts.entry(kind).or_default();
+                *n += 1;
+                *n
+            };
+            if s.target == Some((kind, n)) {
+                if kind == "create" || kind == "checkpoint_write" {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOSPC).to_string())
+                } else {
+                    Err(format!("injected {kind} {n}"))
+                }
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[cfg(not(test))]
+mod fault {
+    pub fn hit(_: &'static str) -> crate::util::Res<()> {
+        Ok(())
+    }
+}
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::util::Res;
+
+const CONFIG: &str = "/etc/airgap-engine/workstation.json";
+
+pub fn backup() -> Res<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("tree-backup requires root".into());
+    }
+    let cfg = txn::Config::load(Path::new(CONFIG))?;
+    let stage = staging::Owner::open(&cfg.staging, &cfg.repository)?;
+    let zfs = zfs::Owner::system();
+    if let Some(run) = txn::finish_done(&zfs, &stage)? {
+        println!("tree backup committed: {run}");
+        return Ok(());
+    }
+    txn::retire_expired(&zfs, &stage)?;
+    let plan = txn::planned_config(&stage, &cfg)?;
+    let key = key::StoreKey::load(&plan.store_key_file)?;
+    let publisher = plan.publisher()?;
+    let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage)?;
+    println!("tree backup committed: {run}");
+    Ok(())
+}
+
+pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("tree-restore requires root".into());
+    }
+    let cfg = txn::Config::load(Path::new(CONFIG))?;
+    let key = key::StoreKey::load(&cfg.store_key_file)?;
+    let keys = key.keys();
+    let publisher = cfg.publisher()?;
+    let (record, _) = commit_point::read(&publisher, &cfg.repository, run)?;
+    let descriptor = publisher.verify(
+        "repository.json",
+        &record.descriptor.version,
+        record.descriptor.size,
+        &record.descriptor.sha256,
+        &record.deadline,
+    )?;
+    let data = publisher.read("repository.json", descriptor.version())?;
+    txn::check_descriptor(&data, &keys, &cfg.repository)?;
+    let rel = format!("runs/{run}/tree.manifest");
+    let manifest = publisher.verify(
+        &rel,
+        &record.manifest.version,
+        record.manifest.size,
+        &record.manifest.sha256,
+        &record.deadline,
+    )?;
+    let data = publisher.read(&rel, manifest.version())?;
+    let tree = manifest::Manifest::open(&data, &keys, &cfg.repository, run)?;
+    let actual = serde_json::to_value(&tree.packs).map_err(|e| e.to_string())?;
+    let expected = serde_json::to_value(&record.packs).map_err(|e| e.to_string())?;
+    if actual != expected {
+        return Err("terminal pack closure differs from tree manifest".into());
+    }
+    let packs: HashMap<_, _> = record.packs.iter().map(|p| (p.name.clone(), p)).collect();
+    let mut checked = std::collections::HashSet::new();
+    restore::restore(&tree, selected, dest, &keys, |chunk, _| {
+        if checked.insert(chunk.pack.clone()) {
+            let p = packs.get(&chunk.pack).ok_or("missing terminal pack")?;
+            let rel = format!("packs/{}.pack", p.name);
+            publisher.verify_existing(&rel, p, &txn::pack_deadline(&record.deadline)?)?;
+        }
+        let p = packs.get(&chunk.pack).ok_or("missing terminal pack")?;
+        publisher.read_range(
+            &format!("packs/{}.pack", p.name),
+            &p.version,
+            chunk.offset,
+            chunk.sealed_len as usize,
+        )
+    })?;
+    println!("tree restore complete: {run} {}", dest.display());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn staging_and_b2_requests_have_single_call_sites() {
+    let sources = [
+        include_str!("txn.rs"),
+        include_str!("commit_point.rs"),
+        include_str!("restore.rs"),
+        include_str!("manifest.rs"),
+        include_str!("key.rs"),
+        include_str!("zfs.rs"),
+        include_str!("staging.rs"),
+    ];
+    for source in sources {
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        for forbidden in [
+            "sealed.path()",
+            "stage.path()",
+            "offsite::s3",
+            "Client::",
+            ".send(",
+        ] {
+            assert!(!production.contains(forbidden), "owner bypass: {forbidden}");
+        }
+    }
+    let owner = include_str!("staging.rs");
+    assert!(!owner.contains("fn path("));
+    assert!(!owner.contains("path: PathBuf"));
+    let entry = include_str!("mod.rs")
+        .split("#[cfg(test)]\n#[test]")
+        .next()
+        .unwrap();
+    assert_eq!(entry.matches("&cfg.staging").count(), 1);
+    for forbidden in [
+        "offsite::s3",
+        "Client::",
+        ".send(",
+        "sealed.path()",
+        "stage.path()",
+    ] {
+        assert!(!entry.contains(forbidden), "entry bypass: {forbidden}");
+    }
+    let b2 = include_str!("b2.rs").split("#[cfg(test)]").next().unwrap();
+    assert!(!b2.contains("sealed.path()"));
+}
+
+#[cfg(test)]
+#[test]
+fn service_has_bounded_resume_attempt() {
+    let unit = include_str!("../../../etc/systemd/system/airgap-engine-tree-backup.service");
+    assert!(unit.lines().any(|line| line == "TimeoutStartSec=12h"));
+}

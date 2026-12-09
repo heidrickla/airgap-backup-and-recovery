@@ -3,6 +3,31 @@
 use super::*;
 use crate::hash::{Cpu, pseudo_random};
 
+#[test]
+fn workstation_codec_reads_a_vm_pack_written_by_the_main_path() {
+    let t = TempDir::new("main-pack-codec");
+    let mut repo = small_repo(&t);
+    let data = pseudo_random(8, 1024 * 1024);
+    let snapshot = backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &data)]);
+    let id = snapshot.files[0].chunks[0].0;
+    let loc = repo.index.get(&id).unwrap();
+    let p = &repo.packs[loc.pack];
+    let mut file = fs::File::open(&p.path).unwrap();
+    let (entries, size) =
+        pack::read_index_from(&mut file, &p.name, &crypto::Keys::new(&KEY)).unwrap();
+    assert_eq!(size, p.bytes);
+    assert_eq!(entries, p.entries);
+    let sealed = pack::read_at(&p.path, loc.offset, loc.sealed_len as usize).unwrap();
+    assert_eq!(
+        authenticate_chunk(&crypto::Keys::new(&KEY), &id, loc.plain_len, &sealed).unwrap(),
+        repo.read_chunk(&id).unwrap()
+    );
+    let forged = crypto::Keys::new(&KEY)
+        .seal_compressed(b"wrong", &id, ZSTD_LEVEL)
+        .unwrap();
+    assert!(authenticate_chunk(&crypto::Keys::new(&KEY), &id, 5, &forged).is_err());
+}
+
 pub use crate::testdir::TempDir;
 
 const KEY: [u8; 32] = [42; 32];

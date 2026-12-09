@@ -44,13 +44,25 @@ pub fn pack_path(root: &Path, name: &str) -> PathBuf {
 
 pub struct PackWriter {
     name: String,
-    tmp: PathBuf,
+    tmp: Option<PathBuf>,
     out: BufWriter<fs::File>,
     pos: u64,
     entries: Vec<PackEntry>,
 }
 
 impl PackWriter {
+    pub fn on_file(name: String, file: fs::File) -> Res<Self> {
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        out.write_all(MAGIC).map_err(|e| e.to_string())?;
+        Ok(Self {
+            name,
+            tmp: None,
+            out,
+            pos: MAGIC.len() as u64,
+            entries: Vec::new(),
+        })
+    }
+
     /// A new pack in `tmp/`. The caller has checked the space (`Space::require`).
     pub fn create(root: &Path) -> Res<Self> {
         let name = to_hex(&random::<16>());
@@ -58,27 +70,22 @@ impl PackWriter {
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let tmp = dir.join(format!("{name}.pack"));
         let f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        let mut out = BufWriter::with_capacity(1 << 20, f);
-        out.write_all(MAGIC).map_err(|e| e.to_string())?;
-        Ok(PackWriter {
-            name,
-            tmp,
-            out,
-            pos: MAGIC.len() as u64,
-            entries: Vec::new(),
-        })
+        let mut writer = Self::on_file(name, f)?;
+        writer.tmp = Some(tmp);
+        Ok(writer)
     }
 
     pub fn append(&mut self, id: Id, plain_len: u32, sealed: &[u8]) -> Res<()> {
         self.out
             .write_all(sealed)
             .map_err(|e| format!("write pack {}: {e}", self.name))?;
-        self.entries.push(PackEntry {
+        let entry = PackEntry {
             id,
             offset: self.pos,
             sealed_len: sealed.len() as u32,
             plain_len,
-        });
+        };
+        self.entries.push(entry);
         self.pos += sealed.len() as u64;
         Ok(())
     }
@@ -87,12 +94,20 @@ impl PackWriter {
         self.pos
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn last_entry(&self) -> Option<PackEntry> {
+        self.entries.last().copied()
+    }
+
     pub fn count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Writes the index and footer, syncs, and renames the pack into `packs/`.
-    pub fn finish(mut self, keys: &Keys, root: &Path) -> Res<PackInfo> {
+    /// Writes the shared wire format into the provided file and syncs it.
+    pub fn seal(mut self, keys: &Keys) -> Res<(String, fs::File, Vec<PackEntry>, u64)> {
         let mut idx = Vec::with_capacity(self.entries.len() * ENTRY);
         for e in &self.entries {
             idx.extend_from_slice(&e.id);
@@ -109,22 +124,29 @@ impl PackWriter {
         w(&mut self.out, END)?;
         let f = self.out.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| format!("sync pack: {e}"))?;
-        let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes = f.metadata().map_err(|e| e.to_string())?.len();
+        Ok((self.name, f, self.entries, bytes))
+    }
+
+    /// Writes the index and footer, syncs, and renames the pack into `packs/`.
+    pub fn finish(self, keys: &Keys, root: &Path) -> Res<PackInfo> {
+        let tmp = self.tmp.clone().ok_or("pack has no local path")?;
+        let (name, f, entries, bytes) = self.seal(keys)?;
         drop(f);
-        let dst = pack_path(root, &self.name);
+        let dst = pack_path(root, &name);
         if let Some(d) = dst.parent() {
             fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
         }
-        fs::rename(&self.tmp, &dst).map_err(|e| format!("rename pack: {e}"))?;
+        fs::rename(&tmp, &dst).map_err(|e| format!("rename pack: {e}"))?;
         if let Some(d) = dst.parent()
             && let Ok(dir) = fs::File::open(d)
         {
             let _ = dir.sync_all();
         }
         Ok(PackInfo {
-            name: self.name,
+            name,
             path: dst,
-            entries: self.entries,
+            entries,
             bytes,
         })
     }
@@ -132,7 +154,9 @@ impl PackWriter {
     pub fn abandon(self) {
         let tmp = self.tmp.clone();
         drop(self);
-        let _ = fs::remove_file(tmp);
+        if let Some(tmp) = tmp {
+            let _ = fs::remove_file(tmp);
+        }
     }
 }
 
@@ -164,11 +188,26 @@ pub fn read_index_checked(
     keys: &Keys,
 ) -> Result<(Vec<PackEntry>, u64), PackError> {
     let io = |e: std::io::Error| PackError::Io(format!("pack {name}: {e}"));
-    let bad = |m: String| PackError::Content(m);
     let mut f = fs::File::open(path).map_err(io)?;
-    let len = f.metadata().map_err(io)?.len();
+    read_index_from(&mut f, name, keys)
+}
+
+pub fn read_index_from(
+    f: &mut (impl Read + Seek),
+    name: &str,
+    keys: &Keys,
+) -> Result<(Vec<PackEntry>, u64), PackError> {
+    let io = |e: std::io::Error| PackError::Io(format!("pack {name}: {e}"));
+    let bad = |m: String| PackError::Content(m);
+    let len = f.seek(SeekFrom::End(0)).map_err(io)?;
     if len < (MAGIC.len() + FOOTER) as u64 {
         return Err(bad(format!("pack {name} is truncated")));
+    }
+    f.seek(SeekFrom::Start(0)).map_err(io)?;
+    let mut magic = [0; 8];
+    f.read_exact(&mut magic).map_err(io)?;
+    if &magic != MAGIC {
+        return Err(bad(format!("pack {name} has wrong magic")));
     }
     let mut foot = [0u8; FOOTER];
     f.seek(SeekFrom::Start(len - FOOTER as u64))
@@ -179,6 +218,9 @@ pub fn read_index_checked(
     }
     let off = u64::from_le_bytes(foot[0..8].try_into().expect("8 bytes"));
     let ilen = u32::from_le_bytes(foot[8..12].try_into().expect("4 bytes")) as u64;
+    if ilen > 16 << 20 {
+        return Err(bad(format!("pack {name}: index exceeds 16 MiB")));
+    }
     if off
         .checked_add(ilen)
         .and_then(|x| x.checked_add(FOOTER as u64))
@@ -188,7 +230,9 @@ pub fn read_index_checked(
             "pack {name}: footer does not match the file size"
         )));
     }
-    let sealed = read_at(path, off, ilen as usize).map_err(PackError::Io)?;
+    f.seek(SeekFrom::Start(off)).map_err(io)?;
+    let mut sealed = vec![0; ilen as usize];
+    f.read_exact(&mut sealed).map_err(io)?;
     let idx = keys
         .open(&sealed, &index_aad(name))
         .map_err(|e| bad(format!("pack {name} index: {e}")))?;

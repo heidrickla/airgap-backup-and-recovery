@@ -140,15 +140,17 @@ pub struct FileDigest {
 }
 
 pub fn file(path: &Path) -> Res<FileDigest> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    reader(f)
+}
+
+pub fn reader(mut f: impl Read) -> Res<FileDigest> {
     let mut md5 = Md5::default();
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 8 << 20];
     let mut size = 0u64;
     loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
