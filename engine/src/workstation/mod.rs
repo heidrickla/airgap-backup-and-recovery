@@ -5,6 +5,7 @@ mod manifest;
 mod restore;
 mod staging;
 mod txn;
+mod xattrs;
 mod zfs;
 
 #[cfg(test)]
@@ -109,11 +110,8 @@ pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
         &record.manifest.sha256,
         &record.deadline,
     )?;
-    let data = publisher.read(&rel, manifest.version())?;
-    let tree = manifest::Manifest::open(&data, &keys, &cfg.repository, run)?;
-    let actual = serde_json::to_value(&tree.packs).map_err(|e| e.to_string())?;
-    let expected = serde_json::to_value(&record.packs).map_err(|e| e.to_string())?;
-    if actual != expected {
+    let tree = commit_point::read_manifest(&publisher, &manifest, &keys, &cfg.repository, run)?;
+    if tree.packs != record.packs {
         return Err("terminal pack closure differs from tree manifest".into());
     }
     let packs: HashMap<_, _> = record.packs.iter().map(|p| (p.name.clone(), p)).collect();
@@ -147,6 +145,7 @@ fn staging_and_b2_requests_have_single_call_sites() {
         include_str!("key.rs"),
         include_str!("zfs.rs"),
         include_str!("staging.rs"),
+        include_str!("xattrs.rs"),
     ];
     for source in sources {
         let production = source.split("#[cfg(test)]").next().unwrap();

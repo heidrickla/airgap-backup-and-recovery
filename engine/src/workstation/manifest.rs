@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Cursor, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,11 @@ use crate::store::ZSTD_LEVEL;
 use crate::store::crypto::Keys;
 use crate::util::Res;
 
-#[derive(Clone, Serialize, Deserialize)]
+const MAGIC: [u8; 8] = *b"AGTREE02";
+const FRAME_SIZE: usize = 4 << 20;
+const LEGACY_LIMIT: usize = 16 << 20;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackRef {
     pub name: String,
     pub version: String,
@@ -15,7 +20,7 @@ pub struct PackRef {
     pub sha256: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
     pub id: Id,
     pub len: u32,
@@ -24,7 +29,7 @@ pub struct Chunk {
     pub sealed_len: u32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Directory,
     File {
@@ -40,7 +45,7 @@ pub enum Kind {
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub dataset: String,
     pub path: Vec<u8>,
@@ -51,10 +56,12 @@ pub struct Entry {
     pub atime_nsec: i64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xattrs: Vec<super::xattrs::Attribute>,
     pub kind: Kind,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
     pub repository: String,
@@ -96,6 +103,7 @@ impl Manifest {
                 || !seen.insert((e.dataset.clone(), e.path.clone()))
                 || !(0..1_000_000_000).contains(&e.atime_nsec)
                 || !(0..1_000_000_000).contains(&e.mtime_nsec)
+                || !super::xattrs::valid(&e.xattrs)
             {
                 return Err("unsafe or duplicate tree path or timestamp".into());
             }
@@ -157,30 +165,258 @@ impl Manifest {
         Ok(())
     }
 
-    pub fn seal(&self, keys: &Keys) -> Res<Vec<u8>> {
+    pub fn write(&self, keys: &Keys, mut out: impl Write) -> Res<()> {
         self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        if bytes.len() > 64 << 20 {
-            return Err("tree manifest exceeds 64 MiB".into());
-        }
-        keys.seal_compressed(
-            &bytes,
-            format!("airgap-tree:{}:{}", self.repository, self.run).as_bytes(),
-            ZSTD_LEVEL,
-        )
+        out.write_all(&MAGIC).map_err(|e| e.to_string())?;
+        let mut writer = FrameWriter {
+            out,
+            keys,
+            binding: binding(&self.repository, &self.run),
+            index: 0,
+            pending: Vec::with_capacity(FRAME_SIZE),
+        };
+        serde_json::to_writer(&mut writer, self).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())
     }
 
-    pub fn open(bytes: &[u8], keys: &Keys, repository: &str, run: &str) -> Res<Self> {
-        let plain = keys.open_compressed(
-            bytes,
-            format!("airgap-tree:{repository}:{run}").as_bytes(),
-            64 << 20,
-        )?;
-        let m: Self = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    pub fn read(mut input: impl Read, keys: &Keys, repository: &str, run: &str) -> Res<Self> {
+        let mut header = [0; MAGIC.len()];
+        input.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let m: Self = if header == MAGIC {
+            let reader = FrameReader {
+                input,
+                keys,
+                binding: binding(repository, run),
+                index: 0,
+                pending: Cursor::new(Vec::new()),
+                done: false,
+            };
+            serde_json::from_reader(reader).map_err(|e| e.to_string())?
+        } else {
+            let mut sealed = header.to_vec();
+            input
+                .take((LEGACY_LIMIT + 1 - header.len()) as u64)
+                .read_to_end(&mut sealed)
+                .map_err(|e| e.to_string())?;
+            if sealed.len() > LEGACY_LIMIT {
+                return Err("legacy tree manifest exceeds 16 MiB".into());
+            }
+            let plain = keys.open_compressed(
+                &sealed,
+                format!("airgap-tree:{repository}:{run}").as_bytes(),
+                64 << 20,
+            )?;
+            serde_json::from_slice(&plain).map_err(|e| e.to_string())?
+        };
         if m.repository != repository || m.run != run {
             return Err("tree manifest identity mismatch".into());
         }
         m.validate()?;
         Ok(m)
+    }
+}
+
+fn binding(repository: &str, run: &str) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for part in [repository, run] {
+        hash.update(&(part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn frame_aad(binding: &[u8; 32], index: u64) -> [u8; 48] {
+    let mut aad = [0; 48];
+    aad[..8].copy_from_slice(&MAGIC);
+    aad[8..40].copy_from_slice(binding);
+    aad[40..].copy_from_slice(&index.to_be_bytes());
+    aad
+}
+
+struct FrameWriter<'a, W> {
+    out: W,
+    keys: &'a Keys,
+    binding: [u8; 32],
+    index: u64,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> FrameWriter<'_, W> {
+    fn write_frame(&mut self) -> io::Result<()> {
+        let data = self
+            .keys
+            .seal_compressed(
+                &self.pending,
+                &frame_aad(&self.binding, self.index),
+                ZSTD_LEVEL,
+            )
+            .map_err(io::Error::other)?;
+        self.out.write_all(&(data.len() as u32).to_be_bytes())?;
+        self.out.write_all(&data)?;
+        self.index += 1;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            self.write_frame()?;
+        }
+        // An authenticated empty frame establishes the end of this manifest.
+        self.write_frame()?;
+        self.out.flush()
+    }
+}
+
+impl<W: Write> Write for FrameWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.pending.len() == FRAME_SIZE {
+            self.write_frame()?;
+        }
+        let take = bytes.len().min(FRAME_SIZE - self.pending.len());
+        self.pending.extend_from_slice(&bytes[..take]);
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+struct FrameReader<'a, R> {
+    input: R,
+    keys: &'a Keys,
+    binding: [u8; 32],
+    index: u64,
+    pending: Cursor<Vec<u8>>,
+    done: bool,
+}
+
+impl<R: Read> Read for FrameReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.done || out.is_empty() {
+            return Ok(0);
+        }
+        if self.pending.position() == self.pending.get_ref().len() as u64 {
+            let mut len = [0; 4];
+            self.input.read_exact(&mut len)?;
+            let len = u32::from_be_bytes(len) as usize;
+            if !(40..=zstd::zstd_safe::compress_bound(FRAME_SIZE) + 40).contains(&len) {
+                return Err(io::Error::other("invalid tree manifest frame length"));
+            }
+            let mut data = vec![0; len];
+            self.input.read_exact(&mut data)?;
+            let plain = self
+                .keys
+                .open_compressed(&data, &frame_aad(&self.binding, self.index), FRAME_SIZE)
+                .map_err(io::Error::other)?;
+            self.index += 1;
+            if plain.is_empty() {
+                if self.input.read(&mut [0])? != 0 {
+                    return Err(io::Error::other("trailing bytes after tree manifest"));
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.pending = Cursor::new(plain);
+        }
+        self.pending.read(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(count: u64) -> Manifest {
+        let len = 4_u32 << 20;
+        let sealed_len = len + 40;
+        let pack = "af".repeat(16);
+        let root = Entry {
+            dataset: "fixture".into(),
+            path: Vec::new(),
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            xattrs: vec![],
+            kind: Kind::Directory,
+        };
+        let chunks = (0..count)
+            .map(|index| Chunk {
+                id: *blake3::hash(&index.to_le_bytes()).as_bytes(),
+                len,
+                pack: pack.clone(),
+                offset: index * u64::from(sealed_len),
+                sealed_len,
+            })
+            .collect();
+        let file = Entry {
+            path: b"synthetic-volume".to_vec(),
+            kind: Kind::File {
+                size: count * u64::from(len),
+                hash: [0; 32],
+                chunks,
+            },
+            ..root.clone()
+        };
+        Manifest {
+            schema: 1,
+            repository: "fixture".into(),
+            run: "scale".into(),
+            packs: vec![PackRef {
+                name: pack,
+                version: "version".into(),
+                sha256: "0".repeat(64),
+                size: count * u64::from(sealed_len),
+            }],
+            entries: vec![root, file],
+        }
+    }
+
+    #[test]
+    fn workstation_scale_manifest_round_trips() {
+        let manifest = fixture((1311_u64 << 30) / (4 << 20));
+        let keys = Keys::new(&[42; 32]);
+        let scratch = crate::testdir::TempDir::new("workstation-manifest");
+        let mut object = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(scratch.join("manifest"))
+            .unwrap();
+        manifest.write(&keys, &mut object).unwrap();
+        use std::io::Seek;
+        object.rewind().unwrap();
+        let opened = Manifest::read(object, &keys, "fixture", "scale").unwrap();
+        assert!(opened == manifest);
+        let plain_bytes = serde_json::to_vec(&opened).unwrap().len();
+        assert!(plain_bytes > 64 << 20);
+    }
+
+    #[test]
+    fn frames_refuse_wrong_identity_truncation_and_trailing_data() {
+        let manifest = fixture(1);
+        let keys = Keys::new(&[42; 32]);
+        let mut object = Vec::new();
+        manifest.write(&keys, &mut object).unwrap();
+        assert!(Manifest::read(object.as_slice(), &keys, "fixture", "other").is_err());
+        assert!(Manifest::read(&object[..object.len() - 1], &keys, "fixture", "scale").is_err());
+        object.push(0);
+        assert!(Manifest::read(object.as_slice(), &keys, "fixture", "scale").is_err());
+    }
+
+    #[test]
+    fn legacy_sealed_manifests_still_open() {
+        let manifest = fixture(1);
+        let keys = Keys::new(&[42; 32]);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let object = keys
+            .seal_compressed(&bytes, b"airgap-tree:fixture:scale", ZSTD_LEVEL)
+            .unwrap();
+        assert!(Manifest::read(object.as_slice(), &keys, "fixture", "scale").unwrap() == manifest);
     }
 }

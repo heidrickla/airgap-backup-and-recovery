@@ -312,6 +312,19 @@ impl Publisher {
         Ok(entries)
     }
 
+    pub fn object_reader<'a>(&'a self, rel: String, version: &'a str, size: u64) -> impl Read + 'a {
+        std::io::BufReader::with_capacity(
+            4 << 20,
+            RangeReader {
+                publisher: self,
+                rel,
+                version,
+                size,
+                pos: 0,
+            },
+        )
+    }
+
     pub fn retention(&self, rel: &str, version: &str) -> Res<String> {
         super::fault::hit("retention_before")?;
         let key = self.key(rel)?;
@@ -916,6 +929,34 @@ mod tests {
     }
 
     #[test]
+    fn locked_object_reader_handles_more_than_a_single_get_allows() {
+        let server = Server::start();
+        let scratch = TempDir::new("large-version-reader");
+        let stage = Owner::open(&scratch.join("stage"), "fixture").unwrap();
+        let (mut file, name) = stage.create("manifest").unwrap();
+        for byte in 0..17 {
+            file.write_all(&vec![byte; 1 << 20]).unwrap();
+        }
+        file.sync_all().unwrap();
+        drop(file);
+        let sealed = stage.seal(name).unwrap();
+        let publisher = Publisher::new(
+            &format!("http://{}", server.addr),
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+        )
+        .unwrap();
+        let rel = "runs/run/tree.manifest";
+        let receipt = publisher.put(rel, &sealed, "2099-01-01T00:00:00Z").unwrap();
+        let reader = publisher.object_reader(rel.into(), receipt.version(), receipt.size());
+        let observed = digest::reader(reader).unwrap();
+        assert_eq!(observed.size, 17 << 20);
+        assert_eq!(observed.sha256, receipt.digest());
+    }
+
+    #[test]
     fn run_plan_terminal_intent_refuses_a_conflicting_version() {
         let server = Server::start();
         let t = TempDir::new("terminal-intent");
@@ -1097,13 +1138,12 @@ esac
         let second = txn::backup(&later, &zfs, &publisher, &key, &stage).unwrap();
         let (second_record, _) =
             crate::workstation::commit_point::read(&publisher, "fixture", &second).unwrap();
-        let second_manifest = crate::workstation::manifest::Manifest::open(
-            &publisher
-                .read(
-                    &format!("runs/{second}/tree.manifest"),
-                    &second_record.manifest.version,
-                )
-                .unwrap(),
+        let second_manifest = crate::workstation::manifest::Manifest::read(
+            publisher.object_reader(
+                format!("runs/{second}/tree.manifest"),
+                &second_record.manifest.version,
+                second_record.manifest.size,
+            ),
             &key.keys(),
             "fixture",
             &second,
@@ -1188,11 +1228,8 @@ esac
                 &record.deadline,
             )
             .unwrap();
-        let tree = crate::workstation::manifest::Manifest::open(
-            &publisher.read(&rel, manifest.version()).unwrap(),
-            &keys,
-            "fixture",
-            &run,
+        let tree = crate::workstation::commit_point::read_manifest(
+            &publisher, &manifest, &keys, "fixture", &run,
         )
         .unwrap();
         assert!(

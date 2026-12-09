@@ -48,6 +48,23 @@ impl Success {
     }
 }
 
+pub fn read_manifest(
+    publisher: &Publisher,
+    manifest: &Verified,
+    keys: &Keys,
+    repository: &str,
+    run: &str,
+) -> Res<Manifest> {
+    let rel = format!("runs/{run}/tree.manifest");
+    publisher.check_receipt(&rel, manifest)?;
+    Manifest::read(
+        publisher.object_reader(rel, manifest.version(), manifest.size()),
+        keys,
+        repository,
+        run,
+    )
+}
+
 pub fn build(
     publisher: &Publisher,
     m: &Manifest,
@@ -59,17 +76,11 @@ pub fn build(
 ) -> Res<Success> {
     m.validate()?;
     publisher.check_receipt("repository.json", descriptor)?;
-    publisher.check_receipt(&format!("runs/{}/tree.manifest", m.run), manifest)?;
     let desc_data = publisher.read("repository.json", descriptor.version())?;
     descriptor.check_bytes(&desc_data)?;
     super::txn::check_descriptor(&desc_data, keys, &m.repository)?;
-    let manifest_data =
-        publisher.read(&format!("runs/{}/tree.manifest", m.run), manifest.version())?;
-    manifest.check_bytes(&manifest_data)?;
-    let opened = Manifest::open(&manifest_data, keys, &m.repository, &m.run)?;
-    if serde_json::to_vec(&opened).map_err(|e| e.to_string())?
-        != serde_json::to_vec(m).map_err(|e| e.to_string())?
-    {
+    let opened = read_manifest(publisher, manifest, keys, &m.repository, &m.run)?;
+    if &opened != m {
         return Err("commit manifest differs from verified exact version".into());
     }
     let mut needed: BTreeMap<&str, Vec<&super::manifest::Chunk>> = BTreeMap::new();
@@ -86,9 +97,7 @@ pub fn build(
         let admitted = verified_packs
             .get(&p.name)
             .ok_or("pack has no upload or prior-point proof")?;
-        if serde_json::to_vec(admitted).map_err(|e| e.to_string())?
-            != serde_json::to_vec(p).map_err(|e| e.to_string())?
-        {
+        if admitted != p {
             return Err("pack identity differs from verified set".into());
         }
         let rel = format!("packs/{}.pack", p.name);

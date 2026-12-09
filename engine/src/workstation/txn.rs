@@ -278,33 +278,45 @@ fn upload_bytes(
     bytes: &[u8],
     until: &str,
 ) -> Res<super::b2::Verified> {
+    upload_object(publisher, stage, cp, kind, rel, until, |file| {
+        file.write_all(bytes).map_err(|e| e.to_string())
+    })
+}
+
+fn upload_object(
+    publisher: &Publisher,
+    stage: &Owner,
+    cp: &mut Checkpoint,
+    kind: &str,
+    rel: &str,
+    until: &str,
+    write: impl FnOnce(&mut File) -> Res<()>,
+) -> Res<super::b2::Verified> {
     let name = stage.reserve(kind);
     cp.owned_names.push(name.clone());
     cp.save(stage)?;
     let mut f = stage.create_named(&name)?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
+    write(&mut f)?;
     f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
     let sealed = stage.seal(name)?;
-    let digest = to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let (size, digest) = super::b2::sha256_file(&sealed)?;
     cp.pending = Some(Pending {
         kind: kind.to_string(),
         rel: rel.to_string(),
         staged_name: sealed.name().to_string(),
-        size: bytes.len() as u64,
-        sha256: digest,
+        size,
+        sha256: digest.clone(),
         chunks: vec![],
     });
     cp.save(stage)?;
     let v = publisher
-        .reconcile(
-            rel,
-            bytes.len() as u64,
-            &cp.pending.as_ref().ok_or("pending")?.sha256,
-            until,
-        )?
+        .reconcile(rel, size, &digest, until)?
         .map(Ok)
         .unwrap_or_else(|| publisher.put(rel, &sealed, until))?;
+    if kind == "manifest" {
+        cp.manifest = Some((&v).into());
+    }
     cp.pending = None;
     cp.save(stage)?;
     stage.remove(sealed.name())?;
@@ -609,6 +621,7 @@ fn scan(
             atime_nsec: m.atime_nsec(),
             mtime_sec: m.mtime(),
             mtime_nsec: m.mtime_nsec(),
+            xattrs: super::xattrs::read(node, parent)?,
             kind: Kind::Directory,
         };
         if m.file_type().is_dir() {
@@ -731,15 +744,15 @@ fn previous(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<Option<
     };
     let (record, _) = commit_point::read(publisher, repository, &run)?;
     let rel = format!("runs/{run}/tree.manifest");
-    let data = publisher.read(&rel, &record.manifest.version)?;
-    let digest = to_hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
-    if data.len() as u64 != record.manifest.size || digest != record.manifest.sha256 {
-        return Err("previous manifest version failed integrity check".into());
-    }
-    let tree = Manifest::open(&data, keys, repository, &run)?;
-    if serde_json::to_value(&tree.packs).map_err(|e| e.to_string())?
-        != serde_json::to_value(&record.packs).map_err(|e| e.to_string())?
-    {
+    let receipt = publisher.verify(
+        &rel,
+        &record.manifest.version,
+        record.manifest.size,
+        &record.manifest.sha256,
+        &record.deadline,
+    )?;
+    let tree = commit_point::read_manifest(publisher, &receipt, keys, repository, &run)?;
+    if tree.packs != record.packs {
         return Err("previous point pack identity differs from manifest".into());
     }
     Ok(Some(tree))
@@ -927,31 +940,20 @@ pub fn backup(
     let manifest_receipt = if let Some(o) = &cp.manifest {
         publisher.verify(&manifest_rel, &o.version, o.size, &o.sha256, &cp.deadline)?
     } else {
-        let bytes = manifest.seal(&keys)?;
         let deadline = cp.deadline.clone();
-        let v = upload_bytes(
+        upload_object(
             publisher,
             stage,
             cp,
             "manifest",
             &manifest_rel,
-            &bytes,
             &deadline,
-        )?;
-        cp.manifest = Some((&v).into());
-        cp.save(stage)?;
-        v
+            |file| manifest.write(&keys, file),
+        )?
     };
-    let sealed = publisher.read(&manifest_rel, manifest_receipt.version())?;
-    let committed_manifest = Manifest::open(&sealed, &keys, &cfg.repository, &cp.run)?;
-    if serde_json::to_vec(&committed_manifest).map_err(|e| e.to_string())?
-        != serde_json::to_vec(&manifest).map_err(|e| e.to_string())?
-    {
-        return Err("stored manifest differs from the scanned snapshot".into());
-    }
     let proof = commit_point::build(
         publisher,
-        &committed_manifest,
+        &manifest,
         &keys,
         &descriptor,
         &manifest_receipt,
@@ -1044,6 +1046,13 @@ mod tests {
         fs::create_dir(source.join("emptydir")).unwrap();
         fs::write(source.join("empty"), b"").unwrap();
         fs::write(source.join("secret"), b"owned content").unwrap();
+        let attribute = super::super::xattrs::Attribute {
+            name: b"user.airgap_fixture".to_vec(),
+            value: vec![0, 128, 255],
+        };
+        for path in [&source, &source.join("secret"), &source.join("emptydir")] {
+            super::super::xattrs::write(path, std::slice::from_ref(&attribute)).unwrap();
+        }
         fs::set_permissions(source.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::hard_link(source.join("secret"), source.join("secret2")).unwrap();
         fs::write(source.join("exec"), b"#!/bin/sh\n").unwrap();
@@ -1143,8 +1152,9 @@ mod tests {
             entries,
         };
         manifest.validate().unwrap();
-        let opened =
-            Manifest::open(&manifest.seal(&keys).unwrap(), &keys, "fixture", "run").unwrap();
+        let mut encoded = Vec::new();
+        manifest.write(&keys, &mut encoded).unwrap();
+        let opened = Manifest::read(encoded.as_slice(), &keys, "fixture", "run").unwrap();
         assert!(!super::super::manifest::safe_path(b"../escape"));
         assert!(!super::super::manifest::safe_path(b"/absolute"));
         let mut missing = manifest.clone();
@@ -1161,6 +1171,10 @@ mod tests {
             Ok(bytes[c.offset as usize..(c.offset + u64::from(c.sealed_len)) as usize].to_vec())
         })
         .unwrap();
+        for path in [&dest, &dest.join("secret"), &dest.join("emptydir")] {
+            let node = File::open(path).unwrap();
+            assert!(super::super::xattrs::read(&node, None).unwrap() == vec![attribute.clone()]);
+        }
         for e in &opened.entries {
             let p = dest.join(OsStr::from_bytes(&e.path));
             let m = fs::symlink_metadata(&p).unwrap();

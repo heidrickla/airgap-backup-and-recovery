@@ -28,6 +28,7 @@ fn metadata(path: &Path, e: &Entry, symlink_entry: bool) -> Res<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(e.mode & 0o7777))
             .map_err(|e| format!("mode: {e}"))?;
     }
+    super::xattrs::write(path, &e.xattrs)?;
     let times = [
         libc::timespec {
             tv_sec: e.atime_sec,
@@ -198,17 +199,21 @@ pub fn restore(
                 }
             }
         }
+        let payload_dir = File::open(&payload).map_err(|e| format!("open restore payload: {e}"))?;
         for (path, e) in directories.into_iter().rev() {
-            if path != payload {
-                metadata(&path, e, false)?;
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOATIME)
-                    .open(&path)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| format!("sync restore directory: {e}"))?;
-            }
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOATIME)
+                .open(&path)
+                .map_err(|e| format!("open restore directory: {e}"))?;
+            metadata(&path, e, false)?;
+            directory
+                .sync_all()
+                .map_err(|e| format!("sync restore directory: {e}"))?;
         }
+        payload_dir
+            .sync_all()
+            .map_err(|e| format!("sync restore payload: {e}"))?;
         let a = cpath(&payload)?;
         let b = cpath(dest)?;
         let rc = unsafe {
@@ -226,15 +231,6 @@ pub fn restore(
                 std::io::Error::last_os_error()
             ));
         }
-        if matches!(root.kind, Kind::Directory) {
-            metadata(dest, root, false)?;
-        }
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOATIME)
-            .open(dest)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("sync published restore: {e}"))?;
         Ok(())
     })();
     let cleanup = guard.cleanup();
