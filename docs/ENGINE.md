@@ -549,4 +549,5 @@ The last two, `a_forged_row_naming_production_is_refused`, and the console's `le
 
 - Workstation recovery keeps each tree manifest in a single Object Lock version. The manifest stores ordered, authenticated frames with up to 4 MiB of uncompressed metadata per frame. The writer stages that object on disk and the reader uses bounded reads of its recorded version. Earlier sealed manifests remain readable.
 - Workstation restores preserve Linux extended attributes along with the existing ownership, permissions, timestamps and links. The restore applies directory attributes before publishing the destination.
+- Each successful workstation pack appends its receipt to the local staging journal. The atomic checkpoint publishes the readable byte count after the journal sync. Restart ignores any later bytes and reconciles an in-flight upload by its exact version and digest.
 - A fresh staged seal reopens its name within the root-owned 0700 staging directory; a same-privilege replacement between creation and sealing is outside the source boundary.

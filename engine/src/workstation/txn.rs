@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -147,7 +147,10 @@ struct Checkpoint {
     snapshot: String,
     deadline: String,
     phase: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receipts: Vec<Receipt>,
+    #[serde(default)]
+    receipt_bytes: u64,
     owned_names: Vec<String>,
     pending: Option<Pending>,
     descriptor: Option<Object>,
@@ -164,30 +167,85 @@ struct TerminalIntent {
 }
 
 impl Checkpoint {
+    fn load(stage: &Owner) -> Res<Option<Self>> {
+        let Some(bytes) = stage.checkpoint_bytes()? else {
+            return Ok(None);
+        };
+        let checkpoint: Self =
+            serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
+        if !(checkpoint.schema == 2 && checkpoint.receipt_bytes == 0
+            || checkpoint.schema == 3 && checkpoint.receipts.is_empty())
+        {
+            return Err("unsupported receipt checkpoint".into());
+        }
+        Ok(Some(checkpoint))
+    }
+
     fn save(&self, stage: &Owner) -> Res<()> {
         stage.checkpoint(&serde_json::to_vec(self).map_err(|e| e.to_string())?)
+    }
+
+    fn migrate_receipts(&mut self, stage: &Owner) -> Res<()> {
+        if self.schema == 2 {
+            for receipt in std::mem::take(&mut self.receipts) {
+                self.record_receipt(stage, &receipt)?;
+            }
+            self.schema = 3;
+            self.save(stage)?;
+        }
+        Ok(())
+    }
+
+    fn record_receipt(&mut self, stage: &Owner, receipt: &Receipt) -> Res<()> {
+        let bytes = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
+        self.receipt_bytes = stage.append_receipt(self.receipt_bytes, &bytes)?;
+        Ok(())
+    }
+
+    fn visit_receipts(&self, stage: &Owner, mut visit: impl FnMut(Receipt)) -> Res<()> {
+        if self.receipt_bytes == 0 {
+            return Ok(());
+        }
+        let mut reader = stage.receipt_reader(self.receipt_bytes)?;
+        let mut line = Vec::new();
+        let mut remaining = self.receipt_bytes;
+        while remaining != 0 {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| e.to_string())?;
+            if read == 0 || line.last() != Some(&b'\n') {
+                return Err("receipt journal has an incomplete committed record".into());
+            }
+            let receipt =
+                serde_json::from_slice(&line).map_err(|e| format!("pack receipt: {e}"))?;
+            visit(receipt);
+            remaining -= read as u64;
+        }
+        Ok(())
+    }
+
+    fn remove_staged(&mut self, stage: &Owner, name: &str) -> Res<()> {
+        stage.remove(name)?;
+        self.owned_names.retain(|owned| owned != name);
+        Ok(())
+    }
+
+    fn cleanup(&self, stage: &Owner) -> Res<()> {
+        stage.sweep_recorded(&self.owned_names, &[])?;
+        stage.remove_receipts()?;
+        stage.remove("checkpoint")
     }
 }
 
 pub fn planned_config(stage: &Owner, current: &Config) -> Res<Config> {
-    let Some(bytes) = stage.checkpoint_bytes()? else {
-        return Ok(current.clone());
-    };
-    let cp: Checkpoint = serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-    if cp.schema != 2 {
-        return Err("unsupported checkpoint plan".into());
-    }
-    Ok(cp.plan)
+    Ok(Checkpoint::load(stage)?.map_or_else(|| current.clone(), |cp| cp.plan))
 }
 
 pub fn retire_expired(zfs: &zfs::Owner, stage: &Owner) -> Res<bool> {
-    let Some(bytes) = stage.checkpoint_bytes()? else {
+    let Some(cp) = Checkpoint::load(stage)? else {
         return Ok(false);
     };
-    let cp: Checkpoint = serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-    if cp.schema != 2 {
-        return Err("unsupported checkpoint plan".into());
-    }
     if cp.phase == "done"
         || unix_now()
             < crate::offsite::parse_rfc3339(&cp.deadline).ok_or("invalid planned deadline")?
@@ -195,25 +253,19 @@ pub fn retire_expired(zfs: &zfs::Owner, stage: &Owner) -> Res<bool> {
         return Ok(false);
     }
     finish_snapshots(zfs, &cp.plan, &cp)?;
-    stage.sweep_recorded(&cp.owned_names, &[])?;
-    stage.remove("checkpoint")?;
+    cp.cleanup(stage)?;
     Ok(true)
 }
 
 pub fn finish_done(zfs: &zfs::Owner, stage: &Owner) -> Res<Option<String>> {
-    let Some(bytes) = stage.checkpoint_bytes()? else {
+    let Some(cp) = Checkpoint::load(stage)? else {
         return Ok(None);
     };
-    let cp: Checkpoint = serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-    if cp.schema != 2 {
-        return Err("unsupported checkpoint plan".into());
-    }
     if cp.phase != "done" {
         return Ok(None);
     }
     finish_snapshots(zfs, &cp.plan, &cp)?;
-    stage.sweep_recorded(&cp.owned_names, &[])?;
-    stage.remove("checkpoint")?;
+    cp.cleanup(stage)?;
     Ok(Some(cp.run))
 }
 
@@ -319,7 +371,7 @@ fn upload_object(
     }
     cp.pending = None;
     cp.save(stage)?;
-    stage.remove(sealed.name())?;
+    cp.remove_staged(stage, sealed.name())?;
     Ok(v)
 }
 
@@ -356,15 +408,18 @@ fn recover_pending(
         publisher.put(&p.rel, &sealed, &pack_until)?
     };
     match p.kind.as_str() {
-        "pack" => cp.receipts.push(Receipt {
-            pack: v.pack_ref(
-                p.rel
-                    .trim_start_matches("packs/")
-                    .trim_end_matches(".pack")
-                    .to_string(),
-            ),
-            chunks: p.chunks,
-        }),
+        "pack" => cp.record_receipt(
+            stage,
+            &Receipt {
+                pack: v.pack_ref(
+                    p.rel
+                        .trim_start_matches("packs/")
+                        .trim_end_matches(".pack")
+                        .to_string(),
+                ),
+                chunks: p.chunks,
+            },
+        )?,
         "manifest" => cp.manifest = Some((&v).into()),
         "descriptor" => cp.descriptor = Some((&v).into()),
         "start" => {}
@@ -372,7 +427,7 @@ fn recover_pending(
     }
     cp.pending = None;
     cp.save(stage)?;
-    let _ = stage.remove(&p.staged_name);
+    cp.remove_staged(stage, &p.staged_name)?;
     Ok(())
 }
 
@@ -448,10 +503,11 @@ impl Ingest<'_> {
             .unwrap_or_else(|| self.publisher.put(&rel, &sealed, &until))?;
         let p = v.pack_ref(name);
         self.packs.insert(p.name.clone(), p.clone());
-        self.cp.receipts.push(Receipt { pack: p, chunks });
+        self.cp
+            .record_receipt(self.stage, &Receipt { pack: p, chunks })?;
         self.cp.pending = None;
         self.cp.save(self.stage)?;
-        self.stage.remove(sealed.name())?;
+        self.cp.remove_staged(self.stage, sealed.name())?;
         Ok(())
     }
 }
@@ -779,11 +835,8 @@ pub fn backup(
     if retire_expired(zfs, stage)? {
         return backup(cfg, zfs, publisher, key, stage);
     }
-    let mut cp = if let Some(bytes) = stage.checkpoint_bytes()? {
-        let cp: Checkpoint =
-            serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-        if cp.schema != 2
-            || cp.plan.staging != cfg.staging
+    let mut cp = if let Some(cp) = Checkpoint::load(stage)? {
+        if cp.plan.staging != cfg.staging
             || cp.snapshot != format!("airgap-{}", cp.run)
             || !cp
                 .run
@@ -800,13 +853,14 @@ pub fn backup(
             to_hex(&random::<4>())
         );
         let cp = Checkpoint {
-            schema: 2,
+            schema: 3,
             plan: cfg.clone(),
             snapshot: format!("airgap-{run}"),
             run,
             deadline: rfc3339(unix_now() + cfg.retention_days * 86_400),
             phase: "planned".into(),
             receipts: vec![],
+            receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
             descriptor: None,
@@ -834,6 +888,8 @@ pub fn backup(
         keep.push(t.staged_name.as_str());
     }
     stage.sweep_recorded(&cp.owned_names, &keep)?;
+    cp.owned_names.retain(|name| keep.contains(&name.as_str()));
+    cp.migrate_receipts(stage)?;
     let datasets: Vec<String> = cfg
         .roots
         .iter()
@@ -883,12 +939,12 @@ pub fn backup(
             }
         }
     }
-    for rec in &cp.receipts {
-        packs.insert(rec.pack.name.clone(), rec.pack.clone());
-        for c in &rec.chunks {
-            known.entry(c.id).or_insert_with(|| c.clone());
+    cp.visit_receipts(stage, |rec| {
+        packs.insert(rec.pack.name.clone(), rec.pack);
+        for c in rec.chunks {
+            known.entry(c.id).or_insert(c);
         }
-    }
+    })?;
     let mut ingest = Ingest {
         cfg,
         publisher,
@@ -1004,8 +1060,7 @@ pub fn backup(
     cp.phase = "done".into();
     cp.save(stage)?;
     finish_snapshots(zfs, cfg, cp)?;
-    stage.sweep_recorded(&cp.owned_names, &[])?;
-    stage.remove("checkpoint")?;
+    cp.cleanup(stage)?;
     Ok(cp.run.clone())
 }
 
@@ -1099,6 +1154,7 @@ mod tests {
             deadline: "2099-01-01T00:00:00Z".into(),
             phase: "held".into(),
             receipts: vec![],
+            receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
             descriptor: None,
@@ -1313,6 +1369,7 @@ mod tests {
             deadline: "2099-01-01T00:00:00Z".into(),
             phase: "planned".into(),
             receipts: vec![],
+            receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
             descriptor: None,
@@ -1324,6 +1381,100 @@ mod tests {
         current.bucket = "new-bucket".into();
         current.roots[0].path = t.join("new-root");
         assert!(planned_config(&stage, &current).unwrap() == original);
+    }
+
+    #[test]
+    fn receipt_checkpoint_replays_only_committed_records_and_scales_linearly() {
+        let scratch = TempDir::new("receipt-checkpoint");
+        let stage = Owner::open(&scratch.join("stage"), "fixture").unwrap();
+        let cfg = Config {
+            repository: "fixture".into(),
+            bucket: "bucket".into(),
+            prefix: "prefix/".into(),
+            endpoint: "http://127.0.0.1:1".into(),
+            app_key_file: scratch.join("app-key"),
+            store_key_file: scratch.join("store-key"),
+            staging: scratch.join("stage"),
+            roots: vec![],
+            retention_days: 14,
+            pack_target: 32 << 20,
+        };
+        let receipt = |index: u64| {
+            let name = format!("{index:032x}");
+            let len = 4 << 20;
+            let sealed_len = len + 40;
+            Receipt {
+                pack: PackRef {
+                    name: name.clone(),
+                    version: format!("{index:060x}"),
+                    size: 8 * u64::from(sealed_len) + 80,
+                    sha256: "0".repeat(64),
+                },
+                chunks: (0..8)
+                    .map(|chunk| Chunk {
+                        id: *blake3::hash(&(index * 8 + chunk).to_be_bytes()).as_bytes(),
+                        len,
+                        pack: name.clone(),
+                        offset: 8 + chunk * u64::from(sealed_len),
+                        sealed_len,
+                    })
+                    .collect(),
+            }
+        };
+        let mut checkpoint = Checkpoint {
+            schema: 2,
+            plan: cfg,
+            run: "fixture-run".into(),
+            snapshot: "airgap-fixture-run".into(),
+            deadline: "2099-01-01T00:00:00Z".into(),
+            phase: "held".into(),
+            receipts: vec![receipt(0)],
+            receipt_bytes: 0,
+            owned_names: vec![],
+            pending: None,
+            descriptor: None,
+            manifest: None,
+            terminal: None,
+        };
+        checkpoint.save(&stage).unwrap();
+        checkpoint.migrate_receipts(&stage).unwrap();
+        let mut interrupted = Checkpoint::load(&stage).unwrap().unwrap();
+        interrupted.record_receipt(&stage, &receipt(999)).unwrap();
+        let mut checkpoint = Checkpoint::load(&stage).unwrap().unwrap();
+        let mut seen = Vec::new();
+        checkpoint
+            .visit_receipts(&stage, |r| seen.push(r.pack.name))
+            .unwrap();
+        assert_eq!(seen, vec![receipt(0).pack.name]);
+
+        let mut legacy_receipt_bytes = checkpoint.receipt_bytes;
+        let mut legacy_total = legacy_receipt_bytes;
+        let mut compact_total = checkpoint.receipt_bytes;
+        for index in 1..128 {
+            let record = receipt(index);
+            legacy_receipt_bytes += serde_json::to_vec(&record).unwrap().len() as u64 + 1;
+            legacy_total += legacy_receipt_bytes;
+            let before = checkpoint.receipt_bytes;
+            checkpoint.record_receipt(&stage, &record).unwrap();
+            checkpoint.save(&stage).unwrap();
+            let bytes = stage.checkpoint_bytes().unwrap().unwrap();
+            assert!(bytes.len() < 1024);
+            compact_total += checkpoint.receipt_bytes - before + bytes.len() as u64;
+        }
+        let persisted = Checkpoint::load(&stage).unwrap().unwrap();
+        let mut seen = Vec::new();
+        persisted
+            .visit_receipts(&stage, |r| seen.push(r.pack.name))
+            .unwrap();
+        assert_eq!(
+            seen,
+            (0..128).map(|i| receipt(i).pack.name).collect::<Vec<_>>()
+        );
+        assert!(legacy_total > compact_total * 30);
+        println!(
+            "128 packs: legacy_receipt_bytes={legacy_total} compact_checkpoint_and_receipt_bytes={compact_total}"
+        );
+        persisted.cleanup(&stage).unwrap();
     }
 
     #[test]
@@ -1357,6 +1508,7 @@ mod tests {
             deadline: "2020-01-01T00:00:00Z".into(),
             phase: "held".into(),
             receipts: vec![],
+            receipt_bytes: 0,
             owned_names: vec![name.clone()],
             pending: None,
             descriptor: None,

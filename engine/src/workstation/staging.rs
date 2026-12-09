@@ -1,12 +1,14 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 use crate::store::crypto::{random, to_hex};
 use crate::util::Res;
+
+const RECEIPTS: &str = "receipts";
 
 pub struct Owner {
     dir: File,
@@ -284,6 +286,41 @@ impl Owner {
         }
     }
 
+    pub fn append_receipt(&self, committed: u64, record: &[u8]) -> Res<u64> {
+        let end = committed
+            .checked_add(record.len() as u64 + 1)
+            .ok_or("receipt journal offset overflow")?;
+        let flags = libc::O_RDWR | if committed == 0 { libc::O_CREAT } else { 0 };
+        let mut file = self.openat(RECEIPTS, flags, 0o600)?;
+        let size = receipt_size(&file, committed)?;
+        if size != committed {
+            // A failed append or checkpoint publication can leave an uncommitted tail.
+            file.set_len(committed).map_err(|e| e.to_string())?;
+        }
+        file.seek(SeekFrom::Start(committed))
+            .map_err(|e| e.to_string())?;
+        super::fault::hit("receipt_before")?;
+        file.write_all(record).map_err(|e| e.to_string())?;
+        super::fault::hit("receipt_partial")?;
+        file.write_all(b"\n").map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        if committed == 0 {
+            self.dir.sync_all().map_err(|e| e.to_string())?;
+        }
+        super::fault::hit("receipt_after")?;
+        Ok(end)
+    }
+
+    pub fn receipt_reader(&self, committed: u64) -> Res<impl BufRead> {
+        let file = self.openat(RECEIPTS, libc::O_RDONLY, 0)?;
+        receipt_size(&file, committed)?;
+        Ok(BufReader::new(file.take(committed)))
+    }
+
+    pub fn remove_receipts(&self) -> Res<()> {
+        self.remove(RECEIPTS)
+    }
+
     pub fn remove(&self, name: &str) -> Res<()> {
         if name.contains('/') || name.contains('\0') {
             return Err("bad staging name".into());
@@ -291,7 +328,11 @@ impl Owner {
         let c = CString::new(name).map_err(|e| e.to_string())?;
         let rc = unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(error.to_string());
         }
         self.dir.sync_all().map_err(|e| e.to_string())
     }
@@ -307,6 +348,14 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+fn receipt_size(file: &File, committed: u64) -> Res<u64> {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.len() < committed {
+        return Err("receipt journal is not private or is shorter than the checkpoint".into());
+    }
+    Ok(metadata.len())
 }
 
 #[cfg(test)]
