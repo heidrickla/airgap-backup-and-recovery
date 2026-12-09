@@ -115,6 +115,7 @@ impl Publisher {
                 "readFiles",
                 "writeFiles",
                 "listFiles",
+                "readFileRetentions",
                 "writeFileRetentions",
             ]
             .iter()
@@ -641,6 +642,7 @@ mod tests {
                     "readFiles",
                     "writeFiles",
                     "listFiles",
+                    "readFileRetentions",
                     "writeFileRetentions",
                 ]
                 .iter()
@@ -884,6 +886,7 @@ mod tests {
                     "readFiles",
                     "writeFiles",
                     "listFiles",
+                    "readFileRetentions",
                     "writeFileRetentions",
                     "deleteFiles",
                 ]
@@ -891,6 +894,12 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             );
+        }
+        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
+        {
+            let mut state = server.state.lock().unwrap();
+            let caps = state.auth_caps.as_mut().unwrap();
+            caps.retain(|cap| cap != "deleteFiles" && cap != "readFileRetentions");
         }
         assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
         {
