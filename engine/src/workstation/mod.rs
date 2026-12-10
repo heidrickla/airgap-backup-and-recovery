@@ -186,7 +186,9 @@ fn service_has_bounded_resume_attempt() {
     let unit = include_str!("../../../etc/systemd/system/airgap-engine-tree-backup.service");
     assert!(unit.lines().any(|line| line == "TimeoutStartSec=12h"));
     for name in [key::APP_CREDENTIAL, key::STORE_CREDENTIAL] {
-        let setting = format!("LoadCredentialEncrypted={name}");
+        let setting = format!(
+            "LoadCredentialEncrypted={name}:/etc/airgap-engine/workstation-credentials/{name}"
+        );
         assert!(unit.lines().any(|line| line == setting));
     }
 }
