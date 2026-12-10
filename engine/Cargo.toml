@@ -24,7 +24,7 @@ rayon = "1"
 fuser = { version = "0.19", default-features = false }
 libc = "0.2"
 # NBDSSL: TLS to ESXi port 902, pinned to the host thumbprint vCenter gives.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ring = "0.17"
 # The Linux worker runs the WGSL compute shader over Vulkan.
 wgpu = { version = "25", default-features = false, features = ["vulkan", "wgsl"], optional = true }

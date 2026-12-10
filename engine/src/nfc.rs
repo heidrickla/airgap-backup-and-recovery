@@ -131,7 +131,7 @@ impl ServerCertVerifier for Pinned {
 }
 
 fn tls_config(thumb: &str) -> Res<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let v = Pinned {
         want: thumb_bytes(thumb)?,
         algs: provider.signature_verification_algorithms,
@@ -517,6 +517,18 @@ impl Nfc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_prefers_hybrid_and_keeps_esxi_classical_fallback() {
+        let config = tls_config(&"ab".repeat(32)).unwrap();
+        let groups = &config.crypto_provider().kx_groups;
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::secp256r1)
+        );
+    }
 
     #[test]
     fn frames() {
