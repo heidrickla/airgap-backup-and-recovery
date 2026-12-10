@@ -78,7 +78,7 @@ pub fn backup() -> Res<()> {
     txn::retire_expired(&zfs, &stage)?;
     let plan = txn::planned_config(&stage, &cfg)?;
     let key = plan.store_key()?;
-    let publisher = plan.publisher()?;
+    let publisher = plan.publisher(b2::Access::Backup)?;
     let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage)?;
     println!("tree backup committed: {run}");
     Ok(())
@@ -91,7 +91,7 @@ pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
     let cfg = txn::Config::load(Path::new(CONFIG))?;
     let key = cfg.store_key()?;
     let keys = key.keys();
-    let publisher = cfg.publisher()?;
+    let publisher = cfg.publisher(b2::Access::Restore)?;
     let (record, _) = commit_point::read(&publisher, &cfg.repository, run)?;
     let descriptor = publisher.verify(
         "repository.json",

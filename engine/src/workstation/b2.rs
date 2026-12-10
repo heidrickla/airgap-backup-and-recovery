@@ -10,6 +10,11 @@ use crate::util::Res;
 use super::manifest::PackRef;
 use super::staging::Sealed;
 
+pub enum Access {
+    Backup,
+    Restore,
+}
+
 pub struct Publisher {
     client: Client,
     prefix: String,
@@ -80,6 +85,7 @@ impl Publisher {
         prefix: &str,
         key_id: &str,
         secret: &str,
+        access: Access,
     ) -> Res<Self> {
         if prefix.is_empty()
             || !prefix.ends_with('/')
@@ -102,6 +108,7 @@ impl Publisher {
         let caps = allowed["capabilities"]
             .as_array()
             .ok_or("B2 key has no capability list")?;
+        let has = |needed| caps.iter().any(|c| c.as_str() == Some(needed));
         if buckets.len() != 1
             || buckets[0]["name"].as_str() != Some(bucket)
             || allowed["namePrefix"].as_str() != Some(prefix)
@@ -111,15 +118,11 @@ impl Publisher {
                     Some("deleteFiles" | "bypassGovernance" | "writeBucketRetentions")
                 )
             })
-            || ![
-                "readFiles",
-                "writeFiles",
-                "listFiles",
-                "readFileRetentions",
-                "writeFileRetentions",
-            ]
-            .iter()
-            .all(|needed| caps.iter().any(|c| c.as_str() == Some(*needed)))
+            || !["readFiles", "listFiles", "readFileRetentions"]
+                .into_iter()
+                .all(has)
+            || (matches!(access, Access::Backup)
+                && !["writeFiles", "writeFileRetentions"].into_iter().all(has))
         {
             return Err("B2 key authority exceeds or misses workstation scope".into());
         }
@@ -836,6 +839,7 @@ mod tests {
             "prefix/",
             "id",
             "secret",
+            Access::Backup,
         )
         .unwrap();
         let v = p
@@ -872,13 +876,66 @@ mod tests {
             p.verify("packs/a.pack", v.version(), 9, "0", "2099-01-01T00:00:00Z")
                 .is_err()
         );
+
+        server.state.lock().unwrap().auth_caps = Some(
+            ["listFiles", "readFiles", "readFileRetentions"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        let endpoint = format!("http://{}", server.addr);
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_err()
+        );
+        let restore = Publisher::new(
+            &endpoint,
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+            Access::Restore,
+        )
+        .unwrap();
+        restore
+            .verify(
+                "packs/a.pack",
+                v.version(),
+                v.size(),
+                v.digest(),
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            restore
+                .read_range("packs/a.pack", v.version(), 0, 9)
+                .unwrap(),
+            b"pack body"
+        );
+        assert_eq!(server.state.lock().unwrap().puts, 2);
     }
 
     #[test]
     fn provider_authority_rejects_broad_keys_and_accepts_the_restricted_key() {
         let server = Server::start();
         let endpoint = format!("http://{}", server.addr);
-        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_ok());
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_ok()
+        );
         {
             let mut state = server.state.lock().unwrap();
             state.auth_caps = Some(
@@ -895,25 +952,87 @@ mod tests {
                 .collect(),
             );
         }
-        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Restore
+            )
+            .is_err()
+        );
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_err()
+        );
         {
             let mut state = server.state.lock().unwrap();
             let caps = state.auth_caps.as_mut().unwrap();
             caps.retain(|cap| cap != "deleteFiles" && cap != "readFileRetentions");
         }
-        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Restore
+            )
+            .is_err()
+        );
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_err()
+        );
         {
             let mut state = server.state.lock().unwrap();
             state.auth_caps = None;
             state.auth_prefix = Some("".into());
         }
-        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_err()
+        );
         {
             let mut state = server.state.lock().unwrap();
             state.auth_prefix = None;
             state.auth_bucket = Some("other".into());
         }
-        assert!(Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").is_err());
+        assert!(
+            Publisher::new(
+                &endpoint,
+                "bucket",
+                "prefix/",
+                "id",
+                "secret",
+                Access::Backup
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -927,7 +1046,15 @@ mod tests {
         drop(f);
         let sealed = stage.seal(name).unwrap();
         let endpoint = format!("http://{}", server.addr);
-        let publisher = Publisher::new(&endpoint, "bucket", "prefix/", "id", "secret").unwrap();
+        let publisher = Publisher::new(
+            &endpoint,
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+            Access::Backup,
+        )
+        .unwrap();
         let receipt = publisher
             .put("packs/a.pack", &sealed, "2099-01-01T00:00:00Z")
             .unwrap();
@@ -955,6 +1082,7 @@ mod tests {
             "prefix/",
             "id",
             "secret",
+            Access::Backup,
         )
         .unwrap();
         let rel = "runs/run/tree.manifest";
@@ -981,6 +1109,7 @@ mod tests {
             "prefix/",
             "id",
             "secret",
+            Access::Backup,
         )
         .unwrap();
         let rel = "runs/run/success.json";
@@ -1022,6 +1151,7 @@ mod tests {
             "prefix/",
             "id",
             "secret",
+            Access::Backup,
         )
         .unwrap();
         let v = p
@@ -1100,6 +1230,7 @@ esac
             "prefix/",
             "id",
             "secret",
+            Access::Backup,
         )
         .unwrap();
         let cfg = Config {
@@ -1134,7 +1265,8 @@ esac
             "overlapping roots must be rejected"
         );
         std::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let cfg = Config::load(&config_path).unwrap();
+        let mut cfg = Config::load(&config_path).unwrap();
+        cfg.staging = t.join("stage");
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);
         let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage).unwrap();
@@ -1364,6 +1496,7 @@ esac
                 "prefix/",
                 "id",
                 "secret",
+                Access::Backup,
             )
             .unwrap();
             let cfg = Config {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    b2::Publisher,
+    b2::{Access, Publisher},
     commit_point::{self, Object},
     key::{self, StoreKey},
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
@@ -117,7 +117,7 @@ impl Config {
         StoreKey::load(&self.store_key_path())
     }
 
-    pub fn publisher(&self) -> Res<Publisher> {
+    pub fn publisher(&self, access: Access) -> Res<Publisher> {
         let contents = key::read_private(&self.app_key_path(), "B2 application key", 8192)?;
         #[derive(Deserialize)]
         struct Creds {
@@ -132,6 +132,7 @@ impl Config {
             &self.prefix,
             &c.key_id,
             &c.secret,
+            access,
         )
     }
 }
@@ -884,7 +885,9 @@ pub fn backup(
         cp
     };
     let plan = cp.plan.clone();
-    let other_publisher = (cfg != &plan).then(|| plan.publisher()).transpose()?;
+    let other_publisher = (cfg != &plan)
+        .then(|| plan.publisher(Access::Backup))
+        .transpose()?;
     let other_key = (cfg != &plan).then(|| plan.store_key()).transpose()?;
     let publisher = other_publisher.as_ref().unwrap_or(publisher);
     let key = other_key.as_ref().unwrap_or(key);
