@@ -2,7 +2,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use crate::offsite::{
     digest, parse_rfc3339,
-    s3::{Body, Client, Response, xml_tag, xml_unescape},
+    s3::{Body, Client, MAX_GET_BYTES, Response, xml_tag, xml_unescape},
 };
 use crate::store::crypto::to_hex;
 use crate::util::Res;
@@ -270,14 +270,14 @@ impl Publisher {
             "read exact version",
             200,
         )?;
-        if r.body.len() > 16 << 20 {
+        if r.body.len() > MAX_GET_BYTES {
             return Err("small object exceeds 16 MiB".into());
         }
         Ok(r.body)
     }
 
     pub fn read_range(&self, rel: &str, version: &str, from: u64, len: usize) -> Res<Vec<u8>> {
-        if len == 0 || len > 16 << 20 {
+        if len == 0 || len > MAX_GET_BYTES {
             return Err("invalid bounded object range".into());
         }
         let key = self.key(rel)?;
@@ -387,7 +387,7 @@ impl Publisher {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         let mut offset = 0;
         while offset < size {
-            let n = (size - offset).min(4 << 20) as usize;
+            let n = (size - offset).min(MAX_GET_BYTES as u64) as usize;
             hash.update(&self.read_range(rel, version, offset, n)?);
             offset += n as u64;
         }
@@ -496,7 +496,10 @@ impl Read for RangeReader<'_> {
         if buf.is_empty() || self.pos >= self.size {
             return Ok(0);
         }
-        let n = buf.len().min((self.size - self.pos) as usize).min(16 << 20);
+        let n = buf
+            .len()
+            .min((self.size - self.pos) as usize)
+            .min(MAX_GET_BYTES);
         let bytes = self
             .publisher
             .read_range(&self.rel, self.version, self.pos, n)
@@ -550,6 +553,7 @@ mod tests {
     struct State {
         puts: usize,
         pack_body_gets: usize,
+        pack_ranges: Vec<(usize, usize)>,
         objects: Vec<(String, String, Vec<u8>, String)>,
         auth_caps: Option<Vec<String>>,
         auth_prefix: Option<String>,
@@ -748,8 +752,23 @@ mod tests {
                 .collect::<String>();
             (200,vec![],format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{rows}</ListVersionsResult>").into_bytes(),false)
         } else if method == "GET" {
+            let range = h("range").map(|range| {
+                let (start, end) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|value| value.split_once('-'))
+                    .unwrap();
+                (
+                    start.parse::<usize>().unwrap(),
+                    end.parse::<usize>().unwrap(),
+                )
+            });
             if key.contains("/packs/")
-                && h("range").is_none()
+                && let Some(range) = range
+            {
+                st.pack_ranges.push(range);
+            }
+            if key.contains("/packs/")
+                && range.is_none()
                 && !q.iter().any(|(k, _)| k == "retention")
             {
                 st.pack_body_gets += 1;
@@ -761,13 +780,7 @@ mod tests {
             if let Some(obj) = obj {
                 if q.iter().any(|(k, _)| k == "retention") {
                     (200,vec![],format!("<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",obj.3).into_bytes(),false)
-                } else if let Some(range) = h("range") {
-                    let (a, b) = range
-                        .strip_prefix("bytes=")
-                        .and_then(|s| s.split_once('-'))
-                        .unwrap();
-                    let a: usize = a.parse().unwrap();
-                    let b: usize = b.parse().unwrap();
+                } else if let Some((a, b)) = range {
                     if b < obj.2.len() && a <= b {
                         (206, vec![], obj.2[a..=b].to_vec(), false)
                     } else {
@@ -919,6 +932,55 @@ mod tests {
             b"pack body"
         );
         assert_eq!(server.state.lock().unwrap().puts, 2);
+    }
+
+    #[test]
+    fn verification_batches_the_full_digest_within_the_transport_limit() {
+        let server = Server::start();
+        let publisher = Publisher::new(
+            &format!("http://{}", server.addr),
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+            Access::Backup,
+        )
+        .unwrap();
+        let cap = 16 << 20;
+        let size = cap + 173;
+        let mut data = vec![0x5a; size];
+        data[cap] = 0x3c;
+        let digest = to_hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
+        let key = "prefix/packs/range-fixture.pack";
+        let rel = "packs/range-fixture.pack";
+        let deadline = "2099-01-01T00:00:00Z";
+        {
+            let mut state = server.state.lock().unwrap();
+            state
+                .objects
+                .push((key.into(), "original".into(), data.clone(), deadline.into()));
+            data[size - 1] ^= 1;
+            state
+                .objects
+                .push((key.into(), "changed".into(), data, deadline.into()));
+        }
+
+        let verified = publisher
+            .verify(rel, "original", size as u64, &digest, deadline)
+            .unwrap();
+        assert_eq!(verified.version(), "original");
+        assert_eq!(verified.retained_until, deadline);
+        assert_eq!(
+            server.state.lock().unwrap().pack_ranges,
+            [(0, cap - 1), (cap, size - 1)]
+        );
+        assert!(
+            publisher
+                .verify(rel, "changed", size as u64, &digest, deadline)
+                .err()
+                .unwrap()
+                .contains("full digest check")
+        );
     }
 
     #[test]

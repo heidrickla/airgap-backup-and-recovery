@@ -14,6 +14,8 @@ use super::digest::base64;
 use super::sigv4::{self, Creds, EMPTY_SHA256};
 use crate::util::{Res, log, unix_now};
 
+pub(crate) const MAX_GET_BYTES: usize = 16 << 20;
+
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -342,7 +344,7 @@ impl Client {
             cfg_quote(&url)
         );
         if method == "GET" {
-            cfg.push_str("max-filesize = 16777216\n");
+            cfg.push_str(&format!("max-filesize = {MAX_GET_BYTES}\n"));
         }
         for (k, v) in headers.iter().filter(|(k, _)| k != "host") {
             cfg.push_str(&format!("header = {}\n", cfg_quote(&format!("{k}: {v}"))));
