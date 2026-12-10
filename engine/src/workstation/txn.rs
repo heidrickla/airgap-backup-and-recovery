@@ -453,7 +453,15 @@ struct Ingest<'a> {
     cp: &'a mut Checkpoint,
     known: HashMap<Id, Chunk>,
     packs: BTreeMap<String, PackRef>,
+    pack_receipts: usize,
     open: Option<(PackWriter, String, Vec<Chunk>)>,
+}
+
+fn progress(run: &str, message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "workstation backup {run}: {message}"
+    );
 }
 
 impl Ingest<'_> {
@@ -521,6 +529,13 @@ impl Ingest<'_> {
             .record_receipt(self.stage, &Receipt { pack: p, chunks })?;
         self.cp.pending = None;
         self.cp.save(self.stage)?;
+        self.pack_receipts += 1;
+        if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
+            progress(
+                &self.cp.run,
+                format_args!("pack receipts saved={}", self.pack_receipts),
+            );
+        }
         self.cp.remove_staged(self.stage, sealed.name())?;
         Ok(())
     }
@@ -965,12 +980,18 @@ pub fn backup(
             }
         }
     }
+    let mut pack_receipts = 0;
     cp.visit_receipts(stage, |rec| {
+        pack_receipts += 1;
         packs.insert(rec.pack.name.clone(), rec.pack);
         for c in rec.chunks {
             known.entry(c.id).or_insert(c);
         }
     })?;
+    progress(
+        &cp.run,
+        format_args!("pack receipts loaded={pack_receipts}"),
+    );
     let mut ingest = Ingest {
         cfg,
         publisher,
@@ -979,12 +1000,27 @@ pub fn backup(
         cp: &mut cp,
         known,
         packs,
+        pack_receipts,
         open: None,
     };
     let mut entries = Vec::new();
-    for r in &cfg.roots {
+    let total_roots = cfg.roots.len();
+    for (index, r) in cfg.roots.iter().enumerate() {
+        let root = index + 1;
+        let before = entries.len();
+        progress(
+            &ingest.cp.run,
+            format_args!("scanning root {root} of {total_roots}"),
+        );
         let source = zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path)?;
         scan(r, &source, &protected, &mut ingest, &mut entries)?;
+        progress(
+            &ingest.cp.run,
+            format_args!(
+                "scanned root {root} of {total_roots}, entries={}",
+                entries.len() - before
+            ),
+        );
     }
     ingest.flush()?;
     let used: HashSet<String> = entries
@@ -1033,6 +1069,13 @@ pub fn backup(
             |file| manifest.write(&keys, file),
         )?
     };
+    progress(
+        &cp.run,
+        format_args!(
+            "checking the recovery point, referenced packs={}",
+            manifest.packs.len()
+        ),
+    );
     let proof = commit_point::build(
         publisher,
         &manifest,
@@ -1195,6 +1238,7 @@ mod tests {
             cp: &mut cp,
             known: HashMap::new(),
             packs: BTreeMap::new(),
+            pack_receipts: 0,
             open: None,
         };
         let root = Root {
