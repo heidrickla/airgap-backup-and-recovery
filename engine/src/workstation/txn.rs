@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -658,9 +658,10 @@ fn scan(
     struct Boundary<'a> {
         root: &'a Root,
         protected: &'a [Protected],
+        skipped_sockets: usize,
     }
     fn visit(
-        boundary: &Boundary<'_>,
+        boundary: &mut Boundary<'_>,
         node: &File,
         parent: Option<(&File, &std::ffi::OsStr)>,
         rel: Vec<u8>,
@@ -680,6 +681,11 @@ fn scan(
                 "source {} contains managed {}",
                 boundary.root.name, item.name
             ));
+        }
+        if m.file_type().is_socket() {
+            // The owning process recreates its endpoint after a restore.
+            boundary.skipped_sockets += 1;
+            return Ok(());
         }
         let base = Entry {
             dataset: boundary.root.name.clone(),
@@ -787,15 +793,27 @@ fn scan(
         }
         Ok(())
     }
+    let mut boundary = Boundary {
+        root,
+        protected,
+        skipped_sockets: 0,
+    };
     visit(
-        &Boundary { root, protected },
+        &mut boundary,
         source,
         None,
         Vec::new(),
         ingest,
         entries,
         &mut HashMap::new(),
-    )
+    )?;
+    if boundary.skipped_sockets > 0 {
+        eprintln!(
+            "skipped {} Unix sockets in {}",
+            boundary.skipped_sockets, root.name
+        );
+    }
+    Ok(())
 }
 
 fn previous(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<Option<Manifest>> {

@@ -1185,13 +1185,14 @@ mod tests {
             txn::{self, Config, Root},
             zfs,
         };
-        let t = TempDir::new("second-tree-run");
+        let t = TempDir::new("tree");
         let mount = t.join("mount");
         std::fs::create_dir(&mount).unwrap();
         std::fs::create_dir(mount.join("data")).unwrap();
         std::fs::create_dir(mount.join("app-copy")).unwrap();
         std::fs::create_dir(mount.join("out-of-scope")).unwrap();
         std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(mount.join("data/s")).unwrap();
         std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
         let mut bytes = vec![0u8; 9 << 20];
         let mut seed = 1u64;
