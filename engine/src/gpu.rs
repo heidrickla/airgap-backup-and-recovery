@@ -291,15 +291,18 @@ fn entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn primary_adapters() -> Vec<wgpu::Adapter> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
+}
+
 /// Every adapter wgpu can see: (name, device type, backend).
 pub fn adapters() -> Vec<(String, String, String)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..Default::default()
-    });
-    instance
-        .enumerate_adapters(wgpu::Backends::PRIMARY)
-        .iter()
+    primary_adapters()
+        .into_iter()
         .map(|a| {
             let i = a.get_info();
             (
@@ -315,11 +318,7 @@ impl Gpu {
     /// Opens the adapter whose name contains `filter` (any case), or else the first discrete
     /// GPU, then an integrated one, then anything (a software rasterizer last).
     pub fn new(filter: Option<&str>) -> Res<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
-        let mut list = instance.enumerate_adapters(wgpu::Backends::PRIMARY);
+        let mut list = primary_adapters();
         let rank = |t: wgpu::DeviceType| match t {
             wgpu::DeviceType::DiscreteGpu => 0,
             wgpu::DeviceType::IntegratedGpu => 1,
@@ -345,6 +344,7 @@ impl Gpu {
             label: Some("airgap-blake3"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
@@ -375,8 +375,8 @@ impl Gpu {
         let pipeline = |bgl: &wgpu::BindGroupLayout, name: &str| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
-                bind_group_layouts: &[bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(bgl)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
@@ -459,19 +459,22 @@ impl Gpu {
                 let _ = tx.send(r);
             });
             self.device
-                .poll(wgpu::PollType::Wait)
+                .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| format!("gpu: {e}"))?;
             rx.recv()
                 .map_err(|e| format!("gpu: {e}"))?
                 .map_err(|e| format!("gpu: staging: {e}"))?;
-            let mut view = slice.get_mapped_range_mut();
+            let mut view = slice.get_mapped_range_mut().map_err(|e| {
+                b.upload.unmap();
+                format!("gpu: staging: {e}")
+            })?;
             for &(ci, off) in &l.places {
                 let c = chunks[ci];
                 let (s, e) = (off as usize, off as usize + padded(c.len()) as usize);
-                view[s..s + c.len()].copy_from_slice(c);
-                view[s + c.len()..e].fill(0);
+                view.slice(s..s + c.len()).copy_from_slice(c);
+                view.slice(s + c.len()..e).fill(0);
             }
-            view[db as usize..].copy_from_slice(&table);
+            view.slice(db as usize..).copy_from_slice(&table);
         }
         b.upload.unmap();
         let mut enc = self
@@ -484,7 +487,7 @@ impl Gpu {
         if prof {
             self.queue.submit([enc.finish()]);
             self.device
-                .poll(wgpu::PollType::Wait)
+                .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| format!("gpu: {e}"))?;
             t_copy = t0.elapsed() - t1;
             enc = self
@@ -568,13 +571,16 @@ impl Gpu {
             let _ = tx.send(r);
         });
         self.device
-            .poll(wgpu::PollType::Wait)
+            .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| format!("gpu: {e}"))?;
         rx.recv()
             .map_err(|e| format!("gpu: {e}"))?
             .map_err(|e| format!("gpu: readback: {e}"))?;
         let ids = {
-            let mapped = slice.get_mapped_range();
+            let mapped = slice.get_mapped_range().map_err(|e| {
+                b.readback.unmap();
+                format!("gpu: readback: {e}")
+            })?;
             let (ids, _) = mapped.as_chunks::<32>();
             ids.to_vec()
         };
