@@ -116,11 +116,23 @@ pub fn vcsa_archive(name: &str) -> Option<(String, i64)> {
     Some((version.to_string(), timefmt::parse_stamp(&stamp)?))
 }
 
-/// `ucm_backup_20261114_174646.ucmbkp` -> epoch.
+/// UCM archives carry a UTC timestamp and may append microseconds and a UUID fragment.
 pub fn ucm_backup_time(name: &str) -> Option<i64> {
     let core = name.strip_prefix("ucm_backup_")?.strip_suffix(".ucmbkp")?;
-    let (d, t) = core.split_once('_')?;
-    timefmt::parse_stamp(&format!("{d}-{t}"))
+    let mut parts = core.splitn(3, '_');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    if let Some(suffix) = parts.next() {
+        let (microseconds, archive_id) = suffix.split_once('_')?;
+        if microseconds.len() != 6
+            || !microseconds.bytes().all(|byte| byte.is_ascii_digit())
+            || archive_id.len() != 12
+            || !archive_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+    }
+    timefmt::parse_stamp(&format!("{date}-{time}"))
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -510,10 +522,27 @@ mod tests {
         assert_eq!(a[0].0, "8.0.3.00900");
         assert_eq!(timefmt::iso(a[2].1), "2026-11-08T14:00:09Z");
         assert_eq!(vcsa_archive("vcsa-x-20261108-140009.tar.enc"), None);
-        assert_eq!(
-            ucm_backup_time("ucm_backup_20261114_174646.ucmbkp").map(timefmt::iso),
-            Some("2026-11-14T17:46:46Z".into())
-        );
+    }
+
+    #[test]
+    fn ucm_archives_keep_legacy_and_current_timestamps() {
+        for name in [
+            "ucm_backup_20261210_154432.ucmbkp",
+            "ucm_backup_20261210_154432_228743_a4178d057988.ucmbkp",
+        ] {
+            assert_eq!(
+                ucm_backup_time(name).map(timefmt::iso),
+                Some("2026-12-10T15:44:32Z".into())
+            );
+        }
+        for name in [
+            "ucm_backup_20261210_154432_228743.ucmbkp",
+            "ucm_backup_20261210_154432_22874x_a4178d057988.ucmbkp",
+            "ucm_backup_20261210_154432_228743_a4178d05798z.ucmbkp",
+            "ucm_backup_20261210_154432_228743_a4178d057988.ucmbkp.tmp",
+        ] {
+            assert_eq!(ucm_backup_time(name), None, "{name}");
+        }
     }
 
     #[test]
