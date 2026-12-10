@@ -1296,6 +1296,27 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(dest.join("secret")).unwrap(), b"owned content");
+        let raced_dest = t.join("raced-restore");
+        let mut raced = false;
+        let error = super::super::restore::restore(
+            &opened,
+            OsStr::new("files"),
+            &raced_dest,
+            &keys,
+            |c, _| {
+                if !raced {
+                    fs::create_dir(&raced_dest).unwrap();
+                    raced = true;
+                }
+                Ok(
+                    bytes[c.offset as usize..(c.offset + u64::from(c.sealed_len)) as usize]
+                        .to_vec(),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.starts_with("publish restore:"), "{error}");
+        assert!(fs::read_dir(raced_dest).unwrap().next().is_none());
         let mut unsafe_manifest = opened;
         unsafe_manifest.entries[1].path = b"../escape".to_vec();
         assert!(unsafe_manifest.validate().is_err());

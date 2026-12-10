@@ -216,13 +216,15 @@ pub fn restore(
             .map_err(|e| format!("sync restore payload: {e}"))?;
         let a = cpath(&payload)?;
         let b = cpath(dest)?;
+        // The kernel supports no-replace publication on Linux even when the static libc has no wrapper.
         let rc = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::c_long::from(libc::AT_FDCWD),
                 a.as_ptr(),
-                libc::AT_FDCWD,
+                libc::c_long::from(libc::AT_FDCWD),
                 b.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                libc::c_long::from(libc::RENAME_NOREPLACE),
             )
         };
         if rc != 0 {
