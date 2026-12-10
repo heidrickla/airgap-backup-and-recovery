@@ -47,7 +47,9 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/airgap-gate-target
-          key: ${{ runner.os }}-airgap-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('engine/Cargo.lock', 'console/Cargo.lock') }}
+          key: >-
+            ${{ runner.os }}-airgap-${{ env.RUSTUP_TOOLCHAIN }}-${{
+            hashFiles('engine/Cargo.lock', 'console/Cargo.lock') }}
 
       - name: Fetch locked dependencies
         timeout-minutes: 10
