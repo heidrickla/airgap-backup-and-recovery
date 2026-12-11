@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::digest::base64;
@@ -59,6 +60,7 @@ pub struct Client {
     key_id: String,
     secret: String,
     reads: Option<ureq::Agent>,
+    retry_events: AtomicU64,
 }
 
 fn pooled_reads() -> Option<ureq::Agent> {
@@ -287,12 +289,21 @@ impl Client {
             key_id: key_id.to_string(),
             secret: secret.to_string(),
             reads: None,
+            retry_events: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn with_pooled_reads(mut self) -> Self {
         self.reads = pooled_reads();
         self
+    }
+
+    pub(crate) fn retry_events(&self) -> u64 {
+        self.retry_events.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_retry(&self) {
+        self.retry_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn endpoint(&self) -> String {
@@ -361,6 +372,7 @@ impl Client {
                 Ok(r) => return Ok(r),
                 Err(e) => last = e,
             }
+            self.record_retry();
             log(&format!(
                 "{method} {} attempt {} failed: {}",
                 if key.is_empty() { "<bucket>" } else { key },

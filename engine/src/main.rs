@@ -94,7 +94,7 @@ airgap-engine proxy-serve                 the proxy's side, on stdin and stdout 
 airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
                                           copy new packs and manifests to B2 (S3 API), verify each,
                                           lock them when the bucket has Object Lock; never deletes
-airgap-engine tree-backup [--jobs 1-12] [--upload-jobs 1-4] [--backend cpu|gpu] [--adapter NAME]
+airgap-engine tree-backup [--jobs 1-12] [--upload-jobs auto|1-4] [--backend cpu|gpu] [--adapter NAME]
                                          back up configured ZFS trees to the workstation B2 prefix
 airgap-engine tree-restore <run> <path> <new-dir> [<path> <new-dir> ...]
                                          restore paths using one verified recovery point

@@ -5,6 +5,7 @@ mod manifest;
 mod progress;
 mod restore;
 mod staging;
+mod tuning;
 mod txn;
 mod xattrs;
 mod zfs;

@@ -466,6 +466,7 @@ impl Publisher {
                     return Err(format!("PUT: {}", r.why()));
                 }
                 Ok(_) | Err(_) => {
+                    self.client.record_retry();
                     if let Some(v) = self.reconcile(rel, d.size, &d.sha256, until)? {
                         return Ok(v);
                     }
@@ -473,6 +474,10 @@ impl Publisher {
             }
         }
         Err("PUT remained ambiguous or unavailable after reconciliation".into())
+    }
+
+    pub fn retry_events(&self) -> u64 {
+        self.client.retry_events()
     }
 
     pub fn verify_existing(&self, rel: &str, p: &PackRef, until: &str) -> Res<Verified> {

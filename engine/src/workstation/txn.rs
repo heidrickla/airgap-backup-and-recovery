@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
@@ -19,9 +19,10 @@ use super::{
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
     progress::Meter,
     staging::Owner,
+    tuning::{CpuBudget, UploadBudget, UploadMode},
     zfs,
 };
-use crate::hash::{Cpu, HashBackend, Id, cpu_hash};
+use crate::hash::{HashBackend, Id, cpu_hash};
 use crate::store::{
     crypto::{Keys, from_hex, random, to_hex},
     pack::PackWriter,
@@ -487,7 +488,7 @@ struct Ingest<'a> {
     known: HashMap<Id, Chunk>,
     packs: BTreeMap<String, PackRef>,
     pack_receipts: usize,
-    upload_jobs: usize,
+    uploads: UploadBudget,
     open: Option<(PackWriter, String, Vec<Chunk>)>,
 }
 
@@ -551,14 +552,32 @@ impl Ingest<'_> {
                 chunks,
             },
         )?;
-        if self.cp.pending_packs.len() == self.upload_jobs {
+        if self.cp.pending_packs.len() == self.uploads.current() {
             self.flush_queued()?;
         }
         Ok(())
     }
 
     fn flush_queued(&mut self) -> Res<()> {
-        let receipts = upload_queued(self.publisher, self.stage, self.cp, self.upload_jobs, false)?;
+        let jobs = self.uploads.current();
+        let sample = if self.cp.pending_packs.len() == jobs {
+            self.uploads.start(self.publisher.retry_events())
+        } else {
+            None
+        };
+        let receipts = upload_queued(self.publisher, self.stage, self.cp, jobs, false)?;
+        if let Some(sample) = sample {
+            let bytes = receipts.iter().map(|receipt| receipt.pack.size).sum();
+            if let Some(reason) = self
+                .uploads
+                .finish(sample, bytes, self.publisher.retry_events())
+            {
+                progress(
+                    &self.cp.run,
+                    format_args!("upload workers={} ({reason})", self.uploads.current()),
+                );
+            }
+        }
         for receipt in receipts {
             self.packs.insert(receipt.pack.name.clone(), receipt.pack);
             self.pack_receipts += 1;
@@ -573,7 +592,7 @@ impl Ingest<'_> {
     }
 }
 
-const MAX_UPLOAD_JOBS: usize = 4;
+pub(super) const MAX_UPLOAD_JOBS: usize = 4;
 
 fn upload_queued(
     publisher: &Publisher,
@@ -955,7 +974,8 @@ const LARGE_BATCH: usize = 8;
 pub(super) struct Preparation {
     pub(super) workers: rayon::ThreadPool,
     gpu: Option<Box<dyn HashBackend>>,
-    upload_jobs: usize,
+    cpu_budget: Mutex<CpuBudget>,
+    upload_mode: UploadMode,
 }
 
 impl Preparation {
@@ -988,21 +1008,50 @@ impl Preparation {
         Ok(Self {
             workers,
             gpu,
-            upload_jobs: 2,
+            cpu_budget: Mutex::new(CpuBudget::new(threads)),
+            upload_mode: UploadMode::Auto,
         })
     }
 
     pub(super) fn set_upload_jobs(&mut self, value: &str) -> Res<()> {
-        self.upload_jobs = value
-            .parse::<usize>()
-            .ok()
-            .filter(|count| (1..=MAX_UPLOAD_JOBS).contains(count))
-            .ok_or("tree-backup --upload-jobs must be between 1 and 4")?;
+        self.upload_mode = if value == "auto" {
+            UploadMode::Auto
+        } else {
+            UploadMode::Fixed(
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=MAX_UPLOAD_JOBS).contains(count))
+                    .ok_or("tree-backup --upload-jobs must be auto or between 1 and 4")?,
+            )
+        };
         Ok(())
+    }
+
+    fn cpu_jobs(&self) -> usize {
+        self.cpu_budget
+            .lock()
+            .expect("CPU budget is only polled by the writer")
+            .current()
     }
 
     fn hash_large(&self, batch: &[Vec<u8>], file_hash: &mut blake3::Hasher) -> Res<Vec<Id>> {
         let refs: Vec<_> = batch.iter().map(Vec::as_slice).collect();
+        let jobs = self.cpu_jobs();
+        if jobs == 1 && self.gpu.is_none() {
+            return Ok(refs
+                .iter()
+                .map(|data| {
+                    file_hash.update(data);
+                    cpu_hash(data)
+                })
+                .collect());
+        }
+        let min_len = if jobs == self.workers.current_num_threads() {
+            1
+        } else {
+            refs.len().div_ceil(jobs.saturating_sub(1).max(1))
+        };
         let ((), hashes) = self.workers.install(|| {
             rayon::join(
                 || {
@@ -1012,7 +1061,11 @@ impl Preparation {
                 },
                 || {
                     let Some(gpu) = &self.gpu else {
-                        return Cpu.hash_batch(&refs);
+                        return Ok(refs
+                            .par_iter()
+                            .with_min_len(min_len)
+                            .map(|data| cpu_hash(data))
+                            .collect());
                     };
                     let hashes = gpu.hash_batch(&refs)?;
                     let sample = usize::from(random::<1>()[0]) % refs.len();
@@ -1111,9 +1164,7 @@ fn scan_large(
             .map(|chunk| chunk.map(|chunk| chunk.data).map_err(|e| e.to_string()))
             .collect::<Res<Vec<_>>>()
     };
-    if source.size() <= (LARGE_BATCH * MIN_CHUNK) as u64
-        || preparation.workers.current_num_threads() == 1
-    {
+    if source.size() <= (LARGE_BATCH * MIN_CHUNK) as u64 || preparation.cpu_jobs() == 1 {
         let mut next_batch = next_batch;
         loop {
             let batch = next_batch()?;
@@ -1176,9 +1227,16 @@ impl SourceScan<'_, '_> {
         // owns chunk deduplication, receipts, progress counters and checkpoint updates.
         let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(PREPARE_BATCH));
         let root = self.root;
+        let jobs = self.preparation.cpu_jobs();
+        let min_len = if jobs == self.preparation.workers.current_num_threads() {
+            1
+        } else {
+            batch.len().div_ceil(jobs)
+        };
         let prepared: Res<Vec<_>> = self.preparation.workers.install(|| {
             batch
                 .into_par_iter()
+                .with_min_len(min_len)
                 .map(|source| prepare_entry(root, source))
                 .collect()
         });
@@ -1370,8 +1428,9 @@ pub fn backup(
     cp.save(stage)?;
     let deadline = cp.deadline.clone();
     recover_pending(publisher, stage, &mut cp, &deadline)?;
+    let uploads = UploadBudget::new(preparation.upload_mode);
     if !cp.pending_packs.is_empty() {
-        upload_queued(publisher, stage, &mut cp, preparation.upload_jobs, true)?;
+        upload_queued(publisher, stage, &mut cp, uploads.current(), true)?;
     }
     let descriptor = descriptor(
         publisher,
@@ -1428,7 +1487,7 @@ pub fn backup(
         known,
         packs,
         pack_receipts,
-        upload_jobs: preparation.upload_jobs,
+        uploads,
         open: None,
     };
     // Hold each immutable root across both walks. The first pass only reads directory entries
@@ -1703,7 +1762,7 @@ mod tests {
             known: HashMap::new(),
             packs: BTreeMap::new(),
             pack_receipts: 0,
-            upload_jobs: 1,
+            uploads: UploadBudget::new(UploadMode::Fixed(1)),
             open: None,
         };
         let root = Root {
