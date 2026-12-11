@@ -1,6 +1,10 @@
 # airgap-backup-and-recovery
 
-A deduplicating, encrypted image backup engine for vSphere VMs, with a web console to watch backups, verify them, boot-check restores on an isolated network and restore VMs or single files.
+A deduplicating, encrypted backup engine for vSphere VMs and Linux workstation files, with a web console for monitoring backups, checking recovery points and running restores.
+
+![Backups in progress in the Airgap Console using synthetic data](docs/images/backup-progress.png)
+
+[View the mobile layout](docs/images/backup-progress-mobile.png).
 
 | Part | What it does |
 |---|---|
@@ -8,6 +12,26 @@ A deduplicating, encrypted image backup engine for vSphere VMs, with a web conso
 | `airgap-console` (`console/`) | The administrator dashboard: HTTPS with OpenID Connect sign-in, backup state, recovery points, storage, schedule and run history, and the actions above as audited requests run by systemd |
 
 The static design of the console is `dashboard/mockup.html`. Design documents: [docs/ENGINE.md](docs/ENGINE.md) (the engine) and [docs/DESIGN.md](docs/DESIGN.md) (the console).
+
+## Workstation backups
+
+Airgap reads files from held ZFS snapshots and sends encrypted packs to Backblaze B2 with Object Lock. The console shows source bytes and entries processed, verified pack counts, and estimates when recent progress supports them.
+
+The workstation pack queue separates sending a pack from checking the stored version. An upload slot becomes available once the storage adapter identifies the object's exact version. The queue keeps at most four sealed packs across both stages and saves a receipt after verifying that version's length, SHA-256 and retention. Backblaze B2 is the implemented adapter. See [workstation setup and credentials](docs/ENGINE.md#workstation-design-limits).
+
+Example `/etc/airgap-engine/workstation.json` for a B2 bucket with Object Lock. Replace the bucket, S3 endpoint, and ZFS dataset and path. The example uses systemd credentials.
+
+```json
+{
+  "repository": "workstation-demo",
+  "bucket": "example-backups",
+  "prefix": "workstation-demo",
+  "endpoint": "https://s3.<region>.backblazeb2.com",
+  "roots": [{"name": "files", "dataset": "tank/workstation", "path": "/srv/workstation"}],
+  "retention_days": 14,
+  "pack_target": 67108864
+}
+```
 
 ## Install
 
@@ -43,19 +67,9 @@ The figure is this machine's BLAKE3 rate; the thread count is its cores. `airgap
 
 ## Setup
 
-Both binaries read `/etc/airgap/site.json`, the values of one installation: vCenter, the VMs to back up, the backups VM's address, guest logins by credential name, the console's sign-in callbacks and alert recipient. `etc/airgap/site.example.json` lists every key; the keys are described in ENGINE.md (Site file) and DESIGN.md (Site file). Credentials are never in it: they are read from `/etc/backups/creds.env` (root, 600), which the units source.
+Copy [the example site file](etc/airgap/site.example.json) to `/etc/airgap/site.json` and fill in your vCenter, backups, and console sign-in settings. The [engine guide](docs/ENGINE.md) and [console guide](docs/DESIGN.md) describe the site keys, credential files, and services. Keep an off-machine copy of the store key created by `airgap-engine init`.
 
-| Path on the VM | Holds |
-|---|---|
-| `/usr/local/bin/airgap-engine`, `/usr/local/bin/airgap-console` | the binaries, root:root 755 |
-| `/etc/airgap/site.json` | the site file, root:airgap 640 (the console's web process reads it) |
-| `/etc/backups/creds.env` | credentials, root 600 |
-| `/etc/airgap-engine/store.key` | the store key, made by `airgap-engine init`; keep a copy off the VM |
-| `/etc/airgap-console/` | `oidc.env`, `tls.crt`, `tls.key`, optional `console.json` |
-| `etc/systemd/system/airgap-*` (this tree) | the units: daily backup, weekly boot check, nightly offsite copy, worker self-test, the console, its inventory, metrics and action units |
-| `etc/polkit-1/rules.d/50-airgap-console.rules` (this tree) | lets the console's user start only the inventory and action units |
-
-Install the units and the polkit rule at the same paths, create the console's user once (`useradd --system --home-dir /var/lib/airgap-console --no-create-home --shell /usr/sbin/nologin --user-group airgap`), run `airgap-engine init`, then `systemctl daemon-reload` and `systemctl enable --now airgap-console.service airgap-inventory.timer airgap-b2-metrics.timer airgap-engine-backup.timer airgap-engine-bootcheck.timer airgap-engine-offsite.timer`. A site-specific hook, such as a monitoring ping after each job, belongs in a drop-in (`airgap-engine-backup.service.d/*.conf`) rather than in these units.
+Install the systemd units and polkit rule from `etc/`. Create the `airgap` system user, reload systemd and enable the console and the timers your site uses. Put site-specific hooks in systemd drop-ins.
 
 ## Troubleshooting
 

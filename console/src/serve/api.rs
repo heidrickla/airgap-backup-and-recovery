@@ -1657,7 +1657,7 @@ mod tests {
         std::fs::create_dir(&desktop).unwrap();
         std::fs::write(
             &config,
-            r#"{"backup_progress_hosts":{"desktop":"Workstation","next":"Future writer","offline":"Offsite worker"}}"#,
+            r#"{"backup_progress_hosts":{"desktop":"Workstation","next":"Project files","offline":"Offsite worker"}}"#,
         )
         .unwrap();
         std::fs::write(desktop.join("status.json"), json!({
@@ -1701,6 +1701,14 @@ mod tests {
                 })
                 .collect(),
         });
+        for (index, action) in g
+            .actions
+            .iter_mut()
+            .filter(|action| action.kind == "engine-backup" && action.state == "running")
+            .enumerate()
+        {
+            action.summary = format!("Example VM {}", index + 1);
+        }
         doc["backup_progress"] = json!(backup_progress(
             &g,
             config.to_str().unwrap(),

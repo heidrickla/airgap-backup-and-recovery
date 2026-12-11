@@ -185,7 +185,7 @@ async function main() {
   await check("active backups show measured activity, historical estimates, and unavailable sources", async () => {
     const rows = await evaluate(`[...document.querySelectorAll(".backup-progress-row")].map((r) => r.innerText)`);
     expect(rows.some((r) => r.includes("Workstation") && r.includes("ETA unavailable") && r.includes("6.0 GB written") && r.includes("Local disk I/O")), JSON.stringify(rows));
-    expect(rows.some((r) => r.includes("Future writer") && r.includes("50% source bytes processed") && r.includes("2 min left for source data processing") && r.includes("1,500 of 6,750 entries") && r.includes("Backup ETA about 4 min")), JSON.stringify(rows));
+    expect(rows.some((r) => r.includes("Project files") && r.includes("50% source bytes processed") && r.includes("2 min left for source data processing") && r.includes("1,500 of 6,750 entries") && r.includes("Backup ETA about 4 min")), JSON.stringify(rows));
     expect(await evaluate(`document.querySelector('progress[aria-label="source bytes processed"]')?.value === 50`), "incorrect accessible progress");
     expect(rows.some((r) => r.includes("VM image export") && r.includes("2 min left") && r.includes("3 successful runs")), JSON.stringify(rows));
     expect(await evaluate(`document.querySelector("#backup-progress-data").innerText.includes("Offsite worker status unavailable")`), "missing offline source");
@@ -467,17 +467,22 @@ async function main() {
     await s("Emulation.clearDeviceMetricsOverride");
   });
 
-  // With AIRGAP_UI_SHOTS=<dir>, full-page screenshots of both pages at desktop and phone width.
+  // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;
   if (shots) {
+    // Clear the notification left by the test that simulates an unavailable console.
+    await evaluate('go("home"); document.getElementById("toast").style.display = "none"');
     for (const w of [1280, 900, 375]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
       await sleep(250);
-      const r = await evaluate(`(() => { const r = document.querySelector('[data-card="engine-points"]').getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; })()`);
-      const shot = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { ...r, scale: 1 } });
-      const file = path.join(shots, `engine-points-${w}.png`);
-      fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
-      console.log("screenshot " + file);
+      for (const card of ["backup-progress", "engine-points"]) {
+        const selector = JSON.stringify(`[data-card="${card}"]`);
+        const r = await evaluate(`(() => { const r = document.querySelector(${selector}).getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }; })()`);
+        const shot = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { ...r, scale: 1 } });
+        const file = path.join(shots, `${card}-${w}.png`);
+        fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+        console.log("screenshot " + file);
+      }
     }
     await s("Emulation.clearDeviceMetricsOverride");
   }
