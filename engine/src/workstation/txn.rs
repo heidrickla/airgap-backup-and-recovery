@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +21,7 @@ use super::{
     staging::Owner,
     zfs,
 };
-use crate::hash::{Id, cpu_hash};
+use crate::hash::{Cpu, HashBackend, Id, cpu_hash};
 use crate::store::{
     crypto::{Keys, from_hex, random, to_hex},
     pack::PackWriter,
@@ -467,8 +470,7 @@ fn progress(run: &str, message: std::fmt::Arguments<'_>) {
 }
 
 impl Ingest<'_> {
-    fn chunk(&mut self, data: &[u8]) -> Res<Chunk> {
-        let id = cpu_hash(data);
+    fn chunk(&mut self, data: &[u8], id: Id) -> Res<Chunk> {
         if let Some(c) = self.known.get(&id) {
             return Ok(c.clone());
         }
@@ -672,12 +674,59 @@ enum SourceKind {
     Hardlink(Vec<u8>),
 }
 
-struct SourceEntry<'a> {
-    node: &'a File,
-    parent: Option<(&'a File, &'a std::ffi::OsStr)>,
-    metadata: fs::Metadata,
+struct SourceEntry {
+    directory: Arc<File>,
+    name: Option<OsString>,
+    metadata: libc::stat,
     path: Vec<u8>,
     kind: SourceKind,
+}
+
+impl SourceEntry {
+    fn child(&self) -> Option<(&File, &OsStr)> {
+        self.name
+            .as_deref()
+            .map(|name| (self.directory.as_ref(), name))
+    }
+
+    fn size(&self) -> u64 {
+        self.metadata.st_size as u64
+    }
+
+    fn open(&self, flags: i32) -> Res<File> {
+        let file = match self.child() {
+            Some((directory, name)) => at(directory, name, flags)?,
+            None => self.directory.try_clone().map_err(|e| e.to_string())?,
+        };
+        let actual = file.metadata().map_err(|e| e.to_string())?;
+        if (actual.dev(), actual.ino()) != (self.metadata.st_dev, self.metadata.st_ino) {
+            return Err("source changed during scan".into());
+        }
+        Ok(file)
+    }
+}
+
+fn source_stat(directory: &File, name: Option<&OsStr>) -> Res<libc::stat> {
+    let mut metadata = std::mem::MaybeUninit::uninit();
+    let fd = directory.as_raw_fd();
+    let status = match name {
+        Some(name) => {
+            let name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+            unsafe {
+                libc::fstatat(
+                    fd,
+                    name.as_ptr(),
+                    metadata.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            }
+        }
+        None => unsafe { libc::fstat(fd, metadata.as_mut_ptr()) },
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(unsafe { metadata.assume_init() })
 }
 
 /// The inventory and ingest use the same snapshot traversal, exclusions, and hardlink order.
@@ -685,7 +734,7 @@ fn walk_source(
     root: &Root,
     source: &File,
     protected: &[Protected],
-    mut use_entry: impl FnMut(SourceEntry<'_>) -> Res<()>,
+    mut use_entry: impl FnMut(SourceEntry) -> Res<()>,
 ) -> Res<usize> {
     struct Walk<'a> {
         root: &'a Root,
@@ -696,50 +745,38 @@ fn walk_source(
 
     fn visit(
         walk: &mut Walk<'_>,
-        node: &File,
-        parent: Option<(&File, &std::ffi::OsStr)>,
+        directory: Arc<File>,
+        name: Option<OsString>,
         path: Vec<u8>,
-        use_entry: &mut impl FnMut(SourceEntry<'_>) -> Res<()>,
+        use_entry: &mut impl FnMut(SourceEntry) -> Res<()>,
     ) -> Res<()> {
-        let m = node
-            .metadata()
+        let m = source_stat(&directory, name.as_deref())
             .map_err(|e| format!("source {}: {e}", walk.root.name))?;
-        let identity = (m.dev(), m.ino());
+        let identity = (m.st_dev, m.st_ino);
         if let Some(item) = walk.protected.iter().find(|p| (p.dev, p.ino) == identity) {
             return Err(format!(
                 "source {} contains managed {}",
                 walk.root.name, item.name
             ));
         }
-        let ty = m.file_type();
-        if ty.is_socket() {
+        let ty = m.st_mode & libc::S_IFMT;
+        if ty == libc::S_IFSOCK {
             // The owning process recreates its endpoint after a restore.
             walk.skipped_sockets += 1;
             return Ok(());
         }
-        if ty.is_dir() {
-            let directory = if let Some((parent, name)) = parent {
-                at(
-                    parent,
-                    name,
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
-                )?
-            } else {
-                node.try_clone().map_err(|e| e.to_string())?
-            };
-            let actual = directory.metadata().map_err(|e| e.to_string())?;
-            if (actual.dev(), actual.ino()) != identity {
-                return Err("source directory changed during scan".into());
-            }
-            use_entry(SourceEntry {
-                node,
-                parent,
+        if ty == libc::S_IFDIR {
+            let entry = SourceEntry {
+                directory,
+                name,
                 metadata: m,
                 path: path.clone(),
                 kind: SourceKind::Directory,
-            })?;
+            };
+            let directory =
+                Arc::new(entry.open(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME)?);
+            use_entry(entry)?;
             for child in children(&directory)? {
-                let opened = at(&directory, &child, libc::O_PATH)?;
                 let mut child_path = path.clone();
                 if !child_path.is_empty() {
                     child_path.push(b'/');
@@ -747,18 +784,18 @@ fn walk_source(
                 child_path.extend_from_slice(child.as_bytes());
                 visit(
                     walk,
-                    &opened,
-                    Some((&directory, &child)),
+                    Arc::clone(&directory),
+                    Some(child),
                     child_path,
                     use_entry,
                 )?;
             }
             return Ok(());
         }
-        let kind = if ty.is_symlink() {
+        let kind = if ty == libc::S_IFLNK {
             SourceKind::Symlink
-        } else if ty.is_file() {
-            if m.nlink() > 1 {
+        } else if ty == libc::S_IFREG {
+            if m.st_nlink > 1 {
                 match walk.links.entry(identity) {
                     std::collections::hash_map::Entry::Occupied(first) => {
                         SourceKind::Hardlink(first.get().clone())
@@ -779,8 +816,8 @@ fn walk_source(
             ));
         };
         use_entry(SourceEntry {
-            node,
-            parent,
+            directory,
+            name,
             metadata: m,
             path,
             kind,
@@ -793,7 +830,8 @@ fn walk_source(
         skipped_sockets: 0,
         links: HashMap::new(),
     };
-    visit(&mut walk, source, None, Vec::new(), &mut use_entry)?;
+    let root_node = Arc::new(source.try_clone().map_err(|e| e.to_string())?);
+    visit(&mut walk, root_node, None, Vec::new(), &mut use_entry)?;
     Ok(walk.skipped_sockets)
 }
 
@@ -802,7 +840,7 @@ fn count_source(root: &Root, source: &File, protected: &[Protected], meter: &mut
         if matches!(entry.kind, SourceKind::File) {
             meter.total_bytes = meter
                 .total_bytes
-                .checked_add(entry.metadata.len())
+                .checked_add(entry.size())
                 .ok_or("snapshot logical byte total overflow")?;
         }
         meter.total_entries += 1;
@@ -812,78 +850,256 @@ fn count_source(root: &Root, source: &File, protected: &[Protected], meter: &mut
     Ok(())
 }
 
+const MIN_CHUNK: usize = 256 << 10;
+const PREPARE_BATCH: usize = 32;
+const PREPARE_WORKERS: usize = 12;
+const LARGE_BATCH: usize = 8;
+
+pub(super) struct Preparation {
+    pub(super) workers: rayon::ThreadPool,
+    gpu: Option<Box<dyn HashBackend>>,
+}
+
+impl Preparation {
+    pub(super) fn new(jobs: Option<&str>, backend: &str, adapter: Option<&str>) -> Res<Self> {
+        let threads = match jobs {
+            Some(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|count| (1..=PREPARE_WORKERS).contains(count))
+                .ok_or("tree-backup --jobs must be between 1 and 12")?,
+            None => std::thread::available_parallelism()
+                .map_or(1, |count| count.get().min(PREPARE_WORKERS)),
+        };
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("airgap-prep-{index}"))
+            .build()
+            .map_err(|e| format!("workstation preparation workers: {e}"))?;
+        let gpu = match backend {
+            "cpu" => None,
+            "gpu" => {
+                let (gpu, measurements) =
+                    workers.install(|| crate::hashsel::worker_backend("gpu", adapter, true))?;
+                eprintln!("workstation GPU {} {measurements}", gpu.name());
+                Some(gpu)
+            }
+            _ => return Err("tree-backup --backend must be cpu or gpu".into()),
+        };
+        eprintln!("workstation preparation using {threads} CPU threads");
+        Ok(Self { workers, gpu })
+    }
+
+    fn hash_large(&self, batch: &[Vec<u8>], file_hash: &mut blake3::Hasher) -> Res<Vec<Id>> {
+        let refs: Vec<_> = batch.iter().map(Vec::as_slice).collect();
+        let ((), hashes) = self.workers.install(|| {
+            rayon::join(
+                || {
+                    for data in &refs {
+                        file_hash.update(data);
+                    }
+                },
+                || {
+                    let Some(gpu) = &self.gpu else {
+                        return Cpu.hash_batch(&refs);
+                    };
+                    let hashes = gpu.hash_batch(&refs)?;
+                    let sample = usize::from(random::<1>()[0]) % refs.len();
+                    crate::remote::sample_check(&refs, &hashes, &[sample])?;
+                    Ok(hashes)
+                },
+            )
+        });
+        hashes
+    }
+}
+
+fn entry_metadata(root: &Root, entry: &SourceEntry) -> Res<Entry> {
+    let m = &entry.metadata;
+    Ok(Entry {
+        dataset: root.name.clone(),
+        path: entry.path.clone(),
+        uid: m.st_uid,
+        gid: m.st_gid,
+        mode: m.st_mode,
+        atime_sec: m.st_atime,
+        atime_nsec: m.st_atime_nsec,
+        mtime_sec: m.st_mtime,
+        mtime_nsec: m.st_mtime_nsec,
+        xattrs: super::xattrs::read(&entry.directory, entry.child())?,
+        kind: Kind::Directory,
+    })
+}
+
+enum PreparedEntry {
+    Metadata(Entry),
+    SmallFile {
+        entry: Entry,
+        data: Vec<u8>,
+        hash: Id,
+    },
+}
+
+fn prepare_entry(root: &Root, source: SourceEntry) -> Res<PreparedEntry> {
+    let mut entry = entry_metadata(root, &source)?;
+    entry.kind = match source.kind {
+        SourceKind::Directory => Kind::Directory,
+        SourceKind::Symlink => {
+            let (parent, name) = source.child().ok_or("source root is a symlink")?;
+            Kind::Symlink {
+                target: link_target(parent, name)?,
+            }
+        }
+        SourceKind::Hardlink(first) => Kind::Hardlink { first },
+        SourceKind::File => {
+            // FastCDC emits one chunk for a nonempty file no larger than its minimum.
+            let size = source.size();
+            debug_assert!(size <= MIN_CHUNK as u64);
+            let mut data = Vec::with_capacity(size as usize + 1);
+            source
+                .open(libc::O_RDONLY | libc::O_NOATIME)?
+                .take(size + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            if data.len() as u64 != size {
+                return Err("source size changed during scan".into());
+            }
+            let hash = cpu_hash(&data);
+            return Ok(PreparedEntry::SmallFile { entry, data, hash });
+        }
+    };
+    Ok(PreparedEntry::Metadata(entry))
+}
+
+fn scan_large(
+    root: &Root,
+    source: SourceEntry,
+    preparation: &Preparation,
+    ingest: &mut Ingest<'_>,
+    meter: &mut Meter,
+) -> Res<Entry> {
+    let mut entry = entry_metadata(root, &source)?;
+    let file = source.open(libc::O_RDONLY | libc::O_NOATIME)?;
+    let mut cdc = fastcdc::v2020::StreamCDC::new(file, MIN_CHUNK, 1 << 20, 4 << 20);
+    let mut hash = blake3::Hasher::new();
+    let mut chunks = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let batch = cdc
+            .by_ref()
+            .take(LARGE_BATCH)
+            .map(|chunk| chunk.map(|chunk| chunk.data).map_err(|e| e.to_string()))
+            .collect::<Res<Vec<_>>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        let hashes = preparation.hash_large(&batch, &mut hash)?;
+        for (data, id) in batch.into_iter().zip(hashes) {
+            chunks.push(ingest.chunk(&data, id)?);
+            size += data.len() as u64;
+            meter.done_bytes += data.len() as u64;
+            meter.report(Phase::Processing);
+        }
+    }
+    if size != source.size() {
+        return Err("source size changed during scan".into());
+    }
+    entry.kind = Kind::File {
+        size,
+        hash: *hash.finalize().as_bytes(),
+        chunks,
+    };
+    Ok(entry)
+}
+
+struct SourceScan<'a, 'store> {
+    root: &'a Root,
+    preparation: &'a Preparation,
+    ingest: &'a mut Ingest<'store>,
+    entries: &'a mut Vec<Entry>,
+    meter: &'a mut Meter,
+    batch: Vec<SourceEntry>,
+}
+
+impl SourceScan<'_, '_> {
+    fn add(&mut self, entry: Entry) {
+        self.entries.push(entry);
+        self.meter.done_entries += 1;
+        self.meter.report(Phase::Processing);
+    }
+
+    fn flush(&mut self) -> Res<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        // Only preparation runs on workers. The ordered results feed the one writer that
+        // owns chunk deduplication, receipts, progress counters and checkpoint updates.
+        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(PREPARE_BATCH));
+        let root = self.root;
+        let prepared: Res<Vec<_>> = self.preparation.workers.install(|| {
+            batch
+                .into_par_iter()
+                .map(|source| prepare_entry(root, source))
+                .collect()
+        });
+        for item in prepared? {
+            let entry = match item {
+                PreparedEntry::Metadata(entry) => entry,
+                PreparedEntry::SmallFile {
+                    mut entry,
+                    data,
+                    hash,
+                } => {
+                    let chunks = if data.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![self.ingest.chunk(&data, hash)?]
+                    };
+                    let size = data.len() as u64;
+                    self.meter.done_bytes += size;
+                    entry.kind = Kind::File { size, hash, chunks };
+                    entry
+                }
+            };
+            self.add(entry);
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, entry: SourceEntry) -> Res<()> {
+        if matches!(entry.kind, SourceKind::File) && entry.size() > MIN_CHUNK as u64 {
+            self.flush()?;
+            let item = scan_large(self.root, entry, self.preparation, self.ingest, self.meter)?;
+            self.add(item);
+        } else {
+            self.batch.push(entry);
+            if self.batch.len() == PREPARE_BATCH {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn scan(
     root: &Root,
     source: &File,
     protected: &[Protected],
+    preparation: &Preparation,
     ingest: &mut Ingest<'_>,
     entries: &mut Vec<Entry>,
     meter: &mut Meter,
 ) -> Res<()> {
-    let sockets = walk_source(root, source, protected, |entry| {
-        let SourceEntry {
-            node,
-            parent,
-            metadata: m,
-            path,
-            kind,
-        } = entry;
-        let xattrs = super::xattrs::read(node, parent)?;
-        let kind = match kind {
-            SourceKind::Directory => Kind::Directory,
-            SourceKind::Symlink => {
-                let (parent, name) = parent.ok_or("source root is a symlink")?;
-                Kind::Symlink {
-                    target: link_target(parent, name)?,
-                }
-            }
-            SourceKind::Hardlink(first) => Kind::Hardlink { first },
-            SourceKind::File => {
-                let (parent, name) = parent.ok_or("source root is not a directory")?;
-                let f = at(parent, name, libc::O_RDONLY | libc::O_NOATIME)?;
-                let actual = f.metadata().map_err(|e| e.to_string())?;
-                if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
-                    return Err("source changed during scan".into());
-                }
-                let cdc = fastcdc::v2020::StreamCDC::new(f, 256 << 10, 1 << 20, 4 << 20);
-                let mut hash = blake3::Hasher::new();
-                let mut chunks = Vec::new();
-                let mut size = 0u64;
-                for c in cdc {
-                    let data = c.map_err(|e| e.to_string())?.data;
-                    hash.update(&data);
-                    chunks.push(ingest.chunk(&data)?);
-                    size += data.len() as u64;
-                    meter.done_bytes += data.len() as u64;
-                    meter.report(Phase::Processing);
-                }
-                if size != m.len() {
-                    return Err("source size changed during scan".into());
-                }
-                Kind::File {
-                    size,
-                    hash: *hash.finalize().as_bytes(),
-                    chunks,
-                }
-            }
-        };
-        entries.push(Entry {
-            dataset: root.name.clone(),
-            path,
-            uid: m.uid(),
-            gid: m.gid(),
-            mode: m.mode(),
-            atime_sec: m.atime(),
-            atime_nsec: m.atime_nsec(),
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            xattrs,
-            kind,
-        });
-        meter.done_entries += 1;
-        meter.report(Phase::Processing);
-        Ok(())
-    })?;
+    let mut scan = SourceScan {
+        root,
+        preparation,
+        ingest,
+        entries,
+        meter,
+        batch: Vec::with_capacity(PREPARE_BATCH),
+    };
+    let sockets = walk_source(root, source, protected, |entry| scan.visit(entry))?;
+    scan.flush()?;
     if sockets > 0 {
         eprintln!("skipped {sockets} Unix sockets in {}", root.name);
     }
@@ -934,12 +1150,13 @@ pub fn backup(
     publisher: &Publisher,
     key: &StoreKey,
     stage: &Owner,
+    preparation: &Preparation,
 ) -> Res<String> {
     if let Some(run) = finish_done(zfs, stage)? {
         return Ok(run);
     }
     if retire_expired(zfs, stage)? {
-        return backup(cfg, zfs, publisher, key, stage);
+        return backup(cfg, zfs, publisher, key, stage, preparation);
     }
     let mut meter = Meter::default();
     meter.report(Phase::Counting);
@@ -1081,6 +1298,7 @@ pub fn backup(
             root,
             source,
             &protected,
+            preparation,
             &mut ingest,
             &mut entries,
             &mut meter,
@@ -1089,22 +1307,20 @@ pub fn backup(
     drop(sources); // Close the snapshot roots before the transaction can tear them down.
     ingest.flush()?;
     meter.report(Phase::PreparingVerification);
-    let used: HashSet<String> = entries
+    let used: HashSet<&str> = entries
         .iter()
-        .filter_map(|e| match &e.kind {
-            Kind::File { chunks, .. } => {
-                Some(chunks.iter().map(|c| c.pack.clone()).collect::<Vec<_>>())
-            }
-            _ => None,
+        .flat_map(|e| match &e.kind {
+            Kind::File { chunks, .. } => chunks.as_slice(),
+            _ => &[],
         })
-        .flatten()
+        .map(|chunk| chunk.pack.as_str())
         .collect();
     let mut refs = used
         .into_iter()
         .map(|name| {
             ingest
                 .packs
-                .get(&name)
+                .get(name)
                 .cloned()
                 .ok_or_else(|| "used pack has no verified receipt".to_string())
         })
@@ -1118,8 +1334,9 @@ pub fn backup(
         entries,
     };
     manifest.validate()?;
-    let verified_packs = ingest.packs.clone();
+    let verified_packs = ingest.packs;
     let cp = ingest.cp;
+    drop(ingest.known);
     let manifest_rel = format!("runs/{}/tree.manifest", cp.run);
     let manifest_receipt = if let Some(o) = &cp.manifest {
         publisher.verify(&manifest_rel, &o.version, o.size, &o.sha256, &cp.deadline)?
@@ -1154,6 +1371,7 @@ pub fn backup(
             manifest: &manifest_receipt,
             packs: &verified_packs,
         },
+        &preparation.workers,
         || meter.pack_verified(),
     )?;
     meter.report(Phase::Publishing);
@@ -1236,6 +1454,21 @@ mod tests {
     }
 
     #[test]
+    fn small_file_shortcut_matches_fastcdc_at_the_cutoff() {
+        for size in [0, 1, MIN_CHUNK - 1, MIN_CHUNK] {
+            let bytes = crate::hash::pseudo_random(9, size);
+            let chunks: Vec<_> =
+                fastcdc::v2020::StreamCDC::new(bytes.as_slice(), MIN_CHUNK, 1 << 20, 4 << 20)
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(chunks.len(), usize::from(size > 0));
+            if let Some(chunk) = chunks.first() {
+                assert_eq!(chunk.data, bytes);
+            }
+        }
+    }
+
+    #[test]
     fn private_restore_publication_preserves_content_metadata_and_links() {
         let t = TempDir::new("tree-round-trip");
         let source = t.join("source");
@@ -1257,6 +1490,12 @@ mod tests {
         symlink("secret", source.join("link")).unwrap();
         let raw = OsStr::from_bytes(b"raw-\xff");
         fs::write(source.join(raw), b"raw name").unwrap();
+        let batch_dir = source.join("batch");
+        fs::create_dir(&batch_dir).unwrap();
+        for index in 0..=PREPARE_BATCH {
+            let path = batch_dir.join(format!("small-{index:03}"));
+            fs::write(path, [index as u8]).unwrap();
+        }
         let big: Vec<u8> = (0..9 * 1024 * 1024)
             .map(|i| ((i * 73 + i / 113) % 251) as u8)
             .collect();
@@ -1321,12 +1560,14 @@ mod tests {
         };
         let mut entries = vec![];
         let root_file = File::open(&source).unwrap();
+        let preparation = Preparation::new(Some("2"), "cpu", None).unwrap();
         let mut meter = Meter::default();
         count_source(&root, &root_file, &[], &mut meter).unwrap();
         scan(
             &root,
             &root_file,
             &[],
+            &preparation,
             &mut ingest,
             &mut entries,
             &mut meter,
@@ -1487,6 +1728,7 @@ mod tests {
                 &root,
                 &File::open(&source).unwrap(),
                 &[],
+                &preparation,
                 &mut ingest,
                 &mut more,
                 &mut Meter::default(),
@@ -1710,7 +1952,8 @@ mod tests {
         let publisher =
             Publisher::fixture_unchecked("http://127.0.0.1:1", "bucket", "prefix/").unwrap();
         let key = StoreKey::fixture([3; 32]);
-        assert!(backup(&cfg, &zfs, &publisher, &key, &stage).is_err());
+        let preparation = Preparation::new(Some("2"), "cpu", None).unwrap();
+        assert!(backup(&cfg, &zfs, &publisher, &key, &stage, &preparation).is_err());
         let current: Checkpoint =
             serde_json::from_slice(&stage.checkpoint_bytes().unwrap().unwrap()).unwrap();
         assert_ne!(current.run, "old");

@@ -1332,7 +1332,8 @@ esac
         cfg.staging = t.join("stage");
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);
-        let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage).unwrap();
+        let preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+        let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation).unwrap();
         let (point, _) =
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
         let pack_until = server
@@ -1360,7 +1361,7 @@ esac
         assert!(packs >= 5, "expected many packs, got {packs}");
         let mut later = cfg;
         later.retention_days += 8;
-        let second = txn::backup(&later, &zfs, &publisher, &key, &stage).unwrap();
+        let second = txn::backup(&later, &zfs, &publisher, &key, &stage, &preparation).unwrap();
         let (second_record, _) =
             crate::workstation::commit_point::read(&publisher, "fixture", &second).unwrap();
         let second_manifest = crate::workstation::manifest::Manifest::read(
@@ -1488,6 +1489,7 @@ esac
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
                 },
+                &preparation.workers,
                 || {}
             )
             .is_ok()
@@ -1514,6 +1516,7 @@ esac
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
                 },
+                &preparation.workers,
                 || {}
             )
             .is_err()
@@ -1586,8 +1589,9 @@ esac
             };
             let key = StoreKey::fixture([3; 32]);
             let zfs = zfs::Owner::stub(&script);
+            let preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
             fault::arm(target);
-            let first = txn::backup(&cfg, &zfs, &publisher, &key, &stage);
+            let first = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation);
             let counts = fault::counts();
             fault::arm(None);
             if target.is_some() {
@@ -1598,7 +1602,7 @@ esac
             } else {
                 first.unwrap();
             }
-            let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage)
+            let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)
                 .unwrap_or_else(|e| panic!("restart at {target:?}: {e}"));
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
             let state = server.state.lock().unwrap();

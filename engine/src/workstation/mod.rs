@@ -65,7 +65,7 @@ use crate::util::Res;
 
 const CONFIG: &str = "/etc/airgap-engine/workstation.json";
 
-pub fn backup() -> Res<()> {
+pub fn backup(jobs: Option<&str>, backend: &str, adapter: Option<&str>) -> Res<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("tree-backup requires root".into());
     }
@@ -76,11 +76,12 @@ pub fn backup() -> Res<()> {
         println!("tree backup committed: {run}");
         return Ok(());
     }
+    let preparation = txn::Preparation::new(jobs, backend, adapter)?;
     txn::retire_expired(&zfs, &stage)?;
     let plan = txn::planned_config(&stage, &cfg)?;
     let key = plan.store_key()?;
     let publisher = plan.publisher(b2::Access::Backup)?;
-    let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage)?;
+    let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)?;
     println!("tree backup committed: {run}");
     Ok(())
 }

@@ -94,7 +94,8 @@ airgap-engine proxy-serve                 the proxy's side, on stdin and stdout 
 airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
                                           copy new packs and manifests to B2 (S3 API), verify each,
                                           lock them when the bucket has Object Lock; never deletes
-airgap-engine tree-backup                 back up configured ZFS trees to the workstation B2 prefix
+airgap-engine tree-backup [--jobs 1-12] [--backend cpu|gpu] [--adapter NAME]
+                                         back up configured ZFS trees to the workstation B2 prefix
 airgap-engine tree-restore <run> <path> <new-dir>   restore a path into a new directory
 <snapshot> is <run>_<vm>, e.g. 20261116-070000_CertStore.";
 
@@ -253,7 +254,12 @@ fn dispatch(args: &[String]) -> Res<bool> {
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
     match (cmd.as_str(), a.pos.as_slice()) {
-        ("tree-backup", []) => workstation::backup().map(|_| true),
+        ("tree-backup", []) => workstation::backup(
+            a.opt("--jobs"),
+            a.opt("--backend").unwrap_or("cpu"),
+            a.opt("--adapter"),
+        )
+        .map(|_| true),
         ("init", []) => init().map(|_| true),
         ("backup", []) => {
             let transport = match a.opt("--transport").unwrap_or("auto") {

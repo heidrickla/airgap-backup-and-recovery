@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::b2::{Publisher, Retained, Verified};
-use super::manifest::{Kind, Manifest, PackRef};
+use super::manifest::{Chunk, Kind, Manifest, PackRef};
 use crate::store::crypto::Keys;
 use crate::util::Res;
 
@@ -77,6 +78,7 @@ pub fn build(
     keys: &Keys,
     deadline: &str,
     evidence: Evidence<'_>,
+    workers: &rayon::ThreadPool,
     mut pack_verified: impl FnMut(),
 ) -> Res<Success> {
     let Evidence {
@@ -93,7 +95,8 @@ pub fn build(
     if &opened != m {
         return Err("commit manifest differs from verified exact version".into());
     }
-    let mut needed: BTreeMap<&str, Vec<&super::manifest::Chunk>> = BTreeMap::new();
+    drop(opened);
+    let mut needed: BTreeMap<&str, Vec<&Chunk>> = BTreeMap::new();
     for e in &m.entries {
         if let Kind::File { chunks, .. } = &e.kind {
             for chunk in chunks {
@@ -101,8 +104,7 @@ pub fn build(
             }
         }
     }
-    let mut actual_refs = Vec::new();
-    let mut retained = Vec::new();
+    let mut checks = Vec::with_capacity(m.packs.len());
     for p in &m.packs {
         let admitted = packs
             .get(&p.name)
@@ -110,14 +112,22 @@ pub fn build(
         if admitted != p {
             return Err("pack identity differs from verified set".into());
         }
+        let chunks = needed
+            .remove(p.name.as_str())
+            .ok_or("pack has no named chunks")?;
+        checks.push((p, chunks));
+    }
+    if !needed.is_empty() {
+        return Err("manifest names an unverified pack".into());
+    }
+
+    let pack_deadline = super::txn::pack_deadline(deadline)?;
+    let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<(PackRef, Retained)> {
         let rel = format!("packs/{}.pack", p.name);
-        let verified = publisher.verify_existing(&rel, p, &super::txn::pack_deadline(deadline)?)?;
+        let verified = publisher.verify_existing(&rel, p, &pack_deadline)?;
         let entries = publisher.read_index(p, keys)?;
         let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
-        for c in needed
-            .remove(p.name.as_str())
-            .ok_or("pack has no named chunks")?
-        {
+        for c in chunks {
             let entry = index
                 .get(&c.id)
                 .ok_or("chunk absent from authenticated pack index")?;
@@ -128,12 +138,23 @@ pub fn build(
                 return Err("manifest extent differs from authenticated pack index".into());
             }
         }
-        actual_refs.push(verified.pack_ref(p.name.clone()));
-        retained.push(verified.retained());
-        pack_verified();
-    }
-    if !needed.is_empty() {
-        return Err("manifest names an unverified pack".into());
+        Ok((verified.pack_ref(p.name.clone()), verified.retained()))
+    };
+
+    let mut actual_refs = Vec::with_capacity(checks.len());
+    let mut retained = Vec::with_capacity(checks.len());
+    // Exact-version checks are independent. Only the ordered results reach the commit record.
+    for batch in checks.chunks(32) {
+        let verified: Res<Vec<_>> = if batch.len() == 1 || workers.current_num_threads() == 1 {
+            batch.iter().map(verify).collect()
+        } else {
+            workers.install(|| batch.par_iter().map(verify).collect())
+        };
+        for (pack, retention) in verified? {
+            actual_refs.push(pack);
+            retained.push(retention);
+            pack_verified();
+        }
     }
     Ok(Success {
         record: Record {
