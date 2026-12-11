@@ -102,6 +102,13 @@ button:hover{background:rgba(63,216,255,.16);box-shadow:0 0 14px rgba(63,216,255
 button.g{color:var(--dim);border-color:var(--line);background:transparent}
 button.d{color:var(--red);border-color:rgba(255,77,106,.4);background:rgba(255,77,106,.07)}
 button:disabled{opacity:.4;cursor:not-allowed;box-shadow:none}
+.point-name{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.point-name.single{padding-inline-start:21px}
+.point-disclosure{display:inline-flex;align-items:center;gap:8px;min-height:24px;padding:2px 5px 2px 2px;background:transparent;border-color:transparent;color:var(--text);font:inherit;letter-spacing:normal;text-transform:none;text-align:left}
+.point-disclosure::before{content:"";width:7px;height:7px;border:solid var(--cyan);border-width:0 2px 2px 0;transform:rotate(-45deg);margin-inline:1px 3px}
+.point-disclosure[aria-expanded="true"]::before{transform:rotate(45deg)}
+.point-disclosure:focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
+.point-history{background:rgba(63,216,255,.035)}
 .tg{display:grid;gap:12px}
 .tgt{display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px}
 .tgt .ic{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;background:rgba(63,216,255,.08);border:1px solid var(--line2)}

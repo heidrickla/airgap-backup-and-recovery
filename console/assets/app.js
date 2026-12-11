@@ -4,8 +4,7 @@
 const TZ = "America/Chicago";
 const DAY = 86400;
 let D = null; // last overview
-// Detail boxes open under their row ("job:<job>", "run:<run>", "act:<id>"); the keys survive the
-// 30 s re-render, which rebuilds the tables.
+// Expanded rows and recovery point groups keep their keys across overview refreshes.
 const OPEN = new Set();
 const ACTLOG = {};
 
@@ -591,6 +590,54 @@ function readBar(read, disk) {
   return `<div class="rb" title="${esc(gb(read))} read of a ${esc(gb(disk))} disk (${((100 * read) / disk).toFixed(2)}%)"><div class="meter"><b style="width:${pct}%"></b></div><span>${esc(gb(read))} / ${esc(gb(disk))}</span></div>`;
 }
 
+function enginePointRows(p, name = "") {
+  const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
+  return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m${p.consistency ? "" : " hint"}" title="${esc(p.consistency_note)}">${p.consistency ? `<span class="tag ${p.consistency === "quiesced" ? "t" : "a"}">${esc(p.consistency)}</span>` : "not recorded"}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
+    <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`;
+}
+
+function renderEnginePoints(d) {
+  const table = $("eng-points");
+  const focused = document.activeElement.closest("#eng-points [data-point-system]")?.dataset.pointSystem;
+  const groups = new Map();
+  const points = enginePoints(d).sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? ""));
+  for (const point of points) {
+    if (!groups.has(point.vm)) groups.set(point.vm, []);
+    groups.get(point.vm).push(point);
+  }
+  table.innerHTML = groups.size
+    ? `<thead><tr><th>VM / System</th><th>Snapshot</th><th>Read / disk</th><th>New, stored</th><th title="disk size against what the run added to the store">Dedup and compression</th><th title="new chunk bytes against their stored size">Compression</th><th>Consistency</th><th>Ingest</th><th>Boot check</th></tr></thead>` +
+      [...groups].map(([vm, [latest, ...history]], index) => {
+        const id = `engine-point-history-${index}`;
+        const expanded = OPEN.has("engine-points:" + vm);
+        const name = history.length
+          ? `<button type="button" class="point-disclosure" data-point-system="${esc(vm)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
+          : esc(vm);
+        const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">engine</span></span>`;
+        const rows = history.length
+          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map((p) => enginePointRows(p)).join("")}</tbody>`
+          : "";
+        return `<tbody>${enginePointRows(latest, label)}</tbody>${rows}`;
+      }).join("")
+    : `<tbody><tr><td class="calm">${d.engine?.present ? "No engine snapshot in the store yet." : "The engine has written no state on this VM."}</td></tr></tbody>`;
+  if (focused !== undefined) {
+    const button = [...table.querySelectorAll("[data-point-system]")].find((b) => b.dataset.pointSystem === focused);
+    button?.focus({ preventScroll: true });
+  }
+}
+
+$("eng-points").addEventListener("click", (ev) => {
+  const button = ev.target.closest("button[data-point-system]");
+  if (!button) return;
+  const key = "engine-points:" + button.dataset.pointSystem;
+  const history = $(button.getAttribute("aria-controls"));
+  const expanded = history.hidden;
+  if (expanded) OPEN.add(key);
+  else OPEN.delete(key);
+  history.hidden = !expanded;
+  button.setAttribute("aria-expanded", expanded);
+});
+
 function renderEngine(d) {
   const E = d.engine || {};
   const st = E.store;
@@ -599,12 +646,7 @@ function renderEngine(d) {
   $("eng-backup").disabled = !(E.vms || []).length;
   const tm = (E.timers || []).map((x) => `${x.unit.replace("airgap-engine-", "").replace(".timer", "")}: ${x.installed ? x.enabled + (x.next ? ", next " + when(x.next) : "") : "timer not installed"}`);
   $("eng-timers").textContent = tm.join("; ");
-  const pts = enginePoints(d);
-  const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
-  $("eng-points").innerHTML = pts.length
-    ? `<tr><th>VM</th><th>Snapshot</th><th>Read / disk</th><th>New, stored</th><th title="disk size against what the run added to the store">Dedup and compression</th><th title="new chunk bytes against their stored size">Compression</th><th>Consistency</th><th>Ingest</th><th>Boot check</th></tr>` +
-      pts.map((p) => `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${esc(p.vm)} <span class="tag e">engine</span></td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m${p.consistency ? "" : " hint"}" title="${esc(p.consistency_note)}">${p.consistency ? `<span class="tag ${p.consistency === "quiesced" ? "t" : "a"}">${esc(p.consistency)}</span>` : "not recorded"}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr><tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`).join("")
-    : `<tr><td class="calm">${E.present ? "No engine snapshot in the store yet." : "The engine has written no state on this VM."}</td></tr>`;
+  renderEnginePoints(d);
   $("eng-restore").innerHTML = (E.instant || []).filter((i) => i.status !== "kept").map((i) => `<div class="notice" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="flex:1">${esc(i.name)} ${i.status === "keeping" ? "is being moved onto a host datastore to keep it, still running" : `is running from run ${esc(i.run)} on ${esc(i.host)}, isolated, its disks on the backup over NFS`}.</span>${instantButtons(d, i.vm)}</div>`).join("");
   const runs = (E.runs || []).slice(0, 10);
   $("eng-runs").innerHTML = runs.length

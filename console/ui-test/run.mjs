@@ -473,14 +473,56 @@ async function main() {
     expect(errs.length === 0, "errors: " + errs.join(" | "));
   });
 
-  await check("every action button of the engine recovery points card lies inside the card at 1280, 900 and 375 px, with no page scroll", async () => {
+  await check("engine points show the newest per system and disclose the matching older snapshots in order", async () => {
+    const r = await evaluate(`(() => {
+      const point = (vm, snapshot, time, in_store = true) => ({ vm, snapshot, time, in_store });
+      const d = { ...D, engine: { ...D.engine, points: [
+        point('Alpha "VM"', 'old', 20), point('constructor', 'only', 30),
+        point('Alpha "VM"', 'unknown', null), point('Alpha "VM"', 'latest', 50),
+        point('Alpha "VM"', 'expired', 60, false), point('Alpha "VM"', 'previous', 40),
+      ] } };
+      const table = document.getElementById('eng-points');
+      const visible = () => [...table.querySelectorAll('.ptmain')]
+        .filter(row => row.getClientRects().length).map(row => row.dataset.snap);
+      try {
+        renderEngine(d);
+        const collapsed = visible();
+        const button = table.querySelector('button[aria-expanded]');
+        if (!button) return { collapsed };
+        const before = button.getAttribute('aria-expanded');
+        button.focus();
+        button.click();
+        const expanded = visible();
+        const previous = table.querySelector('.ptacts[data-snap-acts="previous"]');
+        const action = JSON.parse(previous.querySelector('[data-pt]').dataset.pt).snapshot;
+        renderEngine(d);
+        const reopened = table.querySelector('button[aria-expanded]');
+        const after = reopened.getAttribute('aria-expanded');
+        const focus = document.activeElement === reopened;
+        const refreshed = visible();
+        reopened.click();
+        return { collapsed, expanded, refreshed, action, focus, before, after,
+          closedAgain: visible(), controls: table.querySelectorAll('button[aria-expanded]').length };
+      } finally {
+        renderEngine(D);
+      }
+    })()`);
+    const latest = ["latest", "only"].join();
+    const history = ["latest", "previous", "old", "unknown", "only"].join();
+    expect(r.collapsed.join() === latest && r.closedAgain?.join() === latest, JSON.stringify(r));
+    expect(r.expanded.join() === history && r.refreshed.join() === history, JSON.stringify(r));
+    expect(r.action === "previous" && r.before === "false" && r.after === "true" && r.focus && r.controls === 1, JSON.stringify(r));
+  });
+
+  await check("every visible action button of the engine recovery points card lies inside the card at 1280, 900 and 375 px, with no page scroll", async () => {
     for (const w of [1280, 900, 375]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
       await sleep(250);
       const r = await evaluate(`(() => {
         const card = document.querySelector('[data-card="engine-points"]');
         const c = card.getBoundingClientRect();
-        const btns = [...card.querySelectorAll('#eng-points button[data-eng], #eng-points button[data-pt]')];
+        const btns = [...card.querySelectorAll('#eng-points button[data-eng], #eng-points button[data-pt]')]
+          .filter(b => b.getClientRects().length);
         const out = btns.filter((b) => { const r = b.getBoundingClientRect(); return r.width === 0 || r.left < c.left - 0.5 || r.right > c.right + 0.5; }).map((b) => (b.textContent || "").trim());
         return { n: btns.length, labels: [...new Set(btns.map((b) => b.textContent.trim()))], out, page: document.documentElement.scrollWidth - document.documentElement.clientWidth };
       })()`);
