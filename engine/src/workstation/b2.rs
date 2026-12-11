@@ -298,6 +298,17 @@ impl Publisher {
     }
 
     pub fn read_range(&self, rel: &str, version: &str, from: u64, len: usize) -> Res<Vec<u8>> {
+        self.read_range_with_length(rel, version, from, len)
+            .map(|(body, _)| body)
+    }
+
+    fn read_range_with_length(
+        &self,
+        rel: &str,
+        version: &str,
+        from: u64,
+        len: usize,
+    ) -> Res<(Vec<u8>, u64)> {
         if len == 0 || len > MAX_GET_BYTES {
             return Err("invalid bounded object range".into());
         }
@@ -313,7 +324,16 @@ impl Publisher {
         if r.status != 206 || r.body.len() != len {
             return Err(format!("exact version range: {}", r.why()));
         }
-        Ok(r.body)
+        let span = format!("{from}-{to}");
+        let object_length = r
+            .header("content-range")
+            .and_then(|value| value.strip_prefix("bytes "))
+            .and_then(|value| value.split_once('/'))
+            .filter(|(received, _)| *received == span)
+            .and_then(|(_, length)| length.parse::<u64>().ok())
+            .filter(|length| *length > to)
+            .ok_or("exact version returned an invalid Content-Range")?;
+        Ok((r.body, object_length))
     }
 
     pub fn read_index(
@@ -411,10 +431,17 @@ impl Publisher {
 
     fn matches_digest(&self, rel: &str, version: &str, size: u64, sha256: &str) -> Res<bool> {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        if size == 0 && !self.read(rel, version)?.is_empty() {
+            return Ok(false);
+        }
         let mut offset = 0;
         while offset < size {
             let n = (size - offset).min(MAX_GET_BYTES as u64) as usize;
-            hash.update(&self.read_range(rel, version, offset, n)?);
+            let (body, object_length) = self.read_range_with_length(rel, version, offset, n)?;
+            if object_length != size {
+                return Ok(false);
+            }
+            hash.update(&body);
             offset += n as u64;
         }
         Ok(to_hex(hash.finish().as_ref()) == sha256)
@@ -917,7 +944,12 @@ mod tests {
                     (200,vec![],format!("<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",obj.3).into_bytes(),false)
                 } else if let Some((a, b)) = range {
                     if b < obj.2.len() && a <= b {
-                        (206, vec![], obj.2[a..=b].to_vec(), false)
+                        (
+                            206,
+                            vec![("content-range", format!("bytes {a}-{b}/{}", obj.2.len()))],
+                            obj.2[a..=b].to_vec(),
+                            false,
+                        )
                     } else {
                         (416, vec![], vec![], false)
                     }
@@ -1057,6 +1089,40 @@ mod tests {
         assert_eq!(
             publisher.read(key, verified.version()).unwrap(),
             b"keep these bytes"
+        );
+    }
+
+    #[test]
+    fn reconcile_rejects_a_longer_version_with_a_matching_prefix() {
+        let server = Server::accept(true);
+        let until = "2099-01-01T00:00:00Z";
+        let key = "packs/size.pack";
+        let expected = b"stored pack";
+        {
+            let mut state = server.state.lock().unwrap();
+            state.objects.push((
+                format!("prefix/{key}"),
+                "longer".into(),
+                b"stored pack followed by extra bytes".to_vec(),
+                until.into(),
+            ));
+        }
+        let publisher = Publisher::new(
+            &format!("http://{}", server.addr),
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+            Access::Backup,
+        )
+        .unwrap();
+        let sha = to_hex(ring::digest::digest(&ring::digest::SHA256, expected).as_ref());
+        assert!(
+            publisher
+                .reconcile(key, expected.len() as u64, &sha, until)
+                .unwrap()
+                .is_none(),
+            "a matching prefix does not prove the exact object length"
         );
     }
 
