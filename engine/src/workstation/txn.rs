@@ -172,6 +172,8 @@ struct Checkpoint {
     receipt_bytes: u64,
     owned_names: Vec<String>,
     pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_packs: Vec<Pending>,
     descriptor: Option<Object>,
     manifest: Option<Object>,
     terminal: Option<TerminalIntent>,
@@ -192,9 +194,19 @@ impl Checkpoint {
         };
         let checkpoint: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-        if !(checkpoint.schema == 2 && checkpoint.receipt_bytes == 0
-            || checkpoint.schema == 3 && checkpoint.receipts.is_empty())
-        {
+        let supported = match checkpoint.schema {
+            2 => checkpoint.receipt_bytes == 0 && checkpoint.pending_packs.is_empty(),
+            3 => checkpoint.receipts.is_empty() && checkpoint.pending_packs.is_empty(),
+            4 => {
+                checkpoint.receipts.is_empty()
+                    && checkpoint.pending.is_none()
+                    && !checkpoint.pending_packs.is_empty()
+                    && checkpoint.pending_packs.len() <= MAX_UPLOAD_JOBS
+                    && checkpoint.pending_packs.iter().all(|p| p.kind == "pack")
+            }
+            _ => false,
+        };
+        if !supported {
             return Err("unsupported receipt checkpoint".into());
         }
         Ok(Some(checkpoint))
@@ -219,6 +231,22 @@ impl Checkpoint {
         let bytes = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
         self.receipt_bytes = stage.append_receipt(self.receipt_bytes, &bytes)?;
         Ok(())
+    }
+
+    fn queue_pack(&mut self, stage: &Owner, pack: Pending) -> Res<()> {
+        self.pending_packs.push(pack);
+        self.schema = 4;
+        self.save(stage)
+    }
+
+    fn acknowledge_pack(&mut self, stage: &Owner, receipt: &Receipt) -> Res<()> {
+        let pending = self.pending_packs.remove(0);
+        self.record_receipt(stage, receipt)?;
+        if self.pending_packs.is_empty() {
+            self.schema = 3;
+        }
+        self.save(stage)?;
+        self.remove_staged(stage, &pending.staged_name)
     }
 
     fn visit_receipts(&self, stage: &Owner, mut visit: impl FnMut(Receipt)) -> Res<()> {
@@ -459,6 +487,7 @@ struct Ingest<'a> {
     known: HashMap<Id, Chunk>,
     packs: BTreeMap<String, PackRef>,
     pack_receipts: usize,
+    upload_jobs: usize,
     open: Option<(PackWriter, String, Vec<Chunk>)>,
 }
 
@@ -511,38 +540,106 @@ impl Ingest<'_> {
         drop(f);
         let sealed = self.stage.seal(staged)?;
         let (_, sha256) = super::b2::sha256_file(&sealed)?;
-        let rel = format!("packs/{name}.pack");
-        self.cp.pending = Some(Pending {
-            kind: "pack".into(),
-            rel: rel.clone(),
-            staged_name: sealed.name().to_string(),
-            size,
-            sha256: sha256.clone(),
-            chunks: chunks.clone(),
-        });
-        self.cp.save(self.stage)?;
-        let until = pack_deadline(&self.cp.deadline)?;
-        let v = self
-            .publisher
-            .reconcile(&rel, size, &sha256, &until)?
-            .map(Ok)
-            .unwrap_or_else(|| self.publisher.put(&rel, &sealed, &until))?;
-        let p = v.pack_ref(name);
-        self.packs.insert(p.name.clone(), p.clone());
-        self.cp
-            .record_receipt(self.stage, &Receipt { pack: p, chunks })?;
-        self.cp.pending = None;
-        self.cp.save(self.stage)?;
-        self.pack_receipts += 1;
-        if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
-            progress(
-                &self.cp.run,
-                format_args!("pack receipts saved={}", self.pack_receipts),
-            );
+        self.cp.queue_pack(
+            self.stage,
+            Pending {
+                kind: "pack".into(),
+                rel: format!("packs/{name}.pack"),
+                staged_name: sealed.name().to_string(),
+                size,
+                sha256,
+                chunks,
+            },
+        )?;
+        if self.cp.pending_packs.len() == self.upload_jobs {
+            self.flush_queued()?;
         }
-        self.cp.remove_staged(self.stage, sealed.name())?;
         Ok(())
     }
+
+    fn flush_queued(&mut self) -> Res<()> {
+        let receipts = upload_queued(self.publisher, self.stage, self.cp, self.upload_jobs, false)?;
+        for receipt in receipts {
+            self.packs.insert(receipt.pack.name.clone(), receipt.pack);
+            self.pack_receipts += 1;
+            if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
+                progress(
+                    &self.cp.run,
+                    format_args!("pack receipts saved={}", self.pack_receipts),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+const MAX_UPLOAD_JOBS: usize = 4;
+
+fn upload_queued(
+    publisher: &Publisher,
+    stage: &Owner,
+    cp: &mut Checkpoint,
+    jobs: usize,
+    recovery: bool,
+) -> Res<Vec<Receipt>> {
+    if cp.pending_packs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let until = pack_deadline(&cp.deadline)?;
+    let upload = |p: &Pending| -> Res<Receipt> {
+        let name = p
+            .rel
+            .strip_prefix("packs/")
+            .and_then(|s| s.strip_suffix(".pack"))
+            .ok_or("queued pack path is invalid")?;
+        let verified = if recovery {
+            publisher.reconcile(&p.rel, p.size, &p.sha256, &until)?
+        } else {
+            None
+        };
+        let verified = match verified {
+            Some(verified) => verified,
+            None => {
+                let sealed = stage
+                    .lookup(&p.staged_name)?
+                    .ok_or("queued pack staging is absent")?;
+                if recovery && super::b2::sha256_file(&sealed)? != (p.size, p.sha256.clone()) {
+                    return Err("queued pack staging digest mismatch".into());
+                }
+                publisher.put(&p.rel, &sealed, &until)?
+            }
+        };
+        Ok(Receipt {
+            pack: verified.pack_ref(name.to_string()),
+            chunks: p.chunks.clone(),
+        })
+    };
+    let mut receipts = Vec::new();
+    while !cp.pending_packs.is_empty() {
+        let count = cp.pending_packs.len().min(jobs);
+        let batch = &cp.pending_packs[..count];
+        let results: Vec<_> = if count == 1 {
+            batch.iter().map(upload).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = batch.iter().map(|p| scope.spawn(|| upload(p))).collect();
+                workers
+                    .into_iter()
+                    .map(|worker| {
+                        worker
+                            .join()
+                            .unwrap_or_else(|_| Err("pack upload worker panicked".into()))
+                    })
+                    .collect()
+            })
+        };
+        for result in results {
+            let receipt = result?;
+            cp.acknowledge_pack(stage, &receipt)?;
+            receipts.push(receipt);
+        }
+    }
+    Ok(receipts)
 }
 
 pub(super) fn pack_deadline(point: &str) -> Res<String> {
@@ -858,6 +955,7 @@ const LARGE_BATCH: usize = 8;
 pub(super) struct Preparation {
     pub(super) workers: rayon::ThreadPool,
     gpu: Option<Box<dyn HashBackend>>,
+    upload_jobs: usize,
 }
 
 impl Preparation {
@@ -887,7 +985,20 @@ impl Preparation {
             _ => return Err("tree-backup --backend must be cpu or gpu".into()),
         };
         eprintln!("workstation preparation using {threads} CPU threads");
-        Ok(Self { workers, gpu })
+        Ok(Self {
+            workers,
+            gpu,
+            upload_jobs: 2,
+        })
+    }
+
+    pub(super) fn set_upload_jobs(&mut self, value: &str) -> Res<()> {
+        self.upload_jobs = value
+            .parse::<usize>()
+            .ok()
+            .filter(|count| (1..=MAX_UPLOAD_JOBS).contains(count))
+            .ok_or("tree-backup --upload-jobs must be between 1 and 4")?;
+        Ok(())
     }
 
     fn hash_large(&self, batch: &[Vec<u8>], file_hash: &mut blake3::Hasher) -> Res<Vec<Id>> {
@@ -984,15 +1095,7 @@ fn scan_large(
     let mut hash = blake3::Hasher::new();
     let mut chunks = Vec::new();
     let mut size = 0u64;
-    loop {
-        let batch = cdc
-            .by_ref()
-            .take(LARGE_BATCH)
-            .map(|chunk| chunk.map(|chunk| chunk.data).map_err(|e| e.to_string()))
-            .collect::<Res<Vec<_>>>()?;
-        if batch.is_empty() {
-            break;
-        }
+    let mut ingest_batch = |batch: Vec<Vec<u8>>| -> Res<()> {
         let hashes = preparation.hash_large(&batch, &mut hash)?;
         for (data, id) in batch.into_iter().zip(hashes) {
             chunks.push(ingest.chunk(&data, id)?);
@@ -1000,6 +1103,43 @@ fn scan_large(
             meter.done_bytes += data.len() as u64;
             meter.report(Phase::Processing);
         }
+        Ok(())
+    };
+    let next_batch = move || {
+        cdc.by_ref()
+            .take(LARGE_BATCH)
+            .map(|chunk| chunk.map(|chunk| chunk.data).map_err(|e| e.to_string()))
+            .collect::<Res<Vec<_>>>()
+    };
+    if source.size() <= (LARGE_BATCH * MIN_CHUNK) as u64
+        || preparation.workers.current_num_threads() == 1
+    {
+        let mut next_batch = next_batch;
+        loop {
+            let batch = next_batch()?;
+            if batch.is_empty() {
+                break;
+            }
+            ingest_batch(batch)?;
+        }
+    } else {
+        // Read one batch ahead while the writer hashes and seals the current one.
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let reader = scope.spawn(move || {
+                let mut next_batch = next_batch;
+                loop {
+                    let batch = next_batch()?;
+                    if batch.is_empty() || std::sync::mpsc::SyncSender::send(&send, batch).is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            });
+            let result = receive.into_iter().try_for_each(ingest_batch);
+            let reading: Res<()> = reader.join().map_err(|_| "source reader panicked")?;
+            result.and(reading)
+        })?;
     }
     if size != source.size() {
         return Err("source size changed during scan".into());
@@ -1188,6 +1328,7 @@ pub fn backup(
             receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
+            pending_packs: vec![],
             descriptor: None,
             manifest: None,
             terminal: None,
@@ -1209,6 +1350,11 @@ pub fn backup(
     if let Some(p) = &cp.pending {
         keep.push(p.staged_name.as_str());
     }
+    keep.extend(
+        cp.pending_packs
+            .iter()
+            .map(|pack| pack.staged_name.as_str()),
+    );
     if let Some(t) = &cp.terminal {
         keep.push(t.staged_name.as_str());
     }
@@ -1224,6 +1370,9 @@ pub fn backup(
     cp.save(stage)?;
     let deadline = cp.deadline.clone();
     recover_pending(publisher, stage, &mut cp, &deadline)?;
+    if !cp.pending_packs.is_empty() {
+        upload_queued(publisher, stage, &mut cp, preparation.upload_jobs, true)?;
+    }
     let descriptor = descriptor(
         publisher,
         stage,
@@ -1279,6 +1428,7 @@ pub fn backup(
         known,
         packs,
         pack_receipts,
+        upload_jobs: preparation.upload_jobs,
         open: None,
     };
     // Hold each immutable root across both walks. The first pass only reads directory entries
@@ -1306,6 +1456,7 @@ pub fn backup(
     }
     drop(sources); // Close the snapshot roots before the transaction can tear them down.
     ingest.flush()?;
+    ingest.flush_queued()?;
     meter.report(Phase::PreparingVerification);
     let used: HashSet<&str> = entries
         .iter()
@@ -1538,6 +1689,7 @@ mod tests {
             receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
+            pending_packs: vec![],
             descriptor: None,
             manifest: None,
             terminal: None,
@@ -1551,6 +1703,7 @@ mod tests {
             known: HashMap::new(),
             packs: BTreeMap::new(),
             pack_receipts: 0,
+            upload_jobs: 1,
             open: None,
         };
         let root = Root {
@@ -1799,6 +1952,7 @@ mod tests {
             receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
+            pending_packs: vec![],
             descriptor: None,
             manifest: None,
             terminal: None,
@@ -1859,6 +2013,7 @@ mod tests {
             receipt_bytes: 0,
             owned_names: vec![],
             pending: None,
+            pending_packs: vec![],
             descriptor: None,
             manifest: None,
             terminal: None,
@@ -1938,6 +2093,7 @@ mod tests {
             receipt_bytes: 0,
             owned_names: vec![name.clone()],
             pending: None,
+            pending_packs: vec![],
             descriptor: None,
             manifest: None,
             terminal: None,

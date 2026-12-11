@@ -59,13 +59,18 @@ mod fault {
 }
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::util::Res;
 
 const CONFIG: &str = "/etc/airgap-engine/workstation.json";
 
-pub fn backup(jobs: Option<&str>, backend: &str, adapter: Option<&str>) -> Res<()> {
+pub fn backup(
+    jobs: Option<&str>,
+    uploads: Option<&str>,
+    backend: &str,
+    adapter: Option<&str>,
+) -> Res<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("tree-backup requires root".into());
     }
@@ -76,7 +81,10 @@ pub fn backup(jobs: Option<&str>, backend: &str, adapter: Option<&str>) -> Res<(
         println!("tree backup committed: {run}");
         return Ok(());
     }
-    let preparation = txn::Preparation::new(jobs, backend, adapter)?;
+    let mut preparation = txn::Preparation::new(jobs, backend, adapter)?;
+    if let Some(uploads) = uploads {
+        preparation.set_upload_jobs(uploads)?;
+    }
     txn::retire_expired(&zfs, &stage)?;
     let plan = txn::planned_config(&stage, &cfg)?;
     let key = plan.store_key()?;
@@ -86,7 +94,7 @@ pub fn backup(jobs: Option<&str>, backend: &str, adapter: Option<&str>) -> Res<(
     Ok(())
 }
 
-pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
+pub fn restore(run: &str, selections: &[(std::ffi::OsString, PathBuf)]) -> Res<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("tree-restore requires root".into());
     }
@@ -104,35 +112,27 @@ pub fn restore(run: &str, selected: &std::ffi::OsStr, dest: &Path) -> Res<()> {
     )?;
     let data = publisher.read("repository.json", descriptor.version())?;
     txn::check_descriptor(&data, &keys, &cfg.repository)?;
-    let rel = format!("runs/{run}/tree.manifest");
-    let manifest = publisher.verify(
-        &rel,
-        &record.manifest.version,
-        record.manifest.size,
-        &record.manifest.sha256,
-        &record.deadline,
-    )?;
-    let tree = commit_point::read_manifest(&publisher, &manifest, &keys, &cfg.repository, run)?;
+    let tree = commit_point::read_restore_manifest(&publisher, &record, &keys)?;
     if tree.packs != record.packs {
         return Err("terminal pack closure differs from tree manifest".into());
     }
-    let packs: HashMap<_, _> = record.packs.iter().map(|p| (p.name.clone(), p)).collect();
+    let packs: HashMap<_, _> = record.packs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let until = txn::pack_deadline(&record.deadline)?;
     let mut checked = std::collections::HashSet::new();
-    restore::restore(&tree, selected, dest, &keys, |chunk, _| {
-        if checked.insert(chunk.pack.clone()) {
-            let p = packs.get(&chunk.pack).ok_or("missing terminal pack")?;
-            let rel = format!("packs/{}.pack", p.name);
-            publisher.verify_existing(&rel, p, &txn::pack_deadline(&record.deadline)?)?;
+    let mut fetch = |chunk: &manifest::Chunk, _: &manifest::PackRef| {
+        let p = packs
+            .get(chunk.pack.as_str())
+            .ok_or("missing terminal pack")?;
+        let rel = format!("packs/{}.pack", p.name);
+        if checked.insert(p.name.as_str()) {
+            publisher.verify_existing(&rel, p, &until)?;
         }
-        let p = packs.get(&chunk.pack).ok_or("missing terminal pack")?;
-        publisher.read_range(
-            &format!("packs/{}.pack", p.name),
-            &p.version,
-            chunk.offset,
-            chunk.sealed_len as usize,
-        )
-    })?;
-    println!("tree restore complete: {run} {}", dest.display());
+        publisher.read_range(&rel, &p.version, chunk.offset, chunk.sealed_len as usize)
+    };
+    for (selected, dest) in selections {
+        restore::restore_validated(&tree, selected, dest, &keys, &mut fetch)?;
+        println!("tree restore complete: {run} {}", dest.display());
+    }
     Ok(())
 }
 

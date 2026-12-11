@@ -127,7 +127,7 @@ impl Publisher {
             return Err("B2 key authority exceeds or misses workstation scope".into());
         }
         Ok(Self {
-            client,
+            client: client.with_pooled_reads(),
             prefix: prefix.to_string(),
             identity: format!("{endpoint}/{bucket}/{prefix}/{key_id}"),
         })
@@ -301,12 +301,16 @@ impl Publisher {
         keys: &crate::store::crypto::Keys,
     ) -> Res<Vec<crate::store::pack::PackEntry>> {
         let rel = format!("packs/{}.pack", p.name);
+        // The footer and typical encrypted index fit in one bounded range.
+        let tail_size = p.size.min(16 << 10);
+        let tail = self.read_range(&rel, &p.version, p.size - tail_size, tail_size as usize)?;
         let mut reader = RangeReader {
             publisher: self,
             rel,
             version: &p.version,
             size: p.size,
             pos: 0,
+            tail,
         };
         let (entries, bytes) = crate::store::pack::read_index_from(&mut reader, &p.name, keys)
             .map_err(|e| e.text().to_string())?;
@@ -325,6 +329,7 @@ impl Publisher {
                 version,
                 size,
                 pos: 0,
+                tail: Vec::new(),
             },
         )
     }
@@ -489,6 +494,7 @@ struct RangeReader<'a> {
     version: &'a str,
     size: u64,
     pos: u64,
+    tail: Vec<u8>,
 }
 
 impl Read for RangeReader<'_> {
@@ -500,11 +506,17 @@ impl Read for RangeReader<'_> {
             .len()
             .min((self.size - self.pos) as usize)
             .min(MAX_GET_BYTES);
-        let bytes = self
-            .publisher
-            .read_range(&self.rel, self.version, self.pos, n)
-            .map_err(std::io::Error::other)?;
-        buf[..n].copy_from_slice(&bytes);
+        let tail_start = self.size - self.tail.len() as u64;
+        if self.pos >= tail_start {
+            let start = (self.pos - tail_start) as usize;
+            buf[..n].copy_from_slice(&self.tail[start..start + n]);
+        } else {
+            let bytes = self
+                .publisher
+                .read_range(&self.rel, self.version, self.pos, n)
+                .map_err(std::io::Error::other)?;
+            buf[..n].copy_from_slice(&bytes);
+        }
         self.pos += n as u64;
         Ok(n)
     }
@@ -981,6 +993,53 @@ mod tests {
                 .unwrap()
                 .contains("full digest check")
         );
+    }
+
+    #[test]
+    fn pack_index_reads_a_tail_and_falls_back_for_larger_indexes() {
+        use crate::store::{crypto::Keys, pack::PackWriter};
+        let t = TempDir::new("pack-index-tail");
+        let server = Server::start();
+        let publisher =
+            Publisher::fixture_unchecked(&format!("http://{}", server.addr), "bucket", "prefix/")
+                .unwrap();
+        let keys = Keys::new(&[7; 32]);
+        for (name, chunks, expected_requests) in [("short", 1, 1), ("wide", 500, 3)] {
+            let path = t.join(name);
+            let mut writer =
+                PackWriter::on_file(name.into(), std::fs::File::create(&path).unwrap()).unwrap();
+            for index in 0..chunks as u32 {
+                let data = index.to_le_bytes();
+                let id = *blake3::hash(&data).as_bytes();
+                writer
+                    .append(id, data.len() as u32, &keys.seal(&data, &id))
+                    .unwrap();
+            }
+            let (_, file, expected, size) = writer.seal(&keys).unwrap();
+            drop(file);
+            {
+                let mut state = server.state.lock().unwrap();
+                state.pack_ranges.clear();
+                state.objects.push((
+                    format!("prefix/packs/{name}.pack"),
+                    "v1".into(),
+                    std::fs::read(&path).unwrap(),
+                    "2099-01-01T00:00:00Z".into(),
+                ));
+            }
+            let pack = PackRef {
+                name: name.into(),
+                version: "v1".into(),
+                size,
+                sha256: String::new(),
+            };
+            let actual = publisher.read_index(&pack, &keys).unwrap();
+            assert!(actual == expected);
+            assert_eq!(
+                server.state.lock().unwrap().pack_ranges.len(),
+                expected_requests
+            );
+        }
     }
 
     #[test]
@@ -1475,6 +1534,21 @@ esac
         )
         .unwrap();
         assert!(
+            crate::workstation::commit_point::read_restore_manifest(&publisher, &record, &keys)
+                .unwrap()
+                == tree
+        );
+        let mut wrong_receipt = record.clone();
+        wrong_receipt.manifest.sha256 = "00".repeat(32);
+        let error = crate::workstation::commit_point::read_restore_manifest(
+            &publisher,
+            &wrong_receipt,
+            &keys,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("full digest check"));
+        assert!(
             crate::workstation::commit_point::build(
                 &publisher,
                 &tree,
@@ -1535,12 +1609,19 @@ esac
 
         fn run_case(
             target: Option<(&'static str, usize)>,
+            pack_count: usize,
         ) -> std::collections::BTreeMap<&'static str, usize> {
             let t = TempDir::new("boundary-restart");
             let mount = t.join("mount");
             std::fs::create_dir(&mount).unwrap();
             std::fs::create_dir(mount.join("data")).unwrap();
-            std::fs::write(mount.join("data/file"), vec![5u8; 300_000]).unwrap();
+            for index in 0..pack_count {
+                std::fs::write(
+                    mount.join(format!("data/file-{index}")),
+                    vec![index as u8; 30_000],
+                )
+                .unwrap();
+            }
             let script = t.join("zfs");
             stub(
                 &script,
@@ -1585,7 +1666,7 @@ esac
                     path: mount.join("data"),
                 }],
                 retention_days: 30,
-                pack_target: 1 << 20,
+                pack_target: 1,
             };
             let key = StoreKey::fixture([3; 32]);
             let zfs = zfs::Owner::stub(&script);
@@ -1596,6 +1677,18 @@ esac
             fault::arm(None);
             if target.is_some() {
                 assert!(first.is_err(), "fault was not reached: {target:?}");
+                if pack_count > 1 {
+                    // Stop while both exact objects exist but the first receipt is not published.
+                    let uploaded = server
+                        .state
+                        .lock()
+                        .unwrap()
+                        .objects
+                        .iter()
+                        .filter(|(k, _, _, _)| k.starts_with("prefix/packs/"))
+                        .count();
+                    assert_eq!(uploaded, pack_count);
+                }
                 if target.is_some_and(|(kind, _)| kind == "create" || kind == "checkpoint_write") {
                     assert!(first.as_ref().unwrap_err().contains("No space left"));
                 }
@@ -1612,7 +1705,7 @@ esac
                     .iter()
                     .filter(|(k, _, _, _)| k.starts_with("prefix/packs/"))
                     .count(),
-                1,
+                pack_count,
                 "duplicate pack at {target:?}"
             );
             let left: Vec<_> = std::fs::read_dir(t.join("stage"))
@@ -1624,7 +1717,7 @@ esac
             counts
         }
 
-        let baseline = run_case(None);
+        let baseline = run_case(None, 1);
         for kind in [
             "create",
             "checkpoint_write",
@@ -1643,8 +1736,9 @@ esac
             let count = baseline.get(kind).copied().unwrap_or(0);
             assert!(count > 0, "boundary not exercised: {kind}");
             for n in 1..=count {
-                run_case(Some((kind, n)));
+                run_case(Some((kind, n)), 1);
             }
         }
+        run_case(Some(("receipt_after", 1)), 2);
     }
 }

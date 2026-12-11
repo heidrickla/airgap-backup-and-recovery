@@ -66,7 +66,7 @@ pub fn keep(runs: &[String], p: Policy) -> BTreeSet<String> {
         for (r, t) in &parsed {
             let k = key(t);
             let e = newest.entry(k).or_insert(r);
-            if r > e {
+            if r.as_str() > e.as_str() {
                 *e = r;
             }
         }

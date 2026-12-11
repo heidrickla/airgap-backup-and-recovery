@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::b2::{Publisher, Retained, Verified};
 use super::manifest::{Chunk, Kind, Manifest, PackRef};
-use crate::store::crypto::Keys;
+use crate::store::crypto::{Keys, to_hex};
 use crate::util::Res;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,6 +65,44 @@ pub fn read_manifest(
         repository,
         run,
     )
+}
+
+pub(super) fn read_restore_manifest(
+    publisher: &Publisher,
+    record: &Record,
+    keys: &Keys,
+) -> Res<Manifest> {
+    let object = &record.manifest;
+    let rel = format!("runs/{}/tree.manifest", record.run);
+    publisher.ensure_retention(&rel, &object.version, &record.deadline)?;
+    let input = publisher.object_reader(rel, &object.version, object.size);
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut size = 0;
+    let reader = HashRead {
+        input,
+        digest: &mut digest,
+        size: &mut size,
+    };
+    let manifest = Manifest::read(reader, keys, &record.repository, &record.run)?;
+    if size != object.size || to_hex(digest.finish().as_ref()) != object.sha256 {
+        return Err("exact object version failed full digest check".into());
+    }
+    Ok(manifest)
+}
+
+struct HashRead<'a, T> {
+    input: T,
+    digest: &'a mut ring::digest::Context,
+    size: &'a mut u64,
+}
+
+impl<T: Read> Read for HashRead<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.digest.update(&buf[..n]);
+        *self.size += n as u64;
+        Ok(n)
+    }
 }
 
 pub struct Evidence<'a> {

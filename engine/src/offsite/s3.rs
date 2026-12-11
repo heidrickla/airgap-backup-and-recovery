@@ -1,9 +1,8 @@
-//! A small S3 client for B2 over curl. Every request is signed here (sigv4.rs); curl gets its
-//! whole configuration, signature included, on stdin (`-q -K -`), so no key, signature or bucket
-//! name is on a command line. Path-style URLs: `https://<endpoint>/<bucket>/<key>`.
+//! S3 requests are signed here and use path-style URLs. Bounded reads reuse a TLS connection.
+//! Curl receives its configuration on stdin so credentials never appear on a command line.
 
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -59,6 +58,85 @@ pub struct Client {
     bucket: String,
     key_id: String,
     secret: String,
+    reads: Option<ureq::Agent>,
+}
+
+fn pooled_reads() -> Option<ureq::Agent> {
+    // Leave curl's proxy selection and explicit CA overrides intact.
+    let curl_environment = [
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    if curl_environment
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .build();
+    Some(
+        ureq::config::Config::builder()
+            .https_only(!cfg!(test))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .max_idle_connections_per_host(12)
+            .tls_config(tls)
+            .build()
+            .into(),
+    )
+}
+
+fn read_pooled(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    authorization: &str,
+) -> Res<Response> {
+    let mut request = agent.get(url).header("authorization", authorization);
+    for (key, value) in headers {
+        request = request.header(key.as_str(), value.as_str());
+    }
+    let mut response = request.call().map_err(|error| error.to_string())?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_GET_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| error.to_string())?;
+    if body.len() > MAX_GET_BYTES {
+        return Err("B2 response exceeded its read limit".into());
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// A string inside double quotes in a curl config file.
@@ -208,7 +286,13 @@ impl Client {
             bucket: bucket.to_string(),
             key_id: key_id.to_string(),
             secret: secret.to_string(),
+            reads: None,
         })
+    }
+
+    pub(crate) fn with_pooled_reads(mut self) -> Self {
+        self.reads = pooled_reads();
+        self
     }
 
     pub fn endpoint(&self) -> String {
@@ -339,6 +423,12 @@ impl Client {
             sigv4::uri_encode(&path, true),
             if qs.is_empty() { "" } else { "?" }
         );
+        if method == "GET"
+            && matches!(body, Body::Empty)
+            && let Some(agent) = &self.reads
+        {
+            return read_pooled(agent, &url, &headers, &auth);
+        }
         let mut cfg = format!(
             "url = {}\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nspeed-limit = 10240\nspeed-time = 120\n",
             cfg_quote(&url)
@@ -534,6 +624,60 @@ mod tests {
         let r = parse_response(b"HTTP/2 404 \r\nx: y\r\n\r\n").unwrap();
         assert_eq!(r.status, 404);
         assert!(parse_response(b"garbage").is_err());
+    }
+
+    #[test]
+    fn signed_ranges_reuse_one_connection() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            for range in ["bytes=0-1", "bytes=2-3"] {
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(
+                    request.starts_with("get /bucket/folder/a%20b?versionid=v%2b2 http/1.1\r\n")
+                );
+                assert!(request.contains(&format!("range: {range}\r\n")));
+                assert!(
+                    request.contains("signedheaders=host;range;x-amz-content-sha256;x-amz-date")
+                );
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            }
+        });
+        let mut client = Client::new(&endpoint, "bucket", "fixture", "fixture").unwrap();
+        client.reads = Some(ureq::config::Config::builder().proxy(None).build().into());
+        for range in ["bytes=0-1", "bytes=2-3"] {
+            let response = client
+                .send_once(
+                    "GET",
+                    "folder/a b",
+                    &[("versionId", "v+2")],
+                    &[("range".into(), range.into())],
+                    &Body::Empty,
+                )
+                .unwrap();
+            assert_eq!(response.status, 206);
+            assert_eq!(response.body, b"ok");
+        }
+        server.join().unwrap();
     }
 
     #[test]

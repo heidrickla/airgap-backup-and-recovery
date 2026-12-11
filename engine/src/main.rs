@@ -94,17 +94,17 @@ airgap-engine proxy-serve                 the proxy's side, on stdin and stdout 
 airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
                                           copy new packs and manifests to B2 (S3 API), verify each,
                                           lock them when the bucket has Object Lock; never deletes
-airgap-engine tree-backup [--jobs 1-12] [--backend cpu|gpu] [--adapter NAME]
+airgap-engine tree-backup [--jobs 1-12] [--upload-jobs 1-4] [--backend cpu|gpu] [--adapter NAME]
                                          back up configured ZFS trees to the workstation B2 prefix
-airgap-engine tree-restore <run> <path> <new-dir>   restore a path into a new directory
+airgap-engine tree-restore <run> <path> <new-dir> [<path> <new-dir> ...]
+                                         restore paths using one verified recovery point
 <snapshot> is <run>_<vm>, e.g. 20261116-070000_CertStore.";
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     let result = if raw.first().is_some_and(|s| s == OsStr::new("tree-restore")) {
-        parse_tree_restore(&raw[1..]).and_then(|(run, selected, dest)| {
-            workstation::restore(&run, &selected, &dest).map(|_| true)
-        })
+        parse_tree_restore(&raw[1..])
+            .and_then(|(run, selections)| workstation::restore(&run, &selections).map(|_| true))
     } else {
         raw.into_iter()
             .map(|s| {
@@ -124,33 +124,41 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_tree_restore(raw: &[OsString]) -> Res<(String, OsString, PathBuf)> {
+fn parse_tree_restore(raw: &[OsString]) -> Res<(String, Vec<(OsString, PathBuf)>)> {
     let mut parts: Vec<_> = raw.iter().collect();
     if let Some(index) = parts.iter().position(|s| **s == OsStr::new("--")) {
         parts.remove(index);
     }
-    if parts.len() != 3 {
-        return Err("tree-restore needs a run, source path and new directory".into());
+    if parts.len() < 3 || parts.len() % 2 == 0 {
+        return Err("tree-restore needs a run and one or more source/destination pairs".into());
     }
     let run = parts[0]
         .to_str()
         .ok_or("run name is not UTF-8")?
         .to_string();
-    if !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("unsafe run name".into());
     }
-    let dest = PathBuf::from(parts[2]);
-    if dest.file_name().is_none() {
-        return Err("destination has no final name".into());
-    }
-    let dest = if dest.is_absolute() {
-        dest
-    } else {
-        std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .join(dest)
-    };
-    Ok((run, parts[1].to_os_string(), dest))
+    let selections = parts[1..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[selected, dest]| {
+            let dest = PathBuf::from(dest);
+            if dest.file_name().is_none() {
+                return Err("destination has no final name".into());
+            }
+            let dest = if dest.is_absolute() {
+                dest
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .join(dest)
+            };
+            Ok((selected.to_os_string(), dest))
+        })
+        .collect::<Res<Vec<_>>>()?;
+    Ok((run, selections))
 }
 
 #[cfg(test)]
@@ -158,7 +166,7 @@ fn parse_tree_restore(raw: &[OsString]) -> Res<(String, OsString, PathBuf)> {
 fn native_restore_paths_accept_a_bare_relative_destination_and_raw_source() {
     use std::os::unix::ffi::OsStringExt;
     let selected = OsString::from_vec(b"files/non-utf8-\xff".to_vec());
-    let (run, got, dest) = parse_tree_restore(&[
+    let (run, selections) = parse_tree_restore(&[
         "--".into(),
         "run".into(),
         selected.clone(),
@@ -166,8 +174,10 @@ fn native_restore_paths_accept_a_bare_relative_destination_and_raw_source() {
     ])
     .unwrap();
     assert_eq!(run, "run");
-    assert_eq!(got, selected);
-    assert_eq!(dest, std::env::current_dir().unwrap().join("new-dir"));
+    assert_eq!(selections.len(), 1);
+    let (got, dest) = &selections[0];
+    assert_eq!(got, &selected);
+    assert_eq!(dest, &std::env::current_dir().unwrap().join("new-dir"));
     assert_eq!(
         dest.parent(),
         Some(std::env::current_dir().unwrap().as_path())
@@ -243,6 +253,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--host",
     "--confirm",
     "--jobs",
+    "--upload-jobs",
 ];
 
 fn dispatch(args: &[String]) -> Res<bool> {
@@ -256,6 +267,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
     match (cmd.as_str(), a.pos.as_slice()) {
         ("tree-backup", []) => workstation::backup(
             a.opt("--jobs"),
+            a.opt("--upload-jobs"),
             a.opt("--backend").unwrap_or("cpu"),
             a.opt("--adapter"),
         )

@@ -68,14 +68,25 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(test)]
 pub fn restore(
+    m: &Manifest,
+    selected: &OsStr,
+    dest: &Path,
+    keys: &Keys,
+    read: impl FnMut(&Chunk, &PackRef) -> Res<Vec<u8>>,
+) -> Res<()> {
+    m.validate()?;
+    restore_validated(m, selected, dest, keys, read)
+}
+
+pub(super) fn restore_validated(
     m: &Manifest,
     selected: &OsStr,
     dest: &Path,
     keys: &Keys,
     mut read: impl FnMut(&Chunk, &PackRef) -> Res<Vec<u8>>,
 ) -> Res<()> {
-    m.validate()?;
     if dest.exists() {
         return Err("restore destination already exists".into());
     }
@@ -128,12 +139,18 @@ pub fn restore(
             vec![root]
         };
         let packs: BTreeMap<_, _> = m.packs.iter().map(|p| (p.name.as_str(), p)).collect();
-        let originals: BTreeMap<_, _> = m
-            .entries
+        let originals: BTreeMap<_, _> = if entries
             .iter()
-            .filter(|e| e.dataset == dataset)
-            .map(|e| (e.path.as_slice(), e))
-            .collect();
+            .any(|e| matches!(e.kind, Kind::Hardlink { .. }))
+        {
+            m.entries
+                .iter()
+                .filter(|e| e.dataset == dataset)
+                .map(|e| (e.path.as_slice(), e))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut directories = Vec::new();
         let mut linked: BTreeMap<Vec<u8>, PathBuf> = BTreeMap::new();
         for e in entries {

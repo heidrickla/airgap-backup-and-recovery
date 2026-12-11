@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Cursor, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -94,13 +94,13 @@ impl Manifest {
         {
             return Err("duplicate or incomplete pack reference".into());
         }
-        let mut seen = HashSet::new();
-        let mut types = BTreeMap::new();
+        let mut types = HashMap::with_capacity(self.entries.len());
         let mut used_packs = HashSet::new();
         for e in &self.entries {
+            let path = (e.dataset.as_str(), e.path.as_slice());
             if e.dataset.is_empty()
                 || !safe_path(&e.path)
-                || !seen.insert((e.dataset.clone(), e.path.clone()))
+                || types.contains_key(&path)
                 || !(0..1_000_000_000).contains(&e.atime_nsec)
                 || !(0..1_000_000_000).contains(&e.mtime_nsec)
                 || !super::xattrs::valid(&e.xattrs)
@@ -109,7 +109,7 @@ impl Manifest {
             }
             if !e.path.is_empty() {
                 let parent = e.path.rsplitn(2, |b| *b == b'/').nth(1).unwrap_or(b"");
-                if types.get(&(e.dataset.clone(), parent.to_vec())) != Some(&0u8) {
+                if types.get(&(path.0, parent)) != Some(&0u8) {
                     return Err("tree entry has no preceding directory parent".into());
                 }
             }
@@ -149,15 +149,13 @@ impl Manifest {
                     2
                 }
                 Kind::Hardlink { first } => {
-                    if !safe_path(first)
-                        || types.get(&(e.dataset.clone(), first.clone())) != Some(&1u8)
-                    {
+                    if !safe_path(first) || types.get(&(path.0, first.as_slice())) != Some(&1u8) {
                         return Err("hard link has no earlier regular file".into());
                     }
                     1
                 }
             };
-            types.insert((e.dataset.clone(), e.path.clone()), t);
+            types.insert(path, t);
         }
         if used_packs.len() != packs.len() {
             return Err("manifest has unreferenced packs".into());

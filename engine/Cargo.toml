@@ -26,6 +26,7 @@ libc = "0.2"
 # NBDSSL: TLS to ESXi port 902, pinned to the host thumbprint vCenter gives.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ring = "0.17"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 # The Linux worker runs the WGSL compute shader over Vulkan.
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"], optional = true }
 pollster = { version = "1.0", optional = true }
