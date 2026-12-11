@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use super::manifest::{Chunk, Entry, Kind, Manifest, PackRef, safe_path};
@@ -276,7 +275,7 @@ fn write_file(
     let Kind::File { size, hash, chunks } = &e.kind else {
         return Err("hard link target is not a file".into());
     };
-    let mut out = OpenOptions::new()
+    let out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -288,13 +287,126 @@ fn write_file(
         let p = packs.get(c.pack.as_str()).ok_or("missing pack")?;
         let sealed = read(c, p)?;
         let plain = authenticate_chunk(keys, &c.id, c.len, &sealed)?;
-        out.write_all(&plain).map_err(|e| e.to_string())?;
+        write_sparse_chunk(&out, total, &plain).map_err(|e| e.to_string())?;
         hasher.update(&plain);
         total += plain.len() as u64;
     }
     if total != *size || hasher.finalize().as_bytes() != hash {
         return Err("restored file hash mismatch".into());
     }
-    out.sync_all().map_err(|e| e.to_string())?;
+    out.set_len(*size)
+        .and_then(|_| out.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn write_sparse_chunk(out: &File, offset: u64, plain: &[u8]) -> std::io::Result<()> {
+    const BLOCK: usize = 4096;
+    // The manifest supplies logical bytes. Coalesce adjacent data blocks and
+    // leave zero blocks unwritten in the newly created file.
+    let mut data_start = 0;
+    for (index, block) in plain.chunks(BLOCK).enumerate() {
+        if block.iter().all(|&byte| byte == 0) {
+            let zero_start = index * BLOCK;
+            out.write_all_at(&plain[data_start..zero_start], offset + data_start as u64)?;
+            data_start = zero_start + block.len();
+        }
+    }
+    out.write_all_at(&plain[data_start..], offset + data_start as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TempDir;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn tree_restore_reconstructs_sparse_files_from_authenticated_chunks() {
+        let scratch = TempDir::new("sparse-restore");
+        let keys = Keys::new(&[29; 32]);
+        let mut plain = vec![0; 1 << 20];
+        plain[17_001] = 0xa5;
+        plain[578_823] = 0x5a;
+        let zeros = vec![0; 256 << 10];
+        let root = Entry {
+            dataset: "fixture".into(),
+            path: vec![],
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            mode: 0o700,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            xattrs: vec![],
+            kind: Kind::Directory,
+        };
+        let mut pack_bytes = Vec::new();
+        let mut file = |name: &[u8], contents: &[u8]| {
+            let chunks = contents
+                .chunks((128 << 10) + 17)
+                .map(|data| {
+                    let id = *blake3::hash(data).as_bytes();
+                    let sealed = keys
+                        .seal_compressed(data, &id, crate::store::ZSTD_LEVEL)
+                        .unwrap();
+                    let offset = pack_bytes.len() as u64;
+                    pack_bytes.extend_from_slice(&sealed);
+                    Chunk {
+                        id,
+                        len: data.len() as u32,
+                        pack: "pack".into(),
+                        offset,
+                        sealed_len: sealed.len() as u32,
+                    }
+                })
+                .collect();
+            Entry {
+                path: name.to_vec(),
+                mode: 0o600,
+                kind: Kind::File {
+                    size: contents.len() as u64,
+                    hash: *blake3::hash(contents).as_bytes(),
+                    chunks,
+                },
+                ..root.clone()
+            }
+        };
+        let entries = vec![root.clone(), file(b"mixed", &plain), file(b"zero", &zeros)];
+        let manifest = Manifest {
+            schema: 1,
+            repository: "fixture".into(),
+            run: "sparse".into(),
+            packs: vec![PackRef {
+                name: "pack".into(),
+                version: "v1".into(),
+                size: pack_bytes.len() as u64,
+                sha256: "a".repeat(64),
+            }],
+            entries,
+        };
+        let dest = scratch.join("restored");
+        restore(
+            &manifest,
+            OsStr::new("fixture"),
+            &dest,
+            &keys,
+            |chunk, _| {
+                let start = chunk.offset as usize;
+                Ok(pack_bytes[start..start + chunk.sealed_len as usize].to_vec())
+            },
+        )
+        .unwrap();
+
+        for (name, expected) in [("mixed", plain), ("zero", zeros)] {
+            let path = dest.join(name);
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            let allocated_bytes = path.metadata().unwrap().blocks() * 512;
+            assert!(
+                allocated_bytes < 64 << 10,
+                "{name} allocated {allocated_bytes} bytes"
+            );
+        }
+    }
 }
