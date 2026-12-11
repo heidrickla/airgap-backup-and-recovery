@@ -514,6 +514,29 @@ async function main() {
     expect(r.action === "previous" && r.before === "false" && r.after === "true" && r.focus && r.controls === 1, JSON.stringify(r));
   });
 
+  await check("idle workstations show their committed offsite points without VM actions", async () => {
+    const result = await evaluate(`(() => {
+      const d = { ...D, backup_progress: { jobs: [], workstation_points: [{
+        host: "Example workstation",
+        points: [{run: "20261211-013008-6000e755", time: 60}, {run: "20261210-013008-6000e755", time: 50}],
+      }] } };
+      try {
+        renderEngine(d);
+        const latest = document.querySelector('[data-snap="20261211-013008-6000e755"]');
+        const older = document.querySelector('[data-snap="20261210-013008-6000e755"]');
+        const hidden = !older?.getClientRects().length;
+        latest?.querySelector("button")?.click();
+        return {host: latest?.textContent.includes("Example workstation"),
+          committed: latest?.textContent.includes("Offsite committed"),
+          hidden, shown: Boolean(older?.getClientRects().length),
+          actions: document.querySelectorAll('[data-snap-acts$="-6000e755"]').length};
+      } finally {
+        renderEngine(D);
+      }
+    })()`);
+    expect(result.host && result.committed && result.hidden && result.shown && result.actions === 0, JSON.stringify(result));
+  });
+
   await check("every visible action button of the engine recovery points card lies inside the card at 1280, 900 and 375 px, with no page scroll", async () => {
     for (const w of [1280, 900, 375]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });

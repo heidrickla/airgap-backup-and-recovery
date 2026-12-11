@@ -40,6 +40,8 @@ To include a remote writer, add an entry such as `"backup_progress_hosts": {"wor
 
 For a workstation writer that emits progress, the reporter reads the last numeric journal sample from the current systemd invocation. The dashboard shows logical source bytes and entries during processing, then the number of packs verified. Once three similar workstation runs have completed, the backup ETA adds the median of the later phases from prior successful runs to the current phase estimate. Phase and backup estimates expire when the writer has not reported for 45 seconds. Manifest preparation and final publication have separate states. Older writers keep elapsed time and disk activity without a measured percentage.
 
+Engine recovery points also shows each reporting workstation's recent offsite commits from the root-owned journals of its configured backup units. The latest commit stays visible when the writer is idle. Expand its history for earlier commits reported within 30 days. These rows record the writer's commit and give the run ID for workstation recovery. VM-only actions are available on the VM rows.
+
 ## Site file
 
 The values that differ from one installation to the next are in `/etc/airgap/site.json` (the environment variable `AIRGAP_SITE` names another file), which the backup engine reads too; each binary takes its own keys and ignores the rest. The file is read where a value is used, so an operation that needs none runs without it, and a missing file or key is an error naming both. The console reads:

@@ -41,12 +41,23 @@ const REPORT_OPEN_FLAGS: i32 = 0o404000;
 const FRESH_S: i64 = 120;
 const ETA_FRESH_SECONDS: u64 = 45;
 const HISTORY_S: i64 = 30 * 86_400;
+const MAX_POINTS: usize = 12;
+const COMMIT_PREFIX: &str = "tree backup committed: ";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
     observed_at: i64,
     job: Option<Observation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    committed_points: Vec<CommittedPoint>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommittedPoint {
+    run: String,
+    time: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,6 +117,13 @@ struct Unavailable {
 pub struct View {
     jobs: Vec<Backup>,
     unavailable: Vec<Unavailable>,
+    workstation_points: Vec<WorkstationPoints>,
+}
+
+#[derive(Serialize)]
+struct WorkstationPoints {
+    host: String,
+    points: Vec<CommittedPoint>,
 }
 
 // Estimate only from recent, successful executions of the same scheduled unit. If the job
@@ -219,13 +237,26 @@ pub fn view<'a>(
                 continue;
             }
             let path = Path::new(state_dir).join(key).join("status.json");
-            let report = OpenOptions::new()
+            let mut report = OpenOptions::new()
                 .read(true)
                 .custom_flags(REPORT_OPEN_FLAGS)
                 .open(path)
                 .ok()
                 .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
                 .and_then(|f| read_report(f).ok());
+            if let Some(report) = &mut report {
+                let mut points = std::mem::take(&mut report.committed_points);
+                points.retain(|point| (t.saturating_sub(HISTORY_S)..=t).contains(&point.time));
+                points.sort_unstable_by_key(|point| std::cmp::Reverse(point.time));
+                let mut seen = std::collections::HashSet::new();
+                points.retain(|point| seen.insert(point.run.clone()));
+                if !points.is_empty() {
+                    view.workstation_points.push(WorkstationPoints {
+                        host: label.into(),
+                        points,
+                    });
+                }
+            }
             match report {
                 Some(r) if fresh(t, r.observed_at) => {
                     if let Some(mut observation) = r.job {
@@ -281,7 +312,75 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
     {
         return Err("invalid workstation progress sample".into());
     }
+    if report.committed_points.len() > MAX_POINTS
+        || report
+            .committed_points
+            .iter()
+            .any(|point| !valid_run(&point.run) || !(1..=report.observed_at).contains(&point.time))
+    {
+        return Err("invalid workstation recovery point".into());
+    }
     Ok(report)
+}
+
+fn valid_run(run: &str) -> bool {
+    let mut parts = run.split('-');
+    let digits = |part: &str, n| part.len() == n && part.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(|part| digits(part, 8))
+        && parts.next().is_some_and(|part| digits(part, 6))
+        && parts.next().is_some_and(|part| {
+            part.len() == 8
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        && parts.next().is_none()
+}
+
+fn committed_points(services: &[String]) -> Option<Vec<CommittedPoint>> {
+    #[derive(Deserialize)]
+    struct CommitLine {
+        #[serde(rename = "MESSAGE")]
+        message: String,
+        #[serde(rename = "__REALTIME_TIMESTAMP")]
+        timestamp: String,
+    }
+    let output = crate::sys::cmd("journalctl")
+        .ok()?
+        .args([
+            "--quiet",
+            "--no-pager",
+            "--output=json",
+            "--output-fields=MESSAGE,__REALTIME_TIMESTAMP",
+            "--lines=12",
+            "--since=-30days",
+            "--grep",
+            &format!("^{COMMIT_PREFIX}"),
+        ])
+        .args(
+            services
+                .iter()
+                .flat_map(|service| ["--unit", service.as_str()]),
+        )
+        .arg("_UID=0")
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() as u64 > MAX_REPORT * MAX_POINTS as u64 {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .lines()
+            .filter_map(|line| {
+                let line: CommitLine = serde_json::from_str(line).ok()?;
+                let run = line.message.strip_prefix(COMMIT_PREFIX)?.to_string();
+                let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
+                (time > 0 && valid_run(&run)).then_some(CommittedPoint { run, time })
+            })
+            .take(MAX_POINTS)
+            .collect(),
+    )
 }
 
 fn valid_work(work: &Progress, started: Option<i64>, observed_at: i64) -> bool {
@@ -472,6 +571,11 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
     Ok(Report {
         observed_at: t,
         job,
+        committed_points: committed_points(services)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|point| point.time <= t)
+            .collect(),
     })
 }
 
@@ -516,6 +620,18 @@ pub fn command(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_idle_report_with_commits_and_rejects_invalid_run_ids() {
+        let current = r#"{"observed_at":100,"job":null,"committed_points":[{"run":"20261210-013008-ffe84279","time":90}]}"#;
+        let report = read_report(current.as_bytes()).unwrap();
+        assert!(report.job.is_none());
+        assert_eq!(report.committed_points[0].run, "20261210-013008-ffe84279");
+        assert!(read_report(current.replace("ffe84279", "../paths").as_bytes()).is_err());
+        assert!(read_report(current.replace(":90", ":101").as_bytes()).is_err());
+        let old = read_report(br#"{"observed_at":100,"job":null}"#.as_slice()).unwrap();
+        assert!(old.committed_points.is_empty());
+    }
 
     #[test]
     fn estimates_ignore_failed_and_current_runs_and_expire_at_the_median() {

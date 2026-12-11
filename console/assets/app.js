@@ -591,6 +591,9 @@ function readBar(read, disk) {
 }
 
 function enginePointRows(p, name = "") {
+  if (p.workstation) {
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="7"><span class="tag t">Offsite committed</span></td></tr>`;
+  }
   const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
   return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m${p.consistency ? "" : " hint"}" title="${esc(p.consistency_note)}">${p.consistency ? `<span class="tag ${p.consistency === "quiesced" ? "t" : "a"}">${esc(p.consistency)}</span>` : "not recorded"}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
     <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`;
@@ -600,20 +603,24 @@ function renderEnginePoints(d) {
   const table = $("eng-points");
   const focused = document.activeElement.closest("#eng-points [data-point-system]")?.dataset.pointSystem;
   const groups = new Map();
-  const points = enginePoints(d).sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? ""));
+  const workstation = (d.backup_progress?.workstation_points || []).flatMap(({host, points}) =>
+    points.map(({run, time}) => ({vm: host, snapshot: run, run, time, workstation: true})));
+  const points = [...enginePoints(d), ...workstation].sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? ""));
   for (const point of points) {
-    if (!groups.has(point.vm)) groups.set(point.vm, []);
-    groups.get(point.vm).push(point);
+    const key = `${point.workstation ? "workstation" : "vm"}:${point.vm}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(point);
   }
   table.innerHTML = groups.size
     ? `<thead><tr><th>VM / System</th><th>Snapshot</th><th>Read / disk</th><th>New, stored</th><th title="disk size against what the run added to the store">Dedup and compression</th><th title="new chunk bytes against their stored size">Compression</th><th>Consistency</th><th>Ingest</th><th>Boot check</th></tr></thead>` +
-      [...groups].map(([vm, [latest, ...history]], index) => {
+      [...groups].map(([key, [latest, ...history]], index) => {
+        const {vm} = latest;
         const id = `engine-point-history-${index}`;
-        const expanded = OPEN.has("engine-points:" + vm);
+        const expanded = OPEN.has("engine-points:" + key);
         const name = history.length
-          ? `<button type="button" class="point-disclosure" data-point-system="${esc(vm)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
+          ? `<button type="button" class="point-disclosure" data-point-system="${esc(key)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
           : esc(vm);
-        const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">engine</span></span>`;
+        const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : "engine"}</span></span>`;
         const rows = history.length
           ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map((p) => enginePointRows(p)).join("")}</tbody>`
           : "";
