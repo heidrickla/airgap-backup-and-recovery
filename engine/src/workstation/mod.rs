@@ -2,6 +2,7 @@ mod b2;
 mod commit_point;
 mod key;
 mod manifest;
+mod progress;
 mod restore;
 mod staging;
 mod txn;

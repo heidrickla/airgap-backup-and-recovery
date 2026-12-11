@@ -14,27 +14,27 @@ command = ["cargo", "fmt", "--check", "--manifest-path", "console/Cargo.toml"]
 [[gate]]
 name = "engine-clippy"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
-paths = ["engine/**", "gates.toml"]
+paths = ["engine/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "engine-clippy-gpu"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--features", "gpu", "--", "-D", "warnings"]
-paths = ["engine/**", "gates.toml"]
+paths = ["engine/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "engine-test"
 command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml"]
-paths = ["engine/**", "console/tests/samples/**", "gates.toml"]
+paths = ["engine/**", "shared/**", "console/tests/samples/**", "gates.toml"]
 
 [[gate]]
 name = "console-clippy"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "console/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
-paths = ["console/**", "gates.toml"]
+paths = ["console/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "console-test"
 command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "console/Cargo.toml"]
-paths = ["console/**", "gates.toml"]
+paths = ["console/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "node-check"
@@ -44,4 +44,4 @@ paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml
 [[gate]]
 name = "ui-test"
 command = ["bash", "tools/gate.sh", "ui-test"]
-paths = ["console/**", "tools/gate.sh", "gates.toml"]
+paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml"]

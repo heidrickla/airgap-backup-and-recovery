@@ -185,6 +185,8 @@ async function main() {
   await check("active backups show measured activity, historical estimates, and unavailable sources", async () => {
     const rows = await evaluate(`[...document.querySelectorAll(".backup-progress-row")].map((r) => r.innerText)`);
     expect(rows.some((r) => r.includes("Workstation") && r.includes("ETA unavailable") && r.includes("6.0 GB written") && r.includes("Local disk I/O")), JSON.stringify(rows));
+    expect(rows.some((r) => r.includes("Future writer") && r.includes("50% source bytes processed") && r.includes("2 min left for source data processing") && r.includes("1,500 of 6,750 entries") && r.includes("Backup ETA about 4 min")), JSON.stringify(rows));
+    expect(await evaluate(`document.querySelector('progress[aria-label="source bytes processed"]')?.value === 50`), "incorrect accessible progress");
     expect(rows.some((r) => r.includes("VM image export") && r.includes("2 min left") && r.includes("3 successful runs")), JSON.stringify(rows));
     expect(await evaluate(`document.querySelector("#backup-progress-data").innerText.includes("Offsite worker status unavailable")`), "missing offline source");
     const empty = await evaluate(`(() => {

@@ -1478,14 +1478,17 @@ esac
                 &publisher,
                 &tree,
                 &keys,
-                &descriptor,
-                &manifest,
                 &record.deadline,
-                &tree
-                    .packs
-                    .iter()
-                    .map(|p| (p.name.clone(), p.clone()))
-                    .collect()
+                crate::workstation::commit_point::Evidence {
+                    descriptor: &descriptor,
+                    manifest: &manifest,
+                    packs: &tree
+                        .packs
+                        .iter()
+                        .map(|p| (p.name.clone(), p.clone()))
+                        .collect(),
+                },
+                || {}
             )
             .is_ok()
         );
@@ -1501,14 +1504,17 @@ esac
                 &publisher,
                 &tree,
                 &keys,
-                &descriptor,
-                &manifest,
                 &record.deadline,
-                &tree
-                    .packs
-                    .iter()
-                    .map(|p| (p.name.clone(), p.clone()))
-                    .collect()
+                crate::workstation::commit_point::Evidence {
+                    descriptor: &descriptor,
+                    manifest: &manifest,
+                    packs: &tree
+                        .packs
+                        .iter()
+                        .map(|p| (p.name.clone(), p.clone()))
+                        .collect(),
+                },
+                || {}
             )
             .is_err()
         );

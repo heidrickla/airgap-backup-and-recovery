@@ -105,6 +105,41 @@ function renderHeader(d) {
   $("user").textContent = d.user;
 }
 
+function renderWorkstationProgress(work, now) {
+  const stage = {
+    counting: "Counting snapshot contents",
+    processing: "Processing snapshot",
+    preparing_verification: "Preparing verification",
+    verifying: "Verifying packs",
+    publishing: "Publishing recovery point",
+    committed: "Recovery point committed",
+  }[work.phase];
+  const count = work.phase === "verifying" ? work.packs
+    : work.phase === "processing" ? (work.bytes?.total > 0 ? work.bytes : work.entries) : null;
+  const label = work.phase === "verifying" ? "packs verified"
+    : work.bytes?.total > 0 ? "source bytes processed" : "entries processed";
+  const percent = count?.total > 0
+    ? (count.done === count.total ? 100 : Math.floor(1000 * count.done / count.total) / 10) : null;
+  const bar = percent == null ? "" : `<b>${esc(percent)}% ${label}</b>
+    <progress value="${esc(percent)}" max="100" aria-label="${label}">${esc(percent)}%</progress>`;
+  const counters = [
+    work.bytes && work.bytes.total > 0 && `${gb(work.bytes.done)} of ${gb(work.bytes.total)} source data`,
+    work.entries && `${work.entries.done.toLocaleString()} of ${work.entries.total.toLocaleString()} entries`,
+    work.packs && `${work.packs.done.toLocaleString()} of ${work.packs.total.toLocaleString()} packs verified`,
+  ].filter(Boolean).map((label) => `<span>${esc(label)}</span>`).join("");
+  const remaining = work.eta_seconds == null ? null : work.sampled_at + work.eta_seconds - now;
+  const target = work.phase === "verifying" ? "pack verification"
+    : work.bytes?.total > 0 ? "source data processing" : "metadata processing";
+  const eta = remaining > 0
+    ? `<span>About ${esc(dur(remaining))} left for ${target}, at the recent rate</span>`
+    : work.phase !== "committed" ? "<span>Phase ETA unavailable</span>" : "";
+  const untilDone = work.completion_eta_seconds == null ? null : work.sampled_at + work.completion_eta_seconds - now;
+  const finish = untilDone > 0
+    ? `<b>Backup ETA about ${esc(dur(untilDone))}</b><span>${esc(when(now + untilDone))} CT, using recent rate and prior completions</span>`
+    : "";
+  return { stage, detail: bar + counters + eta + finish };
+}
+
 function renderBackupProgress(d) {
   const { jobs, unavailable } = d.backup_progress ?? {
     jobs: [], unavailable: [{ host: "Backup server", last_seen: null }],
@@ -113,9 +148,10 @@ function renderBackupProgress(d) {
   const phase = { starting: "Starting", running: "Running", finishing: "Finishing" };
   const rows = jobs.map((job) => {
     const elapsed = job.started == null ? null : Math.max(0, d.now - job.started);
-    const timing = job.estimate
+    const work = job.work ? renderWorkstationProgress(job.work, d.now) : null;
+    const timing = work?.detail || (job.estimate
       ? `<b>About ${esc(dur(job.estimate.finish - d.now))} left</b><span>${esc(when(job.estimate.finish))} CT, based on ${esc(job.estimate.samples)} successful runs</span>`
-      : "<b>ETA unavailable</b><span>No reliable completion estimate</span>";
+      : "<b>ETA unavailable</b><span>No reliable completion estimate</span>");
     const activity = [
       job.read_bytes == null ? null : `${gb(job.read_bytes)} read`,
       job.written_bytes == null ? null : `${gb(job.written_bytes)} written`,
@@ -125,7 +161,7 @@ function renderBackupProgress(d) {
     const updated = `Updated ${when(job.observed_at)} CT`;
     return `<li class="backup-progress-row">
       <div><b>${esc(job.name)}</b><span>${esc(job.host)}</span></div>
-      <div><b>${esc(phase[job.phase] || "In progress")}</b><span>${elapsed == null ? "Start time unavailable" : esc(dur(elapsed)) + " elapsed"}</span></div>
+      <div><b>${esc(work?.stage || phase[job.phase] || "In progress")}</b><span>${elapsed == null ? "Start time unavailable" : esc(dur(elapsed)) + " elapsed"}</span></div>
       <div>${timing}</div>
       <div><b>${activity.length ? esc(activity.join(" / ")) : esc(updated)}</b>
         ${activity.length ? `<span>Local disk I/O since start${esc(rate)}</span><span>${esc(updated)}</span>` : ""}</div>

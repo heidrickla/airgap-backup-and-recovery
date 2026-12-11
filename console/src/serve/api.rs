@@ -1657,12 +1657,21 @@ mod tests {
         std::fs::create_dir(&desktop).unwrap();
         std::fs::write(
             &config,
-            r#"{"backup_progress_hosts":{"desktop":"Workstation","offline":"Offsite worker"}}"#,
+            r#"{"backup_progress_hosts":{"desktop":"Workstation","next":"Future writer","offline":"Offsite worker"}}"#,
         )
         .unwrap();
         std::fs::write(desktop.join("status.json"), json!({
             "observed_at": t - 5,
             "job": {"phase": "running", "started": t - 600, "read_bytes": 18_000_000_000u64, "written_bytes": 6_000_000_000u64},
+        }).to_string()).unwrap();
+        let next = capture.join("next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(next.join("status.json"), json!({
+            "observed_at": t - 5,
+            "job": {"phase":"running", "started":t-600, "work":{
+                "phase":"processing", "sampled_at":t-10, "bytes":{"done":18_000_000_000u64,"total":36_000_000_000u64},
+                "entries":{"done":1500,"total":6750},"packs":null,"eta_seconds":130,"completion_eta_seconds":245
+            }},
         }).to_string()).unwrap();
         let job = g
             .units

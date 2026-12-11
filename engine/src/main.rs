@@ -2,6 +2,9 @@
 //! CBT, a full clone download as the fallback), read-only mounts, single-file restores, isolated
 //! boot checks and instant recovery. Design: docs/ENGINE.md.
 
+#[path = "../../shared/workstation_progress.rs"]
+mod workstation_progress;
+
 mod backup;
 mod bootcheck;
 mod exec;

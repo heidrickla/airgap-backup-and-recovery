@@ -4,6 +4,7 @@ use crate::act::ActResult;
 use crate::model::{JobRuns, Run};
 use crate::serve::api::UnitInfo;
 use crate::timefmt::now;
+use crate::workstation_progress::{JOURNAL_PREFIX, Phase as WorkPhase, Progress};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -38,6 +39,7 @@ const MAX_REPORT: u64 = 4096;
 // Linux O_NOFOLLOW | O_NONBLOCK, so a source cannot redirect or stall the overview.
 const REPORT_OPEN_FLAGS: i32 = 0o404000;
 const FRESH_S: i64 = 120;
+const ETA_FRESH_SECONDS: u64 = 45;
 const HISTORY_S: i64 = 30 * 86_400;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,6 +56,8 @@ struct Observation {
     started: Option<i64>,
     read_bytes: Option<u64>,
     written_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work: Option<Progress>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -168,6 +172,7 @@ pub fn view<'a>(
                 started,
                 read_bytes: io.map(|(read, _)| read),
                 written_bytes: io.map(|(_, write)| write),
+                work: None,
             },
             observed_at: t,
             estimate: prediction,
@@ -193,6 +198,7 @@ pub fn view<'a>(
                 started: Some(action.started),
                 read_bytes: None,
                 written_bytes: None,
+                work: None,
             },
             observed_at: t,
             estimate: None,
@@ -222,7 +228,13 @@ pub fn view<'a>(
                 .and_then(|f| read_report(f).ok());
             match report {
                 Some(r) if fresh(t, r.observed_at) => {
-                    if let Some(observation) = r.job {
+                    if let Some(mut observation) = r.job {
+                        if let Some(work) = &mut observation.work
+                            && (t as u64).saturating_sub(work.sampled_at) > ETA_FRESH_SECONDS
+                        {
+                            work.eta_seconds = None;
+                            work.completion_eta_seconds = None;
+                        }
                         view.jobs.push(Backup {
                             name: label.into(),
                             host: "Remote host".into(),
@@ -263,7 +275,127 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
     {
         return Err("invalid backup status timestamps".into());
     }
+    if let Some(job) = &report.job
+        && let Some(work) = &job.work
+        && !valid_work(work, job.started, report.observed_at)
+    {
+        return Err("invalid workstation progress sample".into());
+    }
     Ok(report)
+}
+
+fn valid_work(work: &Progress, started: Option<i64>, observed_at: i64) -> bool {
+    started.is_some_and(|start| {
+        work.valid()
+            && (start as u64..=observed_at.saturating_add(2) as u64).contains(&work.sampled_at)
+    })
+}
+
+fn recent_completion_eta(
+    current: &Progress,
+    reports: impl Iterator<Item = Progress>,
+) -> Option<u64> {
+    let eta = current.eta_seconds?;
+    let (current_size, processing) = match current.phase {
+        WorkPhase::Processing => (current.bytes?.total, true),
+        WorkPhase::Verifying => (current.packs?.total, false),
+        _ => return None,
+    };
+    let mut tails: Vec<_> = reports
+        .filter(|report| report.valid())
+        .filter_map(|report| {
+            let prior = if processing {
+                report.bytes?.total
+            } else {
+                report.packs?.total
+            };
+            let timing = report.final_timing?;
+            // Compare only similar snapshots or verification sets. The recent rate estimates
+            // this run's current phase, while prior completions supply the remaining phases.
+            if prior.abs_diff(current_size) > current_size / 2 {
+                return None;
+            }
+            Some(if processing {
+                timing.after_processing_seconds
+            } else {
+                timing.publishing_seconds
+            })
+        })
+        .take(5)
+        .collect();
+    if tails.len() < 3 {
+        return None;
+    }
+    tails.sort_unstable();
+    eta.checked_add(tails[tails.len() / 2])
+        .filter(|&s| s <= 30 * 86_400)
+}
+
+fn journal_progress(line: &str) -> Option<Progress> {
+    let data = line.trim_end().strip_prefix(JOURNAL_PREFIX)?;
+    serde_json::from_str(data).ok()
+}
+
+fn previous_commits(service: &str) -> Option<String> {
+    let out = crate::sys::cmd("journalctl")
+        .ok()?
+        .args([
+            "--quiet",
+            "--no-pager",
+            "--output=cat",
+            "--lines=12",
+            "--reverse",
+            "--since=-30days",
+            "--unit",
+            service,
+            "--grep",
+            &format!(r#"^{JOURNAL_PREFIX}\{{"phase":"committed","#),
+        ])
+        .arg("_UID=0")
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() as u64 > 12 * MAX_REPORT {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn journal_work(service: &str, invocation: &str, started: Option<i64>, t: i64) -> Option<Progress> {
+    if started.is_none()
+        || invocation.len() != 32
+        || !invocation.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let out = crate::sys::cmd("journalctl")
+        .ok()?
+        .args([
+            "--quiet",
+            "--no-pager",
+            "--output=cat",
+            "--lines=1",
+            "--grep",
+            &format!("^{JOURNAL_PREFIX}"),
+        ])
+        .arg(format!("_SYSTEMD_INVOCATION_ID={invocation}"))
+        .arg("_UID=0")
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() as u64 > MAX_REPORT {
+        return None;
+    }
+    let mut work = journal_progress(std::str::from_utf8(&out.stdout).ok()?)?;
+    if !valid_work(&work, started, t) {
+        return None;
+    }
+    if work.eta_seconds.is_some()
+        && (t as u64).saturating_sub(work.sampled_at) <= ETA_FRESH_SECONDS
+        && let Some(history) = previous_commits(service)
+    {
+        work.completion_eta_seconds =
+            recent_completion_eta(&work, history.lines().filter_map(journal_progress));
+    }
+    Some(work)
 }
 
 fn io_totals(text: &str) -> Option<(u64, u64)> {
@@ -306,7 +438,7 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
             "show",
             "--timestamp=unix",
             "-p",
-            "Id,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup",
+            "Id,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup,InvocationID",
         ])
         .args(services)
         .output()?;
@@ -325,12 +457,14 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
         }
         if let Some(phase) = Phase::from_unit(active, get("SubState")) {
             let io = disk_activity(get("ControlGroup"));
+            let started = crate::parse::systemd_time(get("ExecMainStartTimestamp"))
+                .filter(|&start| (1..=t).contains(&start));
             job = Some(Observation {
                 phase,
-                started: crate::parse::systemd_time(get("ExecMainStartTimestamp"))
-                    .filter(|&start| (1..=t).contains(&start)),
+                started,
                 read_bytes: io.map(|(read, _)| read),
                 written_bytes: io.map(|(_, write)| write),
+                work: journal_work(service, get("InvocationID"), started, t),
             });
             break;
         }
@@ -420,6 +554,45 @@ mod tests {
             Some((16, 47))
         );
         assert_eq!(io_totals(""), None);
+    }
+
+    #[test]
+    fn full_eta_combines_current_rate_with_comparable_successful_tails() {
+        let start = r#"{"phase":"processing","sampled_at":125,"bytes":{"done":50,"total":100},"entries":{"done":8,"total":10},"packs":null,"eta_seconds":60}"#;
+        let current = serde_json::from_str::<Progress>(start).unwrap();
+        let prior = |bytes, elapsed| {
+            serde_json::from_value::<Progress>(serde_json::json!({
+            "phase": "committed", "sampled_at": 100,
+            "bytes": {"done": bytes, "total": bytes}, "entries": {"done":10,"total":10}, "packs": {"done":5,"total":5},
+            "eta_seconds": null, "final_timing": {"after_processing_seconds": elapsed, "publishing_seconds": 4},
+        })).unwrap()
+        };
+        assert_eq!(
+            recent_completion_eta(
+                &current,
+                [
+                    prior(100, 10),
+                    prior(90, 30),
+                    prior(110, 20),
+                    prior(1000, 500)
+                ]
+                .into_iter()
+            ),
+            Some(80)
+        );
+        assert_eq!(
+            recent_completion_eta(&current, [prior(100, 10), prior(1000, 30)].into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn workstation_progress_rejects_other_invocations_and_impossible_counts() {
+        let base = r#"{"observed_at":200,"job":{"phase":"running","started":100,"work":{"phase":"processing","sampled_at":195,"bytes":{"done":10,"total":20},"entries":{"done":1,"total":2},"packs":null,"eta_seconds":30}}}"#;
+        assert!(read_report(base.as_bytes()).is_ok());
+        assert!(read_report(base.replace("195", "95").as_bytes()).is_err());
+        assert!(read_report(base.replace("195", "208").as_bytes()).is_err());
+        assert!(read_report(base.replace("20}", "8}").as_bytes()).is_err());
     }
 
     #[test]

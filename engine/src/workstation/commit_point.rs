@@ -65,15 +65,25 @@ pub fn read_manifest(
     )
 }
 
+pub struct Evidence<'a> {
+    pub descriptor: &'a Verified,
+    pub manifest: &'a Verified,
+    pub packs: &'a BTreeMap<String, PackRef>,
+}
+
 pub fn build(
     publisher: &Publisher,
     m: &Manifest,
     keys: &Keys,
-    descriptor: &Verified,
-    manifest: &Verified,
     deadline: &str,
-    verified_packs: &BTreeMap<String, PackRef>,
+    evidence: Evidence<'_>,
+    mut pack_verified: impl FnMut(),
 ) -> Res<Success> {
+    let Evidence {
+        descriptor,
+        manifest,
+        packs,
+    } = evidence;
     m.validate()?;
     publisher.check_receipt("repository.json", descriptor)?;
     let desc_data = publisher.read("repository.json", descriptor.version())?;
@@ -94,7 +104,7 @@ pub fn build(
     let mut actual_refs = Vec::new();
     let mut retained = Vec::new();
     for p in &m.packs {
-        let admitted = verified_packs
+        let admitted = packs
             .get(&p.name)
             .ok_or("pack has no upload or prior-point proof")?;
         if admitted != p {
@@ -120,6 +130,7 @@ pub fn build(
         }
         actual_refs.push(verified.pack_ref(p.name.clone()));
         retained.push(verified.retained());
+        pack_verified();
     }
     if !needed.is_empty() {
         return Err("manifest names an unverified pack".into());

@@ -14,6 +14,7 @@ use super::{
     commit_point::{self, Object},
     key::{self, StoreKey},
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
+    progress::Meter,
     staging::Owner,
     zfs,
 };
@@ -23,6 +24,7 @@ use crate::store::{
     pack::PackWriter,
 };
 use crate::util::{Res, rfc3339, unix_now};
+use crate::workstation_progress::Phase;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -663,59 +665,59 @@ fn link_target(parent: &File, name: &std::ffi::OsStr) -> Res<Vec<u8>> {
     Ok(buf)
 }
 
-fn scan(
+enum SourceKind {
+    Directory,
+    Symlink,
+    File,
+    Hardlink(Vec<u8>),
+}
+
+struct SourceEntry<'a> {
+    node: &'a File,
+    parent: Option<(&'a File, &'a std::ffi::OsStr)>,
+    metadata: fs::Metadata,
+    path: Vec<u8>,
+    kind: SourceKind,
+}
+
+/// The inventory and ingest use the same snapshot traversal, exclusions, and hardlink order.
+fn walk_source(
     root: &Root,
     source: &File,
     protected: &[Protected],
-    ingest: &mut Ingest<'_>,
-    entries: &mut Vec<Entry>,
-) -> Res<()> {
-    struct Boundary<'a> {
+    mut use_entry: impl FnMut(SourceEntry<'_>) -> Res<()>,
+) -> Res<usize> {
+    struct Walk<'a> {
         root: &'a Root,
         protected: &'a [Protected],
         skipped_sockets: usize,
+        links: HashMap<(u64, u64), Vec<u8>>,
     }
+
     fn visit(
-        boundary: &mut Boundary<'_>,
+        walk: &mut Walk<'_>,
         node: &File,
         parent: Option<(&File, &std::ffi::OsStr)>,
-        rel: Vec<u8>,
-        ingest: &mut Ingest<'_>,
-        entries: &mut Vec<Entry>,
-        links: &mut HashMap<(u64, u64), Entry>,
+        path: Vec<u8>,
+        use_entry: &mut impl FnMut(SourceEntry<'_>) -> Res<()>,
     ) -> Res<()> {
         let m = node
             .metadata()
-            .map_err(|e| format!("source {}: {e}", boundary.root.name))?;
-        if let Some(item) = boundary
-            .protected
-            .iter()
-            .find(|p| p.dev == m.dev() && p.ino == m.ino())
-        {
+            .map_err(|e| format!("source {}: {e}", walk.root.name))?;
+        let identity = (m.dev(), m.ino());
+        if let Some(item) = walk.protected.iter().find(|p| (p.dev, p.ino) == identity) {
             return Err(format!(
                 "source {} contains managed {}",
-                boundary.root.name, item.name
+                walk.root.name, item.name
             ));
         }
-        if m.file_type().is_socket() {
+        let ty = m.file_type();
+        if ty.is_socket() {
             // The owning process recreates its endpoint after a restore.
-            boundary.skipped_sockets += 1;
+            walk.skipped_sockets += 1;
             return Ok(());
         }
-        let base = Entry {
-            dataset: boundary.root.name.clone(),
-            path: rel.clone(),
-            uid: m.uid(),
-            gid: m.gid(),
-            mode: m.mode(),
-            atime_sec: m.atime(),
-            atime_nsec: m.atime_nsec(),
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            xattrs: super::xattrs::read(node, parent)?,
-            kind: Kind::Directory,
-        };
-        if m.file_type().is_dir() {
+        if ty.is_dir() {
             let directory = if let Some((parent, name)) = parent {
                 at(
                     parent,
@@ -726,107 +728,164 @@ fn scan(
                 node.try_clone().map_err(|e| e.to_string())?
             };
             let actual = directory.metadata().map_err(|e| e.to_string())?;
-            if actual.dev() != m.dev() || actual.ino() != m.ino() {
+            if (actual.dev(), actual.ino()) != identity {
                 return Err("source directory changed during scan".into());
             }
-            entries.push(base);
+            use_entry(SourceEntry {
+                node,
+                parent,
+                metadata: m,
+                path: path.clone(),
+                kind: SourceKind::Directory,
+            })?;
             for child in children(&directory)? {
                 let opened = at(&directory, &child, libc::O_PATH)?;
-                let mut child_rel = rel.clone();
-                if !child_rel.is_empty() {
-                    child_rel.push(b'/');
+                let mut child_path = path.clone();
+                if !child_path.is_empty() {
+                    child_path.push(b'/');
                 }
-                child_rel.extend_from_slice(child.as_bytes());
+                child_path.extend_from_slice(child.as_bytes());
                 visit(
-                    boundary,
+                    walk,
                     &opened,
                     Some((&directory, &child)),
-                    child_rel,
-                    ingest,
-                    entries,
-                    links,
+                    child_path,
+                    use_entry,
                 )?;
             }
-        } else if m.file_type().is_symlink() {
-            let (parent, name) = parent.ok_or("source root is a symlink")?;
-            entries.push(Entry {
-                kind: Kind::Symlink {
-                    target: link_target(parent, name)?,
-                },
-                ..base
-            });
-        } else if m.file_type().is_file() {
-            if m.nlink() > 1
-                && let Some(first) = links.get(&(m.dev(), m.ino()))
-            {
-                entries.push(Entry {
-                    kind: Kind::Hardlink {
-                        first: first.path.clone(),
-                    },
-                    path: rel,
-                    ..first.clone()
-                });
-                return Ok(());
-            }
-            let (parent, name) = parent.ok_or("source root is not a directory")?;
-            let f = at(parent, name, libc::O_RDONLY | libc::O_NOATIME)?;
-            let actual = f.metadata().map_err(|e| e.to_string())?;
-            if actual.dev() != m.dev() || actual.ino() != m.ino() {
-                return Err("source changed during scan".into());
-            }
-            let cdc = fastcdc::v2020::StreamCDC::new(f, 256 << 10, 1 << 20, 4 << 20);
-            let mut hash = blake3::Hasher::new();
-            let mut chunks = Vec::new();
-            let mut size = 0u64;
-            for c in cdc {
-                let data = c.map_err(|e| e.to_string())?.data;
-                hash.update(&data);
-                size += data.len() as u64;
-                chunks.push(ingest.chunk(&data)?);
-            }
-            if size != m.len() {
-                return Err("source size changed during scan".into());
-            }
-            let entry = Entry {
-                kind: Kind::File {
-                    size,
-                    hash: *hash.finalize().as_bytes(),
-                    chunks,
-                },
-                ..base
-            };
+            return Ok(());
+        }
+        let kind = if ty.is_symlink() {
+            SourceKind::Symlink
+        } else if ty.is_file() {
             if m.nlink() > 1 {
-                links.insert((m.dev(), m.ino()), entry.clone());
+                match walk.links.entry(identity) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        SourceKind::Hardlink(first.get().clone())
+                    }
+                    std::collections::hash_map::Entry::Vacant(first) => {
+                        first.insert(path.clone());
+                        SourceKind::File
+                    }
+                }
+            } else {
+                SourceKind::File
             }
-            entries.push(entry);
         } else {
             return Err(format!(
                 "unsupported source entry {} in {}",
-                String::from_utf8_lossy(&rel),
-                boundary.root.name
+                String::from_utf8_lossy(&path),
+                walk.root.name
             ));
-        }
-        Ok(())
+        };
+        use_entry(SourceEntry {
+            node,
+            parent,
+            metadata: m,
+            path,
+            kind,
+        })
     }
-    let mut boundary = Boundary {
+
+    let mut walk = Walk {
         root,
         protected,
         skipped_sockets: 0,
+        links: HashMap::new(),
     };
-    visit(
-        &mut boundary,
-        source,
-        None,
-        Vec::new(),
-        ingest,
-        entries,
-        &mut HashMap::new(),
-    )?;
-    if boundary.skipped_sockets > 0 {
-        eprintln!(
-            "skipped {} Unix sockets in {}",
-            boundary.skipped_sockets, root.name
-        );
+    visit(&mut walk, source, None, Vec::new(), &mut use_entry)?;
+    Ok(walk.skipped_sockets)
+}
+
+fn count_source(root: &Root, source: &File, protected: &[Protected], meter: &mut Meter) -> Res<()> {
+    walk_source(root, source, protected, |entry| {
+        if matches!(entry.kind, SourceKind::File) {
+            meter.total_bytes = meter
+                .total_bytes
+                .checked_add(entry.metadata.len())
+                .ok_or("snapshot logical byte total overflow")?;
+        }
+        meter.total_entries += 1;
+        meter.report(Phase::Counting);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn scan(
+    root: &Root,
+    source: &File,
+    protected: &[Protected],
+    ingest: &mut Ingest<'_>,
+    entries: &mut Vec<Entry>,
+    meter: &mut Meter,
+) -> Res<()> {
+    let sockets = walk_source(root, source, protected, |entry| {
+        let SourceEntry {
+            node,
+            parent,
+            metadata: m,
+            path,
+            kind,
+        } = entry;
+        let xattrs = super::xattrs::read(node, parent)?;
+        let kind = match kind {
+            SourceKind::Directory => Kind::Directory,
+            SourceKind::Symlink => {
+                let (parent, name) = parent.ok_or("source root is a symlink")?;
+                Kind::Symlink {
+                    target: link_target(parent, name)?,
+                }
+            }
+            SourceKind::Hardlink(first) => Kind::Hardlink { first },
+            SourceKind::File => {
+                let (parent, name) = parent.ok_or("source root is not a directory")?;
+                let f = at(parent, name, libc::O_RDONLY | libc::O_NOATIME)?;
+                let actual = f.metadata().map_err(|e| e.to_string())?;
+                if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
+                    return Err("source changed during scan".into());
+                }
+                let cdc = fastcdc::v2020::StreamCDC::new(f, 256 << 10, 1 << 20, 4 << 20);
+                let mut hash = blake3::Hasher::new();
+                let mut chunks = Vec::new();
+                let mut size = 0u64;
+                for c in cdc {
+                    let data = c.map_err(|e| e.to_string())?.data;
+                    hash.update(&data);
+                    chunks.push(ingest.chunk(&data)?);
+                    size += data.len() as u64;
+                    meter.done_bytes += data.len() as u64;
+                    meter.report(Phase::Processing);
+                }
+                if size != m.len() {
+                    return Err("source size changed during scan".into());
+                }
+                Kind::File {
+                    size,
+                    hash: *hash.finalize().as_bytes(),
+                    chunks,
+                }
+            }
+        };
+        entries.push(Entry {
+            dataset: root.name.clone(),
+            path,
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode(),
+            atime_sec: m.atime(),
+            atime_nsec: m.atime_nsec(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            xattrs,
+            kind,
+        });
+        meter.done_entries += 1;
+        meter.report(Phase::Processing);
+        Ok(())
+    })?;
+    if sockets > 0 {
+        eprintln!("skipped {sockets} Unix sockets in {}", root.name);
     }
     Ok(())
 }
@@ -882,6 +941,8 @@ pub fn backup(
     if retire_expired(zfs, stage)? {
         return backup(cfg, zfs, publisher, key, stage);
     }
+    let mut meter = Meter::default();
+    meter.report(Phase::Counting);
     let mut cp = if let Some(cp) = Checkpoint::load(stage)? {
         if cp.plan.staging != cfg.staging
             || cp.snapshot != format!("airgap-{}", cp.run)
@@ -1003,26 +1064,31 @@ pub fn backup(
         pack_receipts,
         open: None,
     };
-    let mut entries = Vec::new();
-    let total_roots = cfg.roots.len();
-    for (index, r) in cfg.roots.iter().enumerate() {
-        let root = index + 1;
-        let before = entries.len();
-        progress(
-            &ingest.cp.run,
-            format_args!("scanning root {root} of {total_roots}"),
-        );
-        let source = zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path)?;
-        scan(r, &source, &protected, &mut ingest, &mut entries)?;
-        progress(
-            &ingest.cp.run,
-            format_args!(
-                "scanned root {root} of {total_roots}, entries={}",
-                entries.len() - before
-            ),
-        );
+    // Hold each immutable root across both walks. The first pass only reads directory entries
+    // and stat metadata, so it need not reopen or hash file contents.
+    let sources = cfg
+        .roots
+        .iter()
+        .map(|r| zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path))
+        .collect::<Res<Vec<_>>>()?;
+    for (root, source) in cfg.roots.iter().zip(&sources) {
+        count_source(root, source, &protected, &mut meter)?;
     }
+    meter.report(Phase::Processing);
+    let mut entries = Vec::new();
+    for (root, source) in cfg.roots.iter().zip(&sources) {
+        scan(
+            root,
+            source,
+            &protected,
+            &mut ingest,
+            &mut entries,
+            &mut meter,
+        )?;
+    }
+    drop(sources); // Close the snapshot roots before the transaction can tear them down.
     ingest.flush()?;
+    meter.report(Phase::PreparingVerification);
     let used: HashSet<String> = entries
         .iter()
         .filter_map(|e| match &e.kind {
@@ -1076,15 +1142,21 @@ pub fn backup(
             manifest.packs.len()
         ),
     );
+    meter.total_packs = manifest.packs.len() as u64;
+    meter.report(Phase::Verifying);
     let proof = commit_point::build(
         publisher,
         &manifest,
         &keys,
-        &descriptor,
-        &manifest_receipt,
         &cp.deadline,
-        &verified_packs,
+        commit_point::Evidence {
+            descriptor: &descriptor,
+            manifest: &manifest_receipt,
+            packs: &verified_packs,
+        },
+        || meter.pack_verified(),
     )?;
+    meter.report(Phase::Publishing);
     let success_rel = format!("runs/{}/success.json", cp.run);
     if cp.terminal.is_none() {
         let bytes = proof.bytes()?;
@@ -1130,6 +1202,7 @@ pub fn backup(
     cp.save(stage)?;
     finish_snapshots(zfs, cfg, cp)?;
     cp.cleanup(stage)?;
+    meter.report(Phase::Committed);
     Ok(cp.run.clone())
 }
 
@@ -1247,14 +1320,34 @@ mod tests {
             path: source.clone(),
         };
         let mut entries = vec![];
+        let root_file = File::open(&source).unwrap();
+        let mut meter = Meter::default();
+        count_source(&root, &root_file, &[], &mut meter).unwrap();
         scan(
             &root,
-            &File::open(&source).unwrap(),
+            &root_file,
             &[],
             &mut ingest,
             &mut entries,
+            &mut meter,
         )
         .unwrap();
+        let file_bytes: u64 = entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                Kind::File { size, .. } => Some(size),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry.kind, Kind::Hardlink { .. }))
+        );
+        assert_eq!(meter.total_entries, entries.len() as u64);
+        assert_eq!(meter.done_entries, meter.total_entries);
+        assert_eq!(meter.total_bytes, file_bytes);
+        assert_eq!(meter.done_bytes, meter.total_bytes);
         let (writer, staged, _) = ingest.open.take().unwrap();
         let (name, file, _, _) = writer.seal(&keys).unwrap();
         drop(file);
@@ -1395,7 +1488,8 @@ mod tests {
                 &File::open(&source).unwrap(),
                 &[],
                 &mut ingest,
-                &mut more
+                &mut more,
+                &mut Meter::default(),
             )
             .unwrap_err()
             .contains("unsupported")

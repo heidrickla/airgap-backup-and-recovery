@@ -8,6 +8,9 @@
 //!   airgap-console guest-serve|guest-stop <run>_<vm>_<disk>
 //!                               the read-only guest file system unit (root)
 
+#[path = "../../shared/workstation_progress.rs"]
+mod workstation_progress;
+
 mod act;
 mod alertmail;
 mod b2meta;
