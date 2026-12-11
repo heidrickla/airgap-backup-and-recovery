@@ -2,9 +2,7 @@
 
 A deduplicating, encrypted backup engine for vSphere VMs and Linux workstation files, with a web console for monitoring backups, checking recovery points and running restores.
 
-![Backups in progress in the Airgap Console using synthetic data](docs/images/backup-progress.png)
-
-[View the mobile layout](docs/images/backup-progress-mobile.png).
+![Airgap Console overview with synthetic recovery points, alerts, protected assets and storage targets](docs/images/console-overview.png)
 
 | Part | What it does |
 |---|---|

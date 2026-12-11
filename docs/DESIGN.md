@@ -30,6 +30,10 @@ Sign-in is the OIDC code flow with PKCE against the provider named in `oidc.env`
 
 ## Backups in progress
 
+![Backups in progress in the Airgap Console using synthetic data](images/backup-progress.png)
+
+[View the mobile layout](images/backup-progress-mobile.png).
+
 The dashboard reads the current systemd state of local backup services and running per-VM backup requests on each 30-second overview refresh. It shows elapsed time and available cgroup disk counters. The counters include all device I/O charged to the service since its start, including staging and verification. They cannot measure backup completion or bytes committed remotely. For a scheduled service, a finish estimate uses the median of up to five successful runs of that service from the preceding 30 days. It needs at least three prior runs and expires once that median deadline passes.
 
 To include a remote writer, add an entry such as `"backup_progress_hosts": {"workstation": "Workstation backup"}` to `/etc/airgap-console/console.json`. On the writer, periodically run `airgap-console backup-progress observe example-backup.service` as an unprivileged user. It reads systemd and cgroup counters and emits a single timestamped status record, even when the service is idle. Pass the record over a site-managed authenticated channel to `airgap-console backup-progress receive /var/lib/airgap-backup-progress/workstation/status.json`. The receiving account needs write access only to that source's directory, and the Console needs read access to its files. Use a dedicated account with a forced SSH command or an equivalent file-delivery restriction. The receiver validates and atomically replaces the status. The Console treats a report older than two minutes as unavailable and shows when it last heard from that source. To remove a source, stop its reporter and remove the corresponding configuration entry and receiving access.
