@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{BufRead, Read, Write};
@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
@@ -17,9 +18,10 @@ use super::{
     commit_point::{self, Object},
     key::{self, StoreKey},
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
+    pack_storage::{PackStore, PackVersion, SubmittedPack},
     progress::Meter,
     staging::Owner,
-    tuning::{CpuBudget, UploadBudget, UploadMode},
+    tuning::{CpuBudget, UploadBudget, UploadMode, UploadSample},
     zfs,
 };
 use crate::hash::{HashBackend, Id, cpu_hash};
@@ -241,7 +243,17 @@ impl Checkpoint {
     }
 
     fn acknowledge_pack(&mut self, stage: &Owner, receipt: &Receipt) -> Res<()> {
-        let pending = self.pending_packs.remove(0);
+        let rel = format!("packs/{}.pack", receipt.pack.name);
+        let index = self
+            .pending_packs
+            .iter()
+            .position(|pending| {
+                pending.rel == rel
+                    && pending.size == receipt.pack.size
+                    && pending.sha256 == receipt.pack.sha256
+            })
+            .ok_or("pack receipt has no matching queued object")?;
+        let pending = self.pending_packs.remove(index);
         self.record_receipt(stage, receipt)?;
         if self.pending_packs.is_empty() {
             self.schema = 3;
@@ -400,7 +412,7 @@ fn upload_object(
     f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
     let sealed = stage.seal(name)?;
-    let (size, digest) = super::b2::sha256_file(&sealed)?;
+    let (size, digest) = sealed.sha256()?;
     cp.pending = Some(Pending {
         kind: kind.to_string(),
         rel: rel.to_string(),
@@ -449,7 +461,7 @@ fn recover_pending(
                 return Ok(());
             }
         };
-        let (size, digest) = super::b2::sha256_file(&sealed)?;
+        let (size, digest) = sealed.sha256()?;
         if size != p.size || digest != p.sha256 {
             return Err("in-flight staging digest mismatch".into());
         }
@@ -481,15 +493,125 @@ fn recover_pending(
 
 struct Ingest<'a> {
     cfg: &'a Config,
-    publisher: &'a Publisher,
+    storage: &'a dyn PackStore,
     stage: &'a Owner,
     keys: &'a Keys,
     cp: &'a mut Checkpoint,
     known: HashMap<Id, Chunk>,
     packs: BTreeMap<String, PackRef>,
     pack_receipts: usize,
-    uploads: UploadBudget,
+    pipeline: Pipeline<'a>,
     open: Option<(PackWriter, String, Vec<Chunk>)>,
+}
+
+const VERIFY_JOBS: usize = 2;
+
+enum PackJob {
+    Send(Pending),
+    Verify(Pending, SubmittedPack),
+}
+
+enum PackEvent {
+    Sent(Pending, SubmittedPack),
+    Verified(Receipt),
+    Failed(String),
+}
+
+struct Pipeline<'a> {
+    dispatch: &'a dyn Fn(PackJob, Sender<PackEvent>),
+    tx: Sender<PackEvent>,
+    rx: Receiver<PackEvent>,
+    sending: usize,
+    verifying: usize,
+    sent: VecDeque<(Pending, SubmittedPack)>,
+    budget: UploadBudget,
+    sample: Option<(UploadSample, usize, u64)>,
+}
+
+impl<'a> Pipeline<'a> {
+    fn new(dispatch: &'a dyn Fn(PackJob, Sender<PackEvent>), budget: UploadBudget) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            dispatch,
+            tx,
+            rx,
+            sending: 0,
+            verifying: 0,
+            sent: VecDeque::new(),
+            budget,
+            sample: None,
+        }
+    }
+
+    fn submit(&mut self, pending: Pending, retries: u64) {
+        if self.sample.is_none() {
+            self.sample = self
+                .budget
+                .start(retries)
+                .map(|sample| (sample, self.budget.current(), 0));
+        }
+        self.sending += 1;
+        (self.dispatch)(PackJob::Send(pending), self.tx.clone());
+    }
+
+    fn verify_next(&mut self) {
+        while self.verifying < VERIFY_JOBS {
+            let Some((pending, uploaded)) = self.sent.pop_front() else {
+                break;
+            };
+            self.verifying += 1;
+            (self.dispatch)(PackJob::Verify(pending, uploaded), self.tx.clone());
+        }
+    }
+
+    fn observe_receipt(&mut self, bytes: u64, retries: u64) -> Option<&'static str> {
+        let (_, remaining, total) = self.sample.as_mut()?;
+        *total += bytes;
+        *remaining -= 1;
+        if *remaining > 0 {
+            return None;
+        }
+        let (sample, _, total) = self.sample.take()?;
+        self.budget.finish(sample, total, retries)
+    }
+}
+
+fn do_pack_job(
+    job: PackJob,
+    stage: &Owner,
+    storage: &dyn PackStore,
+    until: &str,
+) -> Res<PackEvent> {
+    match job {
+        PackJob::Send(pending) => {
+            let sealed = stage
+                .lookup(&pending.staged_name)?
+                .ok_or("queued pack staging is absent")?;
+            let upload = storage.send_pack(&pending.rel, &sealed, until)?;
+            Ok(PackEvent::Sent(pending, upload))
+        }
+        PackJob::Verify(pending, upload) => {
+            let verified = storage.verify_pack(&pending.rel, upload, until)?;
+            Ok(PackEvent::Verified(pack_receipt(&pending, verified)?))
+        }
+    }
+}
+
+fn pack_receipt(pending: &Pending, verified: PackVersion) -> Res<Receipt> {
+    let name = pending
+        .rel
+        .strip_prefix("packs/")
+        .and_then(|s| s.strip_suffix(".pack"))
+        .ok_or("queued pack path is invalid")?;
+    Ok(Receipt {
+        pack: PackRef {
+            name: name.to_string(),
+            version: verified.version,
+            size: verified.size,
+            sha256: verified.sha256,
+        },
+        chunks: pending.chunks.clone(),
+    })
 }
 
 fn progress(run: &str, message: std::fmt::Arguments<'_>) {
@@ -501,6 +623,7 @@ fn progress(run: &str, message: std::fmt::Arguments<'_>) {
 
 impl Ingest<'_> {
     fn chunk(&mut self, data: &[u8], id: Id) -> Res<Chunk> {
+        self.poll_receipts()?;
         if let Some(c) = self.known.get(&id) {
             return Ok(c.clone());
         }
@@ -540,53 +663,79 @@ impl Ingest<'_> {
         let (name, f, _, size) = writer.seal(self.keys)?;
         drop(f);
         let sealed = self.stage.seal(staged)?;
-        let (_, sha256) = super::b2::sha256_file(&sealed)?;
-        self.cp.queue_pack(
-            self.stage,
-            Pending {
-                kind: "pack".into(),
-                rel: format!("packs/{name}.pack"),
-                staged_name: sealed.name().to_string(),
-                size,
-                sha256,
-                chunks,
-            },
-        )?;
-        if self.cp.pending_packs.len() == self.uploads.current() {
-            self.flush_queued()?;
+        let (_, sha256) = sealed.sha256()?;
+        self.poll_receipts()?;
+        while self.cp.pending_packs.len() == MAX_UPLOAD_JOBS
+            || self.pipeline.sending >= self.pipeline.budget.current()
+        {
+            self.wait_for_pack_event()?;
+        }
+        let pending = Pending {
+            kind: "pack".into(),
+            rel: format!("packs/{name}.pack"),
+            staged_name: sealed.name().to_string(),
+            size,
+            sha256,
+            chunks,
+        };
+        self.cp.queue_pack(self.stage, pending.clone())?;
+        self.pipeline.submit(pending, self.storage.retry_events());
+        Ok(())
+    }
+
+    fn poll_receipts(&mut self) -> Res<()> {
+        while let Ok(event) = self.pipeline.rx.try_recv() {
+            self.accept_pack_event(event)?;
         }
         Ok(())
     }
 
-    fn flush_queued(&mut self) -> Res<()> {
-        let jobs = self.uploads.current();
-        let sample = if self.cp.pending_packs.len() == jobs {
-            self.uploads.start(self.publisher.retry_events())
-        } else {
-            None
-        };
-        let receipts = upload_queued(self.publisher, self.stage, self.cp, jobs, false)?;
-        if let Some(sample) = sample {
-            let bytes = receipts.iter().map(|receipt| receipt.pack.size).sum();
-            if let Some(reason) = self
-                .uploads
-                .finish(sample, bytes, self.publisher.retry_events())
-            {
-                progress(
-                    &self.cp.run,
-                    format_args!("upload workers={} ({reason})", self.uploads.current()),
-                );
-            }
+    fn wait_for_pack_event(&mut self) -> Res<()> {
+        let event = self.pipeline.rx.recv().map_err(|e| e.to_string())?;
+        self.accept_pack_event(event)
+    }
+
+    fn drain(&mut self) -> Res<()> {
+        self.flush()?;
+        while !self.cp.pending_packs.is_empty() {
+            self.wait_for_pack_event()?;
         }
-        for receipt in receipts {
-            self.packs.insert(receipt.pack.name.clone(), receipt.pack);
-            self.pack_receipts += 1;
-            if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
-                progress(
-                    &self.cp.run,
-                    format_args!("pack receipts saved={}", self.pack_receipts),
-                );
+        Ok(())
+    }
+
+    fn accept_pack_event(&mut self, event: PackEvent) -> Res<()> {
+        match event {
+            PackEvent::Sent(pending, uploaded) => {
+                self.pipeline.sending -= 1;
+                self.pipeline.sent.push_back((pending, uploaded));
+                self.pipeline.verify_next();
             }
+            PackEvent::Verified(receipt) => {
+                self.pipeline.verifying -= 1;
+                self.cp.acknowledge_pack(self.stage, &receipt)?;
+                if let Some(reason) = self
+                    .pipeline
+                    .observe_receipt(receipt.pack.size, self.storage.retry_events())
+                {
+                    progress(
+                        &self.cp.run,
+                        format_args!(
+                            "upload workers={} ({reason})",
+                            self.pipeline.budget.current()
+                        ),
+                    );
+                }
+                self.packs.insert(receipt.pack.name.clone(), receipt.pack);
+                self.pack_receipts += 1;
+                if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
+                    progress(
+                        &self.cp.run,
+                        format_args!("pack receipts saved={}", self.pack_receipts),
+                    );
+                }
+                self.pipeline.verify_next();
+            }
+            PackEvent::Failed(error) => return Err(error),
         }
         Ok(())
     }
@@ -594,46 +743,32 @@ impl Ingest<'_> {
 
 pub(super) const MAX_UPLOAD_JOBS: usize = 4;
 
-fn upload_queued(
+fn recover_queued(
     publisher: &Publisher,
     stage: &Owner,
     cp: &mut Checkpoint,
     jobs: usize,
-    recovery: bool,
-) -> Res<Vec<Receipt>> {
+) -> Res<()> {
     if cp.pending_packs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let until = pack_deadline(&cp.deadline)?;
     let upload = |p: &Pending| -> Res<Receipt> {
-        let name = p
-            .rel
-            .strip_prefix("packs/")
-            .and_then(|s| s.strip_suffix(".pack"))
-            .ok_or("queued pack path is invalid")?;
-        let verified = if recovery {
-            publisher.reconcile(&p.rel, p.size, &p.sha256, &until)?
-        } else {
-            None
-        };
+        let verified = publisher.reconcile(&p.rel, p.size, &p.sha256, &until)?;
         let verified = match verified {
             Some(verified) => verified,
             None => {
                 let sealed = stage
                     .lookup(&p.staged_name)?
                     .ok_or("queued pack staging is absent")?;
-                if recovery && super::b2::sha256_file(&sealed)? != (p.size, p.sha256.clone()) {
+                if sealed.sha256()? != (p.size, p.sha256.clone()) {
                     return Err("queued pack staging digest mismatch".into());
                 }
                 publisher.put(&p.rel, &sealed, &until)?
             }
         };
-        Ok(Receipt {
-            pack: verified.pack_ref(name.to_string()),
-            chunks: p.chunks.clone(),
-        })
+        pack_receipt(p, verified.into())
     };
-    let mut receipts = Vec::new();
     while !cp.pending_packs.is_empty() {
         let count = cp.pending_packs.len().min(jobs);
         let batch = &cp.pending_packs[..count];
@@ -655,10 +790,9 @@ fn upload_queued(
         for result in results {
             let receipt = result?;
             cp.acknowledge_pack(stage, &receipt)?;
-            receipts.push(receipt);
         }
     }
-    Ok(receipts)
+    Ok(())
 }
 
 pub(super) fn pack_deadline(point: &str) -> Res<String> {
@@ -1220,6 +1354,7 @@ impl SourceScan<'_, '_> {
     }
 
     fn flush(&mut self) -> Res<()> {
+        self.ingest.poll_receipts()?;
         if self.batch.is_empty() {
             return Ok(());
         }
@@ -1430,7 +1565,7 @@ pub fn backup(
     recover_pending(publisher, stage, &mut cp, &deadline)?;
     let uploads = UploadBudget::new(preparation.upload_mode);
     if !cp.pending_packs.is_empty() {
-        upload_queued(publisher, stage, &mut cp, uploads.current(), true)?;
+        recover_queued(publisher, stage, &mut cp, uploads.current())?;
     }
     let descriptor = descriptor(
         publisher,
@@ -1478,44 +1613,63 @@ pub fn backup(
         &cp.run,
         format_args!("pack receipts loaded={pack_receipts}"),
     );
-    let mut ingest = Ingest {
-        cfg,
-        publisher,
-        stage,
-        keys: &keys,
-        cp: &mut cp,
-        known,
-        packs,
-        pack_receipts,
-        uploads,
-        open: None,
-    };
-    // Hold each immutable root across both walks. The first pass only reads directory entries
-    // and stat metadata, so it need not reopen or hash file contents.
-    let sources = cfg
-        .roots
-        .iter()
-        .map(|r| zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path))
-        .collect::<Res<Vec<_>>>()?;
-    for (root, source) in cfg.roots.iter().zip(&sources) {
-        count_source(root, source, &protected, &mut meter)?;
-    }
-    meter.report(Phase::Processing);
-    let mut entries = Vec::new();
-    for (root, source) in cfg.roots.iter().zip(&sources) {
-        scan(
-            root,
-            source,
-            &protected,
-            preparation,
-            &mut ingest,
-            &mut entries,
-            &mut meter,
-        )?;
-    }
-    drop(sources); // Close the snapshot roots before the transaction can tear them down.
-    ingest.flush()?;
-    ingest.flush_queued()?;
+    let until = pack_deadline(&cp.deadline)?;
+    let until = until.as_str();
+    let storage: &dyn PackStore = publisher;
+    let (entries, verified_packs) = std::thread::scope(|scope| {
+        let dispatch = |job, completion: Sender<PackEvent>| {
+            #[cfg(test)]
+            let fault = super::fault::context();
+            scope.spawn(move || {
+                #[cfg(test)]
+                super::fault::attach(fault);
+                let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    do_pack_job(job, stage, storage, until)
+                }))
+                .unwrap_or_else(|_| Err("pack worker panicked".into()))
+                .unwrap_or_else(PackEvent::Failed);
+                let _ = Sender::send(&completion, event);
+            });
+        };
+        let mut ingest = Ingest {
+            cfg,
+            storage,
+            stage,
+            keys: &keys,
+            cp: &mut cp,
+            known,
+            packs,
+            pack_receipts,
+            pipeline: Pipeline::new(&dispatch, uploads),
+            open: None,
+        };
+        // Hold each immutable root across both walks. The first pass only reads directory entries
+        // and stat metadata, so it need not reopen or hash file contents.
+        let sources = cfg
+            .roots
+            .iter()
+            .map(|r| zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path))
+            .collect::<Res<Vec<_>>>()?;
+        for (root, source) in cfg.roots.iter().zip(&sources) {
+            count_source(root, source, &protected, &mut meter)?;
+        }
+        meter.report(Phase::Processing);
+        let mut entries = Vec::new();
+        for (root, source) in cfg.roots.iter().zip(&sources) {
+            scan(
+                root,
+                source,
+                &protected,
+                preparation,
+                &mut ingest,
+                &mut entries,
+                &mut meter,
+            )?;
+        }
+        drop(sources); // Close the snapshot roots before the transaction can tear them down.
+        ingest.drain()?;
+        Ok::<_, String>((entries, ingest.packs))
+    })?;
     meter.report(Phase::PreparingVerification);
     let used: HashSet<&str> = entries
         .iter()
@@ -1528,8 +1682,7 @@ pub fn backup(
     let mut refs = used
         .into_iter()
         .map(|name| {
-            ingest
-                .packs
+            verified_packs
                 .get(name)
                 .cloned()
                 .ok_or_else(|| "used pack has no verified receipt".to_string())
@@ -1539,14 +1692,12 @@ pub fn backup(
     let manifest = Manifest {
         schema: 1,
         repository: cfg.repository.clone(),
-        run: ingest.cp.run.clone(),
+        run: cp.run.clone(),
         packs: refs,
         entries,
     };
     manifest.validate()?;
-    let verified_packs = ingest.packs;
-    let cp = ingest.cp;
-    drop(ingest.known);
+    let cp = &mut cp;
     let manifest_rel = format!("runs/{}/tree.manifest", cp.run);
     let manifest_receipt = if let Some(o) = &cp.manifest {
         publisher.verify(&manifest_rel, &o.version, o.size, &o.sha256, &cp.deadline)?
@@ -1617,7 +1768,7 @@ pub fn backup(
         let sealed = stage
             .lookup(&intent.staged_name)?
             .ok_or("terminal staging is absent")?;
-        let (size, sha256) = super::b2::sha256_file(&sealed)?;
+        let (size, sha256) = sealed.sha256()?;
         if size != intent.size || sha256 != intent.sha256 {
             return Err("terminal staging differs from intent".into());
         }
@@ -1755,14 +1906,17 @@ mod tests {
         };
         let mut ingest = Ingest {
             cfg: &cfg,
-            publisher: &publisher,
+            storage: &publisher,
             stage: &stage,
             keys: &keys,
             cp: &mut cp,
             known: HashMap::new(),
             packs: BTreeMap::new(),
             pack_receipts: 0,
-            uploads: UploadBudget::new(UploadMode::Fixed(1)),
+            pipeline: Pipeline::new(
+                &|_, _| panic!("unexpected upload"),
+                UploadBudget::new(UploadMode::Fixed(1)),
+            ),
             open: None,
         };
         let root = Root {

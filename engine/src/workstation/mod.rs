@@ -2,6 +2,7 @@ mod b2;
 mod commit_point;
 mod key;
 mod manifest;
+mod pack_storage;
 mod progress;
 mod restore;
 mod staging;
@@ -13,27 +14,37 @@ mod zfs;
 #[cfg(test)]
 mod fault {
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
     #[derive(Default)]
-    struct State {
+    pub(super) struct State {
         target: Option<(&'static str, usize)>,
         counts: std::collections::BTreeMap<&'static str, usize>,
     }
-    thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+    thread_local! { static STATE: RefCell<Arc<Mutex<State>>> = RefCell::default(); }
+
+    pub fn context() -> Arc<Mutex<State>> {
+        STATE.with(|state| state.borrow().clone())
+    }
+
+    pub fn attach(state: Arc<Mutex<State>>) {
+        STATE.with(|slot| *slot.borrow_mut() = state);
+    }
 
     pub fn arm(target: Option<(&'static str, usize)>) {
         STATE.with(|s| {
-            *s.borrow_mut() = State {
+            *s.borrow_mut() = Arc::new(Mutex::new(State {
                 target,
                 ..Default::default()
-            }
+            }));
         });
     }
     pub fn counts() -> std::collections::BTreeMap<&'static str, usize> {
-        STATE.with(|s| s.borrow().counts.clone())
+        context().lock().unwrap().counts.clone()
     }
     pub fn hit(kind: &'static str) -> crate::util::Res<()> {
         STATE.with(|s| {
-            let mut s = s.borrow_mut();
+            let state = s.borrow();
+            let mut s = state.lock().unwrap();
             let n = {
                 let n = s.counts.entry(kind).or_default();
                 *n += 1;

@@ -1,13 +1,15 @@
 use std::io::{Read, Seek, SeekFrom};
+use std::time::Duration;
 
 use crate::offsite::{
     digest, parse_rfc3339,
-    s3::{Body, Client, MAX_GET_BYTES, Response, xml_tag, xml_unescape},
+    s3::{Body, Client, MAX_GET_BYTES, PutReply, Response, xml_tag, xml_unescape},
 };
 use crate::store::crypto::to_hex;
 use crate::util::Res;
 
 use super::manifest::PackRef;
+use super::pack_storage::{PackStore, PackVersion, SubmittedPack};
 use super::staging::Sealed;
 
 pub enum Access {
@@ -28,6 +30,11 @@ pub struct Verified {
     size: u64,
     sha256: String,
     retained_until: String,
+}
+
+enum Uploaded {
+    Version(PackVersion),
+    AlreadyVerified(Verified),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -220,12 +227,7 @@ impl Publisher {
                 200,
             )?;
             let body = r.text();
-            for part in body.split("<Version>").skip(1) {
-                if xml_tag(part, "Key").map(xml_unescape).as_deref() == Some(key.as_str()) {
-                    let v = xml_tag(part, "VersionId").ok_or("version without ID")?;
-                    versions.push(xml_unescape(v));
-                }
-            }
+            versions.extend(versions_on_page(&body, &key)?);
             if xml_tag(&body, "IsTruncated") != Some("true") {
                 return Ok(versions);
             }
@@ -243,6 +245,25 @@ impl Publisher {
             }
             marker = Some(next);
         }
+    }
+
+    fn probe_version(&self, key: &str, size: u64) -> Option<String> {
+        let response = self
+            .client
+            .probe(&[("versions", ""), ("prefix", key), ("max-keys", "2")])
+            .ok()?;
+        let body = response.text();
+        if response.status != 200 || xml_tag(&body, "IsTruncated") != Some("false") {
+            return None;
+        }
+        let mut rows = matching_version_rows(&body, key);
+        let row = rows.next()?;
+        if rows.next().is_some() || xml_tag(row, "Size")?.parse::<u64>().ok()? != size {
+            return None;
+        }
+        Some(xml_unescape(
+            xml_tag(row, "VersionId").filter(|id| !id.is_empty())?,
+        ))
     }
 
     pub fn terminal_version(&self, rel: &str, size: u64, sha256: &str) -> Res<Option<String>> {
@@ -445,6 +466,24 @@ impl Publisher {
     }
 
     pub fn put(&self, rel: &str, sealed: &Sealed, until: &str) -> Res<Verified> {
+        let uploaded = self.begin_put(rel, sealed, until, None)?;
+        self.verify_upload(rel, uploaded, until)
+    }
+
+    fn verify_upload(&self, rel: &str, uploaded: Uploaded, until: &str) -> Res<Verified> {
+        match uploaded {
+            Uploaded::Version(v) => self.verify(rel, &v.version, v.size, &v.sha256, until),
+            Uploaded::AlreadyVerified(verified) => Ok(verified),
+        }
+    }
+
+    fn begin_put(
+        &self,
+        rel: &str,
+        sealed: &Sealed,
+        until: &str,
+        delay: Option<Duration>,
+    ) -> Res<Uploaded> {
         super::fault::hit("put_before")?;
         let d = digest_sealed(sealed)?;
         let key = self.key(rel)?;
@@ -453,31 +492,53 @@ impl Publisher {
             ("x-amz-object-lock-retain-until-date".into(), until.into()),
         ];
         for _ in 0..3 {
-            match self
-                .client
-                .put_fd_once(&key, sealed.file(), &d.md5, &d.sha256, &headers)
-            {
-                Ok(r) if r.status == 200 || r.status == 201 => {
-                    super::fault::hit("put_after")?;
-                    let version = r.header("x-amz-version-id").ok_or("PUT lacks version ID")?;
-                    return self.verify(rel, version, d.size, &d.sha256, until);
+            let reply = match delay {
+                Some(delay) => {
+                    self.client
+                        .put_watched(&key, sealed.file(), &d, &headers, delay, || {
+                            self.probe_version(&key, d.size)
+                        })
                 }
-                Ok(r) if r.status < 500 && r.status != 429 => {
+                None => self
+                    .client
+                    .put_fd_once(&key, sealed.file(), &d.md5, &d.sha256, &headers)
+                    .map(PutReply::Http),
+            };
+            match reply {
+                Ok(PutReply::FoundVersion(id)) => {
+                    self.client.record_retry();
+                    crate::util::log("B2 found the stored pack while its PUT response was pending");
+                    super::fault::hit("put_after")?;
+                    return Ok(Uploaded::Version(PackVersion {
+                        version: id,
+                        size: d.size,
+                        sha256: d.sha256,
+                    }));
+                }
+                Ok(PutReply::Http(r)) if r.status == 200 || r.status == 201 => {
+                    super::fault::hit("put_after")?;
+                    let id = r
+                        .header("x-amz-version-id")
+                        .ok_or("PUT lacks version ID")?
+                        .to_string();
+                    return Ok(Uploaded::Version(PackVersion {
+                        version: id,
+                        size: d.size,
+                        sha256: d.sha256,
+                    }));
+                }
+                Ok(PutReply::Http(r)) if r.status < 500 && r.status != 429 => {
                     return Err(format!("PUT: {}", r.why()));
                 }
                 Ok(_) | Err(_) => {
                     self.client.record_retry();
                     if let Some(v) = self.reconcile(rel, d.size, &d.sha256, until)? {
-                        return Ok(v);
+                        return Ok(Uploaded::AlreadyVerified(v));
                     }
                 }
             }
         }
         Err("PUT remained ambiguous or unavailable after reconciliation".into())
-    }
-
-    pub fn retry_events(&self) -> u64 {
-        self.client.retry_events()
     }
 
     pub fn verify_existing(&self, rel: &str, p: &PackRef, until: &str) -> Res<Verified> {
@@ -491,6 +552,27 @@ impl Publisher {
             retained_until,
         })
     }
+}
+
+fn versions_on_page(body: &str, key: &str) -> Res<Vec<String>> {
+    matching_version_rows(body, key)
+        .map(|part| {
+            xml_tag(part, "VersionId")
+                .filter(|id| !id.is_empty())
+                .map(xml_unescape)
+                .ok_or_else(|| "version without ID".into())
+        })
+        .collect()
+}
+
+fn matching_version_rows<'a, 'k>(
+    body: &'a str,
+    key: &'k str,
+) -> impl Iterator<Item = &'a str> + use<'a, 'k> {
+    body.split("<Version>")
+        .skip(1)
+        .filter_map(|part| part.split_once("</Version>").map(|(row, _)| row))
+        .filter(|part| xml_tag(part, "Key").map(xml_unescape).as_deref() == Some(key))
 }
 
 struct RangeReader<'a> {
@@ -548,9 +630,36 @@ fn digest_sealed(sealed: &Sealed) -> Res<digest::FileDigest> {
     digest::reader(f)
 }
 
-pub fn sha256_file(sealed: &Sealed) -> Res<(u64, String)> {
-    let d = digest_sealed(sealed)?;
-    Ok((d.size, d.sha256))
+impl From<Verified> for PackVersion {
+    fn from(verified: Verified) -> Self {
+        Self {
+            version: verified.version,
+            size: verified.size,
+            sha256: verified.sha256,
+        }
+    }
+}
+
+impl PackStore for Publisher {
+    fn send_pack(&self, rel: &str, sealed: &Sealed, until: &str) -> Res<SubmittedPack> {
+        match self.begin_put(rel, sealed, until, Some(Duration::from_secs(15)))? {
+            Uploaded::Version(version) => Ok(SubmittedPack::Identified(version)),
+            Uploaded::AlreadyVerified(verified) => Ok(SubmittedPack::Checked(verified.into())),
+        }
+    }
+
+    fn verify_pack(&self, rel: &str, upload: SubmittedPack, until: &str) -> Res<PackVersion> {
+        match upload {
+            SubmittedPack::Identified(v) => self
+                .verify(rel, &v.version, v.size, &v.sha256, until)
+                .map(Into::into),
+            SubmittedPack::Checked(v) => Ok(v),
+        }
+    }
+
+    fn retry_events(&self) -> u64 {
+        self.client.retry_events()
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +684,9 @@ mod tests {
         auth_caps: Option<Vec<String>>,
         auth_prefix: Option<String>,
         auth_bucket: Option<String>,
+        delay_pack_reply: Option<Duration>,
+        inspect_pack_overlap: bool,
+        overlapped_pack: bool,
     }
 
     struct Server {
@@ -631,6 +743,12 @@ mod tests {
                             .and_then(|v| v.trim().parse().ok())
                     })
                     .unwrap_or(0);
+                if head
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("Expect: 100-continue"))
+                {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
                 while raw.len() < i + 4 + len {
                     let n = stream.read(&mut b).unwrap_or(0);
                     if n == 0 {
@@ -750,7 +868,7 @@ mod tests {
                 (500, vec![], vec![], false)
             } else {
                 let v = format!("v{}", st.puts);
-                st.objects.push((key, v.clone(), body, until));
+                st.objects.push((key.clone(), v.clone(), body, until));
                 (200, vec![("x-amz-version-id", v)], vec![], st.puts == 2)
             }
         } else if method == "GET" && q.iter().any(|(k, _)| k == "versions") {
@@ -763,8 +881,8 @@ mod tests {
                 .objects
                 .iter()
                 .filter(|(k, _, _, _)| k.starts_with(prefix))
-                .map(|(k, v, _, _)| {
-                    format!("<Version><Key>{k}</Key><VersionId>{v}</VersionId></Version>")
+                .map(|(k, v, body, _)| {
+                    format!("<Version><Key>{k}</Key><VersionId>{v}</VersionId><Size>{}</Size></Version>", body.len())
                 })
                 .collect::<String>();
             (200,vec![],format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{rows}</ListVersionsResult>").into_bytes(),false)
@@ -812,8 +930,39 @@ mod tests {
         } else {
             (400, vec![], vec![], false)
         };
+        let delayed_pack = method == "PUT" && code == 200 && key == "prefix/packs/late.pack";
+        let delay = delayed_pack.then_some(st.delay_pack_reply).flatten();
+        let watch_overlap = key.starts_with("prefix/packs/")
+            && method == "GET"
+            && code == 206
+            && st.inspect_pack_overlap;
+        if watch_overlap {
+            st.inspect_pack_overlap = false;
+        }
+        drop(st);
+        if watch_overlap {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                let mut st = state.lock().unwrap();
+                if st
+                    .objects
+                    .iter()
+                    .filter(|(key, _, _, _)| key.starts_with("prefix/packs/"))
+                    .count()
+                    >= 2
+                {
+                    st.overlapped_pack = true;
+                    break;
+                }
+                drop(st);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         if lose_ack {
             return;
+        }
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
         }
         let mut reply = format!(
             "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -823,12 +972,17 @@ mod tests {
             reply.push_str(&format!("{k}: {v}\r\n"));
         }
         reply.push_str("\r\n");
-        stream.write_all(reply.as_bytes()).unwrap();
-        stream.write_all(&response).unwrap();
+        let _ = stream
+            .write_all(reply.as_bytes())
+            .and_then(|()| stream.write_all(&response));
     }
 
     impl Server {
         fn start() -> Self {
+            Self::accept(false)
+        }
+
+        fn accept(parallel: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap().to_string();
@@ -837,12 +991,18 @@ mod tests {
             let s = Arc::clone(&state);
             let done = Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((stream, _)) => handle(stream, &s),
-                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                std::thread::scope(|scope| {
+                    while !done.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) if parallel => {
+                                let state = Arc::clone(&s);
+                                scope.spawn(move || handle(stream, &state));
+                            }
+                            Ok((stream, _)) => handle(stream, &s),
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                        }
                     }
-                }
+                })
             });
             Self {
                 addr,
@@ -851,6 +1011,53 @@ mod tests {
                 thread: Some(thread),
             }
         }
+    }
+
+    #[test]
+    fn recovers_a_stored_pack_while_the_put_reply_is_held() {
+        let server = Server::accept(true);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.puts = 2;
+            state.delay_pack_reply = Some(Duration::from_secs(2));
+        }
+        let scratch = TempDir::new("b2-late-put");
+        let stage = Owner::open(&scratch.join("stage"), "fixture").unwrap();
+        let (mut file, name) = stage.create("pack").unwrap();
+        file.write_all(b"keep these bytes").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let pack = stage.seal(name).unwrap();
+        let publisher = Publisher::new(
+            &format!("http://{}", server.addr),
+            "bucket",
+            "prefix/",
+            "id",
+            "secret",
+            Access::Backup,
+        )
+        .unwrap();
+        let key = "packs/late.pack";
+        let until = "2099-01-01T00:00:00Z";
+        let result = publisher
+            .begin_put(key, &pack, until, Some(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(
+            publisher.retry_events(),
+            1,
+            "the stalled response was recovered by lookup"
+        );
+        {
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.puts, 3, "one PUT only");
+            assert!(state.pack_ranges.is_empty(), "readback runs separately");
+        }
+        let verified = publisher.verify_upload(key, result, until).unwrap();
+        assert_eq!(verified.version(), "v3");
+        assert_eq!(
+            publisher.read(key, verified.version()).unwrap(),
+            b"keep these bytes"
+        );
     }
 
     #[test]
@@ -1239,7 +1446,7 @@ mod tests {
         )
         .unwrap();
         let rel = "runs/run/success.json";
-        let (size, digest) = sha256_file(&sealed).unwrap();
+        let (size, digest) = sealed.sha256().unwrap();
         publisher.put(rel, &sealed, "2099-01-01T00:00:00Z").unwrap();
         assert!(
             publisher
@@ -1646,7 +1853,14 @@ esac
                     mount.display()
                 ),
             );
-            let server = Server::start();
+            let server = if pack_count > 1 {
+                Server::accept(true)
+            } else {
+                Server::start()
+            };
+            if pack_count > 1 {
+                server.state.lock().unwrap().inspect_pack_overlap = true;
+            }
             let stage = Owner::open(&t.join("stage"), "fixture").unwrap();
             let publisher = Publisher::new(
                 &format!("http://{}", server.addr),
@@ -1675,7 +1889,10 @@ esac
             };
             let key = StoreKey::fixture([3; 32]);
             let zfs = zfs::Owner::stub(&script);
-            let preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+            let mut preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+            if pack_count > 1 {
+                preparation.set_upload_jobs("1").unwrap();
+            }
             fault::arm(target);
             let first = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation);
             let counts = fault::counts();
@@ -1704,6 +1921,12 @@ esac
                 .unwrap_or_else(|e| panic!("restart at {target:?}: {e}"));
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
             let state = server.state.lock().unwrap();
+            if pack_count > 1 {
+                assert!(
+                    state.overlapped_pack,
+                    "second pack PUT must finish while first pack readback is held"
+                );
+            }
             assert_eq!(
                 state
                     .objects

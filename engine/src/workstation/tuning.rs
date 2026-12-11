@@ -287,7 +287,7 @@ impl UploadBudget {
             }
             self.workers -= 1;
             return Some(if retried {
-                "B2 request retried"
+                "storage request retried"
             } else if other_traffic {
                 "competing traffic"
             } else {
@@ -375,7 +375,7 @@ mod tests {
         assert!(window(&mut tuner, 16 << 20, Load::default()).is_some());
         assert_eq!(
             tuner.observe(2.0, 24 << 20, true, Load::default()),
-            Some("B2 request retried")
+            Some("storage request retried")
         );
         assert_eq!(tuner.current(), 2);
         let busy_network = Load {

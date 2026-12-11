@@ -2,13 +2,13 @@
 //! Curl receives its configuration on stdin so credentials never appear on a command line.
 
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, Write, pipe};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::digest::base64;
 use super::sigv4::{self, Creds, EMPTY_SHA256};
@@ -61,6 +61,34 @@ pub struct Client {
     secret: String,
     reads: Option<ureq::Agent>,
     retry_events: AtomicU64,
+}
+
+pub(crate) enum PutReply {
+    Http(Response),
+    FoundVersion(String),
+}
+
+struct Signed {
+    url: String,
+    headers: Vec<(String, String)>,
+    authorization: String,
+}
+
+impl Signed {
+    fn curl_config(&self) -> String {
+        let mut cfg = format!(
+            "url = {}\nsilent\nshow-error\ninclude\nsuppress-connect-headers\nconnect-timeout = 20\nspeed-limit = 10240\nspeed-time = 120\n",
+            cfg_quote(&self.url)
+        );
+        for (k, v) in self.headers.iter().filter(|(k, _)| k != "host") {
+            cfg.push_str(&format!("header = {}\n", cfg_quote(&format!("{k}: {v}"))));
+        }
+        cfg.push_str(&format!(
+            "header = {}\n",
+            cfg_quote(&format!("Authorization: {}", self.authorization))
+        ));
+        cfg
+    }
 }
 
 fn pooled_reads() -> Option<ureq::Agent> {
@@ -255,6 +283,111 @@ fn curl(config: &str, file: Option<&File>) -> Result<Vec<u8>, String> {
     Ok(o.stdout)
 }
 
+fn watched_put(
+    config: &str,
+    mut body: File,
+    size: u64,
+    delay: Duration,
+    mut find_version: impl FnMut() -> Option<String>,
+) -> Res<PutReply> {
+    body.rewind().map_err(|e| e.to_string())?;
+    let (config_in, mut config_out) = pipe().map_err(|e| e.to_string())?;
+    let mut command = Command::new("curl");
+    command
+        .args(["-q", "-K", "/proc/self/fd/100"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let fd = config_in.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(fd, 100) < 0 || libc::fcntl(100, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start curl: {e}"))?;
+    drop(config_in);
+    let configured = config_out.write_all(config.as_bytes());
+    drop(config_out);
+    if let Err(error) = configured {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("curl config: {error}"));
+    }
+    let mut input = child.stdin.take().expect("piped upload input");
+    let stdout = child.stdout.take().expect("piped upload response");
+    let stderr = child.stderr.take().expect("piped upload errors");
+    std::thread::scope(|scope| {
+        let (sent, received) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            if std::io::copy(&mut body.take(size), &mut input).is_ok_and(|n| n == size) {
+                let _ = sent.send(Instant::now());
+            }
+        });
+        let output = scope.spawn(|| read_curl_output(stdout));
+        let errors = scope.spawn(|| read_curl_output(stderr));
+        let mut probe_at = None;
+        let mut probes = 0;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(error.to_string());
+                }
+            }
+            if let Ok(sent_at) = received.try_recv() {
+                probe_at = Some(sent_at + delay);
+            }
+            if probes < 2 && probe_at.is_some_and(|at| Instant::now() >= at) {
+                probes += 1;
+                if let Some(version) = find_version() {
+                    let _ = child.kill();
+                    child.wait().map_err(|e| e.to_string())?;
+                    return Ok(PutReply::FoundVersion(version));
+                }
+                probe_at = Some(Instant::now() + delay);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }?;
+        let output = output
+            .join()
+            .map_err(|_| "curl response reader panicked")??;
+        let errors = errors.join().map_err(|_| "curl error reader panicked")??;
+        if !status.success() {
+            return Err(format!(
+                "curl exit {}: {}",
+                status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&errors)
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            ));
+        }
+        parse_response(&output).map(PutReply::Http)
+    })
+}
+
+fn read_curl_output(input: impl Read) -> Res<Vec<u8>> {
+    const LIMIT: usize = 64 << 10;
+    let mut output = Vec::new();
+    input
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut output)
+        .map_err(|e| e.to_string())?;
+    if output.len() > LIMIT {
+        return Err("curl upload response exceeded its read limit".into());
+    }
+    Ok(output)
+}
+
 /// The region from an S3 endpoint host, `s3.us-west-004.backblazeb2.com` to `us-west-004`.
 pub fn region_of(host: &str) -> Option<String> {
     let rest = host.strip_prefix("s3.")?;
@@ -383,14 +516,14 @@ impl Client {
         Err(self.redact(&last))
     }
 
-    fn send_once(
+    fn sign(
         &self,
         method: &str,
         key: &str,
         query: &[(&str, &str)],
         extra: &[(String, String)],
         body: &Body,
-    ) -> Result<Response, String> {
+    ) -> Res<Signed> {
         let path = if key.is_empty() {
             format!("/{}", self.bucket)
         } else {
@@ -435,26 +568,32 @@ impl Client {
             sigv4::uri_encode(&path, true),
             if qs.is_empty() { "" } else { "?" }
         );
+        Ok(Signed {
+            url,
+            headers,
+            authorization: auth,
+        })
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: &Body,
+    ) -> Res<Response> {
+        let signed = self.sign(method, key, query, extra, body)?;
         if method == "GET"
             && matches!(body, Body::Empty)
             && let Some(agent) = &self.reads
         {
-            return read_pooled(agent, &url, &headers, &auth);
+            return read_pooled(agent, &signed.url, &signed.headers, &signed.authorization);
         }
-        let mut cfg = format!(
-            "url = {}\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nspeed-limit = 10240\nspeed-time = 120\n",
-            cfg_quote(&url)
-        );
+        let mut cfg = signed.curl_config();
         if method == "GET" {
             cfg.push_str(&format!("max-filesize = {MAX_GET_BYTES}\n"));
         }
-        for (k, v) in headers.iter().filter(|(k, _)| k != "host") {
-            cfg.push_str(&format!("header = {}\n", cfg_quote(&format!("{k}: {v}"))));
-        }
-        cfg.push_str(&format!(
-            "header = {}\n",
-            cfg_quote(&format!("Authorization: {auth}"))
-        ));
         match body {
             Body::Empty if method == "HEAD" => cfg.push_str("head\n"),
             Body::Empty => cfg.push_str(&format!("request = {}\n", cfg_quote(method))),
@@ -543,6 +682,36 @@ impl Client {
         h.extend(extra.iter().cloned());
         self.send_once("PUT", key, &[], &h, &Body::Fd(file, sha256))
             .map_err(|e| self.redact(&e))
+    }
+
+    pub(crate) fn put_watched(
+        &self,
+        key: &str,
+        file: &File,
+        digest: &super::digest::FileDigest,
+        extra: &[(String, String)],
+        delay: Duration,
+        find_version: impl FnMut() -> Option<String>,
+    ) -> Res<PutReply> {
+        let mut headers = vec![
+            ("content-md5".into(), base64(&digest.md5)),
+            ("content-length".into(), digest.size.to_string()),
+        ];
+        headers.extend_from_slice(extra);
+        let signed = self.sign("PUT", key, &[], &headers, &Body::Fd(file, &digest.sha256))?;
+        let mut cfg = signed.curl_config();
+        cfg.push_str("upload-file = \"-\"\nheader = \"Transfer-Encoding:\"\n");
+        let body = file.try_clone().map_err(|e| e.to_string())?;
+        watched_put(&cfg, body, digest.size, delay, find_version)
+            .map_err(|error| self.redact(&error))
+    }
+
+    pub(crate) fn probe(&self, query: &[(&str, &str)]) -> Res<Response> {
+        let mut cfg = self
+            .sign("GET", "", query, &[], &Body::Empty)?
+            .curl_config();
+        cfg.push_str("max-time = 4\nmax-filesize = 65536\n");
+        parse_response(&curl(&cfg, None).map_err(|error| self.redact(&error))?)
     }
 
     pub fn head(&self, key: &str) -> Res<Response> {

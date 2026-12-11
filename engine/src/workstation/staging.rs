@@ -61,6 +61,22 @@ impl Sealed {
     pub(super) fn file(&self) -> &File {
         &self.file
     }
+
+    pub(super) fn sha256(&self) -> Res<(u64, String)> {
+        let mut file = self.file.try_clone().map_err(|e| e.to_string())?;
+        file.rewind().map_err(|e| e.to_string())?;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = vec![0; 1 << 20];
+        let mut size = 0;
+        loop {
+            let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Ok((size, to_hex(digest.finish().as_ref())));
+            }
+            digest.update(&buffer[..read]);
+            size += read as u64;
+        }
+    }
 }
 
 impl Owner {
