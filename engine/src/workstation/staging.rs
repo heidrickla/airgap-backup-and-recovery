@@ -5,10 +5,24 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
+use serde::de::DeserializeOwned;
+
 use crate::store::crypto::{random, to_hex};
 use crate::util::Res;
 
-const RECEIPTS: &str = "receipts";
+pub(super) enum Journal {
+    Receipts,
+    Verification,
+}
+
+impl Journal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Receipts => "receipts",
+            Self::Verification => "verification",
+        }
+    }
+}
 
 pub struct Owner {
     dir: File,
@@ -302,13 +316,18 @@ impl Owner {
         }
     }
 
-    pub fn append_receipt(&self, committed: u64, record: &[u8]) -> Res<u64> {
+    pub(super) fn append_record(
+        &self,
+        journal: Journal,
+        committed: u64,
+        record: &[u8],
+    ) -> Res<u64> {
         let end = committed
             .checked_add(record.len() as u64 + 1)
-            .ok_or("receipt journal offset overflow")?;
+            .ok_or("journal offset overflow")?;
         let flags = libc::O_RDWR | if committed == 0 { libc::O_CREAT } else { 0 };
-        let mut file = self.openat(RECEIPTS, flags, 0o600)?;
-        let size = receipt_size(&file, committed)?;
+        let mut file = self.openat(journal.name(), flags, 0o600)?;
+        let size = journal_size(&file, committed)?;
         if size != committed {
             // A failed append or checkpoint publication can leave an uncommitted tail.
             file.set_len(committed).map_err(|e| e.to_string())?;
@@ -327,14 +346,36 @@ impl Owner {
         Ok(end)
     }
 
-    pub fn receipt_reader(&self, committed: u64) -> Res<impl BufRead> {
-        let file = self.openat(RECEIPTS, libc::O_RDONLY, 0)?;
-        receipt_size(&file, committed)?;
-        Ok(BufReader::new(file.take(committed)))
+    pub(super) fn visit_records<T: DeserializeOwned>(
+        &self,
+        journal: Journal,
+        committed: u64,
+        mut visit: impl FnMut(T) -> Res<()>,
+    ) -> Res<()> {
+        if committed == 0 {
+            return Ok(());
+        }
+        let file = self.openat(journal.name(), libc::O_RDONLY, 0)?;
+        journal_size(&file, committed)?;
+        let mut reader = BufReader::new(file.take(committed));
+        let mut line = Vec::new();
+        let mut remaining = committed;
+        while remaining != 0 {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| e.to_string())?;
+            if read == 0 || line.last() != Some(&b'\n') {
+                return Err("journal has an incomplete committed record".into());
+            }
+            visit(serde_json::from_slice(&line).map_err(|e| format!("journal record: {e}"))?)?;
+            remaining -= read as u64;
+        }
+        Ok(())
     }
 
-    pub fn remove_receipts(&self) -> Res<()> {
-        self.remove(RECEIPTS)
+    pub(super) fn remove_journal(&self, journal: Journal) -> Res<()> {
+        self.remove(journal.name())
     }
 
     pub fn remove(&self, name: &str) -> Res<()> {
@@ -366,10 +407,10 @@ impl Owner {
     }
 }
 
-fn receipt_size(file: &File, committed: u64) -> Res<u64> {
+fn journal_size(file: &File, committed: u64) -> Res<u64> {
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.len() < committed {
-        return Err("receipt journal is not private or is shorter than the checkpoint".into());
+        return Err("journal is not private or is shorter than the checkpoint".into());
     }
     Ok(metadata.len())
 }

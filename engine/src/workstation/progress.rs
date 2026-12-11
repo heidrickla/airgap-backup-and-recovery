@@ -105,8 +105,8 @@ impl Meter {
         }
     }
 
-    pub fn pack_verified(&mut self) {
-        self.done_packs += 1;
+    pub fn packs_verified(&mut self, done: u64) {
+        self.done_packs = done;
         self.report(Phase::Verifying);
     }
 }

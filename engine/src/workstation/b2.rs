@@ -714,6 +714,9 @@ mod tests {
         delay_pack_reply: Option<Duration>,
         inspect_pack_overlap: bool,
         overlapped_pack: bool,
+        track_pack_verification: bool,
+        first_pack_unavailable: bool,
+        verification_reads: std::collections::BTreeMap<String, usize>,
     }
 
     struct Server {
@@ -929,6 +932,24 @@ mod tests {
             {
                 st.pack_ranges.push(range);
             }
+            let unavailable = st.track_pack_verification
+                && range.is_some()
+                && key.starts_with("prefix/packs/")
+                && st
+                    .objects
+                    .iter()
+                    .any(|(k, _, _, _)| k.ends_with("/tree.manifest"))
+                && {
+                    *st.verification_reads.entry(key.clone()).or_default() += 1;
+                    st.first_pack_unavailable
+                        && st
+                            .objects
+                            .iter()
+                            .filter(|(k, _, _, _)| k.starts_with("prefix/packs/"))
+                            .map(|(k, _, _, _)| k)
+                            .min()
+                            == Some(&key)
+                };
             if key.contains("/packs/")
                 && range.is_none()
                 && !q.iter().any(|(k, _)| k == "retention")
@@ -939,7 +960,14 @@ mod tests {
                 .objects
                 .iter()
                 .find(|(k, v, _, _)| k == &key && Some(v.as_str()) == version);
-            if let Some(obj) = obj {
+            if unavailable {
+                (
+                    503,
+                    vec![("retry-after", "0".into())],
+                    b"<Error><Code>ServiceUnavailable</Code></Error>".to_vec(),
+                    false,
+                )
+            } else if let Some(obj) = obj {
                 if q.iter().any(|(k, _)| k == "retention") {
                     (200,vec![],format!("<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",obj.3).into_bytes(),false)
                 } else if let Some((a, b)) = range {
@@ -1840,9 +1868,10 @@ esac
                         .iter()
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
+                    verification: None,
                 },
                 &preparation.workers,
-                || {}
+                |_| {}
             )
             .is_ok()
         );
@@ -1867,9 +1896,10 @@ esac
                         .iter()
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
+                    verification: None,
                 },
                 &preparation.workers,
-                || {}
+                |_| {}
             )
             .is_err()
         );
@@ -1888,6 +1918,7 @@ esac
         fn run_case(
             target: Option<(&'static str, usize)>,
             pack_count: usize,
+            unavailable: bool,
         ) -> std::collections::BTreeMap<&'static str, usize> {
             let t = TempDir::new("boundary-restart");
             let mount = t.join("mount");
@@ -1908,7 +1939,7 @@ esac
 set -eu
 mount='{}'
 case "$1" in
-  get) echo "$mount" ;;
+  get) test ! -e "$mount/no-rescan"; echo "$mount" ;;
   list) for p in "$mount"/.zfs/snapshot/*; do test -d "$p" && echo "pool/files@${{p##*/}}"; done; exit 0 ;;
   snapshot) snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount/data" "$mount/.zfs/snapshot/$snap/data" ;;
   holds|hold|release) : ;;
@@ -1926,6 +1957,11 @@ esac
             };
             if pack_count > 1 {
                 server.state.lock().unwrap().inspect_pack_overlap = true;
+            }
+            if unavailable {
+                let mut state = server.state.lock().unwrap();
+                state.track_pack_verification = true;
+                state.first_pack_unavailable = true;
             }
             let stage = Owner::open(&t.join("stage"), "fixture").unwrap();
             let publisher = Publisher::new(
@@ -1963,6 +1999,28 @@ esac
             let first = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation);
             let counts = fault::counts();
             fault::arm(None);
+            let verification_reads = if unavailable {
+                assert!(
+                    first
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("503 ServiceUnavailable")
+                );
+                assert!(t.join("stage/verification").is_file());
+                std::fs::write(mount.join("no-rescan"), b"").unwrap();
+                let mut state = server.state.lock().unwrap();
+                assert_eq!(state.verification_reads.len(), pack_count);
+                assert!(
+                    !state
+                        .objects
+                        .iter()
+                        .any(|(name, ..)| name.ends_with("/success.json"))
+                );
+                state.first_pack_unavailable = false;
+                Some(state.verification_reads.clone())
+            } else {
+                None
+            };
             if target.is_some() {
                 assert!(first.is_err(), "fault was not reached: {target:?}");
                 if pack_count > 1 {
@@ -1980,13 +2038,19 @@ esac
                 if target.is_some_and(|(kind, _)| kind == "create" || kind == "checkpoint_write") {
                     assert!(first.as_ref().unwrap_err().contains("No space left"));
                 }
-            } else {
+            } else if !unavailable {
                 first.unwrap();
             }
             let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)
                 .unwrap_or_else(|e| panic!("restart at {target:?}: {e}"));
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
             let state = server.state.lock().unwrap();
+            if let Some(before) = verification_reads {
+                for (index, (pack, count)) in before.iter().enumerate() {
+                    let extra = usize::from(index == 0);
+                    assert_eq!(state.verification_reads[pack], count + extra, "{pack}");
+                }
+            }
             if pack_count > 1 {
                 assert!(
                     state.overlapped_pack,
@@ -2011,7 +2075,7 @@ esac
             counts
         }
 
-        let baseline = run_case(None, 1);
+        let baseline = run_case(None, 1, false);
         for kind in [
             "create",
             "checkpoint_write",
@@ -2030,9 +2094,10 @@ esac
             let count = baseline.get(kind).copied().unwrap_or(0);
             assert!(count > 0, "boundary not exercised: {kind}");
             for n in 1..=count {
-                run_case(Some((kind, n)), 1);
+                run_case(Some((kind, n)), 1, false);
             }
         }
-        run_case(Some(("receipt_after", 1)), 2);
+        run_case(Some(("receipt_after", 1)), 2, false);
+        run_case(None, 3, true);
     }
 }

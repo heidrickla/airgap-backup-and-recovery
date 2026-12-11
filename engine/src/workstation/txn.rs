@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -20,7 +20,7 @@ use super::{
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
     pack_storage::{PackStore, PackVersion, SubmittedPack},
     progress::Meter,
-    staging::Owner,
+    staging::{Journal, Owner},
     tuning::{CpuBudget, UploadBudget, UploadMode, UploadSample},
     zfs,
 };
@@ -173,6 +173,8 @@ struct Checkpoint {
     receipts: Vec<Receipt>,
     #[serde(default)]
     receipt_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    verification_bytes: u64,
     owned_names: Vec<String>,
     pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -188,6 +190,38 @@ struct TerminalIntent {
     staged_name: String,
     size: u64,
     sha256: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+pub(super) struct VerificationJournal<'a> {
+    stage: &'a Owner,
+    checkpoint: &'a mut Checkpoint,
+}
+
+impl VerificationJournal<'_> {
+    pub(super) fn load(
+        &self,
+        visit: impl FnMut(commit_point::VerificationBatch) -> Res<()>,
+    ) -> Res<()> {
+        self.stage.visit_records(
+            Journal::Verification,
+            self.checkpoint.verification_bytes,
+            visit,
+        )
+    }
+
+    pub(super) fn save(&mut self, batch: &commit_point::VerificationBatch) -> Res<()> {
+        let bytes = serde_json::to_vec(batch).map_err(|e| e.to_string())?;
+        self.checkpoint.verification_bytes = self.stage.append_record(
+            Journal::Verification,
+            self.checkpoint.verification_bytes,
+            &bytes,
+        )?;
+        self.checkpoint.save(self.stage)
+    }
 }
 
 impl Checkpoint {
@@ -209,7 +243,7 @@ impl Checkpoint {
             }
             _ => false,
         };
-        if !supported {
+        if !supported || (checkpoint.verification_bytes != 0 && checkpoint.manifest.is_none()) {
             return Err("unsupported receipt checkpoint".into());
         }
         Ok(Some(checkpoint))
@@ -232,7 +266,7 @@ impl Checkpoint {
 
     fn record_receipt(&mut self, stage: &Owner, receipt: &Receipt) -> Res<()> {
         let bytes = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
-        self.receipt_bytes = stage.append_receipt(self.receipt_bytes, &bytes)?;
+        self.receipt_bytes = stage.append_record(Journal::Receipts, self.receipt_bytes, &bytes)?;
         Ok(())
     }
 
@@ -263,26 +297,10 @@ impl Checkpoint {
     }
 
     fn visit_receipts(&self, stage: &Owner, mut visit: impl FnMut(Receipt)) -> Res<()> {
-        if self.receipt_bytes == 0 {
-            return Ok(());
-        }
-        let mut reader = stage.receipt_reader(self.receipt_bytes)?;
-        let mut line = Vec::new();
-        let mut remaining = self.receipt_bytes;
-        while remaining != 0 {
-            line.clear();
-            let read = reader
-                .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?;
-            if read == 0 || line.last() != Some(&b'\n') {
-                return Err("receipt journal has an incomplete committed record".into());
-            }
-            let receipt =
-                serde_json::from_slice(&line).map_err(|e| format!("pack receipt: {e}"))?;
+        stage.visit_records(Journal::Receipts, self.receipt_bytes, |receipt| {
             visit(receipt);
-            remaining -= read as u64;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn remove_staged(&mut self, stage: &Owner, name: &str) -> Res<()> {
@@ -293,7 +311,8 @@ impl Checkpoint {
 
     fn cleanup(&self, stage: &Owner) -> Res<()> {
         stage.sweep_recorded(&self.owned_names, &[])?;
-        stage.remove_receipts()?;
+        stage.remove_journal(Journal::Verification)?;
+        stage.remove_journal(Journal::Receipts)?;
         stage.remove("checkpoint")
     }
 }
@@ -1519,6 +1538,7 @@ pub fn backup(
             phase: "planned".into(),
             receipts: vec![],
             receipt_bytes: 0,
+            verification_bytes: 0,
             owned_names: vec![],
             pending: None,
             pending_packs: vec![],
@@ -1538,7 +1558,6 @@ pub fn backup(
     let key = other_key.as_ref().unwrap_or(key);
     let cfg = &plan;
     let keys = key.keys();
-    let protected = protected_sources(cfg)?;
     let mut keep = Vec::new();
     if let Some(p) = &cp.pending {
         keep.push(p.staged_name.as_str());
@@ -1586,6 +1605,7 @@ pub fn backup(
             publisher, stage, &mut cp, "start", &start_rel, &start, &deadline,
         )?;
     }
+    let needs_source_scan = cp.manifest.is_none();
     let prev = previous(publisher, &keys, &cfg.repository)?;
     let mut known = HashMap::new();
     let mut packs = BTreeMap::new();
@@ -1593,10 +1613,12 @@ pub fn backup(
         for p in &prev.packs {
             packs.insert(p.name.clone(), p.clone());
         }
-        for e in &prev.entries {
-            if let Kind::File { chunks, .. } = &e.kind {
-                for c in chunks {
-                    known.entry(c.id).or_insert_with(|| c.clone());
+        if needs_source_scan {
+            for e in &prev.entries {
+                if let Kind::File { chunks, .. } = &e.kind {
+                    for c in chunks {
+                        known.entry(c.id).or_insert_with(|| c.clone());
+                    }
                 }
             }
         }
@@ -1605,114 +1627,138 @@ pub fn backup(
     cp.visit_receipts(stage, |rec| {
         pack_receipts += 1;
         packs.insert(rec.pack.name.clone(), rec.pack);
-        for c in rec.chunks {
-            known.entry(c.id).or_insert(c);
+        if needs_source_scan {
+            for c in rec.chunks {
+                known.entry(c.id).or_insert(c);
+            }
         }
     })?;
     progress(
         &cp.run,
         format_args!("pack receipts loaded={pack_receipts}"),
     );
-    let until = pack_deadline(&cp.deadline)?;
-    let until = until.as_str();
-    let storage: &dyn PackStore = publisher;
-    let (entries, verified_packs) = std::thread::scope(|scope| {
-        let dispatch = |job, completion: Sender<PackEvent>| {
-            #[cfg(test)]
-            let fault = super::fault::context();
-            scope.spawn(move || {
-                #[cfg(test)]
-                super::fault::attach(fault);
-                let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    do_pack_job(job, stage, storage, until)
-                }))
-                .unwrap_or_else(|_| Err("pack worker panicked".into()))
-                .unwrap_or_else(PackEvent::Failed);
-                let _ = Sender::send(&completion, event);
-            });
-        };
-        let mut ingest = Ingest {
-            cfg,
-            storage,
-            stage,
-            keys: &keys,
-            cp: &mut cp,
-            known,
-            packs,
-            pack_receipts,
-            pipeline: Pipeline::new(&dispatch, uploads),
-            open: None,
-        };
-        // Hold each immutable root across both walks. The first pass only reads directory entries
-        // and stat metadata, so it need not reopen or hash file contents.
-        let sources = cfg
-            .roots
-            .iter()
-            .map(|r| zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path))
-            .collect::<Res<Vec<_>>>()?;
-        for (root, source) in cfg.roots.iter().zip(&sources) {
-            count_source(root, source, &protected, &mut meter)?;
-        }
-        meter.report(Phase::Processing);
-        let mut entries = Vec::new();
-        for (root, source) in cfg.roots.iter().zip(&sources) {
-            scan(
-                root,
-                source,
-                &protected,
-                preparation,
-                &mut ingest,
-                &mut entries,
-                &mut meter,
-            )?;
-        }
-        drop(sources); // Close the snapshot roots before the transaction can tear them down.
-        ingest.drain()?;
-        Ok::<_, String>((entries, ingest.packs))
-    })?;
-    meter.report(Phase::PreparingVerification);
-    let used: HashSet<&str> = entries
-        .iter()
-        .flat_map(|e| match &e.kind {
-            Kind::File { chunks, .. } => chunks.as_slice(),
-            _ => &[],
-        })
-        .map(|chunk| chunk.pack.as_str())
-        .collect();
-    let mut refs = used
-        .into_iter()
-        .map(|name| {
-            verified_packs
-                .get(name)
-                .cloned()
-                .ok_or_else(|| "used pack has no verified receipt".to_string())
-        })
-        .collect::<Res<Vec<_>>>()?;
-    refs.sort_by(|a, b| a.name.cmp(&b.name));
-    let manifest = Manifest {
-        schema: 1,
-        repository: cfg.repository.clone(),
-        run: cp.run.clone(),
-        packs: refs,
-        entries,
-    };
-    manifest.validate()?;
-    let cp = &mut cp;
     let manifest_rel = format!("runs/{}/tree.manifest", cp.run);
-    let manifest_receipt = if let Some(o) = &cp.manifest {
-        publisher.verify(&manifest_rel, &o.version, o.size, &o.sha256, &cp.deadline)?
+    let (manifest, manifest_receipt, verified_packs) = if let Some(o) = &cp.manifest {
+        let receipt =
+            publisher.verify(&manifest_rel, &o.version, o.size, &o.sha256, &cp.deadline)?;
+        let manifest =
+            commit_point::read_manifest(publisher, &receipt, &keys, &cfg.repository, &cp.run)?;
+        meter.total_entries = manifest.entries.len() as u64;
+        meter.done_entries = meter.total_entries;
+        meter.total_bytes = manifest.entries.iter().try_fold(0u64, |bytes, entry| {
+            let Kind::File { size, .. } = &entry.kind else {
+                return Ok(bytes);
+            };
+            bytes
+                .checked_add(*size)
+                .ok_or("manifest source byte count overflow")
+        })?;
+        meter.done_bytes = meter.total_bytes;
+        meter.report(Phase::PreparingVerification);
+        progress(
+            &cp.run,
+            format_args!("resuming from the published manifest"),
+        );
+        (manifest, receipt, packs)
     } else {
+        let protected = protected_sources(cfg)?;
+        let until = pack_deadline(&cp.deadline)?;
+        let until = until.as_str();
+        let storage: &dyn PackStore = publisher;
+        let (entries, verified_packs) = std::thread::scope(|scope| {
+            let dispatch = |job, completion: Sender<PackEvent>| {
+                #[cfg(test)]
+                let fault = super::fault::context();
+                scope.spawn(move || {
+                    #[cfg(test)]
+                    super::fault::attach(fault);
+                    let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        do_pack_job(job, stage, storage, until)
+                    }))
+                    .unwrap_or_else(|_| Err("pack worker panicked".into()))
+                    .unwrap_or_else(PackEvent::Failed);
+                    let _ = Sender::send(&completion, event);
+                });
+            };
+            let mut ingest = Ingest {
+                cfg,
+                storage,
+                stage,
+                keys: &keys,
+                cp: &mut cp,
+                known,
+                packs,
+                pack_receipts,
+                pipeline: Pipeline::new(&dispatch, uploads),
+                open: None,
+            };
+            // Hold each immutable root across both walks. The first pass only reads directory entries
+            // and stat metadata, so it need not reopen or hash file contents.
+            let sources = cfg
+                .roots
+                .iter()
+                .map(|r| zfs.snapshot_root(&r.dataset, &ingest.cp.snapshot, &r.path))
+                .collect::<Res<Vec<_>>>()?;
+            for (root, source) in cfg.roots.iter().zip(&sources) {
+                count_source(root, source, &protected, &mut meter)?;
+            }
+            meter.report(Phase::Processing);
+            let mut entries = Vec::new();
+            for (root, source) in cfg.roots.iter().zip(&sources) {
+                scan(
+                    root,
+                    source,
+                    &protected,
+                    preparation,
+                    &mut ingest,
+                    &mut entries,
+                    &mut meter,
+                )?;
+            }
+            drop(sources); // Close the snapshot roots before the transaction can tear them down.
+            ingest.drain()?;
+            Ok::<_, String>((entries, ingest.packs))
+        })?;
+        meter.report(Phase::PreparingVerification);
+        let used: HashSet<&str> = entries
+            .iter()
+            .flat_map(|e| match &e.kind {
+                Kind::File { chunks, .. } => chunks.as_slice(),
+                _ => &[],
+            })
+            .map(|chunk| chunk.pack.as_str())
+            .collect();
+        let mut refs = used
+            .into_iter()
+            .map(|name| {
+                verified_packs
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| "used pack has no verified receipt".to_string())
+            })
+            .collect::<Res<Vec<_>>>()?;
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        let manifest = Manifest {
+            schema: 1,
+            repository: cfg.repository.clone(),
+            run: cp.run.clone(),
+            packs: refs,
+            entries,
+        };
+        manifest.validate()?;
         let deadline = cp.deadline.clone();
-        upload_object(
+        let receipt = upload_object(
             publisher,
             stage,
-            cp,
+            &mut cp,
             "manifest",
             &manifest_rel,
             &deadline,
             |file| manifest.write(&keys, file),
-        )?
+        )?;
+        (manifest, receipt, verified_packs)
     };
+    let cp = &mut cp;
     progress(
         &cp.run,
         format_args!(
@@ -1721,19 +1767,23 @@ pub fn backup(
         ),
     );
     meter.total_packs = manifest.packs.len() as u64;
-    meter.report(Phase::Verifying);
+    let deadline = cp.deadline.clone();
     let proof = commit_point::build(
         publisher,
         &manifest,
         &keys,
-        &cp.deadline,
+        &deadline,
         commit_point::Evidence {
             descriptor: &descriptor,
             manifest: &manifest_receipt,
             packs: &verified_packs,
+            verification: Some(VerificationJournal {
+                stage,
+                checkpoint: cp,
+            }),
         },
         &preparation.workers,
-        || meter.pack_verified(),
+        |done| meter.packs_verified(done as u64),
     )?;
     meter.report(Phase::Publishing);
     let success_rel = format!("runs/{}/success.json", cp.run);
@@ -1897,6 +1947,7 @@ mod tests {
             phase: "held".into(),
             receipts: vec![],
             receipt_bytes: 0,
+            verification_bytes: 0,
             owned_names: vec![],
             pending: None,
             pending_packs: vec![],
@@ -2163,6 +2214,7 @@ mod tests {
             phase: "planned".into(),
             receipts: vec![],
             receipt_bytes: 0,
+            verification_bytes: 0,
             owned_names: vec![],
             pending: None,
             pending_packs: vec![],
@@ -2224,6 +2276,7 @@ mod tests {
             phase: "held".into(),
             receipts: vec![receipt(0)],
             receipt_bytes: 0,
+            verification_bytes: 0,
             owned_names: vec![],
             pending: None,
             pending_packs: vec![],
@@ -2304,6 +2357,7 @@ mod tests {
             phase: "held".into(),
             receipts: vec![],
             receipt_bytes: 0,
+            verification_bytes: 0,
             owned_names: vec![name.clone()],
             pending: None,
             pending_packs: vec![],

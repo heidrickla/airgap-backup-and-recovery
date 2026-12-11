@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::b2::{Publisher, Retained, Verified};
 use super::manifest::{Chunk, Kind, Manifest, PackRef};
+use super::txn::VerificationJournal;
+use crate::offsite::parse_rfc3339;
 use crate::store::crypto::{Keys, to_hex};
 use crate::util::Res;
 
@@ -109,6 +111,44 @@ pub struct Evidence<'a> {
     pub descriptor: &'a Verified,
     pub manifest: &'a Verified,
     pub packs: &'a BTreeMap<String, PackRef>,
+    pub verification: Option<VerificationJournal<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VerificationBatch {
+    manifest: Object,
+    packs: Vec<(usize, Retained)>,
+}
+
+impl VerificationBatch {
+    fn restore(
+        self,
+        manifest: &Verified,
+        packs: &[PackRef],
+        deadline: u64,
+        retained: &mut [Option<Retained>],
+    ) -> Res<()> {
+        if self.manifest.version != manifest.version()
+            || self.manifest.size != manifest.size()
+            || self.manifest.sha256 != manifest.digest()
+        {
+            return Err("verification journal names another manifest version".into());
+        }
+        for (index, proof) in self.packs {
+            let pack = packs
+                .get(index)
+                .ok_or("verification journal pack is outside the manifest")?;
+            if proof.version != pack.version
+                || parse_rfc3339(&proof.until).is_none_or(|until| until < deadline)
+                || retained[index].is_some()
+            {
+                return Err("invalid or duplicate pack verification record".into());
+            }
+            retained[index] = Some(proof);
+        }
+        Ok(())
+    }
 }
 
 pub fn build(
@@ -118,12 +158,13 @@ pub fn build(
     deadline: &str,
     evidence: Evidence<'_>,
     workers: &rayon::ThreadPool,
-    mut pack_verified: impl FnMut(),
+    mut report_verified: impl FnMut(usize),
 ) -> Res<Success> {
     let Evidence {
         descriptor,
         manifest,
         packs,
+        mut verification,
     } = evidence;
     m.validate()?;
     publisher.check_receipt("repository.json", descriptor)?;
@@ -161,7 +202,7 @@ pub fn build(
     }
 
     let pack_deadline = super::txn::pack_deadline(deadline)?;
-    let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<(PackRef, Retained)> {
+    let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<Retained> {
         let rel = format!("packs/{}.pack", p.name);
         let verified = publisher.verify_existing(&rel, p, &pack_deadline)?;
         let entries = publisher.read_index(p, keys)?;
@@ -177,24 +218,64 @@ pub fn build(
                 return Err("manifest extent differs from authenticated pack index".into());
             }
         }
-        Ok((verified.pack_ref(p.name.clone()), verified.retained()))
+        Ok(verified.retained())
     };
 
-    let mut actual_refs = Vec::with_capacity(checks.len());
-    let mut retained = Vec::with_capacity(checks.len());
-    // Exact-version checks are independent. Only the ordered results reach the commit record.
-    for batch in checks.chunks(32) {
-        let verified: Res<Vec<_>> = if batch.len() == 1 || workers.current_num_threads() == 1 {
-            batch.iter().map(verify).collect()
+    let mut retained = vec![None; checks.len()];
+    let required_until = parse_rfc3339(&pack_deadline).ok_or("invalid pack deadline")?;
+    if let Some(journal) = &verification {
+        journal.load(|batch| batch.restore(manifest, &m.packs, required_until, &mut retained))?;
+    }
+    let mut completed = retained.iter().flatten().count();
+    report_verified(completed);
+    // Persist successful siblings even when a different read in the same batch fails.
+    const BATCH: usize = 32;
+    for (batch_index, batch) in checks.chunks(BATCH).enumerate() {
+        let pending = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, check)| {
+                let index = batch_index * BATCH + offset;
+                retained[index].is_none().then_some((index, check))
+            })
+            .collect::<Vec<_>>();
+        let run = |&(index, check)| (index, verify(check));
+        let results: Vec<_> = if pending.len() <= 1 || workers.current_num_threads() == 1 {
+            pending.iter().map(run).collect()
         } else {
-            workers.install(|| batch.par_iter().map(verify).collect())
+            workers.install(|| pending.par_iter().map(run).collect())
         };
-        for (pack, retention) in verified? {
-            actual_refs.push(pack);
-            retained.push(retention);
-            pack_verified();
+        let mut saved = VerificationBatch {
+            manifest: manifest.into(),
+            packs: Vec::new(),
+        };
+        let mut failure = None;
+        for (index, result) in results {
+            match result {
+                Ok(proof) => saved.packs.push((index, proof)),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        if !saved.packs.is_empty() {
+            if let Some(journal) = &mut verification {
+                journal.save(&saved)?;
+            }
+            completed += saved.packs.len();
+            for (index, proof) in saved.packs {
+                retained[index] = Some(proof);
+            }
+            report_verified(completed);
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
     }
+    let retained = retained
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("pack verification is incomplete")?;
     Ok(Success {
         record: Record {
             schema: 1,
@@ -203,7 +284,7 @@ pub fn build(
             deadline: deadline.to_string(),
             descriptor: descriptor.into(),
             manifest: manifest.into(),
-            packs: actual_refs,
+            packs: m.packs.clone(),
             retained,
         },
     })

@@ -8,13 +8,30 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::digest::base64;
 use super::sigv4::{self, Creds, EMPTY_SHA256};
 use crate::util::{Res, log, unix_now};
 
 pub(crate) const MAX_GET_BYTES: usize = 16 << 20;
+const READ_ATTEMPTS: u32 = 8;
+const READ_RETRY_BUDGET: Duration = Duration::from_secs(180);
+
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .map(|date| date.duration_since(now).unwrap_or_default())
+}
+
+fn read_backoff(attempt: u32, jitter: u16) -> Duration {
+    let base_ms = 1_000 * (1u64 << attempt.min(5)).min(30);
+    Duration::from_millis(base_ms + base_ms * u64::from(jitter) / (2 * u64::from(u16::MAX)))
+}
 
 pub struct Response {
     pub status: u16,
@@ -483,8 +500,8 @@ impl Client {
         s
     }
 
-    /// One signed request. `key` is the object key ("" for the bucket); curl failures, 5xx,
-    /// 429 and 408 are tried three times with a growing pause.
+    /// One signed request. `key` is the object key ("" for the bucket). Reads can wait longer
+    /// for transient failures. Writes keep their existing retry and reconciliation behavior.
     pub fn send(
         &self,
         method: &str,
@@ -493,25 +510,64 @@ impl Client {
         extra: &[(String, String)],
         body: Body,
     ) -> Res<Response> {
+        let read = matches!(method, "GET" | "HEAD");
+        let attempts = if read { READ_ATTEMPTS } else { 3 };
+        let started = Instant::now();
+        let operation = if query.iter().any(|(name, _)| *name == "retention") {
+            " retention"
+        } else if extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+        {
+            " range"
+        } else {
+            ""
+        };
         let mut last = String::new();
-        for attempt in 0..3u32 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_secs(2u64 << attempt));
-            }
-            match self.send_once(method, key, query, extra, &body) {
+        for attempt in 0..attempts {
+            let wait = match self.send_once(method, key, query, extra, &body) {
                 Ok(r) if r.status >= 500 || r.status == 429 || r.status == 408 => {
                     last = r.why();
+                    if let Some(id) = r.header("x-amz-request-id").filter(|id| {
+                        id.len() <= 128
+                            && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    }) {
+                        last.push_str(&format!(" (request {id})"));
+                    }
+                    r.header("retry-after")
+                        .and_then(|value| retry_after(value, SystemTime::now()))
                 }
                 Ok(r) => return Ok(r),
-                Err(e) => last = e,
-            }
+                Err(e) => {
+                    last = e;
+                    None
+                }
+            };
             self.record_retry();
             log(&format!(
-                "{method} {} attempt {} failed: {}",
+                "{method}{operation} {} attempt {} failed: {}",
                 if key.is_empty() { "<bucket>" } else { key },
                 attempt + 1,
                 self.redact(&last)
             ));
+            if attempt + 1 == attempts {
+                break;
+            }
+            let delay = if read {
+                wait.unwrap_or_else(|| {
+                    read_backoff(attempt, u16::from_ne_bytes(crate::store::crypto::random()))
+                })
+            } else {
+                Duration::from_secs(4u64 << attempt)
+            };
+            if read && delay > READ_RETRY_BUDGET.saturating_sub(started.elapsed()) {
+                last.push_str(&format!(
+                    "; retry delay of {} s exceeds the read retry budget",
+                    delay.as_secs_f64()
+                ));
+                break;
+            }
+            std::thread::sleep(delay);
         }
         Err(self.redact(&last))
     }
@@ -869,6 +925,80 @@ mod tests {
             vec![("p/a&b.pack".to_string(), 12), ("p/c.snap".to_string(), 7)]
         );
         assert!(parse_list("<Contents><Key>k</Key></Contents>").is_err());
+    }
+
+    #[test]
+    fn an_exact_version_read_recovers_after_three_unavailable_responses() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            for attempt in 0..4 {
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(request.starts_with("get /bucket/pack?versionid=retained http/1.1\r\n"));
+                assert!(request.contains("range: bytes=0-1\r\n"));
+                let response: &[u8] = if attempt < 3 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok"
+                };
+                stream.get_mut().write_all(response).unwrap();
+            }
+        });
+        let mut client = Client::new(&endpoint, "bucket", "fixture", "fixture").unwrap();
+        client.reads = Some(
+            ureq::config::Config::builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .build()
+                .into(),
+        );
+        let response = client
+            .send(
+                "GET",
+                "pack",
+                &[("versionId", "retained")],
+                &[("range".into(), "bytes=0-1".into())],
+                Body::Empty,
+            )
+            .unwrap();
+        assert_eq!(response.status, 206);
+        assert_eq!(response.body, b"ok");
+        assert_eq!(client.retry_events(), 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_retry_accepts_seconds_and_http_dates_and_bounds_backoff() {
+        let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(retry_after(" 75 ", now), Some(Duration::from_secs(75)));
+        assert_eq!(
+            retry_after("Sun, 06 Nov 1994 08:50:37 GMT", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            retry_after("Sun, 06 Nov 1994 08:49:36 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert!(retry_after("later", now).is_none());
+        assert_eq!(read_backoff(0, 0), Duration::from_secs(1));
+        assert_eq!(read_backoff(1, u16::MAX), Duration::from_secs(3));
+        assert_eq!(read_backoff(7, u16::MAX), Duration::from_secs(45));
     }
 
     #[test]
