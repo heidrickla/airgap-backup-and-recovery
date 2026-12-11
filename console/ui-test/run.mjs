@@ -51,6 +51,43 @@ function chromiumBinary() {
   return null;
 }
 
+function waitForDevTools(child, profile) {
+  const readyFile = path.join(profile, "DevToolsActivePort");
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-16_384); });
+  return new Promise((resolve, reject) => {
+    const startupSeconds = 45;
+    const exited = (code, signal) => finish(new Error(`chromium exited (${code ?? signal}):\n${stderr}`));
+    const spawnFailed = (error) => finish(new Error(`chromium did not start: ${error.message}`));
+    const deadline = setTimeout(() => {
+      finish(new Error(`chromium did not publish DevToolsActivePort in ${startupSeconds} seconds:\n${stderr}`));
+    }, startupSeconds * 1000);
+    const poll = setInterval(() => {
+      try {
+        // Chromium writes the port and browser socket path inside this run's fresh profile.
+        const ready = fs.readFileSync(readyFile, "utf8").trim();
+        const match = /^([1-9]\d{0,4})\r?\n(\/devtools\/browser\/[a-f0-9-]{36})$/i.exec(ready);
+        if (match && Number(match[1]) <= 65_535) {
+          finish(null, `ws://127.0.0.1:${match[1]}${match[2]}`);
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") finish(error);
+      }
+    }, 100);
+    child.once("exit", exited);
+    child.once("error", spawnFailed);
+
+    function finish(error, url) {
+      clearInterval(poll);
+      clearTimeout(deadline);
+      child.off("exit", exited);
+      child.off("error", spawnFailed);
+      if (error) reject(error);
+      else resolve(url);
+    }
+  });
+}
+
 class Cdp {
   constructor(ws) {
     this.ws = ws;
@@ -88,7 +125,7 @@ async function main() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const origin = `http://127.0.0.1:${server.address().port}`;
   profile = fs.mkdtempSync(path.join(os.tmpdir(), "airgap-ui-test-"));
-  const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--window-size=1400,1000", "about:blank"];
+  const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profile}`, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--window-size=1400,1000", "about:blank"];
   // Chromium refuses to run as root with its sandbox; a gate may run as root.
   if (process.getuid && process.getuid() === 0) args.unshift("--no-sandbox");
   // Chromium's own scratch (its singleton socket directory) goes inside the profile, which is
@@ -100,20 +137,7 @@ async function main() {
     chrome.once("exit", r);
     chrome.once("error", r); // a spawn that failed has no exit to wait for
   });
-  const wsUrl = await new Promise((ok, fail) => {
-    let err = "";
-    const t = setTimeout(() => fail(new Error("chromium gave no DevTools address in 20 seconds:\n" + err)), 20000);
-    chrome.stderr.on("data", (b) => {
-      err += b;
-      const m = err.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) {
-        clearTimeout(t);
-        ok(m[1]);
-      }
-    });
-    chrome.on("exit", (c, sig) => fail(new Error(`chromium exited (${c ?? sig}):\n${err}`)));
-    chrome.on("error", (e) => fail(new Error(`chromium did not start: ${e.message}`)));
-  });
+  const wsUrl = await waitForDevTools(chrome, profile);
   const ws = new WebSocket(wsUrl);
   await new Promise((ok, fail) => {
     ws.onopen = ok;
