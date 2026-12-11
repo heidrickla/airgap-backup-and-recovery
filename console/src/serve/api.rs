@@ -105,6 +105,9 @@ pub struct UnitInfo {
     pub timer_active: String,
     pub enabled: String,
     pub active: String,
+    pub sub: String,
+    #[serde(skip)]
+    pub control_group: String,
     pub result: String,
     pub exit: String,
     pub started: Option<i64>,
@@ -119,6 +122,8 @@ const PROPS: &[&str] = &[
     "NextElapseUSecRealtime",
     "LastTriggerUSec",
     "ActiveState",
+    "SubState",
+    "ControlGroup",
     "UnitFileState",
     "Result",
     "ExecMainStatus",
@@ -152,6 +157,8 @@ pub fn units_from_show(text: &str, names: &[&str]) -> Vec<UnitInfo> {
                 timer_active: g(t, "ActiveState"),
                 enabled: g(t, "UnitFileState"),
                 active: g(s, "ActiveState"),
+                sub: g(s, "SubState"),
+                control_group: g(s, "ControlGroup"),
                 result: g(s, "Result"),
                 exit: g(s, "ExecMainStatus"),
                 started: parse::systemd_time(&g(s, "ExecMainStartTimestamp")),
@@ -167,8 +174,8 @@ fn systemctl() -> Result<tokio::process::Command, String> {
     crate::sys::tokio_cmd("systemctl")
 }
 
-/// The jobs' units and the engine's, read in one call: (jobs, engine units).
-async fn units() -> (Vec<UnitInfo>, Vec<UnitInfo>) {
+/// The scheduler, engine and supplementary backup services, read in one call.
+async fn units() -> (Vec<UnitInfo>, Vec<UnitInfo>, Vec<UnitInfo>) {
     let out = match systemctl() {
         Ok(mut c) => {
             c.arg("show").arg("--timestamp=unix");
@@ -177,6 +184,9 @@ async fn units() -> (Vec<UnitInfo>, Vec<UnitInfo>) {
             }
             for j in RUNNABLE_JOBS.iter().chain(engine::ENGINE_UNITS) {
                 c.arg(format!("{j}.timer")).arg(format!("{j}.service"));
+            }
+            for j in crate::progress::EXTRA_JOBS {
+                c.arg(format!("{j}.service"));
             }
             c.output()
                 .await
@@ -191,6 +201,7 @@ async fn units() -> (Vec<UnitInfo>, Vec<UnitInfo>) {
     (
         units_from_show(&out, RUNNABLE_JOBS),
         units_from_show(&out, engine::ENGINE_UNITS),
+        units_from_show(&out, crate::progress::EXTRA_JOBS),
     )
 }
 
@@ -667,6 +678,7 @@ pub struct Gathered {
     pub inv: Inventory,
     pub units: Vec<UnitInfo>,
     pub engine_units: Vec<UnitInfo>,
+    pub extra_backup_units: Vec<UnitInfo>,
     pub ev: engine::EngineView,
     pub assets: Vec<Asset>,
     pub actions: Vec<ActResult>,
@@ -681,7 +693,7 @@ pub struct Gathered {
 
 pub async fn gather() -> Gathered {
     let inv = load_inventory().unwrap_or_default();
-    let (units, engine_units) = units().await;
+    let (units, engine_units, extra_backup_units) = units().await;
     let t = now();
     let ev = engine_view(&inv).await;
     let mut assets = assets(&inv, &units, t, &out_of_scope());
@@ -708,6 +720,7 @@ pub async fn gather() -> Gathered {
         inv,
         units,
         engine_units,
+        extra_backup_units,
         ev,
         assets,
         actions,
@@ -787,7 +800,24 @@ pub fn status_doc(g: &Gathered) -> serde_json::Value {
 
 /// Everything the page shows, in one document.
 pub async fn build_overview(who: &str) -> serde_json::Value {
-    overview_doc(&gather().await, who)
+    let g = gather().await;
+    let mut doc = overview_doc(&g, who);
+    doc["backup_progress"] = json!(backup_progress(&g, CONSOLE_CONFIG, BACKUP_PROGRESS));
+    doc
+}
+
+fn backup_progress(g: &Gathered, config: &str, state_dir: &str) -> crate::progress::View {
+    crate::progress::view(
+        g.t,
+        g.units
+            .iter()
+            .chain(&g.engine_units)
+            .chain(&g.extra_backup_units),
+        &g.inv.runs,
+        &g.actions,
+        config,
+        state_dir,
+    )
 }
 
 /// The overview document from what was gathered: the one shape the page reads, which the UI
@@ -1607,6 +1637,7 @@ mod tests {
             inv: i,
             units,
             engine_units,
+            extra_backup_units: vec![],
             ev,
             assets,
             actions,
@@ -1619,7 +1650,53 @@ mod tests {
                 ca: &scripts[2],
             }),
         };
-        let doc = overview_doc(&g, "ui-test");
+        let mut doc = overview_doc(&g, "ui-test");
+        let capture = crate::testdir::TempDir::new("progress-fixture");
+        let config = capture.join("config.json");
+        let desktop = capture.join("desktop");
+        std::fs::create_dir(&desktop).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"backup_progress_hosts":{"desktop":"Workstation","offline":"Offsite worker"}}"#,
+        )
+        .unwrap();
+        std::fs::write(desktop.join("status.json"), json!({
+            "observed_at": t - 5,
+            "job": {"phase": "running", "started": t - 600, "read_bytes": 18_000_000_000u64, "written_bytes": 6_000_000_000u64},
+        }).to_string()).unwrap();
+        let job = g
+            .units
+            .iter()
+            .find(|u| u.job == "vm-image-backup")
+            .unwrap()
+            .clone();
+        let mut g = g;
+        let job = UnitInfo {
+            active: "activating".into(),
+            sub: "start".into(),
+            started: Some(t - 60),
+            ..job
+        };
+        // Recent, same-unit runs are comparable. The remote writer has no historical estimate.
+        g.extra_backup_units.push(job);
+        g.inv.runs.retain(|h| h.job != "vm-image-backup");
+        g.inv.runs.push(crate::model::JobRuns {
+            job: "vm-image-backup".into(),
+            source: "history".into(),
+            runs: (1..=3)
+                .map(|i| crate::model::Run {
+                    started: t - i * 1000,
+                    duration_s: Some(180),
+                    result: "success".into(),
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        doc["backup_progress"] = json!(backup_progress(
+            &g,
+            config.to_str().unwrap(),
+            capture.0.to_str().unwrap()
+        ));
         // The status summary carries the alert mail's keys and each asset's own verdict.
         let st = status_doc(&g);
         assert_eq!(st["alerts"].as_array().unwrap().len(), g.alerts.len());

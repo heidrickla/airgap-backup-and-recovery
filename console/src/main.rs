@@ -20,6 +20,7 @@ mod measure;
 mod model;
 mod parse;
 mod paths;
+mod progress;
 mod ratio;
 mod reconcile;
 mod recovery;
@@ -39,13 +40,14 @@ fn main() -> ExitCode {
         Some("serve") => serve::main(),
         Some("b2-metrics") => b2meta::main(),
         Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
+        Some("backup-progress") => progress::command(&args[2..]),
         Some("overview") => serve::print_overview(),
         Some("act") => act::main(args.get(2)),
         Some("guest-serve") => engine_act::guest_serve(args.get(2)),
         Some("guest-stop") => engine_act::guest_stop(args.get(2)),
         _ => {
             eprintln!(
-                "usage: airgap-console serve | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | guest-serve <instance> | guest-stop <instance>"
+                "usage: airgap-console serve | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
             );
             ExitCode::from(2)
         }

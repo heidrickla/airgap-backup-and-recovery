@@ -1,6 +1,7 @@
 //! Fixed locations on the backups VM. One place, so the units, the polkit rule and the code agree.
 
 pub const STATE_DIR: &str = "/var/lib/airgap-console";
+pub const BACKUP_PROGRESS: &str = "/var/lib/airgap-backup-progress";
 pub const INVENTORY: &str = "/var/lib/airgap-console/inventory.json";
 /// Facts the inventory keeps between runs (first sight of a recovery point and its disk figures).
 pub const POINTS_STATE: &str = "/var/lib/airgap-console/points-state.json";

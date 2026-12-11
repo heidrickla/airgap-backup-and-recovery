@@ -105,6 +105,38 @@ function renderHeader(d) {
   $("user").textContent = d.user;
 }
 
+function renderBackupProgress(d) {
+  const { jobs, unavailable } = d.backup_progress ?? {
+    jobs: [], unavailable: [{ host: "Backup server", last_seen: null }],
+  };
+  $("backup-progress-count").textContent = jobs.length ? `${jobs.length} in progress` : "";
+  const phase = { starting: "Starting", running: "Running", finishing: "Finishing" };
+  const rows = jobs.map((job) => {
+    const elapsed = job.started == null ? null : Math.max(0, d.now - job.started);
+    const timing = job.estimate
+      ? `<b>About ${esc(dur(job.estimate.finish - d.now))} left</b><span>${esc(when(job.estimate.finish))} CT, based on ${esc(job.estimate.samples)} successful runs</span>`
+      : "<b>ETA unavailable</b><span>No reliable completion estimate</span>";
+    const activity = [
+      job.read_bytes == null ? null : `${gb(job.read_bytes)} read`,
+      job.written_bytes == null ? null : `${gb(job.written_bytes)} written`,
+    ].filter(Boolean);
+    const rate = elapsed >= 60 && job.written_bytes > 0
+      ? ` · ${gb(job.written_bytes / elapsed)}/s avg written` : "";
+    const updated = `Updated ${when(job.observed_at)} CT`;
+    return `<li class="backup-progress-row">
+      <div><b>${esc(job.name)}</b><span>${esc(job.host)}</span></div>
+      <div><b>${esc(phase[job.phase] || "In progress")}</b><span>${elapsed == null ? "Start time unavailable" : esc(dur(elapsed)) + " elapsed"}</span></div>
+      <div>${timing}</div>
+      <div><b>${activity.length ? esc(activity.join(" / ")) : esc(updated)}</b>
+        ${activity.length ? `<span>Local disk I/O since start${esc(rate)}</span><span>${esc(updated)}</span>` : ""}</div>
+    </li>`;
+  }).join("");
+  const missing = unavailable.map(({ host, last_seen }) =>
+    `<p class="backup-progress-note warn">${esc(host)} status unavailable${last_seen ? ` (last seen ${esc(when(last_seen))} CT)` : ""}.</p>`).join("");
+  const empty = unavailable.length ? "No active backups reported by available hosts." : "No backups are running.";
+  $("backup-progress-data").innerHTML = (rows ? `<ul class="backup-progress-list">${rows}</ul>` : `<p class="backup-progress-note">${empty}</p>`) + missing;
+}
+
 function renderKpis(d) {
   const inv = d.inventory, now = d.now;
   const vmPts = inv.b2.vms.reduce((n, v) => n + v.points.length, 0);
@@ -396,7 +428,7 @@ async function load() {
   D = r;
   D.sent = sent;
   staleCheck();
-  const parts = [renderHeader, renderKpis, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace];
+  const parts = [renderHeader, renderKpis, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace];
   for (const f of parts) {
     try { f(D); } catch (e) { console.error(f.name, e); }
   }
@@ -408,6 +440,10 @@ async function load() {
 // reply that took long to arrive is no fresher for it.
 function staleCheck() {
   const s = D && D.valid_until != null && D.now + (performance.now() - D.sent) / 1000 > D.valid_until;
+  const progressStale = D && performance.now() - D.sent > 90000;
+  $("backup-progress-stale").hidden = !progressStale;
+  $("backup-progress-data").hidden = !!progressStale;
+  $("backup-progress-count").hidden = !!progressStale;
   $("stale").hidden = !s;
   if (s) $("stale").textContent = `Stale since ${when(D.valid_until)}: the figures below are from the overview served ${when(D.now)}, and no newer one has arrived.`;
 }

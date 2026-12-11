@@ -182,6 +182,20 @@ async function main() {
     expect(errs.length === 0, "errors: " + errs.join(" | "));
   });
 
+  await check("active backups show measured activity, historical estimates, and unavailable sources", async () => {
+    const rows = await evaluate(`[...document.querySelectorAll(".backup-progress-row")].map((r) => r.innerText)`);
+    expect(rows.some((r) => r.includes("Workstation") && r.includes("ETA unavailable") && r.includes("6.0 GB written") && r.includes("Local disk I/O")), JSON.stringify(rows));
+    expect(rows.some((r) => r.includes("VM image export") && r.includes("2 min left") && r.includes("3 successful runs")), JSON.stringify(rows));
+    expect(await evaluate(`document.querySelector("#backup-progress-data").innerText.includes("Offsite worker status unavailable")`), "missing offline source");
+    const empty = await evaluate(`(() => {
+      renderBackupProgress({backup_progress: {jobs: [], unavailable: []}});
+      const text = document.querySelector("#backup-progress-data").innerText;
+      renderBackupProgress(D);
+      return text;
+    })()`);
+    expect(empty === "No backups are running.", empty);
+  });
+
   await check("a click on a run row opens its detail box under it, a refresh keeps it, a second click closes it", async () => {
     const sel = 'tr[data-open="run:20261117-010000"]';
     const box = `(() => { const n = document.querySelector('${sel}')?.nextElementSibling; return n && n.classList.contains("detail") ? n.textContent : null; })()`;
@@ -237,7 +251,7 @@ async function main() {
 
   await check("the card order is as it started", async () => {
     const o = await evaluate(`[...document.querySelector(".grid").children].map((c) => c.dataset.card).filter(Boolean).join(",")`);
-    const first = "kpi-points,kpi-vm,kpi-offsite,kpi-next,posture";
+    const first = "kpi-points,kpi-vm,kpi-offsite,kpi-next,backup-progress,posture";
     expect(o.startsWith(first), "the order moved: " + o);
   });
   await check("a failed live fix that is not pending shows as needing a person, never as a retry", async () => {

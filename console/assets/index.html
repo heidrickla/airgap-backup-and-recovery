@@ -281,6 +281,14 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   table.jobs td[data-l]::before{content:attr(data-l) "  ";color:var(--faint);font-size:10px;letter-spacing:.1em;text-transform:uppercase}
   table.jobs tr:hover td{background:none}
 }
+.backup-progress-list{margin:0;padding:0;list-style:none}
+.backup-progress-row{display:grid;grid-template-columns:minmax(0,1.25fr) repeat(2,minmax(0,1fr)) minmax(0,1.4fr);gap:12px 24px;padding:12px 0;border-top:1px solid var(--line)}
+.backup-progress-row b,.backup-progress-row span{display:block;overflow-wrap:anywhere}
+.backup-progress-row span,.backup-progress-note{color:var(--dim);font-size:12px}
+.backup-progress-note{margin:6px 0 0}
+.backup-progress-note.warn{color:var(--amber)}
+@media(max-width:850px){.backup-progress-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}}
+@media(max-width:400px){.backup-progress-row{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
@@ -310,6 +318,14 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <div class="card s3 kpi" data-card="kpi-vm"><h2><i></i>Newest VM image</h2><div class="v" id="k-vm">-</div><div class="l" id="k-vm-l"></div><div class="bar"><b id="k-vm-bar"></b></div></div>
   <div class="card s3 kpi" data-card="kpi-offsite" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page"><h2><i></i>Offsite (B2, encrypted)</h2><div class="v" id="k-b2">-</div><div class="l" id="k-b2-l"></div></div>
   <div class="card s3 kpi" data-card="kpi-next"><h2><i></i>Next job</h2><div class="v" id="k-next">-</div><div class="l" id="k-next-l"></div></div>
+
+  <section class="card s12" data-card="backup-progress" aria-labelledby="backup-progress-title">
+    <h2 id="backup-progress-title"><i></i>Backups in progress<span class="r" id="backup-progress-count"></span></h2>
+    <p class="backup-progress-note warn" id="backup-progress-stale" hidden>Live status is out of date. Waiting for the Console to refresh.</p>
+    <div id="backup-progress-data">
+      <p class="backup-progress-note">Checking backup status…</p>
+    </div>
+  </section>
 
   <div class="card s4" data-card="posture">
     <h2><i></i>Protection posture</h2>
