@@ -1606,18 +1606,18 @@ pub fn backup(
         )?;
     }
     let needs_source_scan = cp.manifest.is_none();
-    let prev = previous(publisher, &keys, &cfg.repository)?;
     let mut known = HashMap::new();
     let mut packs = BTreeMap::new();
-    if let Some(prev) = &prev {
-        for p in &prev.packs {
-            packs.insert(p.name.clone(), p.clone());
+    // Release the previous tree before building or reopening the current manifest.
+    if let Some(prev) = previous(publisher, &keys, &cfg.repository)? {
+        for p in prev.packs {
+            packs.insert(p.name.clone(), p);
         }
         if needs_source_scan {
-            for e in &prev.entries {
-                if let Kind::File { chunks, .. } = &e.kind {
+            for e in prev.entries {
+                if let Kind::File { chunks, .. } = e.kind {
                     for c in chunks {
-                        known.entry(c.id).or_insert_with(|| c.clone());
+                        known.entry(c.id).or_insert(c);
                     }
                 }
             }
