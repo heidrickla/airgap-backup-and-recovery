@@ -433,35 +433,65 @@ fn valid_run(run: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn committed_points(services: &[String], request_units: bool) -> Option<Vec<CommittedPoint>> {
-    #[derive(Deserialize)]
-    struct CommitLine {
-        #[serde(rename = "MESSAGE")]
-        message: String,
-        #[serde(rename = "__REALTIME_TIMESTAMP")]
-        timestamp: String,
+// An indexed slice match also finds request instances after they unload. Expanding
+// a unit glob enumerates the entire journal on every workstation heartbeat.
+fn commit_matches(services: &[String], request_slice: Option<&str>) -> Vec<String> {
+    let mut filters = vec!["_UID=0".to_string()];
+    filters.extend(services.iter().map(|unit| format!("_SYSTEMD_UNIT={unit}")));
+    if let Some(slice) = request_slice {
+        filters.extend([
+            "+".into(),
+            "_UID=0".into(),
+            format!("_SYSTEMD_SLICE={slice}"),
+        ]);
     }
+    filters
+}
+
+fn journal_point(line: &str, services: &[String], requests: bool) -> Option<CommittedPoint> {
+    #[derive(Deserialize)]
+    struct CommitLine<'a> {
+        #[serde(rename = "_SYSTEMD_UNIT")]
+        unit: &'a str,
+        #[serde(rename = "_UID")]
+        uid: &'a str,
+        #[serde(rename = "MESSAGE")]
+        message: &'a str,
+        #[serde(rename = "__REALTIME_TIMESTAMP")]
+        timestamp: &'a str,
+    }
+    let line: CommitLine = serde_json::from_str(line).ok()?;
+    if line.uid != "0"
+        || !(services.iter().any(|unit| unit == line.unit)
+            || requests && crate::workstation_ops::backup_request_id(line.unit).is_some())
+    {
+        return None;
+    }
+    let run = line.message.strip_prefix(COMMIT_PREFIX)?;
+    let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
+    (time > 0 && valid_run(run)).then(|| CommittedPoint {
+        run: run.into(),
+        time,
+    })
+}
+
+fn committed_points(
+    services: &[String],
+    request_slice: Option<&str>,
+) -> Option<Vec<CommittedPoint>> {
     let output = crate::sys::cmd("journalctl")
         .ok()?
         .args([
             "--quiet",
             "--no-pager",
             "--output=json",
-            "--output-fields=MESSAGE,__REALTIME_TIMESTAMP",
+            "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,__REALTIME_TIMESTAMP",
             "--lines=12",
             "--since=-30days",
             "--grep",
             &format!("^{COMMIT_PREFIX}"),
         ])
-        .args(
-            services
-                .iter()
-                .flat_map(|service| ["--unit", service.as_str()]),
-        )
-        // Completed request instances may already be unloaded. Their journal still carries
-        // recovery points for the whole display window.
-        .args(request_units.then_some("--unit=airgap-workstation-request@*.service"))
-        .arg("_UID=0")
+        .args(commit_matches(services, request_slice))
         .output()
         .ok()?;
     if !output.status.success() || output.stdout.len() as u64 > MAX_REPORT * MAX_POINTS as u64 {
@@ -471,12 +501,7 @@ fn committed_points(services: &[String], request_units: bool) -> Option<Vec<Comm
         std::str::from_utf8(&output.stdout)
             .ok()?
             .lines()
-            .filter_map(|line| {
-                let line: CommitLine = serde_json::from_str(line).ok()?;
-                let run = line.message.strip_prefix(COMMIT_PREFIX)?.to_string();
-                let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
-                (time > 0 && valid_run(&run)).then_some(CommittedPoint { run, time })
-            })
+            .filter_map(|line| journal_point(line, services, request_slice.is_some()))
             .take(MAX_POINTS)
             .collect(),
     )
@@ -519,13 +544,13 @@ fn journal_receipt(line: &str, observed: i64) -> Option<RequestReceipt> {
     receipt.valid(observed).then_some(receipt)
 }
 
-fn request_receipts(t: i64) -> Vec<RequestReceipt> {
+fn request_receipts(t: i64, slice: &str) -> Vec<RequestReceipt> {
     let output = crate::sys::cmd("journalctl")
         .and_then(|mut cmd| cmd.args([
             "--quiet", "--no-pager", "--output=json",
             "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,__REALTIME_TIMESTAMP",
             "--since=-2days", "--lines=12", "--reverse",
-            "--unit=airgap-workstation-request@*.service", "--grep", "^tree backup receipt: ", "_UID=0",
+            "--grep", "^tree backup receipt: ", "_UID=0", &format!("_SYSTEMD_SLICE={slice}"),
         ]).output().map_err(|e| e.to_string()))
         .ok();
     let Some(output) = output.filter(|o| o.status.success() && o.stdout.len() <= 64 * 1024) else {
@@ -704,6 +729,13 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
     if request_receipts_enabled {
         services.extend(crate::workstation_ops::active_backup_request_units());
     }
+    // Inspect the template's configured slice without launching a request.
+    let probe = request_receipts_enabled.then(|| {
+        format!(
+            "{}observer.service",
+            crate::workstation_ops::REQUEST_UNIT_PREFIX
+        )
+    });
     // systemctl show can exit nonzero for a missing fallback unit while still returning all
     // requested states. Accept only a recognizable state for each named service.
     let out = crate::sys::cmd("systemctl")?
@@ -711,11 +743,20 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
             "show",
             "--timestamp=unix",
             "-p",
-            "Id,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup,InvocationID",
+            "Id,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup,InvocationID,Slice",
         ])
         .args(&services)
+        .args(&probe)
         .output()?;
     let units = crate::parse::systemctl_show(std::str::from_utf8(&out.stdout)?);
+    let request_slice = probe.as_ref().and_then(|id| {
+        units
+            .iter()
+            .find(|u| u.get("Id") == Some(id))?
+            .get("Slice")
+            .map(String::as_str)
+            .filter(|s| s.ends_with(".slice"))
+    });
     let t = now();
     let mut job = None;
     for service in &services {
@@ -752,17 +793,15 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
     Ok(Report {
         observed_at: t,
         job,
-        committed_points: committed_points(&services, request_receipts_enabled)
+        committed_points: committed_points(&services, request_slice)
             .unwrap_or_default()
             .into_iter()
             .filter(|point| point.time <= t)
             .collect(),
         request_receipts: request_receipts_enabled,
-        receipts: if request_receipts_enabled {
-            request_receipts(t)
-        } else {
-            vec![]
-        },
+        receipts: request_slice
+            .map(|slice| request_receipts(t, slice))
+            .unwrap_or_default(),
     })
 }
 
@@ -819,6 +858,60 @@ pub fn command(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_matches_are_indexed_and_require_root_in_both_branches() {
+        let units = ["tree.service".into(), "resume.service".into()];
+        assert_eq!(
+            commit_matches(&units, None),
+            [
+                "_UID=0",
+                "_SYSTEMD_UNIT=tree.service",
+                "_SYSTEMD_UNIT=resume.service"
+            ]
+        );
+        assert_eq!(
+            commit_matches(&units, Some("backup.slice")),
+            [
+                "_UID=0",
+                "_SYSTEMD_UNIT=tree.service",
+                "_SYSTEMD_UNIT=resume.service",
+                "+",
+                "_UID=0",
+                "_SYSTEMD_SLICE=backup.slice"
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_slice_only_contributes_commits_from_valid_request_instances() {
+        let units = ["tree.service".into()];
+        let request = "airgap-workstation-request@20261213T010203-abcdef.service";
+        let entry = |unit: &str, uid: &str| {
+            serde_json::json!({
+                "_SYSTEMD_UNIT":unit, "_UID":uid, "__REALTIME_TIMESTAMP":"1200000000",
+                "MESSAGE":"tree backup committed: 20261213-010203-abcdef12",
+            })
+            .to_string()
+        };
+        assert_eq!(
+            journal_point(&entry("tree.service", "0"), &units, false)
+                .unwrap()
+                .time,
+            1200
+        );
+        assert!(journal_point(&entry(request, "0"), &units, true).is_some());
+        assert!(journal_point(&entry(request, "0"), &units, false).is_none());
+        for name in [request, "tree.service"] {
+            assert!(journal_point(&entry(name, "1000"), &units, true).is_none());
+        }
+        for name in [
+            "other.service",
+            "airgap-workstation-request@observer.service",
+        ] {
+            assert!(journal_point(&entry(name, "0"), &units, true).is_none());
+        }
+    }
 
     #[test]
     fn journal_proof_requires_the_exact_request_unit_and_trusted_invocation() {
