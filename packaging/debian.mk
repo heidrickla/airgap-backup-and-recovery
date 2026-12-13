@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 1
+revision := 2
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -72,6 +72,7 @@ deb:
 	mv -f "$$dir/$(name)" "$(out)/$(name)"
 	(cd "$(out)" && sha256sum "$(name)" > "$(name).sha256")
 	echo "Built $(out)/$(name)"
+	cat "$(out)/$(name).sha256"
 
 check: deb
 	dir=$$(mktemp -d "$(out)/smoke.XXXXXXXX")

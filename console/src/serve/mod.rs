@@ -12,6 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -114,18 +115,27 @@ fn config_from(env: &HashMap<String, String>) -> Result<Config, String> {
     })
 }
 
+fn write_overview(mut out: impl Write, data: &serde_json::Value) -> io::Result<()> {
+    // A pipeline reader can finish early, for example when using head.
+    match writeln!(out, "{data}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 /// `airgap-console overview`: the page's data as JSON on stdout, for checking from a shell.
 pub fn print_overview() -> ExitCode {
-    match tokio::runtime::Builder::new_current_thread()
+    let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => {
-            println!("{}", rt.block_on(api::build_overview("shell")));
-            ExitCode::SUCCESS
-        }
+        .and_then(|rt| {
+            let data = rt.block_on(api::build_overview("shell"));
+            write_overview(io::stdout().lock(), &data)
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("overview: {e}");
+            let _ = writeln!(io::stderr().lock(), "overview: {e}");
             ExitCode::FAILURE
         }
     }
@@ -271,7 +281,26 @@ async fn security_headers(mut r: Response) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, PAGE, SCRIPT, config_from};
+    use super::{HashMap, PAGE, SCRIPT, config_from, write_overview};
+
+    #[test]
+    fn overview_preserves_one_json_line_and_reports_short_writes() {
+        let data = serde_json::json!({"jobs": 13});
+        let mut buf = Vec::new();
+        write_overview(&mut buf, &data).unwrap();
+        assert_eq!(buf, b"{\"jobs\":13}\n");
+        let mut short = [0u8; 3];
+        let err = write_overview(&mut short[..], &data).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overview_allows_the_reader_to_close_early() {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        write_overview(writer, &serde_json::json!({"jobs": 13})).unwrap();
+    }
 
     /// Sign-in is not set up without the site file's callbacks and CA bundle: `serve` stops
     /// naming the file and the key, rather than guessing a redirect URI.
