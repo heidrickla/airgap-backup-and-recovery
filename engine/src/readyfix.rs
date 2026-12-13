@@ -933,6 +933,11 @@ const PS_HEAD: &str = "$ErrorActionPreference = 'Stop'\n$svc = 'HKLM:\\SYSTEM\\C
 
 fn msi_step(id: &'static str, what: &str, msi: &str, done_test: &str, check: &str) -> Step {
     let remote = format!("{WIN_TEMP}\\airgap-{msi}");
+    let register = if msi == VIRTIO_MSI {
+        include_str!("win_driver_services.ps1")
+    } else {
+        ""
+    };
     Step {
         id,
         what: what.into(),
@@ -942,7 +947,8 @@ function Done {{ {done_test} }}
 if (Done) {{ '{what}: already installed'; exit 0 }}
 $p = Start-Process msiexec.exe -ArgumentList '/i','"{remote}"','/qn','/norestart','/l*v','"{WIN_TEMP}\airgap-{id}.log"' -Wait -PassThru
 if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ Fail "msiexec exit $($p.ExitCode); its log is {WIN_TEMP}\airgap-{id}.log" }}
-if (-not (Done)) {{ Fail '{check}' }}
+{register}
+if (-not (Done)) {{ Fail "{check}" }}
 '{what}: installed'
 "#
         ),
@@ -955,8 +961,23 @@ fn win_drivers() -> Step {
         "virtio-drivers",
         "virtio-win drivers",
         VIRTIO_MSI,
-        "@(@('vioscsi','viostor','netkvm') | Where-Object { -not ((Test-Path \"$svc\\$_\") -and (Test-Path \"$env:SystemRoot\\System32\\drivers\\$_.sys\")) }).Count -eq 0",
-        "vioscsi, viostor or netkvm is still not installed after the MSI",
+        // Windows 11 drivers can run directly from DriverStore (INF DIRID 13).
+        // Check the registered image, just as the offline SYSTEM hive reader does.
+        r#"
+$missing = foreach ($d in 'vioscsi','viostor','netkvm') {
+    if (-not (Test-Path -LiteralPath "$svc\$d")) { "$d service"; continue }
+    $path = [string](Get-ItemProperty -LiteralPath "$svc\$d").ImagePath
+    if (-not $path) { $path = "System32\drivers\$d.sys" }
+    $path = [Environment]::ExpandEnvironmentVariables($path.Trim('"'))
+    $path = $path -replace '^\\SystemRoot\\', "$env:SystemRoot\" -replace '^\\\?\?\\', ''
+    if ($path -match '^System32\\') { $path = "$env:SystemRoot\$path" }
+    if (-not $path.StartsWith("$env:SystemRoot\System32\", [StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath $path -PathType Leaf)) { "$d image" }
+}
+$script:missingDrivers = $missing -join ', '
+return -not $missing
+"#,
+        "missing after the VirtIO MSI: $script:missingDrivers",
     )
 }
 

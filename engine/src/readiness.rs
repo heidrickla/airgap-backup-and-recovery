@@ -1415,6 +1415,13 @@ menuentry 'Rescue' --id rescue {\n linux /vmlinuz-rescue root=UUID=rescue ro\n}\
     #[test]
     fn driver_paths() {
         assert_eq!(
+            driver_path(
+                Some(r"\SystemRoot\System32\DriverStore\FileRepository\vioscsi.inf_amd64_123\vioscsi.sys"),
+                "vioscsi"
+            ).as_deref(),
+            Some("/Windows/System32/DriverStore/FileRepository/vioscsi.inf_amd64_123/vioscsi.sys")
+        );
+        assert_eq!(
             driver_path(None, "viostor").as_deref(),
             Some("/Windows/System32/drivers/viostor.sys")
         );

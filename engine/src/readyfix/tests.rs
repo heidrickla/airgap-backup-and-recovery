@@ -1206,6 +1206,19 @@ fn the_plan_follows_the_report_and_refuses_what_it_cannot_trust() {
         ]
     );
     assert_eq!(p.steps[0].uploads[0].0, Path::new(MSI_DIR).join(VIRTIO_MSI));
+    let drivers = &p.steps[0].script;
+    assert!(drivers.contains(".ImagePath"));
+    let install = drivers.find("Start-Process msiexec").unwrap();
+    let verify = drivers.find("Get-AuthenticodeSignature").unwrap();
+    let register = drivers
+        .find("::SetupInstallServicesFromInfSection")
+        .unwrap();
+    assert!(install < verify && verify < register);
+    assert!(
+        !p.steps[1]
+            .script
+            .contains("SetupInstallServicesFromInfSection")
+    );
     assert!(
         p.steps[3]
             .script
