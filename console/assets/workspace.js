@@ -57,18 +57,13 @@ function setView(v) {
   $("v-backblaze").hidden = v !== "backblaze";
   $("v-points").hidden = v !== "points";
   for (const view of ["inventory","jobs","storage","operations"]) {
-    const tab = $(`nav-${view}`);
     $(`v-${view}`).hidden = v !== view;
-    tab.classList.toggle("on", v === view);
-    if (v === view) tab.setAttribute("aria-current", "page");
-    else tab.removeAttribute("aria-current");
   }
   $("nav-home").hidden = home;
-  $("nav-protect").classList.toggle("on", v === "protect");
-  $("nav-restore").classList.toggle("on", v === "restore");
-  for (const page of ["protect","restore"]) {
-    const button = $("nav-"+page);
-    if (v === page) button.setAttribute("aria-current","page");
+  for (const button of document.querySelectorAll("nav.views button[data-view]")) {
+    const current = !button.hidden && v === button.dataset.view;
+    button.classList.toggle("on", current);
+    if (current) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
   $("tab-protect").setAttribute("aria-selected", String(v === "protect"));
