@@ -54,6 +54,7 @@ airgap-engine init                        create the store key (if absent) and t
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine cephfs-backup <name> <snapshot-subtree>
+airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
 airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
@@ -281,6 +282,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
         )
         .map(|_| true),
         ("init", []) => init().map(|_| true),
+        ("image-online", [name, lv]) => changed::online(name, lv).map(|_| true),
         ("image-backup", [kind, name, path, rest @ ..]) if rest.len() <= 1 => {
             changed::backup(kind, name, Path::new(path), rest.first().copied()).map(|_| true)
         }

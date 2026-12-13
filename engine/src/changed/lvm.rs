@@ -1,6 +1,6 @@
 //! Incremental reads from two retained, active, read-only LVM thin snapshots.
 //! Keep both snapshots unchanged through the read. Only the pool metadata
-//! snapshot belongs to this adapter. The caller owns the thin LVs.
+//! snapshot belongs to the delta adapter. Online capture owns one transient thin LV.
 
 use crate::exec::{self, Spec};
 use crate::util::Res;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ fn read(path: &str) -> Res<String> {
 }
 
 fn command(program: &str, args: &[&str]) -> Res<String> {
-    let spec = if args[0] == "message" {
+    let spec = if args[0] == "message" || matches!(program, "lvcreate" | "lvremove") {
         Spec::change(program, Duration::from_secs(30))
     } else {
         Spec::read(program, Duration::from_secs(30))
@@ -101,6 +102,152 @@ fn uuid(row: &Value, key: &str) -> Res<String> {
         return Err(format!("no valid {key} for this thin snapshot"));
     }
     Ok(id)
+}
+
+fn report(target: &str) -> Res<Value> {
+    let data = command(
+        "lvs",
+        &[
+            "--reportformat",
+            "json",
+            "--units",
+            "b",
+            "--nosuffix",
+            "-o",
+            "lv_name,lv_uuid,lv_attr,lv_tags,lv_size,origin_uuid,pool_lv,data_percent,metadata_percent",
+            target,
+        ],
+    )?;
+    let json: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+    match json["report"][0]["lv"].as_array().map(Vec::as_slice) {
+        Some([row]) => Ok(row.clone()),
+        _ => Err(format!("expected exactly one logical volume for {target}")),
+    }
+}
+
+fn check_space(origin: &Value, pool: &Value) -> Res<()> {
+    let field = |v: &Value, k: &str| v[k].as_str().and_then(|s| s.parse::<f64>().ok()).ok_or(BAD);
+    let size = field(origin, "lv_size")?;
+    let capacity = field(pool, "lv_size")?;
+    let used = field(pool, "data_percent")?;
+    let metadata = field(pool, "metadata_percent")?;
+    if !(size > 0.0
+        && capacity.is_finite()
+        && (0.0..80.0).contains(&metadata)
+        && (0.0..90.0).contains(&used)
+        && capacity * (90.0 - used) / 100.0 >= size)
+    {
+        return Err("thin pool needs room for a full volume of changes plus reserve".into());
+    }
+    Ok(())
+}
+
+fn owned(row: &Value, origin: &str, tag: &str) -> bool {
+    row["origin_uuid"] == origin
+        && row["lv_attr"].as_str().is_some_and(|a| a.starts_with("Vr"))
+        && row["lv_tags"]
+            .as_str()
+            .is_some_and(|s| s.split(',').any(|v| v == tag))
+}
+
+// A transient snapshot supplies one crash-consistent volume. Retained
+// snapshots for incremental pairs still belong to image-backup's caller.
+pub(crate) fn online(name: &str, target: &str) -> Res<()> {
+    let valid = crate::paths::valid_vm_name;
+    let (vg, lv) = target.split_once('/').ok_or("expected VG/LV")?;
+    if !valid(vg) || !valid(lv) || !valid(name) || !valid(&format!("lvm-{name}")) {
+        return Err("invalid source or backup name".into());
+    }
+    let _engine = crate::util::engine_lock()?;
+    let origin = report(target)?;
+    let attr = origin["lv_attr"].as_str().unwrap_or_default();
+    let pool = origin["pool_lv"]
+        .as_str()
+        .filter(|s| valid(s))
+        .ok_or("expected thin volume")?;
+    if !attr.starts_with("Vw") || attr.as_bytes().get(4) != Some(&b'a') || origin["lv_name"] != lv {
+        return Err("expected an active writable thin volume".into());
+    }
+    let id = origin["lv_uuid"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or(BAD)?;
+    check_space(&origin, &report(&format!("{vg}/{pool}"))?)?;
+    let tag = format!(
+        "airgap_{}",
+        crate::store::crypto::to_hex(&crate::store::crypto::random::<12>())
+    );
+    let snapshot = format!("{vg}/{tag}");
+    eprintln!("creating temporary read-only snapshot {snapshot}");
+    command(
+        "lvcreate",
+        &[
+            "--snapshot",
+            "-pr",
+            "-kn",
+            "-ay",
+            "--addtag",
+            &tag,
+            "-n",
+            &tag,
+            target,
+        ],
+    )
+    .map_err(|e| format!("{e}; check for {snapshot} before retrying"))?;
+    let verify = || {
+        report(&snapshot).and_then(|r| {
+            if owned(&r, id, &tag) {
+                uuid(&r, "lv_uuid")?;
+                Ok(r["lv_uuid"].as_str().ok_or(BAD)?.to_owned())
+            } else {
+                Err(format!("refusing unrecognized snapshot {snapshot}"))
+            }
+        })
+    };
+    let expected = verify()?;
+    let path = format!("/dev/{snapshot}");
+    let result = super::backup_locked(
+        "lvm",
+        name,
+        Path::new(&path),
+        None,
+        Some(&expected.replace('-', "")),
+    );
+    let cleanup: Res<()> = verify().and_then(|actual| {
+        if actual != expected {
+            return Err("snapshot identity changed".into());
+        }
+        // Let LVM check the UUID under its lock too, in case the name was reused.
+        let selector = format!("vg_name={vg} && lv_name={tag} && lv_uuid={expected}");
+        command("lvremove", &["-y", "--select", &selector])?;
+        let remaining = command("lvs", &["--noheadings", "-o", "lv_uuid", vg])?;
+        if remaining.lines().any(|id| id.trim() == expected) {
+            return Err("temporary snapshot still exists".into());
+        }
+        Ok(())
+    });
+    if let Err(e) = cleanup {
+        return Err(format!(
+            "backup result {result:?}; check temporary snapshot {snapshot}: {e}"
+        ));
+    }
+    result
+}
+
+#[test]
+fn transient_snapshot_guards() {
+    let origin = serde_json::json!({"lv_size":"100"});
+    let mut pool =
+        serde_json::json!({"lv_size":"1000","data_percent":"79","metadata_percent":"10"});
+    assert!(check_space(&origin, &pool).is_ok());
+    for value in ["81", "NaN", "-1", ""] {
+        pool["data_percent"] = serde_json::json!(value);
+        assert!(check_space(&origin, &pool).is_err());
+    }
+    let r = serde_json::json!({"origin_uuid":"src","lv_attr":"Vri-a-tz--","lv_tags":"other,mine"});
+    assert!(owned(&r, "src", "mine"));
+    assert!(!owned(&r, "src", "min"));
+    assert!(!owned(&r, "else", "mine"));
 }
 
 fn dm_path(device: &str) -> Res<String> {

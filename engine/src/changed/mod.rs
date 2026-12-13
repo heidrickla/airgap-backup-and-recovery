@@ -2,6 +2,7 @@
 //! An empty, valid delta means no reads. Never confuse these cases.
 pub(super) mod cephfs;
 mod lvm;
+pub(crate) use lvm::online;
 mod qemu;
 mod rbd;
 
@@ -87,6 +88,17 @@ pub fn backup(kind: &str, name: &str, path: &Path, previous: Option<&str>) -> Re
         return Err("invalid image source or name".into());
     }
     let _engine = util::engine_lock()?;
+    backup_locked(kind, name, path, previous, None)
+}
+
+fn backup_locked(
+    kind: &str,
+    name: &str,
+    path: &Path,
+    previous: Option<&str>,
+    expected_lv: Option<&str>,
+) -> Res<()> {
+    let vm = format!("{kind}-{name}");
     let _gc = util::gc_lock(true)?;
     let mut repo = store::open_default()?;
     let base = previous.and_then(|n| optional(prior(&repo, n, &vm, kind)));
@@ -123,6 +135,12 @@ pub fn backup(kind: &str, name: &str, path: &Path, previous: Option<&str>) -> Re
             lvm::identity
         };
         let identity = inspect(&file)?;
+        if let Some(expected) = expected_lv {
+            if identity["lv"] != expected {
+                return Err("unexpected thin snapshot device".into());
+            }
+            s.meta["consistency"] = json!("crash-consistent");
+        }
         let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         let delta = base.and_then(|b| {
             let old = &b.meta["identity"];
