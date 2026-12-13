@@ -8,7 +8,7 @@ The [engine](docs/ENGINE.md#the-store) stores duplicate chunks once and compress
 
 ## Try it on Linux
 
-Build both binaries with Git, Rust 1.100.1, a C compiler and CMake.
+Install Git, Rust 1.100.1 with Cargo, and a [C toolchain](docs/SETUP.md#requirements) for native dependencies. On Ubuntu, `build-essential` supplies the C toolchain.
 
 ```sh
 cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery airgap-engine airgap-console

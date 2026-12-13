@@ -6,7 +6,7 @@ The [Linux quickstart](../README.md#try-it-on-linux) installs two binaries in `~
 
 | Component | What to provide |
 |---|---|
-| Build | Linux, Git, Rust and Cargo 1.100.1, a C toolchain and CMake |
+| Build | Linux, Git, Rust and Cargo 1.100.1, and a C toolchain such as GCC with binutils and system headers |
 | Backup server | Linux with systemd, polkit and dedicated repository storage. Ubuntu 24.04 is one supported setup. Install only the services and drivers your sources use. |
 | Console | A DNS name, TLS certificate and key, an OpenID Connect provider, a trusted CA bundle and an administrator group |
 | VMware | vCenter, `govc`, `curl`, snapshot and disk access, an account with the required permissions and an isolated port group with no uplinks for test boots. Per-host proxies use an Ubuntu cloud-init template. |
@@ -14,6 +14,8 @@ The [Linux quickstart](../README.md#try-it-on-linux) installs two binaries in `~
 | Storage | [Driver and snapshot requirements](INVENTORY.md#native-storage-sources) for each Ceph, LVM or ZFS source. Mount NFS or SMB on the backup server before selecting a share. |
 | Offsite | A provisioned cloud connection for each destination. The VM export path uses `rclone`. Workstation backups require a B2 bucket with Object Lock. |
 | Alert mail | A [mail helper](DESIGN.md#alert-mail) at `/opt/backups/send_mail.py` when using email alerts |
+
+Airgap’s engine and console server are written in Rust. Cargo uses a C compiler to build the Zstandard compression library and the AWS-LC and `ring` cryptography libraries. On x86-64 the toolchain also assembles optimized BLAKE3 routines. Cargo compiles a Rust crate named `cmake`, but the default Linux build works without the CMake program. Neither binary needs a compiler or CMake to run.
 
 ## Connect the console
 
