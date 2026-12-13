@@ -1,4 +1,14 @@
 .st-root { min-width: 0; }
+.st-stages { margin-bottom: 16px; overflow-wrap: anywhere; }
+.st-stages .dl { max-width: 100%; white-space: normal; align-self: center; }
+#st-browser, #st-browser .st-network-list li > div { min-width: 0; overflow-wrap: anywhere; }
+#st-browser .st-facts { margin-bottom: 16px; }
+#st-browser small, .st-stages small { display: block; margin-top: 4px; color: var(--readable); }
+#st-browser .st-pages { margin: 14px 0; }
+#st-browser .infra-tools { margin: 0; }
+#st-browser-status:not(:empty) { margin-block: 14px; }
+#st-browser button[aria-disabled="true"] { opacity: .6; cursor: wait; }
+#st-browser button { min-height: 36px; }
 .st-layout { display: grid; grid-template-columns: minmax(270px, .85fr) minmax(0, 1.4fr); align-items: start; gap: 18px; }
 .st-local, .st-archives { display: grid; gap: 14px; min-width: 0; }
 .st-panel { padding: 17px; }

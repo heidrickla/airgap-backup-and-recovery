@@ -21,6 +21,13 @@ function storageFacts(values) {
     .map(([label,value]) => `<dt>${label}</dt><dd>${esc(value)}</dd>`).join("")}</dl>`;
 }
 
+function storageCommit(receipt) {
+  if (!receipt) return '<p>No primary commit recorded yet.</p>';
+  const verified=receipt.ok && receipt.committed;
+  const label=verified ? "Commit verified" : receipt.committed ? "Committed, follow-up failed" : "Commit unconfirmed";
+  return `<p class="${verified ? "ir-good" : "ir-warn"}">Last primary copy · ${esc(storageDate(receipt.time))} · ${label}</p>`;
+}
+
 function storageNetwork(view, primary) {
   const rows = (view.network?.targets || []).filter(target => target.id !== "local");
   const local = (view.network?.targets || []).find(target => target.id === "local") ||
@@ -85,6 +92,7 @@ function storageProfile(profile, primary) {
       ${storageButton("test","Test",profile.id)}
       ${profile.provider === "b2" ? storageButton("primary","Use as primary",profile.id,{disabled:active}) : ""}
       ${storageButton("copy","Copy now",profile.id)}
+      ${storageButton("find","Find set by ID",profile.id)}
       ${active ? "" : storageButton("schedule","Edit schedule",profile.id)}
       ${active || timer.enabled ? "" : storageButton("remove","Remove profile",profile.id)}
     </div>
@@ -92,10 +100,170 @@ function storageProfile(profile, primary) {
       ${timer.error ? `<p class="ir-warn">${esc(timer.error)}</p>` : ""}
       ${storageFacts([["Next scheduled copy",timer.enabled ? storageDate(timer.next) : ""],
         ["Last scheduled run",storageDate(timer.last)]])}
-      ${profile.last ? `<p class="${profile.last.ok ? "ir-good" : "ir-warn"}">${esc(storageDate(profile.last.time))} ${esc(profile.last.message || (profile.last.ok ? "Completed" : "Failed"))}</p>` : ""}
+      ${profile.last_copy ? `<p class="${profile.last_copy.ok ? "ir-good" : "ir-warn"}">Last copy · ${esc(storageDate(profile.last_copy.time))} · ${esc(profile.last_copy.message || (profile.last_copy.ok ? "Completed" : "Failed"))}</p>` : ""}
+      ${profile.last && (!profile.last_copy || profile.last_copy.time!==profile.last.time || profile.last_copy.message!==profile.last.message || profile.last_copy.ok!==profile.last.ok) ? `<p class="${profile.last.ok ? "ir-good" : "ir-warn"}">${esc(storageDate(profile.last.time))} ${esc(profile.last.message || (profile.last.ok ? "Completed" : "Failed"))}</p>` : ""}
     </div>
+    ${profile.truncated ? '<p class="st-note">Showing recent copies. Use Find set by ID for older copies.</p>' : ""}
     ${storageSet(profile)}
   </article>`;
+}
+
+function storageActivity(actions, now) {
+  if (!actions?.length) return "";
+  return `<section class="ir-panel st-panel st-stages" aria-labelledby="st-activity-title">
+    <h2 id="st-activity-title">Archive activity</h2>
+    <p>Verification and file restores continue after you leave this page. Completed results stay here for two hours.</p>
+    <ul class="st-network-list">${actions.map(r => {
+      const op=r.archive_operation, file=op.member!=null, expires=r.finished+7200;
+      const pending=r.state==="queued" || r.state==="running";
+      const ready=file && r.state==="ok" && r.download===r.id+".archive" && r.finished && expires>now;
+      const status=({queued:"Queued",running:"Running",failed:"Failed",ok:file ? ready ? "Ready" : "Expired" : "Verified"})[r.state] || "Unknown";
+      return `<li><div><h3>${file ? "Restore" : "Verify"} · ${esc(op.snapshot)}</h3>
+        <small>Stage ${esc(op.stage)} · Request ${esc(r.id)}</small>
+        <p class="${pending ? "" : r.state==="ok" ? "ir-good" : "ir-warn"}">${esc(status)}${ready ? " until "+esc(when(expires)) : ""}</p>
+        ${r.state==="failed" ? `<p>${esc(r.message)}</p>` : ""}
+        </div>${ready ? `<a class="dl" data-st-focus="download-${esc(r.id)}" href="/api/download/${encodeURIComponent(r.id)}">Download ${esc(r.download_name || "file")}</a>` : ""}</li>`;
+    }).join("")}</ul>
+  </section>`;
+}
+
+function storageStages(stages) {
+  if (!stages.length) return "";
+  return `<section class="ir-panel st-panel st-stages" aria-labelledby="st-stages-title">
+    <h2 id="st-stages-title">Staged archives</h2>
+    <p>Read a verified local copy without changing the active backup destination.</p>
+    <ul class="st-network-list">${stages.map(stage => {
+      const a=stage.archive;
+      return `<li><div><h3>${esc(a.name)} · ${esc(a.set)}</h3>
+        <small>${esc(when(stage.time))} · ${esc(gb(stage.bytes))} · ${esc(stage.id)}</small></div>
+        <div class="infra-tools">${storageButton("open","Open points",stage.id)}
+        ${storageButton("discard","Discard",stage.id)}</div></li>`;
+    }).join("")}</ul></section>`;
+}
+
+// The selected copy remains fixed even if the cloud catalog or primary changes.
+function openStagedCopy(stage) {
+  const a=stage.archive;
+  irDialog("Staged archive",`<section id="st-browser">
+    <h3>${esc(a.name)}</h3>
+    ${storageFacts([["Archive set",a.set],["Stage",stage.id]])}
+    <div id="st-browser-view"></div>
+    <p id="st-browser-status" role="status"></p>
+    <div id="st-browser-download"></div></section>`,"",null);
+  const panel=$("st-browser"), view=$("st-browser-view"), status=$("st-browser-status");
+  const download=$("st-browser-download"), dialog=$("ir-dialog");
+  let busy=false, pointOffset=0, snapshot="", rows=[];
+  const active=()=>panel.isConnected && dialog.open;
+  const button=(op,label,index="")=>`<button type="button" class="g" data-archive="${op}" data-index="${index}">${label}</button>`;
+  function draw(result,task) {
+    const files=task.op==="files", offset=task.offset, total=result?.total;
+    const items=files ? result?.files : result?.points;
+    if (!Array.isArray(items) || !Number.isSafeInteger(total) || total<offset+items.length) {
+      throw new Error("The staged listing is unavailable. Reopen the archive.");
+    }
+    rows=items;
+    snapshot=files ? task.snapshot : "";
+    if (!files) pointOffset=offset;
+    const start=offset+1, end=offset+rows.length;
+    view.innerHTML=`<div class="ir-row"><h3 tabindex="-1">${files ? esc(snapshot) : "Recovery points"}</h3>
+      ${files ? button("back","Back to points") : ""}</div>
+      <p>${files ? "Snapshot members can include whole disks." : "Newest recovery points first."}</p>
+      <ul class="st-network-list">${rows.map((row,i)=>`<li><div>
+        <bdi>${esc(files ? row.name : row.snapshot)}</bdi>
+        <small>${files ? "" : `${esc(row.files)} files · `}${esc(gb(row.bytes))}</small></div>
+        <div class="infra-tools">${files ? button("restore","Restore file",i) :
+          button("files","Browse files",i)+button("verify","Verify point",i)}</div></li>`).join("")}</ul>
+      ${rows.length ? `<div class="ir-row st-pages"><small>${start}–${end} of ${total}</small>
+        <div class="infra-tools">${offset>0 ? button("page","Previous",Math.max(0,offset-50)) : ""}
+        ${end<total ? button("page","Next",end) : ""}</div></div>` : `<p>No ${files?"files":"points"} in this copy.</p>`}`;
+    view.querySelector("h3").focus();
+  }
+  async function run(task) {
+    if (busy || !active()) return;
+    const persistent=task.op==="restore" || task.op==="verify";
+    const pending=storageKey(task.op,stage.id,JSON.stringify([task.snapshot,task.index]));
+    const activeRequest=STORAGE_UI.data?.archive_actions?.some(r=>{
+      const op=r.archive_operation;
+      return (r.state==="running" || r.state==="queued") && op?.stage===stage.id &&
+        op.snapshot===task.snapshot && (op.member ?? undefined)===task.index;
+    });
+    if (persistent && (STORAGE_UI.pending.has(pending) || activeRequest)) {
+      status.textContent="Already requested. Follow this request in Archive activity.";
+      return;
+    }
+    if (persistent) STORAGE_UI.pending.add(pending);
+    busy=true;
+    view.setAttribute("aria-busy","true");
+    for (const b of view.querySelectorAll("button")) b.setAttribute("aria-disabled","true");
+    status.className="";
+    status.textContent=({list:"Reading points…",files:"Reading files…",verify:"Verifying the point…",restore:"Restoring the file…"})[task.op];
+    try {
+      const result=await runAndWait({kind:"archive-recovery",stage:stage.id,task},{
+        active,
+        onStart: persistent ? id=>{
+          if (active()) status.textContent+=` Request ${id} will also appear in Archive activity.`;
+          load();
+        } : undefined,
+      });
+      if (!active()) return;
+      if (result.state!=="ok") throw new Error(result.message || "The archive action failed.");
+      if (task.op==="list" || task.op==="files") {
+        draw(result.recovery,task);
+        status.textContent="";
+      } else {
+        status.textContent=result.message;
+        status.className="ir-good";
+        if (task.op==="restore" && result.download) {
+          const link=document.createElement("a");
+          link.href="/api/download/"+encodeURIComponent(result.id);
+          link.className="dl";
+          link.textContent="Download "+(result.download_name || task.name);
+          download.replaceChildren(link);
+          link.focus();
+        }
+      }
+    } catch (error) {
+      if (active()) { status.className="ir-warn"; status.textContent=error.message; }
+    } finally {
+      if (persistent) {
+        STORAGE_UI.pending.delete(pending);
+        load();
+      }
+      busy=false;
+      view.removeAttribute("aria-busy");
+      for (const b of view.querySelectorAll("button")) b.removeAttribute("aria-disabled");
+    }
+  }
+  view.onclick=async event=>{
+    const b=event.target.closest("button[data-archive]");
+    if (!b || busy) return;
+    const op=b.dataset.archive, index=Number(b.dataset.index), row=rows[index];
+    if (op==="back") return run({op:"list",offset:pointOffset});
+    if (op==="page") return run(snapshot ? {op:"files",snapshot,offset:index} : {op:"list",offset:index});
+    if (!row) return;
+    if (op==="files") return run({op,snapshot:row.snapshot,offset:0});
+    if (op==="verify") return run({op,snapshot:row.snapshot});
+    if (op==="restore" && await ask("Restore staged file",`Restore ${row.name} (${gb(row.bytes)}) from ${snapshot} in set ${a.set}? The backup disk needs space for the full file plus 15 GB. The download expires after two hours.`,null,{ok:"Restore file"})) {
+      download.replaceChildren();
+      return run({op,snapshot,index:row.index,name:row.name,bytes:row.bytes});
+    }
+  };
+  run({op:"list",offset:0});
+}
+
+function storageFind(view,profile) {
+  irDialog("Find an archive set",`<div class="st-form">
+    <label>Set ID<input id="st-find-id" maxlength="96" required></label>
+    <p>Check one set in ${esc(profile.name)}. Use the ID from its copy receipt.</p></div>`,
+    "Find set",()=>{
+      const set=$("st-find-id").value.trim(), id=profile.id;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(set) ||
+          (profile.provider==="azure" && !/^\d{10}-[a-f0-9]{32}$/.test(set))) {
+        throw new Error("Enter the complete set ID shown in the copy receipt.");
+      }
+      const action=storageTask(view.revision,"status",{id,set});
+      return ()=>storageRead(action,"Archive set located.");
+    });
 }
 
 function renderStorage(d) {
@@ -125,6 +293,8 @@ function renderStorage(d) {
     ${storageButton("add","Add archive","",{primary:true,disabled:!view.revision || !view.connections?.length})}</div>
     ${view.error ? `<p class="ir-warn st-note" role="status">${esc(view.error)}</p>` : ""}
     ${!view.revision && !view.error ? '<p class="st-note">Storage configuration is unavailable.</p>' : ""}
+    ${storageActivity(d?.archive_actions,d?.now)}
+    ${storageStages((d?.inventory?.disk?.stages || []).filter(s=>s.archive).toSorted((a,b)=>b.time-a.time))}
     <div class="st-layout">
       <div class="st-local">
         <section class="ir-panel st-panel st-current" aria-labelledby="st-primary-heading">
@@ -132,6 +302,7 @@ function renderStorage(d) {
           <p class="st-name">${esc(label)}</p>
           <p>${cloud ? "Engine backups require a verified B2 commit. A complete working copy stays on the backup server's local or network storage."
             : "Engine backups write to this storage. Cloud archive schedules run separately."}</p>
+          ${cloud ? storageCommit(view.primary_receipt) : ""}
           <p>VM image exports and workstation backup paths are managed separately.</p>
         </section>
         ${storageNetwork(view,primary)}
@@ -191,6 +362,7 @@ async function storageRead(action, success) {
   try {
     const result = await runAndWait(action);
     if (result.state !== "ok") throw new Error(result.message || "Storage action failed.");
+    if (op==="status" && set) STORAGE_UI.selected.set(id,set);
     toast(op === "test" ? result.message || success : success);
     await load();
   } catch (error) {
@@ -255,6 +427,12 @@ function storageSchedule(view, profile) {
 }
 
 function storageClick(op, id, setId) {
+  if (op==="open" || op==="discard") {
+    const stage=STORAGE_UI.data?.inventory?.disk?.stages?.find(s=>s.id===id && s.archive);
+    if (!stage) return toast("The selected stage is unavailable.",true);
+    if (op==="open") return openStagedCopy(stage);
+    return act({kind:"discard",stage:id},"Discard staged copy",`Remove the local stage of ${stage.archive.set} (${id})? The cloud copy stays in place.`,null,{ok:"Discard"});
+  }
   const view = STORAGE_UI.data?.destinations;
   if (!view?.revision) return toast("Storage configuration is unavailable.",true);
   const profile = view.profiles?.find(entry => entry.id === id);
@@ -263,6 +441,7 @@ function storageClick(op, id, setId) {
   const point = profile?.sets?.find(entry => entry.id === setId);
   const action = fields => storageTask(view.revision,op,fields);
   if (op === "add") return storageAdd(view);
+  if (op === "find" && profile) return storageFind(view,profile);
   if (op === "schedule" && profile && storagePrimary(view) !== id) return storageSchedule(view,profile);
   if (op === "test") return storageRead(action({id}),"Connection test completed.");
   if (op === "list" && profile) return storageRead(action({id}),"Archive sets refreshed.");

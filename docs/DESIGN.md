@@ -1,6 +1,8 @@
 # Airgap Console design
 
-The Airgap Console is the administrator dashboard for the backup and recovery jobs. It runs on the backups VM and shows the backup state, the recovery points, the recovery options, the storage targets and the schedule, and it runs backups and restores.
+Airgap Console runs on the backup server. The [operator guide](INVENTORY.md) covers enrollment, system access, job membership, scheduled retries, storage and archive recovery. The [coverage comparison](COMPARISON.md) describes which platforms use native capture and which need site services.
+
+The browser uses native dialogs and controls, respects reduced motion and retains keyboard focus when a background refresh changes the data. The UI checks exercise the same embedded assets on desktop and narrow viewports using synthetic inventory and receipts. See [Modern Web Guidance](https://github.com/GoogleChrome/modern-web-guidance).
 
 ## Decisions
 

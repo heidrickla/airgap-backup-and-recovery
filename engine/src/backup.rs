@@ -1033,43 +1033,61 @@ pub struct Checked {
 /// Restores every file of a snapshot to a hashing sink and compares each whole-file BLAKE3 with
 /// the one taken while the source was read: byte-identical, not comparable, or an error.
 pub fn check_restore(repo: &Repo, name: &str) -> Res<Vec<Checked>> {
-    let s = repo.load_snapshot(name)?;
-    let mut out = Vec::new();
-    for f in &s.files {
-        // A CBT disk has no whole-file hash unless the run read it whole for proof; every block
-        // is still re-hashed against its ID while it is restored.
-        let want = s.meta["blake3"][&f.name].as_str().map(str::to_string);
-        let mut h = HashSink(blake3::Hasher::new());
-        let t = Instant::now();
-        let n = repo.restore_file(f, &mut h)?;
-        let got = to_hex(h.0.finalize().as_bytes());
-        if let Some(want) = &want
-            && got != *want
-        {
-            return Err(format!(
-                "{name}: {} restored with BLAKE3 {got}, read as {want}",
-                f.name
-            ));
-        }
-        out.push(Checked {
-            file: f.name.clone(),
-            bytes: n,
-            seconds: t.elapsed().as_secs_f64(),
-            compared: want.is_some(),
-        });
-    }
-    Ok(out)
+    let snapshot = repo.load_snapshot(name)?;
+    snapshot
+        .files
+        .iter()
+        .map(|file| restore_checked(repo, &snapshot, file, &mut std::io::sink()))
+        .collect()
 }
 
-struct HashSink(blake3::Hasher);
-
-impl std::io::Write for HashSink {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
+/// Restores one member after checking every chunk and any recorded whole-file hash.
+pub(crate) fn restore_checked(
+    repo: &Repo,
+    snapshot: &crate::store::snapshot::Snapshot,
+    file: &crate::store::snapshot::FileEntry,
+    output: &mut dyn std::io::Write,
+) -> Res<Checked> {
+    // CBT and native image points may record only the per-chunk hashes.
+    let want = snapshot.meta["blake3"][&file.name].as_str();
+    let mut writer = HashWriter {
+        hash: blake3::Hasher::new(),
+        output,
+    };
+    let started = Instant::now();
+    let bytes = repo.restore_file(file, &mut writer)?;
+    let actual = to_hex(writer.hash.finalize().as_bytes());
+    if let Some(want) = want
+        && actual != want
+    {
+        return Err(format!(
+            "{}: {} restored with BLAKE3 {actual}, read as {want}",
+            snapshot.name(),
+            file.name
+        ));
     }
+    Ok(Checked {
+        file: file.name.clone(),
+        bytes,
+        seconds: started.elapsed().as_secs_f64(),
+        compared: want.is_some(),
+    })
+}
+
+struct HashWriter<'a> {
+    hash: blake3::Hasher,
+    output: &'a mut dyn std::io::Write,
+}
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.output.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.output.flush()
     }
 }
 

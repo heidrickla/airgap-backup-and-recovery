@@ -33,7 +33,7 @@ pub(super) fn status(id: &str) -> (bool, Value) {
     let last = fs::read(outcome(id))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if let Some(last) = last
+    if let Some(mut last) = last
         && (running
             || started.is_none_or(|t| last["time"].as_i64().is_some_and(|v| v >= t))
                 && (last["results"].is_array()
@@ -41,7 +41,13 @@ pub(super) fn status(id: &str) -> (bool, Value) {
                     || last["ok"] == false
                     || result.is_empty()))
     {
-        return (running, last);
+        if let Some(mut batch) = decode_batch(last.clone()).ok().flatten()
+            && refresh_batch(&mut batch)
+            && let Ok(settled) = batch.document(last["time"].as_i64().unwrap_or_else(now))
+        {
+            last = settled;
+        }
+        return (running || retry_running(&last), last);
     }
     (
         running,
@@ -52,6 +58,24 @@ pub(super) fn status(id: &str) -> (bool, Value) {
             _ => Value::Null,
         },
     )
+}
+
+fn retry_running(last: &Value) -> bool {
+    let Some(id) = last["manual_retry"]
+        .as_str()
+        .filter(|id| crate::validate::id_ok(id))
+    else {
+        return false;
+    };
+    if serde_json::from_value::<Worker>(last["manual_worker"].clone())
+        .is_ok_and(|worker| worker.has_stopped())
+    {
+        return false;
+    }
+    fs::read(crate::act::result_path(id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|action| action["state"] == "running")
 }
 
 /// A first edit opts an existing job into the managed launcher. Keep service
@@ -118,18 +142,34 @@ pub(super) fn uninstall(path: &Path) -> Res<()> {
     manager(&["daemon-reload"]).map(|_| ())
 }
 
-use super::batch::{Batch, Entry, State};
+use super::batch::{Batch, Entry, Point, State, Worker};
 
-fn load(id: &str) -> Res<Option<Batch>> {
+fn decode_batch(v: Value) -> Res<Option<Batch>> {
+    if v.get("results").is_none() {
+        return Ok(None);
+    }
+    serde_json::from_value(v)
+        .map(Some)
+        .map_err(|_| "Invalid job result".into())
+}
+
+fn refresh_batch(batch: &mut Batch) -> bool {
+    let mut changed = batch.settle_stopped();
+    for row in &mut batch.results {
+        changed |= receipts::correct_legacy_observation(row);
+    }
+    changed
+}
+
+pub(super) fn load(id: &str) -> Res<Option<Batch>> {
     match fs::read(outcome(id)) {
         Ok(bytes) => {
             let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Unreadable job result")?;
-            if v.get("results").is_none() {
-                return Ok(None);
+            let mut batch = decode_batch(v)?;
+            if let Some(batch) = &mut batch {
+                refresh_batch(batch);
             }
-            serde_json::from_value(v)
-                .map(Some)
-                .map_err(|_| "Invalid job result".into())
+            Ok(batch)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -150,7 +190,10 @@ fn save(id: &str, b: &Batch) -> Res<()> {
 fn publish(id: &str, b: &Batch, indices: &[usize]) -> Res<()> {
     let _guard = lock()?;
     let mut latest = load(id)?.ok_or("Job result is no longer available")?;
-    if latest.started != b.started || latest.results.len() != b.results.len() {
+    if latest.run_id != b.run_id
+        || latest.started != b.started
+        || latest.results.len() != b.results.len()
+    {
         return Err("A newer backup started".into());
     }
     for &i in indices {
@@ -220,14 +263,18 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
     alerts
 }
 
-fn perform(row: &mut Entry, route: &Route, job: &Job, log: &mut Log) {
+fn perform(row: &mut Entry, route: &Route, log: &mut Log) {
     match route {
         Route::Service(unit) => receipts::service(unit, row),
-        Route::Workstation(alias, host) => receipts::dispatch(alias, host, row),
-        _ => {
-            let request = crate::serve::api::new_id(now());
-            row.complete(route.start(&request, &row.member.name, &job.options, log));
+        Route::Workstation(alias, _) => receipts::dispatch(alias, row),
+        Route::Volume(target, identity) => {
+            let result = target.capture_point(identity, log).map(|point| {
+                row.point = point.map(|id| Point::Media { id });
+                format!("Verified storage backup of {}", row.member.name)
+            });
+            row.complete(result);
         }
+        Route::Engine => unreachable!("Engine members use the grouped backup"),
     }
 }
 
@@ -261,6 +308,11 @@ fn vm_group(b: &mut Batch, indices: &[usize], job: &Job, log: &mut Log) {
         let row = &mut b.results[i];
         if let Some(run) = matching.as_ref() {
             if let Some(snapshot) = receipts::snapshot(run, name) {
+                if crate::validate::snapshot_ok(snapshot) {
+                    row.point = Some(Point::Engine {
+                        id: snapshot.into(),
+                    });
+                }
                 row.update(State::Done, format!("Committed {snapshot}"));
             } else {
                 row.update(
@@ -278,27 +330,48 @@ fn vm_group(b: &mut Batch, indices: &[usize], job: &Job, log: &mut Log) {
     }
 }
 
-fn process(id: &str, job: &Job, b: &mut Batch, retry: bool) -> Res<()> {
-    let mut log = Log::journal();
+#[derive(Clone, Copy)]
+enum Run<'a> {
+    Start,
+    Catchup,
+    Manual {
+        revision: &'a str,
+        run: &'a str,
+        members: &'a [usize],
+        request: &'a str,
+    },
+}
+
+fn process(
+    id: &str,
+    job: &Job,
+    b: &mut Batch,
+    mode: Run<'_>,
+    worker: &Worker,
+    log: &mut Log,
+) -> Res<()> {
     let t = now();
-    if retry {
+    let retry = matches!(mode, Run::Catchup);
+    if !matches!(mode, Run::Manual { .. }) {
         let mut touched = vec![];
         for (i, row) in b.results.iter_mut().enumerate() {
-            if row.state == State::Queued {
-                receipts::reconcile(row, t);
-                if row.state != State::Queued {
-                    touched.push(i);
-                }
+            let previous = row.state;
+            receipts::reconcile(row, t);
+            if row.state != previous {
+                touched.push(i);
             }
         }
         if !touched.is_empty() {
             publish(id, b, &touched)?
         }
-        if b.scheduled && !enabled(id) {
+        if retry && b.scheduled && !enabled(id) {
             return Ok(());
         }
     }
-    let selected = b.eligible(job, retry, t);
+    let selected = match mode {
+        Run::Manual { members, .. } => members.to_vec(),
+        _ => b.eligible(job, retry, t),
+    };
     if selected.is_empty() {
         return Ok(());
     }
@@ -332,7 +405,14 @@ fn process(id: &str, job: &Job, b: &mut Batch, retry: bool) -> Res<()> {
                 continue;
             }
         };
-        b.results[i].update(State::Missing, reason);
+        let row = &mut b.results[i];
+        let state = if matches!(mode, Run::Manual { .. }) && row.state == State::Failed {
+            State::Failed
+        } else {
+            State::Missing
+        };
+        row.update(state, reason);
+        log.line(&format!("{}: {}", row.member.name, row.message));
         misses.push(i);
     }
     if !misses.is_empty() {
@@ -344,29 +424,78 @@ fn process(id: &str, job: &Job, b: &mut Batch, retry: bool) -> Res<()> {
         if retry && !b.in_window(now()) {
             return Ok(());
         }
-        b.results[i].begin(now());
-        publish(id, b, &[i])?;
+        let failed = (b.results[i].state == State::Failed).then_some(b.results[i].missed);
+        let prepared = match &route {
+            Route::Workstation(alias, host) => receipts::prepare_workstation(alias, host).map(Some),
+            _ => Ok(None),
+        };
         let row = &mut b.results[i];
-        if id == IMAGE {
-            row.complete(export(&row.member.name, &mut log));
-        } else {
-            perform(row, &route, job, &mut log);
+        match prepared {
+            Ok(receipt) => {
+                row.begin(now(), Some(worker));
+                row.receipt = receipt;
+                publish(id, b, &[i])?;
+                let row = &mut b.results[i];
+                if id == IMAGE {
+                    row.complete(export(&row.member.name, log));
+                } else {
+                    perform(row, &route, log);
+                }
+            }
+            Err(error) => row.update(State::Missing, error),
         }
-        println!("{}: {}", row.member.name, row.message);
+        let row = &mut b.results[i];
+        if matches!(mode, Run::Manual { .. })
+            && row.state == State::Missing
+            && let Some(missed) = failed
+        {
+            row.state = State::Failed;
+            row.missed = missed;
+        }
+        log.line(&format!("{}: {}", row.member.name, row.message));
         publish(id, b, &[i])?;
     }
     if !engines.is_empty() && (!retry || b.in_window(now())) {
         for &i in &engines {
-            b.results[i].begin(now());
+            b.results[i].begin(now(), Some(worker));
         }
         publish(id, b, &engines)?;
-        vm_group(b, &engines, job, &mut log);
+        vm_group(b, &engines, job, log);
         publish(id, b, &engines)?;
     }
     Ok(())
 }
 
 pub(super) fn run(id: &str, retry: bool) -> Res<()> {
+    run_mode(
+        id,
+        if retry { Run::Catchup } else { Run::Start },
+        &mut Log::journal(),
+    )
+    .map(|_| ())
+}
+
+pub(super) fn manual(
+    id: &str,
+    revision: &str,
+    run: &str,
+    members: &[usize],
+    request: &str,
+    log: &mut Log,
+) -> Res<String> {
+    run_mode(
+        id,
+        Run::Manual {
+            revision,
+            run,
+            members,
+            request,
+        },
+        log,
+    )
+}
+
+fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
     if !timers::is_job_id(id) && !matches!(id, ENGINE | IMAGE) {
         return Err("Unknown job".into());
     }
@@ -377,18 +506,21 @@ pub(super) fn run(id: &str, retry: bool) -> Res<()> {
         .write(true)
         .open(format!("{STATE_DIR}/retry-{id}.lock"))
         .map_err(|e| e.to_string())?;
-    if retry {
-        if serial.try_lock().is_err() {
-            return Ok(());
-        }
-    } else {
+    if matches!(mode, Run::Start) {
         serial.lock().map_err(|e| e.to_string())?;
+    } else if serial.try_lock().is_err() {
+        return if matches!(mode, Run::Catchup) {
+            Ok(String::new())
+        } else {
+            Err("This job already has a retry in progress. Review its latest result.".into())
+        };
     }
+    let worker = Worker::current()?;
     let (job, mut batch) = {
         let _guard = lock()?;
         let Some(job) = read()?.remove(id) else {
-            return if retry {
-                Ok(())
+            return if matches!(mode, Run::Catchup) {
+                Ok(String::new())
             } else {
                 Err("No job definition".into())
             };
@@ -396,28 +528,94 @@ pub(super) fn run(id: &str, retry: bool) -> Res<()> {
         validate_members(&job.members)?;
         check_window(job.window_minutes)?;
         let previous = load(id)?;
-        let batch = if retry {
-            let Some(mut batch) = previous else {
-                return Ok(());
-            };
-            batch.until = batch
-                .until
-                .min(batch.started + i64::from(job.window_minutes) * 60);
-            batch
-        } else {
-            let batch = Batch::start(&job, enabled(id), now(), previous.as_ref());
-            save(id, &batch)?;
-            batch
+        let batch = match mode {
+            Run::Catchup => {
+                let Some(mut batch) = previous else {
+                    return Ok(String::new());
+                };
+                batch.until = batch
+                    .until
+                    .min(batch.started + i64::from(job.window_minutes) * 60);
+                batch
+            }
+            Run::Start => {
+                let mut batch = Batch::start(&job, enabled(id), now(), previous.as_ref());
+                batch.worker = Some(worker.clone());
+                use ring::rand::{SecureRandom, SystemRandom};
+                let mut random = [0u8; 16];
+                SystemRandom::new()
+                    .fill(&mut random)
+                    .map_err(|_| "Cannot identify this backup run")?;
+                batch.run_id = crate::repository::checksum(&random);
+                save(id, &batch)?;
+                batch
+            }
+            Run::Manual {
+                revision,
+                run,
+                members,
+                request,
+            } => {
+                let mut batch = previous.ok_or("No recorded run to retry")?;
+                if super::revision(id, &job, &timers::view(id)) != revision {
+                    return Err("The job changed. Review its latest result.".into());
+                }
+                if status(id).0 {
+                    return Err("This job is already running.".into());
+                }
+                batch.reviewed(&job, run, members)?;
+                batch.manual_retry = Some(request.into());
+                batch.manual_worker = Some(worker.clone());
+                for i in members {
+                    batch.results[*i].retry_action = Some(request.into());
+                }
+                save(id, &batch)?;
+                batch
+            }
         };
         (job, batch)
     };
     // Let a timer catch up absent members while other backups are still running.
-    let _retry_lock = retry.then_some(serial);
-    process(id, &job, &mut batch, retry)?;
+    let _retry_lock = (!matches!(mode, Run::Start)).then_some(serial);
+    process(id, &job, &mut batch, mode, &worker, log)?;
     let result = load(id)?.ok_or("Missing backup result")?;
-    println!("{}", result.document(now())?["message"]);
-    if result.issue.is_some() || result.results.iter().any(|e| e.state == State::Failed) {
+    if let Run::Manual { members, .. } = mode {
+        let done = members
+            .iter()
+            .filter(|i| result.results[**i].state == State::Done)
+            .count();
+        let pending = members
+            .iter()
+            .filter(|i| result.results[**i].state == State::Queued)
+            .count();
+        let mut msg = format!("{done} of {} selected systems backed up.", members.len());
+        if pending > 0 {
+            msg.push_str(&format!(" {pending} awaiting confirmation."));
+        }
+        msg.push_str(" See the latest job result for details.");
+        return if members.iter().any(|i| {
+            matches!(
+                result.results[*i].state,
+                State::Failed | State::Missing | State::Unconfirmed
+            )
+        }) {
+            Err(msg)
+        } else {
+            Ok(msg)
+        };
+    }
+    log.line(
+        result.document(now())?["message"]
+            .as_str()
+            .unwrap_or_default(),
+    );
+    if result.issue.is_some()
+        || result
+            .results
+            .iter()
+            .any(|e| matches!(e.state, State::Failed | State::Unconfirmed))
+    {
         return Err("A backup failed. Check the individual systems in Jobs.".into());
     }
-    Ok(())
+    Ok(String::new())
 }

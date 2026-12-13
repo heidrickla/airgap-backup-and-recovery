@@ -26,6 +26,8 @@ if (!fixture) {
 const assets = assetsArg || path.join(import.meta.dirname, "..", "assets");
 let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
+const PROBE_ACTION = "20261117T020000-bbbbbb";
+const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
 const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("workspace.js"), read("metrics.js")].join("\n");
@@ -48,12 +50,29 @@ const server = http.createServer((req, res) => {
     let payload="";
     req.on("data",b=>{payload+=b;});
     req.on("end",()=>{
-      posted.push(JSON.parse(payload).action);
-      send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",summary:"Fixture request"}));
+      const { action } = JSON.parse(payload);
+      posted.push(action);
+      const id = action.kind === "inventory-probe" ? PROBE_ACTION :
+        action.kind === "archive-recovery" ? STAGE_ACTION : "20261117T020000-aaaaaa";
+      send(200,"application/json",JSON.stringify({id,summary:"Fixture request"}));
     });
     return;
   }
   if(url.pathname==="/api/actions/20261117T020000-aaaaaa") return send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",state:"ok",message:"Imported"}));
+  if (url.pathname===`/api/actions/${STAGE_ACTION}`) {
+    const op=posted.findLast(a=>a.kind==="archive-recovery").task.op;
+    const name="long-directory-name/".repeat(7)+"disk.raw<img>";
+    const entry={name,bytes:4194304,index:0};
+    const fixture={
+      list:{recovery:{total:1,points:[{snapshot:"20261117-010101_database",bytes:entry.bytes,files:1}]}},
+      files:{recovery:{total:1,files:[entry]}}, verify:{message:"Point checked"},
+      restore:{download:STAGE_ACTION+".archive",download_name:name,message:"Restored"}
+    };
+    return send(200,"application/json",JSON.stringify({id:STAGE_ACTION,state:"ok",...fixture[op]}));
+  }
+  if(url.pathname===`/api/actions/${PROBE_ACTION}`) return send(200,"application/json",JSON.stringify({
+    id:PROBE_ACTION,state:"ok",message:"Read 2 inventory objects. Backup routes cover 1 of 2 systems, with current job eligibility for 1. Import and test backup access before scheduling."
+  }));
   if (/^\/api\/actions\/[^/]+\/log$/.test(url.pathname)) return send(200, "text/plain", "line one\nline two\n");
   send(404, "application/json", JSON.stringify({ error: "not served by the UI test" }));
 });
@@ -401,6 +420,31 @@ async function main() {
     await click(b.x, b.y);
     expect((await evaluate("location.hash")) === "#/restore" && (await evaluate("W.kind")) === "vm", "the point did not open on Restore");
     await home();
+  });
+
+  await check("phone navigation keeps every destination visible at 320 to 610 pixels", async () => {
+    try {
+      for (const width of [320,360,390,610]) {
+        await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:true});
+        for (const page of ["home","inventory","operations","protect","restore"]) {
+          const status=await evaluate(`(() => {
+            go("${page}");
+            const nav=document.querySelector("nav.views");
+            const visible=[...nav.querySelectorAll("button:not([hidden])")];
+            return {clipped:visible.filter(button=>{
+              const r=button.getBoundingClientRect();
+              return r.left<0 || r.right>innerWidth || r.height<40 || button.scrollWidth>button.clientWidth+1;
+            }).map(b=>b.id),current:nav.querySelector('[aria-current="page"]')?.dataset.view,
+            count:visible.length,overflow:nav.scrollWidth>nav.clientWidth+1};
+          })()`);
+          expect(status.count===(page==="home"?6:7) && !status.overflow && !status.clipped.length &&
+            status.current===(page==="home"?undefined:page),JSON.stringify({width,page,status}));
+        }
+      }
+    } finally {
+      await evaluate('go("home")');
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
   });
 
   await check("both pages fit a phone's width without sideways scrolling", async () => {

@@ -187,7 +187,7 @@ pub fn run(
             azure.list(&profile.catalog_prefix(), 1)?;
             return Ok(json!({"status":"available"}));
         }
-        "list" => return list(&mut azure, &profile),
+        "list" | "recent" => return list(&mut azure, &profile),
         _ => {}
     }
     let key = crypto::load_key(Path::new(paths::STORE_KEY))?;
@@ -227,7 +227,7 @@ pub fn run(
 
 fn validate_operation(operation: &str, set: Option<&str>, destination: Option<&Path>) -> Res<()> {
     let valid = match operation {
-        "test" | "copy" | "list" => set.is_none() && destination.is_none(),
+        "test" | "copy" | "list" | "recent" => set.is_none() && destination.is_none(),
         "status" | "rehydrate" => set.and_then(set_time).is_some() && destination.is_none(),
         "stage" => {
             set.and_then(set_time).is_some()
@@ -571,7 +571,7 @@ fn list(azure: &mut impl Transport, profile: &Profile) -> Res<Value> {
 
 fn summary(catalog: &Catalog, state: &str) -> Value {
     json!({
-        "id":catalog.id,"status":state,"objects":catalog.objects.len(),
+        "id":catalog.id,"created":catalog.created,"status":state,"objects":catalog.objects.len(),
         "bytes":catalog.objects.iter().map(|o| o.bytes).sum::<u64>(),
     })
 }

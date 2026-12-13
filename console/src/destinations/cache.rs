@@ -40,6 +40,12 @@ pub(super) struct Last {
 pub(super) struct Cache {
     pub(super) sets: Vec<Set>,
     pub(super) last: Option<Last>,
+    #[serde(default)]
+    pub(super) last_copy: Option<Last>,
+    #[serde(default)]
+    pub(super) truncated: bool,
+    #[serde(default)]
+    pub(super) lookup: Option<Set>,
 }
 
 fn path(id: &str) -> Res<String> {
@@ -67,11 +73,18 @@ pub(super) fn read(id: &str) -> Res<Cache> {
 }
 
 fn set_ok(id: &str) -> bool {
-    super::validate::name_ok(id, 80)
+    super::validate::name_ok(id, 96)
 }
 
 pub(super) fn check_set(id: &str, set: &str) -> Res<()> {
-    if !set_ok(set) || !read(id)?.sets.iter().any(|point| point.id == set) {
+    let cache = read(id)?;
+    if !set_ok(set)
+        || !cache
+            .sets
+            .iter()
+            .chain(&cache.lookup)
+            .any(|point| point.id == set)
+    {
         return Err("Refresh and select a known archive set first.".into());
     }
     Ok(())
@@ -164,7 +177,15 @@ fn apply(
                     return Err("The provider returned duplicate archive sets.".into());
                 }
             }
-            if reply["truncated"] == true {
+            cache.truncated = reply["truncated"] == true;
+            if cache
+                .lookup
+                .as_ref()
+                .is_some_and(|item| fresh.contains_key(&item.id))
+            {
+                cache.lookup = None;
+            }
+            if cache.truncated {
                 fresh.extend(
                     previous
                         .into_values()
@@ -173,14 +194,23 @@ fn apply(
             }
             cache.sets = fresh.into_values().collect();
             order(cache);
-            return Ok(format!("Listed {} archive sets.", cache.sets.len()));
+            let more = if cache.truncated {
+                " Use the set ID to find an older copy."
+            } else {
+                ""
+            };
+            return Ok(format!("Listed {} archive sets.{more}", cache.sets.len()));
         }
         _ => {}
     }
     let id = reply["id"]
         .as_str()
         .ok_or("The provider did not return an archive set ID.")?;
-    let previous = cache.sets.iter().find(|set| set.id == id);
+    let previous = cache
+        .sets
+        .iter()
+        .chain(&cache.lookup)
+        .find(|set| set.id == id);
     let mut set = parse_set(&reply, expected, previous, time)?;
     let message = match operation {
         "copy" => {
@@ -214,9 +244,20 @@ fn apply(
         }
         _ => return Err("Unknown archive operation result.".into()),
     };
-    cache.sets.retain(|old| old.id != set.id);
-    cache.sets.push(set);
-    order(cache);
+    // Keep an explicitly located older copy selectable without evicting a recent entry.
+    if operation != "copy"
+        && !cache.sets.iter().any(|s| s.id == id)
+        && (cache.sets.len() >= MAX_SETS || cache.lookup.as_ref().is_some_and(|s| s.id == id))
+    {
+        cache.lookup = Some(set);
+    } else {
+        if cache.lookup.as_ref().is_some_and(|s| s.id == id) {
+            cache.lookup = None;
+        }
+        cache.sets.retain(|old| old.id != set.id);
+        cache.sets.push(set);
+        order(cache);
+    }
     Ok(message)
 }
 
@@ -224,6 +265,7 @@ fn order(cache: &mut Cache) {
     cache
         .sets
         .sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+    cache.truncated |= cache.sets.len() > MAX_SETS;
     cache.sets.truncate(MAX_SETS);
 }
 
@@ -246,6 +288,9 @@ pub(super) fn record(
         ok: outcome.is_ok(),
         message,
     });
+    if operation == "copy" {
+        cache.last_copy = cache.last.clone();
+    }
     let saved = (|| {
         cache_dir()?;
         let data = serde_json::to_vec(&cache).map_err(|_| "Cannot encode archive state.")?;
@@ -263,6 +308,23 @@ pub(super) fn record(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn exact_old_set_remains_available_without_evicting_a_recent_point() {
+        let mut cache = Cache::default();
+        let rows: Vec<_> = (0..MAX_SETS)
+            .map(|i| json!({"id":format!("recent-{i}"),"created":i+10}))
+            .collect();
+        let listing = json!({"sets":rows,"truncated":true});
+        apply(&mut cache, "list", None, None, listing.clone(), 1000).unwrap();
+        let old = json!({"id":"selected","status":"online","created":2,"bytes":9});
+        apply(&mut cache, "status", Some("selected"), None, old, 1001).unwrap();
+        apply(&mut cache, "list", None, None, listing, 1002).unwrap();
+        assert!(cache.truncated);
+        assert_eq!(cache.sets.len(), 100);
+        assert_eq!(cache.lookup.unwrap().id, "selected");
+        assert!(serde_json::from_value::<Cache>(json!({"sets":[],"last":null})).is_ok());
+    }
+
     #[test]
     fn failed_or_invalid_updates_leave_previous_sets_intact() {
         let mut cache = Cache::default();

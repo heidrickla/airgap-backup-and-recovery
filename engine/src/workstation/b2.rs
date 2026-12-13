@@ -1705,9 +1705,25 @@ esac
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);
         let preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
-        let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation).unwrap();
-        let (point, _) =
+        let (run, proof) = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation).unwrap();
+        let (point, version) =
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
+        let terminal = publisher
+            .read(&format!("runs/{run}/success.json"), &version)
+            .unwrap();
+        assert_eq!(
+            proof,
+            Some(to_hex(
+                ring::digest::digest(&ring::digest::SHA256, &terminal).as_ref()
+            ))
+        );
+        assert!(!t.join("stage/checkpoint").exists());
+        assert!(
+            !mount
+                .join(".zfs/snapshot")
+                .join(format!("airgap-{run}"))
+                .exists()
+        );
         let pack_until = server
             .state
             .lock()
@@ -1733,7 +1749,8 @@ esac
         assert!(packs >= 5, "expected many packs, got {packs}");
         let mut later = cfg;
         later.retention_days += 8;
-        let second = txn::backup(&later, &zfs, &publisher, &key, &stage, &preparation).unwrap();
+        let (second, _) =
+            txn::backup(&later, &zfs, &publisher, &key, &stage, &preparation).unwrap();
         let (second_record, _) =
             crate::workstation::commit_point::read(&publisher, "fixture", &second).unwrap();
         let second_manifest = crate::workstation::manifest::Manifest::read(
@@ -1958,7 +1975,7 @@ case "$1" in
   list) for p in "$mount"/.zfs/snapshot/*; do test -d "$p" && echo "pool/files@${{p##*/}}"; done; exit 0 ;;
   snapshot) snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount/data" "$mount/.zfs/snapshot/$snap/data" ;;
   holds|hold|release) : ;;
-  destroy) snap="${{2#*@}}"; rm -r "$mount/.zfs/snapshot/$snap" ;;
+  destroy) test ! -e "$mount/no-cleanup"; snap="${{2#*@}}"; rm -r "$mount/.zfs/snapshot/$snap" ;;
   *) exit 1 ;;
 esac
 "#,
@@ -2011,10 +2028,28 @@ esac
             if pack_count > 1 {
                 preparation.set_upload_jobs("1").unwrap();
             }
+            let cleanup_failure = target == Some(("cleanup", 1));
+            if cleanup_failure {
+                std::fs::write(mount.join("no-cleanup"), b"").unwrap();
+            }
             fault::arm(target);
             let first = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation);
             let counts = fault::counts();
             fault::arm(None);
+            if cleanup_failure {
+                assert!(first.is_err());
+                assert!(t.join("stage/checkpoint").is_file());
+                assert!(
+                    server
+                        .state
+                        .lock()
+                        .unwrap()
+                        .objects
+                        .iter()
+                        .any(|(name, ..)| name.ends_with("/success.json"))
+                );
+                std::fs::remove_file(mount.join("no-cleanup")).unwrap();
+            }
             let verification_reads = if unavailable {
                 assert!(
                     first
@@ -2055,10 +2090,16 @@ esac
                     assert!(first.as_ref().unwrap_err().contains("No space left"));
                 }
             } else if !unavailable {
-                first.unwrap();
+                assert!(first.unwrap().1.is_some());
             }
-            let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)
+            let resuming = t.join("stage/checkpoint").is_file();
+            let (run, proof) = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)
                 .unwrap_or_else(|e| panic!("restart at {target:?}: {e}"));
+            assert_eq!(
+                proof.is_some(),
+                !resuming,
+                "unexpected request proof at {target:?}"
+            );
             crate::workstation::commit_point::read(&publisher, "fixture", &run).unwrap();
             let state = server.state.lock().unwrap();
             if let Some(before) = verification_reads {
@@ -2114,6 +2155,7 @@ esac
             }
         }
         run_case(Some(("receipt_after", 1)), 2, false);
+        run_case(Some(("cleanup", 1)), 1, false);
         run_case(None, 3, true);
     }
 }

@@ -1,19 +1,13 @@
 //! Reconcile queued work from the service or the workstation's own commits.
 //! An online machine by itself is never a successful backup.
 use super::{
-    batch::{Entry, Receipt, State},
+    batch::{Entry, Point, Receipt, State},
     *,
 };
 
 pub(super) fn service(unit: &str, row: &mut Entry) {
     let name = format!("{unit}.service");
-    let info = super::runner::manager(&[
-        "show",
-        "--no-pager",
-        "--property=Type,LoadState,ActiveState",
-        &name,
-    ]);
-    if let Err(e) = info.as_deref().map_err(Clone::clone).and_then(ready) {
+    if let Err(e) = access::service_ready(unit) {
         row.update(State::Missing, e);
         return;
     }
@@ -24,91 +18,153 @@ pub(super) fn service(unit: &str, row: &mut Entry) {
         .map_err(|_| "The assigned backup service failed. Check its service log.".to_string());
     row.complete(result);
 }
-fn ready(info: &str) -> Res<()> {
-    if field(info, "Type") != "oneshot" || field(info, "LoadState") != "loaded" {
-        return Err("The mapped backup requires a loaded one-shot service".into());
-    }
-    if !matches!(field(info, "ActiveState"), "inactive" | "failed") {
-        return Err("The mapped service is busy".into());
-    }
-    Ok(())
-}
-fn field<'a>(value: &'a str, key: &str) -> &'a str {
-    value
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find_map(|(k, v)| (k == key).then_some(v))
-        .unwrap_or_default()
-}
 
 /// Probe immediately before submission. A recent progress heartbeat can outlive
 /// an SSH outage. A failed check is always safe to retry, even after a timeout.
-pub(super) fn dispatch(alias: &str, host: &str, row: &mut Entry) {
-    use crate::workstation_ops::{self, DispatchError, Task};
+pub(super) fn prepare_workstation(alias: &str, host: &str) -> Res<Receipt> {
+    use crate::workstation_ops::{self, Task};
     let doc = crate::progress::host_status(host, now());
     if doc["fresh"] != true || doc["busy"] != false {
-        return row.update(
-            State::Missing,
-            "Waiting for a current idle workstation report",
-        );
+        return Err("Waiting for a current idle workstation report".into());
     }
     let id = crate::serve::api::new_id(now());
-    if let Err(message) = workstation_ops::send(alias, &id, &Task::Check {}) {
-        return row.update(
-            State::Missing,
-            format!("Workstation access check failed. {message}"),
-        );
-    }
-    let ack = Receipt::Workstation {
+    workstation_ops::send(alias, &id, &Task::Check {})
+        .map_err(|message| format!("Workstation access check failed. {message}"))?;
+    Ok(Receipt::Workstation {
         host: host.into(),
+        request: Some(crate::serve::api::new_id(now())),
         previous: doc["points"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|point| point["run"].as_str().map(str::to_string))
             .collect(),
-    };
-    let id = crate::serve::api::new_id(now());
-    match workstation_ops::dispatch(alias, &id, &Task::Backup {}) {
-        Ok(_) => {
-            row.queued(ack);
-            reconcile(row, now());
-        }
-        Err(DispatchError::NotQueued(message)) => row.update(State::Missing, message),
-        Err(DispatchError::Unknown) => {
-            row.queued(ack);
-            row.message = "No acknowledgement. Checking the workstation for a commit before any further action.".into();
-        }
-    }
-}
-
-fn workstation(doc: &Value, t: i64, previous: &[String]) -> Option<Res<String>> {
-    if doc["fresh"] != true || doc["observed_at"].as_i64()? < t {
-        return None;
-    }
-    doc["points"].as_array()?.iter().find_map(|point| {
-        let run = point["run"].as_str()?;
-        (point["time"].as_i64()? >= t && !run.is_empty() && !previous.iter().any(|old| old == run))
-            .then(|| Ok(format!("Committed recovery point {run}")))
     })
 }
 
+pub(super) fn dispatch(alias: &str, row: &mut Entry) {
+    use crate::workstation_ops::{self, DispatchError, Task};
+    let Some(Receipt::Workstation {
+        request: Some(id), ..
+    }) = &row.receipt
+    else {
+        row.update(
+            State::Failed,
+            "The workstation request was not saved before dispatch.",
+        );
+        return;
+    };
+    match workstation_ops::dispatch(alias, id, &Task::Backup {}) {
+        Ok(_) => {
+            row.update(
+                State::Queued,
+                "The workstation accepted the request. Waiting for its receipt.",
+            );
+            reconcile(row, now());
+        }
+        Err(DispatchError::NotQueued(message)) => {
+            row.receipt = None;
+            row.update(State::Missing, message);
+        }
+        Err(DispatchError::Unknown) => {
+            row.update(State::Queued,"No acknowledgement. Wait for the workstation receipt before taking further action.");
+        }
+    }
+}
+
+fn observed_point(doc: &Value, t: i64, previous: &[String]) -> Option<String> {
+    let mut recent = doc["points"].as_array()?.iter().filter_map(|point| {
+        let run = point["run"].as_str()?;
+        (point["time"].as_i64()? >= t && !run.is_empty() && !previous.iter().any(|old| old == run))
+            .then(|| run.to_string())
+    });
+    let point = recent.next()?;
+    recent.next().is_none().then_some(point)
+}
+
 pub(super) fn reconcile(row: &mut Entry, t: i64) {
-    if row.state != State::Queued {
+    if row.state != State::Queued && (row.state != State::Failed || row.receipt.is_none()) {
         return;
     }
-    let result = match &row.receipt {
-        Some(Receipt::Workstation { host, previous }) => workstation(
-            &crate::progress::host_status(host, t),
-            row.attempt,
-            previous,
-        ),
-        None => Some(Err("Cannot identify the submitted backup".into())),
+    let Some(Receipt::Workstation { host, .. }) = &row.receipt else {
+        row.update(
+            State::Unconfirmed,
+            "No receipt identifies the submitted backup. Check the workstation log.",
+        );
+        return;
     };
-    if let Some(result) = result {
-        row.complete(result)
-    } else if t.saturating_sub(row.attempt) > 2 * 86400 {
-        row.update(State::Failed,"No matching completion received in 48 hours. Check the backup log before starting another run.")
+    reconcile_workstation(row, &crate::progress::host_status(host, t), t);
+}
+
+fn reconcile_workstation(row: &mut Entry, report: &Value, t: i64) {
+    let Some(Receipt::Workstation {
+        previous, request, ..
+    }) = &row.receipt
+    else {
+        return;
+    };
+    let fresh = report["fresh"] == true
+        && report["observed_at"]
+            .as_i64()
+            .is_some_and(|n| n >= row.attempt);
+    if fresh
+        && let Some(proof) = request
+            .as_deref()
+            .and_then(|id| crate::progress::request_receipt(report, id, row.attempt))
+    {
+        row.update(
+            State::Done,
+            format!("Verified workstation recovery point {}", proof.run),
+        );
+        row.point = Some(Point::Workstation {
+            id: proof.run,
+            invocation: proof.invocation,
+            sha256: proof.sha256,
+        });
+        return;
+    }
+    // Idle and a later point describe the workstation. Neither proves which
+    // invocation produced that point or even that this particular request started.
+    let idle = fresh
+        && report["busy"] == false
+        && report["observed_at"]
+            .as_i64()
+            .is_some_and(|n| n - row.attempt >= 120);
+    let legacy = request.is_none() || report["request_receipts"] != true;
+    if (legacy && idle) || t.saturating_sub(row.attempt) > 2 * 86400 {
+        row.point = fresh
+            .then(|| observed_point(report, row.attempt, previous))
+            .flatten()
+            .map(|id| Point::Tree { id });
+        let message = if row.point.is_some() {
+            "The workstation reported a newer recovery point. Its report cannot link that point to this request."
+        } else if idle {
+            "The workstation is idle. No completion receipt confirms this request."
+        } else {
+            "No completion receipt arrived within 48 hours. Check the workstation log."
+        };
+        row.update(State::Unconfirmed, message);
+    }
+}
+
+pub(super) fn correct_legacy_observation(row: &mut Entry) -> bool {
+    if row.state != State::Done {
+        return false;
+    }
+    let id = match &row.point {
+        Some(Point::Tree { id }) => Some(id.clone()),
+        _ => row
+            .message
+            .strip_prefix("Committed recovery point ")
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+    };
+    if let Some(id) = id {
+        row.point = Some(Point::Tree { id });
+        row.update(State::Unconfirmed, "The workstation reported a recovery point. Its report cannot link that point to this request.");
+        true
+    } else {
+        false
     }
 }
 
@@ -161,26 +217,95 @@ pub(super) fn snapshot<'a>(run: &'a Value, name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     #[test]
-    fn only_a_fresh_new_point_confirms_a_workstation() {
-        let mut doc = json!({"fresh":true,"observed_at":1234,"busy":false,"points":[{"time":1200,"run":"first"}]});
-        assert!(workstation(&doc, 1201, &[]).is_none());
-        assert!(workstation(&doc, 1200, &["first".into()]).is_none());
-        assert!(workstation(&doc, 1200, &[]).unwrap().is_ok());
-        doc["fresh"] = json!(false);
-        assert!(workstation(&doc, 1100, &[]).is_none());
-    }
-    #[test]
-    fn require_a_ready_oneshot_before_waiting_for_completion() {
-        let v = "LoadState=loaded\nType=oneshot\nActiveState=inactive";
-        assert!(ready(v).is_ok());
-        for bad in [
-            v.replace("oneshot", "simple"),
-            v.replace("loaded", "not-found"),
-            v.replace("inactive", "activating"),
-            v.replace("inactive", "active"),
-        ] {
-            assert!(ready(&bad).is_err());
-        }
+    fn a_later_point_is_observed_without_confirming_the_request() {
+        let workstation = Receipt::Workstation {
+            host: "fixture".into(),
+            previous: vec!["older".into()],
+            request: None,
+        };
+        let mut row = Entry {
+            member: Member {
+                source: "fixture".into(),
+                object: "pc".into(),
+                selection: "selected".into(),
+                name: "Workstation".into(),
+            },
+            state: State::Queued,
+            missed: true,
+            message: "Accepted".into(),
+            attempt: 1000,
+            receipt: Some(workstation.clone()),
+            point: None,
+            retry_action: None,
+            worker: None,
+        };
+        let mut report = json!({"fresh":true,"observed_at":1300,"busy":true,"points":[
+            {"time":1250,"run":"unrelated"},{"time":1010,"run":"older"},{"time":999,"run":"old"}
+        ]});
+        reconcile_workstation(&mut row, &report, 1300);
+        assert_eq!(row.state, State::Queued);
+        report["busy"] = false.into();
+        let mut expired = row.clone();
+        reconcile_workstation(&mut expired, &json!({"fresh":false}), 200000);
+        assert_eq!(expired.state, State::Unconfirmed);
+        assert!(expired.point.is_none());
+        let mut ambiguous = report.clone();
+        ambiguous["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"time":1280,"run":"unrelated-2"}));
+        let mut declined = row.clone();
+        reconcile_workstation(&mut declined, &ambiguous, 1300);
+        assert_eq!(declined.state, State::Unconfirmed);
+        assert!(declined.point.is_none());
+
+        reconcile_workstation(&mut row, &report, 1300);
+        assert_eq!(row.state, State::Unconfirmed);
+        assert!(row.missed);
+        assert_eq!(row.receipt, Some(workstation));
+        assert_eq!(
+            row.point,
+            Some(Point::Tree {
+                id: "unrelated".into()
+            })
+        );
+
+        row.update(State::Done, "Committed recovery point legacy");
+        row.point = None;
+        assert!(correct_legacy_observation(&mut row));
+        assert_eq!(row.state, State::Unconfirmed);
+        assert_eq!(
+            row.point,
+            Some(Point::Tree {
+                id: "legacy".into()
+            })
+        );
+        assert!(!correct_legacy_observation(&mut row));
+
+        let request = "20261213T010203-abcdef";
+        row.receipt = Some(Receipt::Workstation {
+            host: "fixture".into(),
+            previous: vec!["older".into()],
+            request: Some(request.into()),
+        });
+        row.update(State::Queued, "Waiting");
+        report["request_receipts"] = true.into();
+        report["receipts"] = json!([{"request":"20261213T010203-deadbe","time":1250,
+            "invocation":"c".repeat(32),"run":"20261213-010203-abcdef12","sha256":"d".repeat(64)}]);
+        reconcile_workstation(&mut row, &report, 1300);
+        assert_eq!(row.state, State::Queued);
+        report["receipts"][0]["request"] = request.into();
+        reconcile_workstation(&mut row, &report, 1300);
+        assert_eq!(row.state, State::Done);
+        assert!(!row.missed && !correct_legacy_observation(&mut row));
+        assert_eq!(
+            row.point,
+            Some(Point::Workstation {
+                id: "20261213-010203-abcdef12".into(),
+                invocation: "c".repeat(32),
+                sha256: "d".repeat(64),
+            })
+        );
     }
     #[test]
     fn partial_vm_results_require_the_exact_run_and_remote_when_selected() {

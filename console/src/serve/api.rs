@@ -631,11 +631,16 @@ fn verified_ready(failed: &ActResult, check: &ActResult) -> bool {
             })
 }
 
-/// A failed action that can alert: still unresolved and not a refusal or test.
-fn failure_open(a: &ActResult, actions: &[ActResult]) -> bool {
+// A relay self-test has an audited outcome and cannot trigger another message.
+fn alertable_failure(a: &ActResult) -> bool {
     a.state == "failed"
         && !a.refused
         && a.requested_by != TEST_REQUESTER
+        && a.kind != "test-alert-delivery"
+}
+
+fn failure_open(a: &ActResult, actions: &[ActResult]) -> bool {
+    alertable_failure(a)
         && !actions.iter().any(|b| {
             b.state == "ok"
                 && (b.requested_at, &b.id) > (a.requested_at, &a.id)
@@ -648,12 +653,7 @@ fn failure_open(a: &ActResult, actions: &[ActResult]) -> bool {
 pub fn resolved_action_keys(actions: &[ActResult]) -> Vec<String> {
     actions
         .iter()
-        .filter(|a| {
-            a.state == "failed"
-                && !a.refused
-                && a.requested_by != TEST_REQUESTER
-                && !failure_open(a, actions)
-        })
+        .filter(|a| alertable_failure(a) && !failure_open(a, actions))
         .map(|a| format!("action:{}", a.id))
         .collect()
 }
@@ -696,6 +696,7 @@ pub struct Gathered {
     pub ev: engine::EngineView,
     pub assets: Vec<Asset>,
     pub actions: Vec<ActResult>,
+    pub archive_actions: Vec<ActResult>,
     pub alerts: Vec<Alert>,
     /// Keys of failed actions a later success resolved, for the alert mail's cleared line.
     pub resolved: Vec<String>,
@@ -712,7 +713,7 @@ pub async fn gather() -> Gathered {
     let ev = engine_view(&inv).await;
     let mut assets = assets(&inv, &units, t, &out_of_scope());
     engine::merge_assets(&mut assets, &ev, t);
-    let actions = list_actions().await;
+    let (actions, archive_actions) = action_views(settled_actions().await, t);
     let mut alerts = alerts(&inv, &units, &assets, t);
     alerts.extend(engine_unit_alerts(&inv, &engine_units));
     alerts.extend(engine::alerts(&ev, t));
@@ -739,6 +740,7 @@ pub async fn gather() -> Gathered {
         ev,
         assets,
         actions,
+        archive_actions,
         alerts,
         resolved,
         retention: crate::recovery::retention(&crate::recovery::INSTALLED),
@@ -761,7 +763,10 @@ pub async fn status(headers: HeaderMap) -> Response {
     if !status_reader(&headers, expected.trim()) {
         return unauthorized();
     }
-    Json(status_doc(&gather().await)).into_response()
+    let mut doc = status_doc(&gather().await);
+    let (_, jobs, storage) = super::protection::views().await;
+    doc["protection"] = super::protection::summary(&jobs, &storage);
+    Json(doc).into_response()
 }
 
 /// A bearer token whose SHA-256, in hex, is `expected`; an empty `expected` admits nobody.
@@ -818,19 +823,7 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     let g = gather().await;
     let mut doc = overview_doc(&g, who);
     doc["backup_progress"] = json!(backup_progress(&g, CONSOLE_CONFIG, BACKUP_PROGRESS));
-    let (infrastructure, protection, destinations) = tokio::task::spawn_blocking(|| {
-        let inventory = crate::sources::view();
-        let protection = crate::jobs::view(&inventory);
-        (inventory, protection, crate::destinations::view())
-    })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            json!({"error":"Cannot load sources","sources":[],"choices":[]}),
-            json!({"error":"Cannot load jobs","jobs":[]}),
-            json!({"error":"Cannot load storage destinations","profiles":[]}),
-        )
-    });
+    let (infrastructure, protection, destinations) = super::protection::views().await;
     doc["infrastructure"] = infrastructure;
     doc["protection"] = protection;
     doc["destinations"] = destinations;
@@ -878,6 +871,7 @@ pub fn overview_doc(g: &Gathered, who: &str) -> serde_json::Value {
         "assets": g.assets,
         "alerts": g.alerts,
         "actions": g.actions,
+        "archive_actions": g.archive_actions,
         "jobs": RUNNABLE_JOBS,
         "deploy_disabled": DEPLOY_DISABLED,
         "forge_push_disabled": (!g.inv.forge_write_token).then_some(crate::validate::FORGE_PUSH_DISABLED),
@@ -927,22 +921,34 @@ async fn settled_actions() -> Vec<ActResult> {
     .unwrap_or_default()
 }
 
-async fn list_actions() -> Vec<ActResult> {
-    let mut out: Vec<ActResult> = settled_actions()
-        .await
-        .into_iter()
-        // Listings travel with the single result only; the log stays light.
-        .map(|r| ActResult { listing: None, ..r })
-        .collect();
-    out.truncate(40);
-    out
+const ARCHIVE_WINDOW: i64 = 7200;
+
+/// Keep active and downloadable work visible even after unrelated actions
+/// push the original request off the short activity log.
+fn action_views(mut actions: Vec<ActResult>, t: i64) -> (Vec<ActResult>, Vec<ActResult>) {
+    let mut archive = vec![];
+    for action in &mut actions {
+        action.listing = None;
+        if action.archive_operation.is_some()
+            && action.kind == "archive-recovery"
+            && !action.refused
+            && (matches!(action.state.as_str(), "running" | "queued")
+                || action
+                    .finished
+                    .is_some_and(|at| t.saturating_sub(at) < ARCHIVE_WINDOW))
+        {
+            archive.push(action.clone());
+        }
+    }
+    actions.truncate(40);
+    (actions, archive)
 }
 
 pub async fn actions(State(state): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = guard(&state, &headers) {
         return *r;
     }
-    Json(list_actions().await).into_response()
+    Json(action_views(settled_actions().await, now()).0).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1055,7 +1061,26 @@ pub async fn action_result(
     if !validate::id_ok(&id) {
         return bad("bad id");
     }
-    match settled_actions().await.into_iter().find(|r| r.id == id) {
+    // A completed point listing or restore needs no systemd query or log scan.
+    let completed = tokio::fs::read(crate::act::result_path(&id))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ActResult>(&bytes).ok())
+        .filter(|r| r.id == id && matches!(r.state.as_str(), "ok" | "failed"));
+    let result = match completed {
+        Some(r) => Some(r),
+        None => settled_actions().await.into_iter().find(|r| r.id == id),
+    };
+    match result {
+        Some(r) if r.kind == "archive-recovery" && r.state == "ok" && r.id == id => {
+            let mut response = json!(r);
+            if let Ok(bytes) = tokio::fs::read(crate::destinations::recovery::page_path(&id)).await
+                && let Ok(page) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                response["recovery"] = page;
+            }
+            Json(response).into_response()
+        }
         Some(r) => Json(r).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -1110,19 +1135,50 @@ pub async fn download(
     else {
         return (StatusCode::NOT_FOUND, "no such action").into_response();
     };
+    let archive =
+        r.kind == "archive-recovery" && r.download.as_deref() == Some(&format!("{id}.archive"));
     let Some(file) = r.download.filter(|f| {
-        f == &format!("{id}.bundle") || f == &format!("{id}.ucmbkp") || f == &format!("{id}.file")
+        r.id == id
+            && r.state == "ok"
+            && (archive
+                || f == &format!("{id}.bundle")
+                || f == &format!("{id}.ucmbkp")
+                || f == &format!("{id}.file"))
     }) else {
         return (StatusCode::NOT_FOUND, "nothing to download").into_response();
     };
-    let Ok(f) = tokio::fs::File::open(format!("{DOWNLOADS}/{file}")).await else {
+    let folder = if archive {
+        ARCHIVE_DOWNLOADS
+    } else {
+        DOWNLOADS
+    };
+    let Ok(f) = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(format!("{folder}/{file}"))
+        .await
+    else {
         return (
             StatusCode::GONE,
             "the download has expired; run the action again",
         )
             .into_response();
     };
-    let len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let Ok(meta) = f.metadata().await else {
+        return bad("cannot read download metadata");
+    };
+    if !meta.is_file()
+        || (archive
+            && r.finished
+                .is_none_or(|time| now().saturating_sub(time) >= ARCHIVE_WINDOW))
+    {
+        return (
+            StatusCode::GONE,
+            "the download has expired; run the action again",
+        )
+            .into_response();
+    }
+    let len = meta.len();
     let name = safe_filename(&r.download_name.unwrap_or(file));
     (
         [
@@ -1187,6 +1243,37 @@ pub async fn ha_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_downloads_outlive_the_log_but_expire_with_the_file() {
+        let t = 50000;
+        let mut actions = vec![ActResult::default(); 55];
+        for (id, state, finished) in [
+            ("active", "running", None),
+            ("ready", "ok", Some(t - 7199)),
+            ("old", "ok", Some(t - 7200)),
+            ("bad", "failed", Some(t)),
+        ] {
+            actions.push(ActResult {
+                kind: "archive-recovery".into(),
+                id: id.into(),
+                state: state.into(),
+                finished,
+                archive_operation: Some(crate::destinations::recovery::Operation {
+                    stage: "20261117T030405-a1b2c3".into(),
+                    snapshot: "20261117-010101_vm".into(),
+                    member: Some(0),
+                }),
+                ..Default::default()
+            });
+        }
+        let (recent, activity) = action_views(actions, t);
+        assert_eq!(recent.len(), 40);
+        assert_eq!(
+            activity.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["active", "ready", "bad"]
+        );
+    }
     use crate::model::*;
 
     fn inv(t: i64) -> Inventory {
@@ -1705,6 +1792,7 @@ mod tests {
             ev,
             assets,
             actions,
+            archive_actions: vec![],
             alerts: al,
             resolved: vec![],
             b2,

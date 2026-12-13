@@ -41,6 +41,62 @@ pub(super) fn fixture() -> (Catalog, Profiles) {
 }
 
 #[test]
+fn pre_import_probe_requires_a_configured_connection_and_reports_eligible_objects() {
+    let profile = Profile {
+        platform: Platform::Docker,
+        primary: false,
+        ssh: Some("lab".into()),
+        jobs: BTreeMap::from([("container-1".into(), "airgap-inventory-lab".into())]),
+        ..home()
+    };
+    let profiles = Profiles::from([("lab".into(), profile)]);
+    assert!(
+        probe_preview("unprovisioned", &profiles, |_| panic!(
+            "unknown connection ran"
+        ))
+        .is_err()
+    );
+    let row = |id: &str| Object {
+        id: id.into(),
+        kind: "container".into(),
+        name: id.into(),
+        ..Object::default()
+    };
+    let report = probe_preview("lab", &profiles, |p| {
+        assert_eq!(p.ssh.as_deref(), Some("lab"));
+        scan(vec![row("container-1"), row("container-2")])
+    })
+    .unwrap();
+    assert!(report.contains("Read 2 inventory objects"));
+    assert!(report.contains("Backup routes cover 1 of 2 systems"));
+    assert!(report.contains("current job eligibility for 1"));
+    assert!(!report.contains("airgap-inventory-lab"));
+    assert!(
+        probe_preview("lab", &profiles, |_| {
+            scan(vec![row("container-1"), row("container-1")])
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn inventory_distinguishes_configured_routes_from_available_workloads() {
+    let (mut catalog, profiles) = fixture();
+    let current = source_view(&catalog.sources[0], &profiles, now());
+    assert_eq!(
+        current["coverage"],
+        json!({"workloads":1,"bound":1,"available":1})
+    );
+    catalog.sources[0].objects[0].state = Some("disconnected".into());
+    let offline = source_view(&catalog.sources[0], &profiles, now());
+    assert_eq!(
+        offline["coverage"],
+        json!({"workloads":1,"bound":1,"available":0})
+    );
+    assert!(!offline["objects"][0]["backup_token"].is_string());
+}
+
+#[test]
 fn a_proxmox_guest_without_a_uid_remains_visible_but_cannot_be_targeted() {
     let profile = Profile {
         platform: Platform::Proxmox,

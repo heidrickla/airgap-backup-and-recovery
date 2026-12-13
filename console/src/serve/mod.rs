@@ -3,6 +3,7 @@
 
 pub mod api;
 mod auth;
+mod protection;
 mod tls;
 
 use crate::paths::*;

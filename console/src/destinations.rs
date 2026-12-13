@@ -1,6 +1,7 @@
 //! Root-owned cloud archive profiles and primary destination selection.
 
 mod cache;
+pub(crate) mod recovery;
 
 use crate::{
     cloud::{self, Connection, Profile, Registry},
@@ -219,7 +220,11 @@ impl Task {
                 if matches!(self, Self::Rehydrate { .. }) && profile.is_b2() {
                     return Err("B2 archive sets require no rehydration.".into());
                 }
-                if let Some((_, Some(set))) = self.archive_op() {
+                if let Self::Status { set, .. } = self {
+                    if !lookup_id(set, profile.is_b2()) {
+                        return Err("Enter a valid archive set ID for this provider.".into());
+                    }
+                } else if let Some((_, Some(set))) = self.archive_op() {
                     cache::check_set(id, set)?;
                 }
                 Ok(())
@@ -227,7 +232,7 @@ impl Task {
         }
     }
 
-    pub fn execute(&self, request: &str) -> Res<String> {
+    pub fn execute(&self, request: &str, receipt: &mut crate::act::ActResult) -> Res<String> {
         if !validate::id_ok(request) {
             return Err("Invalid archive action request ID.".into());
         }
@@ -288,7 +293,18 @@ impl Task {
                     .stages_restore()
                     .then(|| stage_path(request))
                     .transpose()?;
-                archive(id, op, set, destination.as_deref(), adapter_engine())
+                let result = archive(id, op, set, destination.as_deref(), adapter_engine())?;
+                if let Self::Stage { set, .. } = self {
+                    let profile = state.bound(id)?;
+                    receipt.stage = Some(request.to_string());
+                    receipt.archive = Some(recovery::Archive {
+                        profile: id.into(),
+                        name: profile.name.clone(),
+                        provider: if profile.is_b2() { "b2" } else { "azure" }.into(),
+                        set: set.clone(),
+                    });
+                }
+                Ok(result)
             }
         }
     }
@@ -394,6 +410,13 @@ fn revision(
         .map_err(|_| "Cannot encode archive revision.".into())
 }
 
+fn primary_receipt(profile: &str, bytes: &[u8]) -> Option<Value> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    (v["profile"] == profile && v["time"].as_u64()? > 0).then_some(())?;
+    Some(json!({"time":v["time"].as_u64()?, "ok":v["ok"].as_bool()?,
+        "committed":v["committed"].as_bool()?}))
+}
+
 pub fn view() -> Value {
     let state = match State::read() {
         Ok(state) => state,
@@ -428,7 +451,15 @@ pub fn view() -> Value {
             entry["connection"] = json!(profile.connection);
             entry["prefix"] = json!(profile.prefix);
             entry["timer"] = state.timers[id].clone();
-            entry["sets"] = json!(observed.sets);
+            entry["sets"] = json!(
+                observed
+                    .sets
+                    .iter()
+                    .chain(&observed.lookup)
+                    .collect::<Vec<_>>()
+            );
+            entry["truncated"] = json!(observed.truncated);
+            entry["last_copy"] = json!(observed.last_copy);
             entry["last"] = if let Err(message) = state.bound(id) {
                 json!({"time":0,"ok":false,"message":message})
             } else {
@@ -439,6 +470,8 @@ pub fn view() -> Value {
         .collect();
     json!({
         "revision":state.revision,"primary":state.registry.primary,"network":state.network,
+        "primary_receipt":state.registry.primary.as_deref().and_then(|id|
+            primary_receipt(id,&fs::read(Path::new(cloud::DIR).join("primary-receipt.json")).ok()?)),
         "connections":connections,"profiles":profiles,
     })
 }
@@ -538,6 +571,21 @@ fn valid_prefix(prefix: &str) -> bool {
 
 fn timer_id(id: &str) -> String {
     format!("airgap-archive@{id}")
+}
+
+fn lookup_id(id: &str, b2: bool) -> bool {
+    if b2 {
+        return validate::name_ok(id, 96);
+    }
+    id.split_once('-').is_some_and(|(seconds, nonce)| {
+        seconds.len() == 10
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && seconds != "0000000000"
+            && nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn profile_id(id: &str) -> bool {
@@ -737,7 +785,8 @@ fn cloud_command(
     set: Option<&str>,
     destination: Option<&Path>,
 ) -> Res<Value> {
-    let mut args = vec!["archive", op, id];
+    let command = if op == "list" { "recent" } else { op };
+    let mut args = vec!["archive", command, id];
     args.extend(set);
     if let Some(destination) = destination {
         args.push(

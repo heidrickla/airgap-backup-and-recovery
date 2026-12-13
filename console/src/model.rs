@@ -203,6 +203,8 @@ pub struct Filesystem {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Stage {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::destinations::recovery::Archive>,
     pub bytes: u64,
     pub time: i64,
 }

@@ -66,6 +66,11 @@ function setView(v) {
   $("nav-home").hidden = home;
   $("nav-protect").classList.toggle("on", v === "protect");
   $("nav-restore").classList.toggle("on", v === "restore");
+  for (const page of ["protect","restore"]) {
+    const button = $("nav-"+page);
+    if (v === page) button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+  }
   $("tab-protect").setAttribute("aria-selected", String(v === "protect"));
   $("tab-restore").setAttribute("aria-selected", String(v === "restore"));
   $("pane-protect").hidden = v !== "protect";

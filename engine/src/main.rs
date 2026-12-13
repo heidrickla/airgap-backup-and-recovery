@@ -36,6 +36,7 @@ mod proxy;
 mod proxyproto;
 mod readiness;
 mod readyfix;
+mod recovery;
 mod remote;
 #[path = "../../shared/repository.rs"]
 mod repository;
@@ -62,7 +63,11 @@ airgap-engine init                        create the store key (if absent) and t
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
-airgap-engine archive <test|copy|list|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
+airgap-engine archive <test|copy|list|recent|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
+airgap-engine recovery list <stage-id> <offset>
+airgap-engine recovery files <stage-id> <snapshot> <offset>
+airgap-engine recovery verify <stage-id> <snapshot>
+airgap-engine recovery restore <stage-id> <snapshot> <index> <new-file>
 airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
 airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
 airgap-engine cephfs-backup <name> <snapshot-subtree>
@@ -278,6 +283,11 @@ fn dispatch(args: &[String]) -> Res<bool> {
         println!("{USAGE}");
         return Ok(false);
     };
+    if cmd == "recovery" {
+        let args: Vec<_> = args[1..].iter().map(String::as_str).collect();
+        println!("{}", recovery::run(&args)?);
+        return Ok(true);
+    }
     let a = split(&args[1..], VALUE_FLAGS);
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");

@@ -896,14 +896,16 @@ function renderListing() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function runAndWait(action) {
+async function runAndWait(action, {active, onStart} = {}) {
   const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
+  onStart?.(r.id);
   for (let i = 0; i < 300; i++) {
     await sleep(i < 5 ? 800 : 1500);
+    if (active && !active()) return null;
     const res = await api(`/api/actions/${encodeURIComponent(r.id)}`);
     if (res.state === "ok" || res.state === "failed") return res;
   }
-  throw new Error("still running; see the action log");
+  throw new Error(onStart ? `Still running. Follow request ${r.id} in Archive activity.` : "Still running. See the action log.");
 }
 
 async function browse(snapshot, disk, path) {

@@ -102,7 +102,8 @@ function inventoryAdd() {
     irField("iv-connection","Connection",[]) +
     '<div id="iv-new"><label>Hostname or IP address<input required id="iv-address" type="text" maxlength="255" placeholder="server.example.org"></label>' +
     '<label>Site connection ID<input required id="iv-id" type="text" maxlength="64" placeholder="east-office"></label></div>' +
-    '<label>Display name<input required id="iv-label" type="text" maxlength="96"></label><p id="iv-help"></p>',
+    '<label>Display name<input required id="iv-label" type="text" maxlength="96"></label><p id="iv-help"></p>' +
+    '<div><button id="iv-probe" class="g" type="button" hidden>Check connection</button><p id="iv-probe-status" role="status" hidden></p></div>',
     "Import inventory", () => {
       const label = $("iv-label").value.trim(), choice=$("iv-connection").value;
       const action = choice === "@new"
@@ -111,15 +112,20 @@ function inventoryAdd() {
       if (!label) throw new Error("Choose a display name.");
       return () => inventoryChange(action);
     });
+  const connection = $("iv-connection"), probe = $("iv-probe"), status = $("iv-probe-status");
+  const current = () => choices.find(choice=>choice.id===connection.value);
   const update = () => {
-    const selected = choices.find(c=>c.id===$("iv-connection").value);
+    const selected = current();
     $("iv-new").hidden = !!selected;
     $("iv-id").disabled = $("iv-address").disabled = !!selected;
     $("iv-label").value = selected?.label || "";
     $("ir-ok").textContent = selected ? "Import inventory" : "Register server";
     $("iv-help").textContent = selected
-      ? "Imports this connection’s inventory now and refreshes it periodically. Backups and schedules stay unchanged."
+      ? selected.protection_hint || "Imported workloads need a compatible backup route before they can be protected."
       : "This saves the address. Discovery waits for a matching connection in the backup server’s site configuration. Keep credentials on that server.";
+    probe.hidden = !selected;
+    status.hidden = true;
+    status.textContent = "";
   };
   const change = () => {
     const ready = choices.filter(c=>c.platform===$("iv-platform").value);
@@ -133,6 +139,29 @@ function inventoryAdd() {
     const host=$("iv-address").value.trim();
     if (!$("iv-id").value) $("iv-id").value=(host.replace(/[^a-z0-9.-]+/gi,"-").replace(/^[^a-z0-9]+/i,"")).slice(0,64);
     if (!$("iv-label").value) $("iv-label").value=host.slice(0,96);
+  };
+  probe.onclick = async () => {
+    const selected = current();
+    if (!selected || probe.getAttribute("aria-disabled") === "true") return;
+    probe.setAttribute("aria-disabled","true");
+    try {
+      const closed = new Promise(resolve=>$("dlg").addEventListener("close",resolve,{once:true}));
+      const agreed = await ask("Check inventory connection",
+        `Read inventory from ${selected.address} using the configured connection. This checks discovery and backup mappings without importing or running a backup.`,
+        null,{ok:"Check connection"});
+      await closed;
+      if (!agreed || !connection.isConnected || !$("ir-dialog").open || current() !== selected) return;
+      status.hidden = false;
+      status.textContent = "Checking connection…";
+      const result = await runAndWait({kind:"inventory-probe",connection:selected.id});
+      if (current() === selected && status.isConnected) {
+        status.textContent = result.message || (result.state === "ok" ? "Connection check completed." : "Connection check failed.");
+      }
+    } catch (error) {
+      if (current() === selected && status.isConnected) status.textContent = error.message;
+    } finally {
+      probe.removeAttribute("aria-disabled");
+    }
   };
   change();
 }
@@ -253,6 +282,7 @@ function ivSource(scope, sources) {
     <div class="infra-tools"><button data-iv="scan" class="g"${!s.available || IV.busy?" disabled":""}>Rescan</button>
     ${scope.obj?"":'<button data-iv="remove" class="g">Remove</button>'}</div></div>
     <small>${esc(PLATFORMS[s.platform])} · ${esc(s.address)} · ${s.report ? "Reported "+esc(when(s.status?.observed_at)) : "Imported "+esc(when(s.scanned))}</small>
+    ${!scope.obj && s.coverage?.workloads ? `<p>${esc(s.coverage.bound)} of ${esc(s.coverage.workloads)} systems have a backup route.${s.current && s.coverage.available < s.coverage.bound ? ` ${esc(s.coverage.available)} currently available.` : ""}</p>` : ""}
     ${s.current?"":`<p class="ir-warn">${esc(s.error || (s.scanned?"Inventory is stale. Rescan before running a backup.":"Ready for first scan."))}</p>`}
     ${s.available?"":ivConnectionHelp(s)}`;
 }
@@ -300,9 +330,10 @@ function ivActions(r) {
   } else if (o.backup_token) {
     buttons+=btn("backup",busy?"Requested":"Back up now",busy,"ir-primary");
   } else if (!s.current) note="Rescan this source before starting a backup.";
-  else if (r.workload) note=r.kind==="template"?"This template is listed for reference.":s.primary
+  else if (o.job_type && o.job_available === false) note="This workload or its host is offline. Its backup route remains assigned.";
+  else if (r.workload) note=r.kind==="template"?"This template is listed for reference.":o.access?.message || (s.primary
       ?"A VM needs a unique, supported name and identity to use the primary engine."
-      :"Inventory only. Assign this object a backup job on the backup server to enable one-time runs.";
+      :"Register a backup service for this workload on the backup server.");
   if (o.selection && D.protection?.admin) {
     buttons+=btn("access","Backup access");
     if (o.job_type) buttons+=btn("membership","Manage jobs");

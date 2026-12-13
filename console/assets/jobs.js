@@ -39,6 +39,7 @@ function jobMember(row) {
 
 function jobState(job) {
   if (job.running) return ["Running","live"];
+  if (job.last?.unconfirmed) return [job.last.unconfirmed+" unconfirmed","warn"];
   if (job.last?.missing?.length) return [job.last.missing.length+" missing","bad"];
   if (job.last?.submitted) return ["Awaiting confirmation","warn"];
   if (job.timer?.error) return ["Schedule error","bad"];
@@ -66,6 +67,7 @@ function jobLatest(job) {
   if (!last) return "<p>No recorded run.</p>";
   const n = last.missing?.length || 0;
   const badge = last.ok ? ["Succeeded","good"] : job.running ? ["Running","live"]
+    : last.unconfirmed ? ["Outcome unknown","warn"]
     : last.partial ? ["Partial","warn"] : n ? ["Missing backup","bad"]
     : last.submitted ? ["Awaiting confirmation","warn"] : ["Failed","bad"];
   const time = D?.now ?? Math.floor(Date.now()/1000);
@@ -78,6 +80,17 @@ function jobLatest(job) {
     <p>${esc(last.message)}</p>${note ? `<p class="jb-warning">${esc(note)}</p>` : ""}`;
 }
 
+function jobOutcome(entry) {
+  if (!entry) return "";
+  const marker = entry.point;
+  const kind = marker?.kind === "workstation" ? "tree" : marker?.kind;
+  const pointId = kind === "tree" ? entry.member.source + "|" + marker.id : marker?.id;
+  const point = marker && pointsOf(D || JOBS_UI.data,kind).find(p => p.key === pointId);
+  const receipt = /^\d{8}T\d{6}-[a-f0-9]{6}$/.test(entry.retry_action || "") ? entry.retry_action : null;
+  return `${point ? `<button type="button" class="g" data-jb-point="${esc(JSON.stringify([kind,point.key]))}">${marker.kind==="tree" ? "Observed recovery point" : "Recovery point"} <span class="jb-sr">${esc(entry.member.name)}</span></button>` : ""}
+    ${receipt ? `<button type="button" class="g" data-jb-receipt="${esc(receipt)}" data-jb-member="${esc(entry.member.name)}">Retry receipt <span class="jb-sr">${esc(entry.member.name)}</span></button>` : ""}`;
+}
+
 function jbJobDetail(job, admin, systems) {
   if (!job) return '<div class="ir-empty"><h3>Select a job</h3><p>Its schedule, systems, and latest result appear here.</p></div>';
   const timer = job.timer || {};
@@ -87,11 +100,11 @@ function jbJobDetail(job, admin, systems) {
     const available = jobAllows(job.kind, row);
     const result = outcomes.get(jobKey(member.source,member.object));
     const entry = result?.member.selection === member.selection ? result : null;
-    const state = entry?.missed ? ["Missing","bad"]
+    const state = entry?.state === "unconfirmed" ? ["Outcome unknown","warn"] : entry?.missed ? ["Missing","bad"]
       : ({done:["Backed up","good"],running:["Running","live"],queued:["Queued","warn"],
-          waiting:["Waiting",""],failed:["Failed","bad"]})[entry?.state];
+          waiting:["Waiting",""],failed:["Failed","bad"],missing:["Missing","bad"]})[entry?.state];
     return `<li><div><strong>${esc(row?.object.name || member.name || member.object)}</strong><small>${esc(row?.source.label || member.source)}${row?.object.job_type === "storage" ? " · Storage media" : ""}</small>
-        ${entry?.message ? `<small>${esc(entry.message)}</small>` : ""}</div>
+        ${entry?.message ? `<small>${esc(entry.message)}</small>` : ""}${jobOutcome(entry)}</div>
       ${state ? jobStatus(...state) : available ? "" : jobStatus("Unavailable","warn")}</li>`;
   });
   const [state,color] = jobState(job);
@@ -119,13 +132,14 @@ function jbJobDetail(job, admin, systems) {
     </section>`}
     <section class="jb-section"><h3>Latest result</h3>
       ${jobLatest(job)}
+      ${admin && job.retry?.members?.length && !job.running ? jobAction("retry","Retry unsuccessful systems") : ""}
     </section>`;
 }
 
 function jobReplace(region, html) {
   if (region.jbHTML === html) return;
   const active = region.contains(document.activeElement) ? document.activeElement : null;
-  const focusKeys = ["jbJob","jbAction","jbPick","jbUnpick","jbPage"];
+  const focusKeys = ["jbJob","jbAction","jbPick","jbUnpick","jbPage","jbPoint","jbReceipt"];
   const key = focusKeys.find(name => active?.dataset[name] != null);
   const scroll = region.scrollTop;
   region.innerHTML = html;
@@ -133,7 +147,8 @@ function jobReplace(region, html) {
   region.scrollTop = scroll;
   if (key) {
     const controls = [...region.querySelectorAll("button:not(:disabled),input:not(:disabled)")];
-    (controls.find(control => control.dataset[key] === active.dataset[key]) || controls[0])?.focus({preventScroll:true});
+    (controls.find(control => control.dataset[key] === active.dataset[key] &&
+      control.dataset.jbMember === active.dataset.jbMember) || controls[0])?.focus({preventScroll:true});
   }
 }
 
@@ -160,6 +175,16 @@ function renderJobs(d) {
         JOBS_UI.selected = button.dataset.jbJob;
         return renderJobs(JOBS_UI.data);
       }
+      if (button.dataset.jbPoint) {
+        const [kind,key] = JSON.parse(button.dataset.jbPoint);
+        const point = pointsOf(D || JOBS_UI.data,kind).find(p => p.key === key);
+        if (!point) return toast("The recovery point is unavailable. Refresh the job result.",true);
+        pick(kind,key,point.vm);
+        go("restore");
+        document.querySelector(`[data-rp="${CSS.escape(key)}"]`)?.focus();
+        return;
+      }
+      if (button.dataset.jbReceipt) return jobReceipt(button.dataset.jbReceipt);
       if (button.dataset.jbAction && jobAdmin()) jobClick(button.dataset.jbAction);
     };
   }
@@ -184,7 +209,9 @@ function renderJobs(d) {
       ${jobStatus(state,color)}<span class="jb-next"><small>Next run</small>${esc(jobDate(job.timer?.next))}</span></button>`;
   }).join("") : `<div class="ir-empty"><h3>${jobs.length ? "No matching jobs" : "No backup jobs available"}</h3>
     <p>${jobs.length ? "Change the search or job type." : admin ? "Create a job to schedule backups for inventory systems." : "Backup job administration is limited to site admins."}</p></div>`);
-  jobReplace($("jb-detail"),jbJobDetail(selected,admin,selected ? jobSystems() : new Map()));
+  const detail = $("jb-detail");
+  irRefreshView(detail,() => null,detail,() =>
+    jobReplace(detail,jbJobDetail(selected,admin,selected ? jobSystems() : new Map())));
 }
 
 function jobCurrent(job) {
@@ -204,6 +231,12 @@ function jobConfirmCurrent(task) {
   } else if (task.id && jobTeam()?.jobs.find(row => row.id === task.id)?.revision !== task.revision) {
     throw new Error("The job changed. Refresh before editing it.");
   }
+  if (task.op === "retry") {
+    const current = jobTeam()?.jobs.find(row => row.id === task.id);
+    if (current?.retry?.run !== task.run || !task.members.every(i => current.retry.members.includes(i))) {
+      throw new Error("The backup run changed. Review the latest result before retrying.");
+    }
+  }
 }
 
 function jobSubmit(task, title, body, label, expected) {
@@ -216,6 +249,7 @@ function jobClick(op) {
   const job = jobTeam()?.jobs.find(row => row.id === $("jb-list").querySelector(".current")?.dataset.jbJob);
   if (!job) return;
   if (op === "edit" || op === "clone") return jobEdit(job,{clone:op === "clone"});
+  if (op === "retry") return jobRetry(job);
   const task = {op,id:job.id,revision:job.revision};
   if (op === "run") return jobSubmit(task,"Run backup job",`Start ${job.name} now.`,"Run now");
   if (op === "toggle") {
@@ -228,6 +262,36 @@ function jobClick(op) {
     task.confirm = job.id;
     return jobSubmit(task,"Remove backup job",`Remove the schedule for ${job.name}? Existing backups are retained.`,"Remove",job.name);
   }
+}
+
+function jobRetry(job) {
+  const members = job.retry?.members || [];
+  if (!members.length) return;
+  const rows = new Map(members.map(i => [i,job.last.results[i]]).filter(([,row]) => row));
+  const fields = `<p>Choose systems to retry from the run started ${esc(jobDate(job.last.started))}. The job schedule stays in place.</p>
+    <fieldset class="jb-field"><legend>Unsuccessful systems</legend>${[...rows].map(([i,row]) =>
+      `<label class="jb-check"><input type="checkbox" value="${esc(i)}" data-jb-retry><span>${esc(row.member.name)} · ${esc(row.message)}</span></label>`).join("")}</fieldset>`;
+  const selected = () => [...$("ir-fields").querySelectorAll("[data-jb-retry]:checked")].map(input => Number(input.value));
+  irDialog("Retry unsuccessful systems",fields,"Review retry",() => {
+    const task = {op:"retry",id:job.id,revision:job.revision,run:job.retry.run,members:selected()};
+    jobConfirmCurrent(task);
+    const names = task.members.map(i => rows.get(i).member.name);
+    return () => jobSubmit(task,"Retry selected systems",`Retry ${names.join(", ")} in ${job.name}?`,"Retry now");
+  });
+  const inputs = [...$("ir-fields").querySelectorAll("[data-jb-retry]")];
+  const ready = () => { $("ir-ok").disabled = selected().length === 0; };
+  inputs.forEach(input => { input.onchange = ready; });
+  ready();
+  inputs[0]?.focus();
+}
+
+function jobReceipt(id) {
+  irDialog("Retry receipt",'<pre id="jb-receipt-log" class="log" aria-live="polite">Loading receipt…</pre>',"Close");
+  const output = $("jb-receipt-log");
+  api(`/api/actions/${encodeURIComponent(id)}/log`).then(
+    log => { output.textContent = log || "The receipt has no log output."; },
+    error => { output.textContent = error.message; }
+  );
 }
 
 function jobSetValue(id, value) {

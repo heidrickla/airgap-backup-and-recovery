@@ -31,6 +31,7 @@ pub enum Task {
     Reconcile {},
     ReconcileSweep {},
     RestoreGuardCheck { vm: String },
+    TestAlertDelivery {},
     RunJob { job: String },
 }
 
@@ -136,6 +137,11 @@ impl Task {
                 "Check restore write guard",
                 "Test whether the engine would refuse writing to each disk of the selected live VM.",
             ),
+            Self::TestAlertDelivery {} => (
+                "Diagnostics",
+                "Test alert delivery",
+                "Send one test email to the backup server's configured alert recipient.",
+            ),
             Self::RunJob { job } => (
                 "Jobs",
                 job_label(job).unwrap_or("Run job"),
@@ -156,6 +162,7 @@ impl Task {
             Self::Cleanup {} => Some("CLEANUP"),
             Self::Reconcile {} => Some("RECONCILE"),
             Self::ReconcileSweep {} => Some("SWEEP"),
+            Self::TestAlertDelivery {} => Some("SEND TEST ALERT"),
             _ => None,
         }
         .map(str::to_string)
@@ -178,7 +185,7 @@ impl Task {
             Self::Reconcile {} => vec!["reconcile"],
             Self::ReconcileSweep {} => vec!["reconcile", "--sweep"],
             Self::RestoreGuardCheck { vm } => vec!["restore-guard-check", vm],
-            Self::RunJob { .. } => return None,
+            Self::RunJob { .. } | Self::TestAlertDelivery {} => return None,
         })
     }
 
@@ -187,6 +194,9 @@ impl Task {
     }
 
     fn validate_with(&self, catalog: &Catalog) -> Result<(), String> {
+        if matches!(self, Self::TestAlertDelivery {}) {
+            return Ok(());
+        }
         if let Self::RunJob { job } = self {
             if job_label(job).is_none() {
                 return Err("Unknown maintenance job.".into());
@@ -222,6 +232,9 @@ impl Task {
     }
 
     pub fn execute(&self, log: &mut Log) -> Result<String, String> {
+        if matches!(self, Self::TestAlertDelivery {}) {
+            return crate::alertmail::test_delivery();
+        }
         if let Self::RunJob { job } = self {
             return start_job(job);
         }
@@ -430,6 +443,7 @@ pub fn menu(inv: &Inventory) -> Value {
         Task::Mounts {},
         Task::BenchHash {},
         Task::GpuAdapters {},
+        Task::TestAlertDelivery {},
         Task::Proxies {},
         Task::ProxyCleanup {},
         Task::Cleanup {},
@@ -519,6 +533,30 @@ mod tests {
             Some("Copy the VM store offsite")
         );
         assert_eq!(job_label(" arbitrary.service"), None);
+    }
+
+    #[test]
+    fn alert_delivery_test_uses_the_reviewed_operations_menu_without_an_engine() {
+        let task = Task::TestAlertDelivery {};
+        assert!(task.validate_with(&Catalog::default()).is_ok());
+        assert!(task.engine_args().is_none());
+        let menu = menu(&Inventory::default());
+        let row = menu
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task"]["op"] == "test-alert-delivery")
+            .unwrap();
+        assert_eq!(row["task"], json!({"op":"test-alert-delivery"}));
+        assert_eq!(row["confirm"], "SEND TEST ALERT");
+        assert_eq!(row["group"], "Diagnostics");
+        assert_eq!(row["label"], "Test alert delivery");
+        assert!(row["disabled"].is_null());
+        for field in ["to", "recipient", "subject", "body"] {
+            let mut request = row["task"].clone();
+            request[field] = json!("unreviewed");
+            assert!(serde_json::from_value::<Task>(request).is_err());
+        }
     }
 
     #[test]

@@ -5,7 +5,31 @@ use super::*;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Receipt {
-    Workstation { host: String, previous: Vec<String> },
+    Workstation {
+        host: String,
+        previous: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(super) enum Point {
+    Engine {
+        id: String,
+    },
+    Media {
+        id: String,
+    },
+    Tree {
+        id: String,
+    },
+    Workstation {
+        id: String,
+        invocation: String,
+        sha256: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +41,59 @@ pub(super) enum State {
     Queued,
     Done,
     Failed,
+    Unconfirmed,
+}
+
+/// PID alone can be reused, including across a restart of the backup host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct Worker {
+    boot: String,
+    pid: u32,
+    ticks: u64,
+}
+
+impl Worker {
+    pub fn current() -> Res<Self> {
+        let pid = std::process::id();
+        let (ticks, _) =
+            Self::stat(pid).map_err(|e| format!("Cannot identify backup worker: {e}"))?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|e| format!("Cannot identify backup host boot: {e}"))?;
+        Ok(Self { boot, pid, ticks })
+    }
+
+    fn stat(pid: u32) -> std::io::Result<(u64, bool)> {
+        let data = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        Self::parse_stat(&data).ok_or_else(|| std::io::Error::other("invalid worker stat"))
+    }
+
+    pub(super) fn parse_stat(data: &str) -> Option<(u64, bool)> {
+        let mut fields = data.rsplit_once(") ")?.1.split_whitespace();
+        let dead = matches!(fields.next()?, "Z" | "X" | "x");
+        Some((fields.nth(18)?.parse().ok()?, dead))
+    }
+
+    fn stopped(&self, boot: &str) -> bool {
+        self.boot != boot
+            || match Self::stat(self.pid) {
+                Ok((ticks, dead)) => dead || ticks != self.ticks,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Ok(pid) = i32::try_from(self.pid) else {
+                        return false;
+                    };
+                    // A private procfs can hide a live process. Signal zero checks existence
+                    // without delivering a signal, and EPERM is still evidence it exists.
+                    pid > 0
+                        && unsafe { libc::kill(pid, 0) } != 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                }
+                Err(_) => false,
+            }
+    }
+
+    pub fn has_stopped(&self) -> bool {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|boot| self.stopped(&boot))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -27,14 +104,20 @@ pub(super) struct Entry {
     pub message: String,
     pub attempt: i64,
     pub receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Worker>,
 }
 
 impl Entry {
     pub fn update(&mut self, state: State, message: impl Into<String>) {
         self.state = state;
         self.message = message.into();
-        if state != State::Queued {
-            self.receipt = None;
+        if state != State::Running {
+            self.worker = None;
         }
         match state {
             State::Missing => self.missed = true,
@@ -43,10 +126,12 @@ impl Entry {
         }
     }
 
-    pub fn begin(&mut self, t: i64) {
+    pub fn begin(&mut self, t: i64, worker: Option<&Worker>) {
         self.attempt = t;
         self.update(State::Running, "Backup started");
+        self.worker = worker.cloned();
     }
+    #[cfg(test)]
     pub fn queued(&mut self, receipt: Receipt) {
         self.receipt = Some(receipt);
         self.update(State::Queued, "Waiting for backup confirmation");
@@ -57,39 +142,111 @@ impl Entry {
             Err(e) => self.update(State::Failed, e),
         }
     }
+
+    fn retryable(&self, job: &Job) -> bool {
+        matches!(self.state, State::Missing | State::Failed)
+            && self.receipt.is_none()
+            && job.members.contains(&self.member)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(super) struct Batch {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
     pub started: i64,
     pub until: i64,
     pub scheduled: bool,
     pub results: Vec<Entry>,
     pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_retry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_worker: Option<Worker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Worker>,
 }
 
 impl Batch {
     pub fn start(job: &Job, scheduled: bool, started: i64, previous: Option<&Self>) -> Self {
+        let same_window = scheduled && previous.is_some_and(|b| b.in_window(started));
         let results = job
             .members
             .iter()
-            .map(|m| Entry {
-                member: m.clone(),
-                missed: previous
-                    .is_some_and(|b| b.results.iter().any(|r| r.member == *m && r.missed)),
-                state: State::Waiting,
-                message: "Checking availability".into(),
-                attempt: 0,
-                receipt: None,
+            .map(|m| {
+                let previous = previous.and_then(|b| b.results.iter().find(|r| r.member == *m));
+                if let Some(row) = previous.filter(|r| {
+                    (r.receipt.is_some() && matches!(r.state, State::Queued | State::Failed))
+                        || (same_window && r.state == State::Unconfirmed)
+                }) {
+                    return row.clone();
+                }
+                Entry {
+                    member: m.clone(),
+                    missed: previous.is_some_and(|r| r.missed),
+                    state: State::Waiting,
+                    message: "Checking availability".into(),
+                    attempt: 0,
+                    receipt: None,
+                    point: None,
+                    retry_action: None,
+                    worker: None,
+                }
             })
             .collect();
         Self {
+            run_id: String::new(),
             started,
             until: started + i64::from(job.window_minutes) * 60,
             scheduled,
             results,
             issue: None,
+            manual_retry: None,
+            manual_worker: None,
+            worker: None,
         }
+    }
+
+    pub fn settle_stopped(&mut self) -> bool {
+        if !self
+            .results
+            .iter()
+            .any(|r| matches!(r.state, State::Waiting | State::Running))
+        {
+            return false;
+        }
+        let Ok(boot) = fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+            return false;
+        };
+        self.settle_workers(|worker| worker.stopped(&boot))
+    }
+
+    pub(super) fn settle_workers(&mut self, mut stopped: impl FnMut(&Worker) -> bool) -> bool {
+        let initial_stopped = self.worker.as_ref().is_some_and(&mut stopped);
+        let mut changed = false;
+        for row in &mut self.results {
+            if row.state == State::Waiting && initial_stopped {
+                row.update(
+                    State::Failed,
+                    "The job stopped before it started this member.",
+                );
+                changed = true;
+            } else if row.state == State::Running && row.worker.as_ref().is_some_and(&mut stopped) {
+                if let Some(Receipt::Workstation {
+                    request: Some(_), ..
+                }) = &row.receipt
+                {
+                    row.update(State::Queued, "The worker stopped after reserving a workstation request. Waiting for its receipt.");
+                } else {
+                    row.update(
+                        State::Unconfirmed,
+                        "The worker stopped without a result. Check the job log and recovery points.",
+                    );
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn in_window(&self, t: i64) -> bool {
@@ -111,13 +268,40 @@ impl Batch {
             .enumerate()
             .filter(|(_, e)| {
                 if retry {
-                    e.state == State::Missing && job.members.contains(&e.member)
+                    e.state == State::Missing && e.retryable(job)
                 } else {
                     e.state == State::Waiting
                 }
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    pub fn retry_members(&self, job: &Job) -> Vec<usize> {
+        self.results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.retryable(job).then_some(i))
+            .collect()
+    }
+
+    pub fn retry_token(&self) -> String {
+        digest(&json!(self))
+    }
+
+    pub fn reviewed(&self, job: &Job, run: &str, members: &[usize]) -> Res<()> {
+        if run != self.retry_token() {
+            return Err("The backup run changed. Review the latest result before retrying.".into());
+        }
+        let eligible = self.retry_members(job);
+        let selections: BTreeSet<_> = members.iter().copied().collect();
+        if selections.is_empty()
+            || selections.len() != members.len()
+            || selections.iter().any(|i| !eligible.contains(i))
+        {
+            return Err("Choose eligible missing or failed systems from this run.".into());
+        }
+        Ok(())
     }
 
     pub fn ok(&self) -> bool {
@@ -137,6 +321,7 @@ impl Batch {
             .collect::<Vec<_>>();
         let complete = count(State::Done);
         let failed = count(State::Failed);
+        let unconfirmed = count(State::Unconfirmed);
         let queued = count(State::Queued);
         let mut message = format!("{} of {} systems backed up.", complete, self.results.len());
         if !missing.is_empty() {
@@ -148,29 +333,35 @@ impl Batch {
         if queued > 0 {
             message.push_str(&format!(" {queued} awaiting confirmation."));
         }
+        if unconfirmed > 0 {
+            message.push_str(&format!(" {unconfirmed} with unknown outcomes."));
+        }
         if let Some(issue) = &self.issue {
             message.push(' ');
             message.push_str(issue)
         }
         doc["time"] = json!(t);
         doc["ok"] = json!(self.ok());
-        doc["partial"] = json!(complete > 0 && (failed > 0 || !missing.is_empty()));
+        doc["partial"] =
+            json!(complete > 0 && (failed > 0 || unconfirmed > 0 || !missing.is_empty()));
         doc["missing"] = json!(missing);
         doc["completed"] = json!(complete);
         doc["submitted"] = json!(queued > 0);
+        doc["unconfirmed"] = json!(unconfirmed);
         doc["message"] = json!(message);
         Ok(doc)
     }
 
     pub fn alerts(&self, id: &str, job: &Job) -> Vec<crate::model::Alert> {
         let mut alerts = Vec::new();
-        for e in self
-            .results
-            .iter()
-            .filter(|e| (e.missed || e.state == State::Failed) && job.members.contains(&e.member))
-        {
+        for e in self.results.iter().filter(|e| {
+            (e.missed || matches!(e.state, State::Failed | State::Unconfirmed))
+                && job.members.contains(&e.member)
+        }) {
             let name = &e.member.name;
-            let title = if e.missed {
+            let title = if e.state == State::Unconfirmed {
+                format!("Backup outcome unknown for {name} · {}", job.name)
+            } else if e.missed {
                 format!("{name} missing from backup · {}", job.name)
             } else {
                 format!("Backup failed for {name} · {}", job.name)
@@ -202,5 +393,24 @@ impl Batch {
             })
         }
         alerts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_pid_or_boot_is_not_the_original_worker() {
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let worker = Worker::current().unwrap();
+        assert!(!worker.stopped(&boot));
+        assert!(worker.stopped("other boot"));
+        let mut reused = worker;
+        reused.ticks += 1;
+        assert!(reused.stopped(&boot));
+        let zombie = format!("1 (backup) job) Z {} 1000", "0 ".repeat(18));
+        assert_eq!(Worker::parse_stat(&zombie), Some((1000, true)));
+        assert_eq!(Worker::parse_stat("1 broken"), None);
     }
 }

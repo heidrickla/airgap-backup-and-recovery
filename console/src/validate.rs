@@ -68,6 +68,10 @@ pub const RUNNABLE_JOBS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
+    ArchiveRecovery {
+        stage: String,
+        task: crate::destinations::recovery::Task,
+    },
     Destination {
         task: crate::destinations::Task,
     },
@@ -99,6 +103,9 @@ pub enum Action {
         platform: crate::sources::Platform,
         address: String,
         label: String,
+    },
+    InventoryProbe {
+        connection: String,
     },
     InventoryAdd {
         connection: String,
@@ -254,14 +261,20 @@ pub struct Request {
 impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
+            Action::ArchiveRecovery { .. } => "archive-recovery",
             Action::Destination { .. } => "destination",
             Action::Protection { .. } => "protection",
             Action::StorageChange { .. } => "storage-change",
             Action::StorageAdd { .. } => "storage-add",
+            Action::Maintenance {
+                task: crate::maintenance::Task::TestAlertDelivery {},
+                ..
+            } => "test-alert-delivery",
             Action::Maintenance { .. } => "maintenance",
             Action::Media { .. } => "media",
             Action::Workstation { .. } => "workstation",
             Action::InventoryRegister { .. } => "inventory-register",
+            Action::InventoryProbe { .. } => "inventory-probe",
             Action::InventoryAdd { .. } => "inventory-add",
             Action::InventoryRescan { .. } => "inventory-rescan",
             Action::InventoryRemove { .. } => "inventory-remove",
@@ -298,9 +311,17 @@ impl Action {
         }
     }
 
+    pub fn archive_operation(&self) -> Option<crate::destinations::recovery::Operation> {
+        match self {
+            Action::ArchiveRecovery { stage, task } => task.operation(stage),
+            _ => None,
+        }
+    }
+
     /// A short line for the action log.
     pub fn summary(&self) -> String {
         match self {
+            Action::ArchiveRecovery { stage, task } => task.summary(stage),
             Action::Destination { task } => task.summary(),
             Action::Protection { task } => task.summary(),
             Action::StorageChange { change } => change.summary(),
@@ -319,6 +340,9 @@ impl Action {
             }
             Action::InventoryRegister { label, .. } => {
                 format!("register {label} for connection setup")
+            }
+            Action::InventoryProbe { connection } => {
+                format!("check inventory connection {connection}")
             }
             Action::InventoryAdd { label, .. } => format!("import {label}"),
             Action::InventoryRescan { source } => format!("rescan {source}"),
@@ -593,6 +617,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Ok(())
     };
     match &r.action {
+        Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
         Action::Protection { task } => task.validate(),
         Action::StorageChange { change } => change.validate(),
@@ -603,6 +628,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             crate::sources::workstation(source, task).map(|_| ())
         }
         Action::InventoryRegister { .. }
+        | Action::InventoryProbe { .. }
         | Action::InventoryAdd { .. }
         | Action::InventoryRescan { .. }
         | Action::InventoryRemove { .. }

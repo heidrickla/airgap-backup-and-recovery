@@ -1535,16 +1535,20 @@ pub fn backup(
     key: &StoreKey,
     stage: &Owner,
     preparation: &Preparation,
-) -> Res<String> {
+) -> Res<(String, Option<String>)> {
     if let Some(run) = finish_done(zfs, stage)? {
-        return Ok(run);
+        return Ok((run, None));
     }
     if retire_expired(zfs, stage)? {
         return backup(cfg, zfs, publisher, key, stage, preparation);
     }
     let mut meter = Meter::default();
     meter.report(Phase::Counting);
-    let mut cp = if let Some(cp) = Checkpoint::load(stage)? {
+    let saved = Checkpoint::load(stage)?;
+    // Recover older checkpoints as before. A later request cannot claim their point, even
+    // when this invocation is the first to complete their publication or cleanup.
+    let fresh_run = saved.is_none();
+    let mut cp = if let Some(cp) = saved {
         if cp.plan.staging != cfg.staging
             || cp.snapshot != format!("airgap-{}", cp.run)
             || !cp
@@ -1919,12 +1923,13 @@ pub fn backup(
         super::fault::hit("commit_after")?;
     }
     commit_point::read(publisher, &cfg.repository, &cp.run)?;
+    let terminal_sha256 = fresh_run.then(|| intent.sha256.clone());
     cp.phase = "done".into();
     cp.save(stage)?;
     finish_snapshots(zfs, cfg, cp)?;
     cp.cleanup(stage)?;
     meter.report(Phase::Committed);
-    Ok(cp.run.clone())
+    Ok((cp.run.clone(), terminal_sha256))
 }
 
 #[cfg(test)]

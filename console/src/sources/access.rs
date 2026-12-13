@@ -108,7 +108,7 @@ impl<'a> Access<'a> {
                 let c = Choice::new(
                     &format!("job.{id}"),
                     id,
-                    "Backup service registered for this object. Its service account owns the data path.",
+                    "Requires a loaded, idle one-shot service. The service account owns the data path.",
                     Route::Service(unit.clone()),
                     unit,
                 );
@@ -194,6 +194,34 @@ fn needs_guest_identity(s: &Source, o: &Object) -> bool {
         && o.identity.is_none()
 }
 
+pub(crate) fn service_ready(unit: &str) -> Res<()> {
+    if !unit.starts_with("airgap-inventory-") || !key(unit) {
+        return Err("Invalid registered backup service".into());
+    }
+    let info = sys::output(sys::cmd("systemctl")?.args([
+        "show",
+        "--no-pager",
+        "--property=Type,LoadState,ActiveState",
+        &format!("{unit}.service"),
+    ]))?;
+    service_status(&info)
+}
+
+fn service_status(info: &str) -> Res<()> {
+    let field = |key| {
+        info.lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    if field("Type") != Some("oneshot") || field("LoadState") != Some("loaded") {
+        return Err("The mapped backup requires a loaded one-shot service".into());
+    }
+    if !matches!(field("ActiveState"), Some("inactive" | "failed")) {
+        return Err("The mapped service is busy".into());
+    }
+    Ok(())
+}
+
 pub(super) fn decorate(
     row: &mut Value,
     s: &Source,
@@ -216,6 +244,10 @@ pub(super) fn decorate(
     if needs_guest_identity(s, o) {
         row["access"]["message"] = json!(
             "Proxmox did not report a guest UID. This guest is visible in inventory. Backup requires a stable identity because Proxmox can reuse a VMID."
+        );
+    } else if access.choices.is_empty() && p.primary && o.kind == "vm" {
+        row["access"]["message"] = json!(
+            "The primary engine requires a supported VM name and a unique inventory identity. A registered backup service can protect other workloads."
         );
     }
     row["selection"] = json!(access.selection);
@@ -475,17 +507,8 @@ fn check(
             checks.push(json!({"name":"Workstation service","ok":true,"message":msg}));
         }
         Route::Service(unit) => {
-            let state = sys::output(sys::cmd("systemctl")?.args([
-                "show",
-                "--value",
-                "-p",
-                "LoadState",
-                &format!("{unit}.service"),
-            ]))?;
-            if state.trim() != "loaded" {
-                return Err("The registered backup service is unavailable".into());
-            }
-            checks.push(json!({"name":"Backup service","ok":true,"message":"The registered service is loaded."}));
+            service_ready(unit)?;
+            checks.push(json!({"name":"Backup service","ok":true,"message":"The registered one-shot service is loaded and available to start."}));
             checks.push(json!({"name":"Provider permissions","ok":null,"message":"This service has its own credentials. Confirm its backup result separately."}));
         }
         Route::Volume(..) => {
@@ -502,6 +525,23 @@ fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_service_must_be_loaded_oneshot_and_idle() {
+        let valid = "LoadState=loaded\nType=oneshot\nActiveState=inactive";
+        assert!(service_status(valid).is_ok());
+        assert!(service_status(&valid.replace("inactive", "failed")).is_ok());
+        for invalid in [
+            valid.replace("oneshot", "simple"),
+            valid.replace("loaded", "not-found"),
+            valid.replace("inactive", "active"),
+            valid.replace("inactive", "activating"),
+            "LoadState=loaded\nType=oneshot".into(),
+        ] {
+            assert!(service_status(&invalid).is_err(), "{invalid}");
+        }
+        assert!(service_ready("other-backup").is_err());
+    }
     #[test]
     fn offline_schedule_edits_can_only_keep_the_same_system() {
         let (mut catalog, profiles) = super::super::tests::fixture();

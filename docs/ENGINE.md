@@ -1,6 +1,8 @@
 # Airgap engine design
 
-`airgap-engine` (Rust, `engine/`) backs up the vSphere VMs the site file lists into its own deduplicated, encrypted store on the backups VM. It reads VMs through VADP (Changed Block Tracking on a snapshot), mounts any snapshot read-only, copies single files out of guest images, boot-checks restores on an isolated port group, runs a VM straight from a snapshot, and reports how ready each guest is for a KVM hypervisor. The dashboard (`console/`, on `main`) reads the JSON state files below.
+`airgap-engine` is the Rust capture and recovery service for vSphere, Linux workstation trees and registered storage sources. The [Console operator guide](INVENTORY.md) covers job membership and destination selection. The engine uses an online repository for VM and native storage snapshots. Workstation trees use a separate versioned pack format.
+
+On vSphere, Airgap reads through VADP, can reuse unchanged blocks with CBT, mounts snapshots read-only, extracts guest files, boot-checks on an isolated port group and can run a VM directly from a recovery point. The [Console](DESIGN.md) combines engine state with discovery, backup and recovery receipts.
 
 ## Incremental sources
 

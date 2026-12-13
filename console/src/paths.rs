@@ -17,6 +17,7 @@ pub const DOWNLOADS: &str = "/var/lib/airgap-console/downloads";
 pub const WORK: &str = "/var/lib/airgap-console/work";
 /// On the 300 GB backup disk, not on `/`.
 pub const RESTORE: &str = "/var/backups/vmimages/restore";
+pub const ARCHIVE_DOWNLOADS: &str = "/var/backups/vmimages/airgap-downloads";
 pub const BACKUP_DISK: &str = "/var/backups/vmimages";
 
 /// The backup credentials, `NAME=value` per line, which the root units source; the console reads

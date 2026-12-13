@@ -16,7 +16,8 @@ const MEDIA_ACTIONS = {
 function runMaintenance(entry) {
   if(entry.disabled) return toast(entry.disabled,true);
   const {task,label,confirm,detail}=entry;
-  return act({kind:"maintenance",task},label,detail,confirm,{ok:task.op==="run-job"?"Start job":"Run"});
+  const ok={"run-job":"Start job","test-alert-delivery":"Send test alert"}[task.op] || "Run";
+  return act({kind:"maintenance",task},label,detail,confirm,{ok});
 }
 
 function snapshotTools(p) {

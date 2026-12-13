@@ -26,6 +26,7 @@ export function withInfrastructure(overview) {
     server(6,"hyperv","Windows lab",[vm(9,"Windows lab",null,{os:"Windows Server",state:"Running"})]),
   ];
   const choices=sources.map((s,n)=>({id:"extra"+n,label:"Extra "+s.label,address:"extra"+n+".example.test",platform:s.platform}));
+  choices[0].protection_hint = "Supported virtual machines can use the primary vCenter backup engine.";
   d.infrastructure={sources,choices};
   const raw="20261117-013008_rbd-data";
   d.engine.points.push({vm:"rbd-data",snapshot:raw,run:"20261117-013008",time:d.now-4900,in_store:true,media:true});
@@ -237,5 +238,88 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
     await s("Emulation.clearDeviceMetricsOverride");
     expect(pageErrors().length===errors,JSON.stringify(pageErrors().slice(errors)));
   });
+
+  const press = async key => {
+    const code = {Enter:13,Tab:9,Escape:27}[key];
+    await s("Input.dispatchKeyEvent",{type:"keyDown",key,code:key,windowsVirtualKeyCode:code,text:key==="Enter"?"\r":""});
+    await s("Input.dispatchKeyEvent",{type:"keyUp",key,code:key,windowsVirtualKeyCode:code});
+  };
+  const settle = async predicate => {
+    for (let i=0; i<70; i++) {
+      if (await predicate()) return true;
+      await sleep(30);
+    }
+    return false;
+  };
+  const focus = id => evaluate(`$(${JSON.stringify(id)}).focus()`);
+  const active = () => evaluate("document.activeElement.id");
+  for (const width of [1400,390]) {
+    await check(`Enrollment probes a provisioned connection by keyboard at ${width}px`,async()=>{
+      const n = posted.length;
+      await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+      try {
+        await evaluate('go("inventory")');
+        await focus("iv-add");
+        await press("Enter");
+        const fields = await js(() => ({
+          focus:document.activeElement.id,hint:$("iv-help").textContent,
+          label:$("iv-connection").selectedOptions[0].textContent
+        }));
+        expect(fields.focus==="iv-platform" && fields.hint.includes("primary vCenter backup engine"),JSON.stringify(fields));
+        await focus("iv-label");
+        await press("Tab");
+        expect(await active()==="iv-probe","Check connection is missing from the Tab order");
+        await press("Enter");
+        expect(await active()==="dlg-no" &&
+          await evaluate(`$("dlg-b").textContent.includes(${JSON.stringify(fields.label)})`),"Review did not identify the connection");
+        await press("Escape");
+        expect(await settle(async()=>await active()==="iv-probe" &&
+          await evaluate('$("ir-dialog").open && !$("dlg").open && !$("iv-probe").hasAttribute("aria-disabled")')),
+          "Cancel did not return to Check connection");
+        expect(posted.length===n,"Cancel submitted a request");
+        await press("Enter");
+        expect(await settle(async()=>await active()==="dlg-no" && await evaluate('$("dlg").open')),"Review failed to reopen");
+        await press("Tab");
+        expect(await active()==="dlg-ok","Approval is missing from the Tab order");
+        await press("Enter");
+        expect(await settle(()=>evaluate('$("iv-probe-status").textContent.includes("1 of 2 systems")')),"Probe result was missing");
+        const form = await js(()=>({
+          connection:$("iv-connection").value,open:$("ir-dialog").open,
+          status:$("iv-probe-status").getAttribute("role"),
+          overflow:$("ir-dialog").scrollWidth-$("ir-dialog").clientWidth
+        }));
+        expect(form.open && form.status==="status" && form.overflow<=1 && posted.length===n+1 &&
+          posted[n]?.kind==="inventory-probe" && posted[n].connection===form.connection && Object.keys(posted[n]).length===2,
+          JSON.stringify([form,posted[n]]));
+        await evaluate('$("iv-connection").value="@new"; $("iv-connection").dispatchEvent(new Event("change"))');
+        expect(await evaluate('$("iv-probe").hidden && $("iv-probe-status").hidden && !$("iv-probe-status").textContent'),
+          "A new connection exposed a probe or the previous result");
+        await press("Escape");
+        expect(await settle(async()=>await active()==="iv-add"),"The enrollment dialog lost its focus return");
+      } finally {
+        await evaluate('document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close())');
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
+    });
+  }
+  await check("Inventory distinguishes routed, available, and unbound workloads",async()=>{
+    const result = await js(()=>{
+      D = structuredClone(D);
+      const source = D.infrastructure.sources[0];
+      source.coverage = {workloads:5,bound:2,available:1};
+      const object = source.objects.find(row=>row.id==="vm-2");
+      delete object.backup_token;
+      object.access = {status:"blocked",message:"Register a matching service for this workload."};
+      go("inventory");
+      ivNavigate(source.id);
+      document.querySelector('[data-row$="|vm-2"]').click();
+      return {coverage:$("iv-source").innerText,details:$("iv-detail").innerText,
+        backup:!!document.querySelector('#iv-detail [data-iv="backup"]')};
+    });
+    expect(result.coverage.includes("2 of 5 systems have a backup route") && result.coverage.includes("1 currently available") &&
+      result.details.includes("Register a matching service") && !result.backup,JSON.stringify(result));
+    expect(pageErrors().length===errors,JSON.stringify(pageErrors().slice(errors)));
+  });
+  await evaluate("load()");
   await evaluate('go("home"); $("iv-notice").hidden=true;OPS.open.clear();');
 }

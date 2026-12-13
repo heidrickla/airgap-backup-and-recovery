@@ -1,0 +1,215 @@
+# Inventory, jobs, and storage
+
+Start with a [Console overview](../README.md) or compare [coverage with Veeam Backup & Replication](COMPARISON.md). The following screens use synthetic systems and include examples of unavailable workloads.
+
+![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
+
+## Discover a server
+
+Open `Inventory` and select `Add server`. Pick a platform and a configured connection. `Check connection` previews the inventory and counts the systems with a configured backup route. `Import inventory` saves the discovered systems. Use `New address` to save a server before provisioning its connection. Match the saved connection ID, platform, and address in the site file, then select `Rescan`.
+
+Inventory displays source and workload state, backup routes, and known recovery points. Discovery can list a workload before its backup service is provisioned. Use `Backup access` on a workload to see the available profiles and test the selected binding. Use `Manage jobs` to assign the workload to a backup job.
+
+### Site connections
+
+Merge the example keys into `/etc/airgap/site.json`. Change the sample addresses, connection IDs, credential names, and service mappings to match the backup server's configuration. The top-level `vcenter_fqdn` defines the built-in `primary` connection. Save additional connections under `console.inventory_connections`.
+
+```json
+{
+  "vcenter_fqdn": "vcenter.example.test",
+  "console": {
+    "ca_bundle": "/etc/airgap/site-ca.pem",
+    "inventory_connections": {
+      "secondary-vcenter": {
+        "platform": "vcenter",
+        "address": "secondary-vcenter.example.test",
+        "credential": "SECONDARY_VCENTER",
+        "jobs": {"vm-42": "airgap-inventory-secondary-db"},
+        "ca_bundle": "/etc/airgap/site-ca.pem"
+      },
+      "standalone-esxi": {
+        "platform": "esxi",
+        "address": "esxi.example.test",
+        "credential": "ESXI_INVENTORY",
+        "jobs": {"42": "airgap-inventory-edge-db"},
+        "ca_bundle": "/etc/airgap/site-ca.pem"
+      },
+      "docker-lab": {
+        "platform": "docker",
+        "address": "docker.example.test",
+        "ssh": "inventory-docker"
+      },
+      "proxmox-lab": {
+        "platform": "proxmox",
+        "address": "proxmox.example.test",
+        "ssh": "inventory-proxmox"
+      },
+      "hyperv-lab": {
+        "platform": "hyperv",
+        "address": "hyperv.example.test",
+        "ssh": "inventory-hyperv"
+      },
+      "files": {
+        "platform": "server",
+        "address": "files.example.test",
+        "ssh": "inventory-files",
+        "jobs": {"server": "airgap-inventory-files"}
+      }
+    }
+  }
+}
+```
+
+Install `govc` on the backup server for VMware discovery. Provision `VCENTER_USERNAME` and `VCENTER_PASSWORD` for the built-in connection. Each other VMware credential prefix names a matching `_USERNAME` and `_PASSWORD`, such as `ESXI_INVENTORY_USERNAME` and `ESXI_INVENTORY_PASSWORD`. Deliver the values through the backup server's credential configuration. The configured CA bundle must trust the endpoint certificate. A connection without its own `ca_bundle` uses system certificate trust.
+
+Eligible VMs discovered through `primary` can use the built-in vCenter backup account. To protect a workload through a standalone ESXi connection, a secondary vCenter, or another imported platform, bind its discovered object ID to an installed service in the connection's `jobs` map. View the ID under `Identity and connection` on the object's Inventory page. Use the service name without `.service`. Mapped services have names beginning with `airgap-inventory-` and use `Type=oneshot`. Bind each service to the intended workload and its own backup credentials.
+
+Use the exact ID shown by the endpoint, such as `vm-42` or `42`. The example services must independently verify the intended endpoint and VM UUID and report success only after a verified backup. The service owns the recovery artifacts. A service exit alone cannot tell Airgap which native recovery point to display. Keep identical VM names on different endpoints in separate histories.
+
+### SSH inventory
+
+Define the aliases used by `ssh` in `/etc/airgap/inventory_ssh_config` on the backup server. Pin each host key in the configured known-hosts file. Give the collection account access to the discovery commands for its platform. This example defines one alias. Repeat it for each SSH source with the corresponding host, account, key, and host-key entry.
+
+```sshconfig
+Host inventory-docker
+    HostName docker.example.test
+    User airgap-inventory
+    IdentityFile /etc/airgap/keys/inventory-docker
+    IdentitiesOnly yes
+    UserKnownHostsFile /etc/airgap/inventory_known_hosts
+```
+
+| Platform | Discovery on the source | IDs used in service mappings |
+|---|---|---|
+| Docker | The Docker CLI lists running and stopped containers. The collection account needs access to the Docker daemon. | Full container ID in lowercase |
+| Proxmox VE | Perl with `JSON::PP` and `/usr/bin/pvesh` read `/cluster/status` and `/cluster/resources` for nodes, QEMU VMs, and LXC containers. | `qemu:100` or `lxc:101`. Backup also requires a reported guest UID. Proxmox VE 9.3 assigns one when a guest is created or when an upgraded node first writes an existing guest's configuration. |
+| Hyper-V | Windows PowerShell runs `Get-VM` on a Windows host with the Hyper-V module. | VM GUID in lowercase |
+| Physical server | A shell runs `hostname` and `uname -sr`. | `server` |
+
+On the backup server, the read-only CLI probe prints counts by object kind for a configured connection. Run it in the backup service context when the connection requires service credentials.
+
+```sh
+airgap-console inventory-probe docker-lab
+```
+
+### Workstation
+
+Configure the workstation's ZFS roots, backup service and protected B2 credentials. Install the progress reporter even when the workstation runs on its own schedule. Use the guide for its local configuration and credentials. [Workstation backup configuration](../README.md#workstation-backups) · [Workstation credential setup](ENGINE.md#workstation-design-limits)
+
+Add the short host ID and label to `/etc/airgap-console/console.json` on the backup server.
+
+```json
+{
+  "backup_progress_hosts": {
+    "workstation-a": "Workstation A"
+  }
+}
+```
+
+On the workstation, periodically run `airgap-console backup-progress observe airgap-engine-tree-backup.service`. Deliver its output through a site-managed authenticated channel to `airgap-console backup-progress receive /var/lib/airgap-backup-progress/workstation-a/status.json` on the backup server. Allow the receiving account to write only its source directory. Add the resulting `report-workstation-a` connection under `Physical server or workstation` in `Inventory`.
+
+To submit backups, scrubs, and restores from the Console, add a separate control alias for that host under `console.workstation_controls` in `/etc/airgap/site.json`.
+
+```json
+{
+  "console": {
+    "workstation_controls": {
+      "workstation-a": "control-workstation-a"
+    }
+  }
+}
+```
+
+Define `control-workstation-a` in `/etc/airgap/inventory_ssh_config`. On the workstation, use a dedicated restricted SSH key with the forced command `/usr/local/bin/airgap-console workstation-request`. The receiver requires root and the SSH request name `airgap-workstation`. Keep the tree backup and scrub services and the encrypted `airgap-workstation-b2.json` and `airgap-workstation-store-key` credentials on the workstation.
+
+For attributable results, upgrade the backup server's report receiver before the workstation's reporter. Install [the request service template](../etc/systemd/system/airgap-workstation-request@.service) alongside the existing scheduled service. Match the writer binary and resource limits to the host. Keep the scheduled service for normal timer runs. The reporter must be able to read the writer's system journal. Only a verified transaction tied to the matching workstation request can complete the member. When an older workstation reports a newer point without a matching receipt, review it as an observed point.
+
+Console submissions require a current, idle workstation report. `Scrub latest` checks the latest committed workstation recovery point. To recover files, select a point and enter one to sixteen distinct relative paths beginning with the backup root name, such as `files/Documents/report.pdf`. The workstation stages them under `/var/lib/airgap-engine/workstation-restores/` in a private directory named for the request. Retrieve them on the workstation.
+
+### Native storage sources
+
+On the backup server, provision the driver's tools and access to the live source. Open `Inventory` and select `Add storage`. Choose the storage API and enter a unique backup name and the live target. Enrollment reads the source identity. Start a backup or add the source to a job after enrollment.
+
+| Storage API | Live target example | Requirement and capture |
+|---|---|---|
+| Ceph RBD | `vm-rbd/vm-101-disk-0` | Pool and image accessible to the Ceph client. Airgap creates a temporary snapshot and reads its read-only kernel RBD mapping. |
+| CephFS | `/mnt/cephfs/projects` | Subtree on a read-write kernel CephFS mount with snapshot access. Airgap captures regular files from the temporary subtree snapshot. |
+| LVM thin | `vg01/guest-101` | Active thin logical volume with room for a temporary snapshot. Airgap captures a crash-consistent volume image. |
+| ZFS filesystem | `tank/documents` | Mounted filesystem dataset. Airgap captures regular files from a temporary snapshot. |
+
+Use `Replace source` when moving the same backup name and job memberships to a different logical volume. Review the replacement identity and type the existing label to confirm. The replacement gets a full first backup. Earlier points remain available. A physical drive replacement within the same logical volume needs no change in Airgap.
+
+### Access and discovery checks
+
+| What you see | What to check |
+|---|---|
+| Waiting for a matching site connection | Check the saved connection ID, address, and platform against `console.inventory_connections`, then rescan. |
+| Discovery failed | Check the endpoint, service account, trusted CA or pinned SSH host key, and access to the platform's discovery commands. For VMware, check that the credential prefix resolves to the backup service's username and password. |
+| Proxmox guest listed without a UID | Rescan after the guest has a provider-assigned UID. Airgap can display its inventory while the backup route is blocked. |
+| No backup route | Configure the workload's service or workstation control alias. On primary vCenter, check that the VM has an identity and a supported, unique name. |
+| Backup access is limited | Read each check. The primary VMware profile tests the selected VM identity, effective snapshot, disk read, clone, and CBT privileges, and datastore browse. For a mapped service, the check confirms a loaded, idle one-shot unit. A backup run establishes whether the service's own provider permissions suffice. For native storage, a backup run checks snapshot creation and cleanup. |
+| Workstation unavailable | Check the reporter, control alias, forced command, and local services. Wait for a fresh, idle report before submitting a backup, scrub, or restore. |
+| Inventory is stale | Select `Rescan` after fixing the connection. The last good list remains visible until discovery succeeds. |
+
+`Test access` checks the currently assigned profile. Choose another profile and use `Save and test` to change the binding after a successful check. These checks read connection and permission evidence without starting a backup.
+
+## Schedule and run a backup job
+
+Open `Jobs` and select `New backup job`. Enter a name and select one or more eligible systems. A managed job can combine primary-vCenter VMs, mapped backup services, controlled workstations, and native storage sources. Choose an optional schedule and review the changes. A job without a schedule runs on demand.
+
+Use `Edit` to change an existing job. A schedule specifies days, time, time zone, and optional repetition. Managed and engine jobs offer VMware transport, virtual-disk reader, and whole-disk hash settings. VMware image export jobs take eligible VMware members. Installed service jobs take their workload and destination settings from the service and expose schedule controls. `Run now` starts a fresh run. Use `Pause` or `Resume` to change the schedule. `Clone` starts a managed job with its schedule paused. Removing a system or job keeps its recovery points.
+
+The backup window starts with the run. Set it to 1–1,440 minutes. The default is 240 minutes. The `airgap-job-retry.timer` checks for missing members once a minute when enabled. Within the window it retries eligible missing members, such as a system that was unreachable. A paused schedule stops automatic catch-up for its scheduled runs. Airgap continues checking queued workstation backups for a commit. An accepted request alone is shown as queued. A missed member remains visible until Airgap records a successful backup for that system.
+
+To retry a recorded failure or miss, open `Latest result` and choose `Retry unsuccessful systems`. Select the eligible members, choose `Review retry`, and confirm with `Retry now`. Manual retry uses the reviewed run and the current job membership. It can run after the automatic window ends and leaves completed members and the schedule in place. A member with an unresolved submission is held for completion evidence. Follow `Latest result` and open its recovery point or retry receipt when available.
+
+If a worker stops after dispatch could have started, the affected system shows `Outcome unknown`. Review the workload and its receipt. Airgap excludes it from automatic and manual retries for that run while the outcome is unknown. A later scheduled run can protect it again. A member whose dispatch never began stays eligible for a retry.
+
+![Jobs with schedules, membership and member results](images/jobs.png)
+
+## Primary storage and archive copies
+
+On `Storage`, test a local or mounted network target before choosing `Use as primary`. Mount NFS or SMB read-write on the backup server before selecting it. The switch copies and verifies the current repository before activation and preserves the existing copy. VM image exports and workstation backups continue to use their own configured storage.
+
+Provision cloud connections in `console.cloud_connections` before adding archive profiles. The built-in `b2` connection uses `B2_AIRGAP`. Add separate connections with distinct key families for other buckets or accounts.
+
+```json
+{
+  "console": {
+    "cloud_connections": {
+      "offsite-b2": {"provider": "b2", "credential": "B2_OFFSITE"},
+      "cold-azure": {
+        "provider": "azure",
+        "account": "examplearchive",
+        "container": "airgap-archive",
+        "credential": "AZURE_ARCHIVE_SAS"
+      }
+    }
+  }
+}
+```
+
+| Provider | Server credential and storage requirements |
+|---|---|
+| Backblaze B2 | `B2_OFFSITE_KEY_ID`, `B2_OFFSITE_APP_KEY`, `B2_OFFSITE_BUCKET`. Use an Object Lock bucket and a key scoped to the bucket and archive prefix. Allow reading the bucket's lock configuration, listing files, and reading and writing files and their retention. Exclude file deletion, governance bypass, and bucket retention changes. |
+| Azure Blob Archive | `AZURE_ARCHIVE_SAS` holds an HTTPS-only SAS scoped to the configured container. Use read, create, write, and list access without delete permission. Use an Archive-capable account and locked immutability. |
+
+Choose `Add archive`, select the connection, and enter a profile name and a dedicated prefix, such as `airgap-archives/offsite/`. Keep the prefix separate from `airgap-store/` and other profiles on the same destination. Use `Test`, then set an independent archive schedule or use `Copy now`. A paused non-primary profile can be removed without deleting the cloud data.
+
+To use B2 as primary, select `Use as primary` on its profile. Airgap keeps a full working repository on local or network storage and requires a verified B2 commit before it reports engine backup success. The B2 primary follows the engine schedule. Azure Blob Archive is an independent archive target.
+
+Storage displays the primary commit separately from the outcome of any follow-up work. Each archive keeps the last copy result visible alongside later checks. A check cannot convert a failed copy into a success.
+
+![Storage with the active destination, network shares and independent archive profiles](images/storage.png)
+
+### Recover from an archive
+
+On `Storage`, select the archive profile, choose `Refresh archive sets`, and pick a recovery point. The picker shows up to 100 recent sets. For an older one choose `Find set by ID` and enter the complete ID from the copy receipt. Use `Check status` to confirm availability. For an offline Azure set, choose `Request rehydration` and check its status until it becomes online. `Stage restore` downloads and verifies the entire selected set in a private directory on the backup disk. Keep an off-server copy of the repository key. The key is required to open the staged archive.
+
+In `Staged archives`, choose `Open points`. Select a point and use `Browse files` to list its snapshot members, or `Verify point` to check it. Select a member and choose `Restore file`, then use `Download` when the result is ready. A member can be a whole disk. The backup disk must have room for the full restored member with 15 GB left in reserve. Download links expire two hours after completion. You can close the dialog and follow the request under `Archive activity`. The request and download remain there even if newer work has moved the request out of the short action log.
+
+## Monitor and test
+
+Use `Operations` to inspect the installed maintenance, recovery and diagnostic tasks. Select `Test alert delivery` and review the recipient configuration before sending a test. This checks the delivery route without creating or clearing a production alert.
+
+Monitoring clients can read `/api/status` with the configured status bearer. The `protection` block reports job counts and windows, the active working target, primary commit and last independent copy results. Use the signed-in Console for member details. An absent or unavailable result needs inspection. It cannot establish that a backup succeeded.

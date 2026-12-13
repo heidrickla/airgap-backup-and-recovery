@@ -31,6 +31,9 @@ const MAX_COMMIT: u64 = 16 << 20;
 const MAX_OBJECT: u64 = 5_000_000_000;
 const CHUNK: u64 = 8 << 20;
 const MAX_ENTRIES: usize = 100_000;
+const RECENT_SETS: usize = 100;
+const STAGE_MARKER: &str = ".airgap-stage-work";
+const STAGE_WORK: &[u8] = b"airgap-b2-stage-work-v1\n";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,11 +135,13 @@ pub fn run(
     destination: Option<&Path>,
 ) -> Res<Value> {
     let profile = Profile::read(profile)?;
-    if !matches!(operation, "test" | "copy" | "list" | "status" | "stage")
-        || set.is_some_and(|id| !valid_set(id))
+    if !matches!(
+        operation,
+        "test" | "copy" | "list" | "recent" | "status" | "stage"
+    ) || set.is_some_and(|id| !valid_set(id))
         || (matches!(operation, "status" | "stage") && set.is_none())
         || (operation == "stage") != destination.is_some()
-        || (matches!(operation, "test" | "list") && set.is_some())
+        || (matches!(operation, "test" | "list" | "recent") && set.is_some())
     {
         return Err("invalid B2 archive operation, set or destination".into());
     }
@@ -148,15 +153,7 @@ pub fn run(
             Ok(json!({"status":"available"}))
         }
         "copy" => archive.copy(set),
-        "list" => {
-            let mut sets: Vec<_> = archive.markers(None)?.into_iter().collect();
-            sets.sort_by(|a, b| b.1.created.cmp(&a.1.created).then_with(|| a.0.cmp(&b.0)));
-            let sets: Vec<_> = sets
-                .into_iter()
-                .map(|(id, marker)| json!({"id":id,"created":marker.created}))
-                .collect();
-            Ok(json!({"sets":sets,"truncated":false}))
-        }
+        "list" | "recent" => Ok(list_reply(archive.markers(None)?, operation == "recent")),
         "status" | "stage" => {
             let id = set.ok_or("archive set required")?;
             let marker = archive
@@ -173,6 +170,20 @@ pub fn run(
         }
         _ => unreachable!(),
     }
+}
+
+fn list_reply(markers: BTreeMap<String, Marker>, recent: bool) -> Value {
+    let mut sets: Vec<_> = markers.into_iter().collect();
+    sets.sort_by(|a, b| b.1.created.cmp(&a.1.created).then_with(|| a.0.cmp(&b.0)));
+    let truncated = recent && sets.len() > RECENT_SETS;
+    if truncated {
+        sets.truncate(RECENT_SETS);
+    }
+    let sets: Vec<_> = sets
+        .into_iter()
+        .map(|(id, marker)| json!({"id":id,"created":marker.created}))
+        .collect();
+    json!({"sets":sets,"truncated":truncated})
 }
 
 impl Archive {
@@ -844,7 +855,9 @@ impl Commit {
     }
 
     fn result(&self, status: &str) -> Res<Value> {
-        Ok(json!({"id":self.id,"status":status,"objects":self.objects.len(),"bytes":self.bytes()?}))
+        Ok(
+            json!({"id":self.id,"created":self.created,"status":status,"objects":self.objects.len(),"bytes":self.bytes()?}),
+        )
     }
 }
 
@@ -959,16 +972,60 @@ fn stage_files(destination: &Path, bytes: u64, write: impl FnOnce(&Path) -> Res<
     }
     let free = crate::space::free_bytes(parent)?;
     crate::space::require("archive staging filesystem", free, bytes, 1 << 30)?;
-    let work = parent.join(format!(".airgap-b2-{}.partial", to_hex(&random::<8>())));
+    let token = to_hex(&random::<8>());
+    let managed = parent == Path::new(crate::recovery::ROOT);
+    let work = if managed {
+        parent.join(format!(".airgap-b2-work-v1-{token}.partial"))
+    } else {
+        parent.join(format!(".airgap-b2-{token}.partial"))
+    };
     DirBuilder::new()
         .mode(0o700)
         .create(&work)
         .map_err(|e| e.to_string())?;
-    let result = write(&work).and_then(|()| rename_new(&work, destination));
-    if result.is_err() {
+    let marker = work.join(STAGE_MARKER);
+    let _lease = if managed {
+        let lease = lock_stage_work(&work)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)
+            .and_then(|mut f| f.write_all(STAGE_WORK).and_then(|()| f.sync_all()))
+            .map_err(|e| format!("Cannot mark B2 staging workspace: {e}"))?;
+        Some(lease)
+    } else {
+        None
+    };
+    if let Err(error) = write(&work) {
         let _ = fs::remove_dir_all(&work);
+        return Err(error);
     }
-    result
+    // Retire the reclaimable marker while still holding the lease. A completed copy
+    // can then survive either an interrupted publication or a destination collision.
+    if managed {
+        fs::remove_file(&marker).map_err(|e| format!("Cannot retire B2 staging marker: {e}"))?;
+    }
+    let verified = parent.join(format!(".airgap-b2-verified-{token}"));
+    rename_new(&work, &verified)
+        .map_err(|e| format!("{e}. B2 stage could not be parked at {}", work.display()))?;
+    rename_new(&verified, destination)
+        .map_err(|e| format!("{e}. Verified B2 stage retained at {}", verified.display()))
+}
+
+fn lock_stage_work(work: &Path) -> Res<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(work)
+        .map_err(|e| e.to_string())?;
+    dir.lock_shared().map_err(|e| e.to_string())?;
+    let opened = dir.metadata().map_err(|e| e.to_string())?;
+    let named = fs::symlink_metadata(work).map_err(|e| e.to_string())?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err("B2 staging directory changed before it was locked".into());
+    }
+    Ok(dir)
 }
 
 fn rename_new(source: &Path, target: &Path) -> Res<()> {
@@ -1008,6 +1065,36 @@ mod tests {
             sha256: sha256_hex(b"abc"),
             version: "fixture-version".into(),
         }
+    }
+
+    #[test]
+    fn recent_lists_newest_by_timestamp_without_capping_the_standalone_list() {
+        let fixture = |count: usize| {
+            (0..count)
+                .map(|i| {
+                    (
+                        format!("set-{i:03}"),
+                        Marker {
+                            created: i as u64,
+                            key: String::new(),
+                            sha256: String::new(),
+                            bytes: 1,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let recent = list_reply(fixture(101), true);
+        assert_eq!(recent["truncated"], true);
+        assert_eq!(recent["sets"].as_array().unwrap().len(), 100);
+        assert_eq!(recent["sets"][0]["id"], "set-100");
+        assert_eq!(recent["sets"][99]["id"], "set-001");
+
+        let full = list_reply(fixture(101), false);
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["sets"].as_array().unwrap().len(), 101);
+        assert_eq!(full["sets"][100]["id"], "set-000");
+        assert_eq!(list_reply(fixture(100), true)["truncated"], false);
     }
 
     #[test]
@@ -1165,6 +1252,38 @@ mod tests {
         fs::remove_dir(&dest).unwrap();
         rename_new(&work, &dest).unwrap();
         assert_eq!(fs::read(dest.join("config.json")).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn stage_publish_collision_preserves_the_verified_copy() {
+        let tmp = TempDir::new("stage-collision");
+        let permitted = tmp.join("private");
+        DirBuilder::new().mode(0o700).create(&permitted).unwrap();
+        let destination = permitted.join("stage");
+        let error = stage_files(&destination, 8, |work| {
+            fs::write(work.join("config.json"), b"verified").unwrap();
+            fs::create_dir(&destination).unwrap();
+            fs::write(destination.join("config.json"), b"existing").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("Verified B2 stage retained"), "{error}");
+        let parked = fs::read_dir(&permitted)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".airgap-b2-verified-")
+            })
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(parked.join("config.json")).unwrap(), b"verified");
+        assert_eq!(
+            fs::read(destination.join("config.json")).unwrap(),
+            b"existing"
+        );
     }
 
     #[test]

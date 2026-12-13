@@ -378,22 +378,7 @@ impl Catalog {
         }) {
             return Err("This server is already in inventory".into());
         }
-        let mut s = Source {
-            id: id.into(),
-            connection: connection.into(),
-            platform: p.platform,
-            address: p.address.clone(),
-            label: label.into(),
-            instance: None,
-            scanned: 0,
-            attempted: 0,
-            error: None,
-            objects: Vec::new(),
-            access: BTreeMap::new(),
-            previous_slots: vec![],
-            membership: None,
-            storage: p.storage.clone(),
-        };
+        let mut s = Source::new(id, connection, label, p);
         let message = s.scan(fetch())?;
         if s.instance.is_some()
             && self
@@ -409,6 +394,25 @@ impl Catalog {
 }
 
 impl Source {
+    fn new(id: &str, connection: &str, label: &str, p: &Profile) -> Self {
+        Self {
+            id: id.into(),
+            connection: connection.into(),
+            platform: p.platform,
+            address: p.address.clone(),
+            label: label.into(),
+            instance: None,
+            scanned: 0,
+            attempted: 0,
+            error: None,
+            objects: Vec::new(),
+            access: BTreeMap::new(),
+            previous_slots: vec![],
+            membership: None,
+            storage: p.storage.clone(),
+        }
+    }
+
     fn scan(&mut self, result: Res<collect::Scan>) -> Res<String> {
         self.attempted = now();
         let result = result.and_then(|mut scan| {
@@ -497,6 +501,32 @@ fn current(s: &Source, t: i64) -> bool {
     s.scanned > 0 && s.error.is_none() && (0..=3600).contains(&t.saturating_sub(s.scanned))
 }
 
+#[derive(Debug, Default, Serialize, PartialEq)]
+struct Coverage {
+    workloads: usize,
+    bound: usize,
+    available: usize,
+}
+
+fn protection_coverage(rows: &[Value]) -> Coverage {
+    let mut coverage = Coverage::default();
+    for row in rows {
+        let bound = row["job_type"].is_string();
+        if !bound
+            && !matches!(
+                row["kind"].as_str(),
+                Some("vm" | "container" | "server" | "volume")
+            )
+        {
+            continue;
+        }
+        coverage.workloads += 1;
+        coverage.bound += usize::from(bound);
+        coverage.available += usize::from(row["job_available"] == true);
+    }
+    coverage
+}
+
 fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     let p = s.profile(profiles);
     let mut doc = json!(s);
@@ -526,12 +556,29 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
             access::decorate(row, s, o, profiles, p, engine, active);
         }
     }
+    doc["coverage"] = json!(protection_coverage(
+        doc["objects"].as_array().map_or(&[], Vec::as_slice)
+    ));
     doc
+}
+
+fn enrollment_hint(p: &Profile) -> &'static str {
+    if p.check().is_err() {
+        "Check the connection settings on the backup server before importing."
+    } else if p.primary {
+        "Supported virtual machines can use the primary vCenter backup engine."
+    } else if p.report.is_some() {
+        "Backup requires an enrolled workstation control channel."
+    } else if p.jobs.is_empty() {
+        "Register a backup service for each workload you want to protect."
+    } else {
+        "Backup uses a service registered for each eligible workload. Check its access after import."
+    }
 }
 
 fn document(catalog: &Catalog, profiles: &Profiles, t: i64) -> Value {
     let choices:Vec<_>=profiles.iter().filter(|(id,_)| !catalog.sources.iter().any(|s| &s.connection==*id))
-        .map(|(id,p)| json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address)})).collect();
+        .map(|(id,p)| json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address),"protection_hint":enrollment_hint(p)})).collect();
     json!({"choices":choices,"sources":catalog.sources.iter().map(|s|source_view(s,profiles,t)).collect::<Vec<_>>()})
 }
 
@@ -628,6 +675,9 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
 }
 
 pub fn validate(a: &Action) -> Res<()> {
+    if let Action::InventoryProbe { connection } = a {
+        return probe_profile(connection, &profiles()?).map(|_| ());
+    }
     let c = load(Path::new(CATALOG))?;
     if matches!(a, Action::InventoryRemove { .. }) {
         return validate_request(a, &c, &Profiles::new());
@@ -636,6 +686,9 @@ pub fn validate(a: &Action) -> Res<()> {
 }
 
 pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
+    if let Action::InventoryProbe { connection } = a {
+        return probe_preview(connection, &profiles()?, collect::scan);
+    }
     let guard = lock()?;
     let mut c = load(Path::new(CATALOG))?;
     let profiles = if matches!(a, Action::InventoryRemove { .. }) {
@@ -791,10 +844,37 @@ pub fn workstation(source: &str, task: &crate::workstation_ops::Task) -> Res<Str
     Ok(alias)
 }
 
+fn probe_profile<'a>(id: &str, profiles: &'a Profiles) -> Res<&'a Profile> {
+    let p = profiles
+        .get(id)
+        .filter(|_| key(id))
+        .ok_or("Unknown inventory connection")?;
+    p.check()?;
+    Ok(p)
+}
+
+fn probe_preview(
+    id: &str,
+    profiles: &Profiles,
+    fetch: impl FnOnce(&Profile) -> Res<collect::Scan>,
+) -> Res<String> {
+    let p = probe_profile(id, profiles)?;
+    let mut candidate = Source::new("", id, &p.address, p);
+    candidate.scan(fetch(p))?;
+    let rows = source_view(&candidate, profiles, now());
+    let coverage = protection_coverage(rows["objects"].as_array().map_or(&[], Vec::as_slice));
+    Ok(format!(
+        "Read {} inventory objects. Backup routes cover {} of {} systems, with current job eligibility for {}. Import and test backup access before scheduling.",
+        candidate.objects.len(),
+        coverage.bound,
+        coverage.workloads,
+        coverage.available
+    ))
+}
+
 pub fn probe(id: &str) -> Res<String> {
     let profiles = profiles()?;
-    let p = profiles.get(id).ok_or("Unknown inventory connection")?;
-    p.check()?;
+    let p = probe_profile(id, &profiles)?;
     let scan = collect::scan(p)?.validated()?;
     let mut counts = BTreeMap::new();
     for o in scan.objects {

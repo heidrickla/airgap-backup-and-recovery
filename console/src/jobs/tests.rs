@@ -78,10 +78,11 @@ fn only_misses_can_retry_and_only_a_completed_backup_clears_a_flag() {
     assert!(b.eligible(&edited, true, 1200).is_empty());
     edited.members.remove(1);
     assert!(b.eligible(&edited, true, 1200).is_empty());
-    b.results[1].begin(1290);
+    b.results[1].begin(1290, None);
     b.results[1].queued(Receipt::Workstation {
         host: "pc".into(),
         previous: vec![],
+        request: None,
     });
     assert!(b.due(1301));
     assert!(b.eligible(&j, true, 1299).is_empty());
@@ -101,12 +102,153 @@ fn failed_retry_keeps_evidence_and_missed_alert() {
     let j = sample_job();
     let mut b = Batch::start(&j, true, 1000, None);
     b.results[1].update(State::Missing, "offline");
-    b.results[1].begin(1010);
+    b.results[1].begin(1010, None);
     b.results[1].complete(Err("storage failed".into()));
     assert_eq!(b.document(1050).unwrap()["missing"], json!(["guest-1"]));
     assert_eq!(b.alerts("job", &j).len(), 1);
     assert!(!b.ok());
     assert!(b.eligible(&j, true, 1050).is_empty());
+}
+
+#[test]
+fn manual_retry_requires_the_reviewed_generation_and_exact_eligible_members() {
+    use batch::{Batch, Receipt, State};
+    let j = sample_job();
+    let mut b = Batch::start(&j, true, 1000, None);
+    b.run_id = "generation-a".into();
+    b.results[0].update(State::Failed, "Backup failed");
+    b.results[1].update(State::Missing, "Disconnected");
+    b.results[2].begin(1030, None);
+    let run = b.retry_token();
+    assert_eq!(b.retry_members(&j), vec![0, 1]);
+    assert!(b.reviewed(&j, &run, &[0, 1]).is_ok());
+    assert!(b.eligible(&j, true, 1300).is_empty());
+    for selection in [&[][..], &[0, 0], &[0, 2], &[3], &[usize::MAX]] {
+        assert!(b.reviewed(&j, &run, selection).is_err());
+    }
+
+    b.results[0].retry_action = Some("20261213T051500-123abc".into());
+    assert!(b.reviewed(&j, &run, &[0]).is_err());
+    assert!(b.reviewed(&j, &b.retry_token(), &[0]).is_ok());
+    assert_eq!(b.eligible(&j, true, 1299), vec![1]);
+    let mut same_second = b.clone();
+    same_second.run_id = "generation-b".into();
+    assert!(same_second.reviewed(&j, &b.retry_token(), &[0]).is_err());
+
+    b.results[1].queued(Receipt::Workstation {
+        host: "pc".into(),
+        previous: vec![],
+        request: None,
+    });
+    assert!(b.reviewed(&j, &b.retry_token(), &[1]).is_err());
+    b.results[1].update(State::Failed, "Awaiting evidence");
+    assert!(b.results[1].receipt.is_some());
+    assert!(b.reviewed(&j, &b.retry_token(), &[1]).is_err());
+    assert_eq!(
+        Batch::start(&j, true, 2200, Some(&b)).results[1].receipt,
+        b.results[1].receipt
+    );
+    b.results[0].complete(Ok("Verified".into()));
+    assert!(b.retry_members(&j).is_empty());
+
+    let mut modified = j.clone();
+    modified.members[0].selection = "b".repeat(64);
+    b.results[0].update(State::Failed, "Backup failed");
+    assert!(b.reviewed(&modified, &b.retry_token(), &[0]).is_err());
+}
+
+#[test]
+fn legacy_batch_can_be_reviewed_and_retains_unselected_rows() {
+    use batch::{Batch, Point, State};
+    let j = sample_job();
+    let mut b = Batch::start(&j, false, 1000, None);
+    b.results[0].update(State::Missing, "Unavailable");
+    b.results[1].complete(Ok("Verified".into()));
+    b.results[1].point = Some(Point::Media {
+        id: "point-1".into(),
+    });
+    let mut legacy = b.document(1800).unwrap();
+    legacy["results"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("point");
+    let legacy: Batch = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.run_id.is_empty());
+    assert!(legacy.reviewed(&j, &legacy.retry_token(), &[0]).is_ok());
+    assert!(legacy.reviewed(&j, &legacy.retry_token(), &[1]).is_err());
+    assert_eq!(
+        b.document(1800).unwrap()["results"][1]["point"]["id"],
+        "point-1"
+    );
+}
+
+#[test]
+fn interrupted_schedule_offers_only_members_it_never_started() {
+    use batch::{Batch, Point, State, Worker};
+    let job = sample_job();
+    let worker = Worker::current().unwrap();
+    let mut b = Batch::start(&job, true, 1000, None);
+    b.worker = Some(worker.clone());
+    b.results[0].complete(Ok("Verified".into()));
+    b.results[0].point = Some(Point::Engine {
+        id: "point-a".into(),
+    });
+    b.results[1].begin(1010, Some(&worker));
+    let unchanged = b.retry_token();
+    assert!(!b.settle_workers(|_| false));
+    assert_eq!(b.retry_token(), unchanged);
+
+    assert!(b.settle_workers(|owner| owner == &worker));
+    assert_eq!(
+        b.results[0].point,
+        Some(Point::Engine {
+            id: "point-a".into()
+        })
+    );
+    assert_eq!(b.results[0].state, State::Done);
+    assert_eq!(b.results[1].state, State::Unconfirmed);
+    assert_eq!(b.results[2].state, State::Failed);
+    assert!(b.reviewed(&job, &b.retry_token(), &[2]).is_ok());
+    assert!(b.reviewed(&job, &b.retry_token(), &[1]).is_err());
+    assert!(b.eligible(&job, true, 1100).is_empty());
+    assert_eq!(b.document(1100).unwrap()["unconfirmed"], 1);
+    assert_eq!(b.alerts("job", &job).len(), 2);
+    assert!(!b.settle_workers(|_| true));
+
+    let overlapping = Batch::start(&job, true, 1200, Some(&b));
+    assert_eq!(overlapping.results[1].state, State::Unconfirmed);
+    assert_eq!(overlapping.eligible(&job, false, 1200), vec![0, 2]);
+    let new = Batch::start(&job, true, b.until + 1, Some(&b));
+    assert_eq!(new.eligible(&job, false, new.started), vec![0, 1, 2]);
+}
+
+#[test]
+fn interrupted_manual_retry_preserves_other_receipts_and_unknown_members() {
+    use batch::{Batch, Receipt, State, Worker};
+    let job = sample_job();
+    let worker = Worker::current().unwrap();
+    let mut b = Batch::start(&job, true, 1000, None);
+    let request = "20261213T051500-123abc";
+    b.manual_retry = Some(request.into());
+    b.results[0].retry_action = Some(request.into());
+    b.results[0].begin(1100, Some(&worker));
+    b.results[1].queued(Receipt::Workstation {
+        host: "pc".into(),
+        previous: vec!["prior".into()],
+        request: None,
+    });
+    b.results[2].update(State::Missing, "Offline");
+    let queued = b.results[1].receipt.clone();
+    assert!(!b.settle_stopped());
+    assert!(b.settle_workers(|owner| owner == &worker));
+    assert_eq!(b.results[0].state, State::Unconfirmed);
+    assert_eq!(b.results[0].retry_action.as_deref(), Some(request));
+    assert_eq!(b.results[1].state, State::Queued);
+    assert_eq!(b.results[1].receipt, queued);
+    assert_eq!(b.retry_members(&job), vec![2]);
+    assert_eq!(b.eligible(&job, true, 1200), vec![2]);
+    assert_eq!(b.started, 1000);
+    assert_eq!(b.until, 1300);
 }
 
 #[test]

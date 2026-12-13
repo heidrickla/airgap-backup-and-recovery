@@ -12,7 +12,7 @@ use crate::timefmt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Keys of the page's note that mail failed; that note is never mailed itself.
 pub const MAIL_KEY_PREFIX: &str = "mail:";
@@ -416,11 +416,7 @@ pub fn pass(
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())
         .unwrap_or_else(|_| "backups".into());
-    let to = std::env::var("ALERT_TO")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| crate::site::string("console.alert_to"), Ok)?;
+    let to = alert_recipient()?;
     let url = crate::site::string("console.url")?;
     let secrets = sys::cred_values()?;
     let from = Origin {
@@ -429,6 +425,34 @@ pub fn pass(
     };
     run_pass(alerts, resolved, opts, t, &from, &secrets, |s, b| {
         send_mail(&to, s, b)
+    })
+}
+
+fn alert_recipient() -> Result<String, String> {
+    std::env::var("ALERT_TO")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| crate::site::string("console.alert_to"), Ok)
+}
+
+pub(crate) fn test_delivery() -> Result<String, String> {
+    test_delivery_with(alert_recipient(), send_mail)
+}
+
+fn test_delivery_with(
+    recipient: Result<String, String>,
+    send: impl FnOnce(&str, &str, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    let to = recipient.map_err(|_| "Set an alert recipient on the backup server.")?;
+    send(
+        &to,
+        "Airgap Console alert delivery test",
+        "Airgap Console sent this message to test alert delivery.\n",
+    )
+    .map(|_| "Mail relay accepted the test message. Check the configured alert inbox.".into())
+    .map_err(|_| {
+        "Alert delivery test failed. Check the backup server's mail configuration and relay.".into()
     })
 }
 
@@ -442,7 +466,7 @@ fn send_mail(to: &str, subject: &str, body: &str) -> Result<String, String> {
                 .into(),
         );
     };
-    let mut c = Command::new("python3");
+    let mut c = sys::cmd("python3")?;
     c.env_clear()
         .env(
             "PATH",
@@ -505,6 +529,73 @@ fn send_mail(to: &str, subject: &str, body: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn delivery_test_sends_one_fixed_message_and_hides_relay_details() {
+        let to = "alerts@example.test";
+        let result = test_delivery_with(Ok(to.into()), |recipient, subject, body| {
+            assert_eq!(recipient, to);
+            assert_eq!(subject, "Airgap Console alert delivery test");
+            assert_eq!(
+                body,
+                "Airgap Console sent this message to test alert delivery.\n"
+            );
+            Ok(format!("Message-ID test-message-id for {to}"))
+        })
+        .unwrap();
+        assert_eq!(
+            result,
+            "Mail relay accepted the test message. Check the configured alert inbox."
+        );
+        let failure = test_delivery_with(Ok(to.into()), |_, _, _| {
+            Err(format!("relay failed for {to} with private details"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            "Alert delivery test failed. Check the backup server's mail configuration and relay."
+        );
+    }
+
+    #[test]
+    fn delivery_test_with_no_recipient_never_calls_the_sender() {
+        let result = test_delivery_with(Err("private settings".into()), |_, _, _| {
+            panic!("unexpected mail")
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "Set an alert recipient on the backup server."
+        );
+    }
+
+    #[test]
+    fn delivery_test_results_do_not_create_or_resolve_alerts() {
+        use crate::{act::ActResult, maintenance::Task, serve::api, validate::Action};
+
+        let action = Action::Maintenance {
+            task: Task::TestAlertDelivery {},
+            confirm: "SEND TEST ALERT".into(),
+        };
+        let failed = ActResult {
+            id: "20261213T060000-aaaaaa".into(),
+            kind: action.kind().into(),
+            summary: action.summary(),
+            requested_by: "fixture-admin".into(),
+            state: "failed".into(),
+            requested_at: 14,
+            started: 15,
+            finished: Some(16),
+            ..Default::default()
+        };
+        assert!(api::action_alerts(std::slice::from_ref(&failed), 17).is_empty());
+        let passed = ActResult {
+            id: "20261213T060001-aaaaaa".into(),
+            state: "ok".into(),
+            requested_at: 18,
+            ..failed.clone()
+        };
+        assert!(api::resolved_action_keys(&[failed, passed]).is_empty());
+    }
 
     fn al(key: &str, title: &str) -> Alert {
         Alert {

@@ -176,6 +176,13 @@ impl Repo {
 
     /// Opens a repository: the key must open the key check, then every pack's index is loaded.
     pub fn open(root: &Path, master: &[u8; 32]) -> Res<Self> {
+        let mut repo = Self::open_manifests(root, master)?;
+        repo.load_packs()?;
+        Ok(repo)
+    }
+
+    /// Opens just the authenticated manifest reader. Chunk reads require `open`.
+    pub(crate) fn open_manifests(root: &Path, master: &[u8; 32]) -> Res<Self> {
         let cfg: Config = serde_json::from_slice(
             &fs::read(root.join("config.json"))
                 .map_err(|e| format!("no repository at {}: {e}", root.display()))?,
@@ -193,7 +200,7 @@ impl Repo {
             Ok(p) if p == KEY_CHECK => {}
             _ => return Err("wrong store key: it does not open this repository".into()),
         }
-        let mut repo = Repo {
+        Ok(Repo {
             root: root.to_path_buf(),
             pinned_root: None,
             cfg,
@@ -203,9 +210,7 @@ impl Repo {
             packs: Vec::new(),
             bad_packs: Vec::new(),
             space: Space::new(root),
-        };
-        repo.load_packs()?;
-        Ok(repo)
+        })
     }
 
     pub fn logical_root(&self) -> &Path {

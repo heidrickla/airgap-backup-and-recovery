@@ -9,6 +9,10 @@ use crate::sys::{self, cmd, output};
 use crate::timefmt::{self, now};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Disk figures are paired with an export only when vCenter was read within this long of the
@@ -581,6 +585,7 @@ fn disk(errors: &mut Vec<String>) -> Disk {
             if e.file_type().is_ok_and(|typ| typ.is_dir()) && crate::act::stage_finished(&id) {
                 let p = format!("{RESTORE}/{id}");
                 stages.push(Stage {
+                    archive: crate::destinations::recovery::receipt(&id).ok(),
                     bytes: sys::du(&p, false).unwrap_or(0),
                     time: mtime(&p).unwrap_or(0),
                     id,
@@ -795,16 +800,143 @@ fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
     e
 }
 
+const B2_WORK_EXPIRY: i64 = 24 * 60 * 60;
+const B2_WORK_MARKER: &str = ".airgap-stage-work";
+const B2_WORK_CONTENTS: &[u8] = b"airgap-b2-stage-work-v1\n";
+
+fn marked_b2_work(path: &Path, device: u64) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(B2_WORK_MARKER))
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| {
+        m.is_file()
+            && m.uid() == 0
+            && m.mode() & 0o777 == 0o600
+            && m.dev() == device
+            && m.nlink() == 1
+            && m.len() == B2_WORK_CONTENTS.len() as u64
+    }) {
+        return false;
+    }
+    let mut bytes = [0; B2_WORK_CONTENTS.len()];
+    file.read_exact(&mut bytes).is_ok() && bytes == B2_WORK_CONTENTS
+}
+
+fn b2_work_name(name: &str) -> bool {
+    name.strip_prefix(".airgap-b2-work-v1-")
+        .and_then(|name| name.strip_suffix(".partial"))
+        .is_some_and(|token| {
+            token.len() == 16
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn mount_below(mountinfo: &str, root: &Path) -> bool {
+    mountinfo.lines().any(|line| {
+        line.split_ascii_whitespace()
+            .nth(4)
+            .is_some_and(|mount| Path::new(mount).starts_with(root))
+    })
+}
+
+fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
+    let open_dir = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let Ok(root) = open_dir(parent) else { return };
+    let Ok(root_meta) = root.metadata() else {
+        return;
+    };
+    if root_meta.uid() != 0 || root_meta.mode() & 0o077 != 0 {
+        return;
+    }
+    let pinned = format!("/proc/self/fd/{}", root.as_raw_fd());
+    let Ok(entries) = fs::read_dir(&pinned) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(b2_work_name) || mount_below(mountinfo, &parent.join(&name)) {
+            continue;
+        }
+        let path = entry.path();
+        let old_work = |m: &fs::Metadata| {
+            m.is_dir()
+                && m.uid() == 0
+                && m.mode() & 0o077 == 0
+                && m.dev() == root_meta.dev()
+                && t.saturating_sub(m.ctime().max(m.mtime())) >= B2_WORK_EXPIRY
+        };
+        if !fs::symlink_metadata(&path).is_ok_and(|m| old_work(&m)) {
+            continue;
+        }
+        let Ok(work) = open_dir(&path) else { continue };
+        if work.try_lock().is_err() {
+            continue;
+        }
+        let Ok(opened) = work.metadata() else {
+            continue;
+        };
+        if old_work(&opened)
+            && marked_b2_work(&path, root_meta.dev())
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|named| (opened.dev(), opened.ino()) == (named.dev(), named.ino()))
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Downloads live two hours; action results sixty days.
 fn prune() {
     let t = now();
-    for (dir, age) in [(DOWNLOADS, 7200), (RESULTS, 60 * 86400)] {
+    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
+        && crate::engine::is_mount_point(&mountinfo, BACKUP_DISK)
+    {
+        prune_b2_work(Path::new(RESTORE), &mountinfo, t);
+    }
+    for (dir, age) in [
+        (DOWNLOADS, 7200),
+        (ARCHIVE_DOWNLOADS, 7200),
+        (RESULTS, 60 * 86400),
+    ] {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
                 let old = mtime(&p.to_string_lossy())
                     .map(|m| t - m > age)
                     .unwrap_or(false);
+                // Keep the proof of a completed stage until its owner discards it.
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if dir == RESULTS
+                    && name.strip_suffix(".json").is_some_and(|id| {
+                        crate::validate::id_ok(id)
+                            && std::path::Path::new(RESTORE)
+                                .join(id)
+                                .try_exists()
+                                .unwrap_or(true)
+                    })
+                {
+                    continue;
+                }
+                if dir == ARCHIVE_DOWNLOADS
+                    && !name
+                        .strip_suffix(".archive")
+                        .is_some_and(crate::validate::id_ok)
+                {
+                    continue;
+                }
                 if old && e.file_type().map(|x| x.is_file()).unwrap_or(false) {
                     let _ = std::fs::remove_file(&p);
                 }
@@ -816,6 +948,79 @@ fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reserved_work_names_are_eligible_and_nested_mounts_are_excluded() {
+        assert!(b2_work_name(".airgap-b2-work-v1-0123456789abcdef.partial"));
+        for retained in [
+            ".airgap-b2-0123456789abcdef.partial",
+            ".airgap-b2-verified-0123456789abcdef",
+            ".airgap-b2-work-v1-0123456789abcdef.partial.more",
+            ".airgap-azure-stage-0123456789abcdef0123456789abcdef",
+            "20261213T073500-a1b2c3",
+        ] {
+            assert!(!b2_work_name(retained), "{retained}");
+        }
+        let mounts = "31 29 8:1 / /fixture/work/pack rw - ext4 /dev/test rw";
+        assert!(mount_below(mounts, Path::new("/fixture/work")));
+        assert!(!mount_below(mounts, Path::new("/fixture/other")));
+    }
+
+    #[test]
+    fn old_stage_cleanup_requires_a_private_unlocked_owned_directory() {
+        if unsafe { libc::geteuid() } != 0 {
+            // Run this fixture in a root-mapped user namespace.
+            return;
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        let temp = crate::testdir::TempDir::new("retired-b2-work");
+        let root = temp.join("root");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let create = |name: &str| {
+            let path = root.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::write(path.join("config.json"), b"fixture").unwrap();
+            std::io::Write::write_all(
+                &mut OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path.join(B2_WORK_MARKER))
+                    .unwrap(),
+                B2_WORK_CONTENTS,
+            )
+            .unwrap();
+            path
+        };
+        let dead = create(".airgap-b2-work-v1-0123456789abcdef.partial");
+        let busy = create(".airgap-b2-work-v1-1123456789abcdef.partial");
+        let mounted = create(".airgap-b2-work-v1-2123456789abcdef.partial");
+        let old_style = create(".airgap-b2-3123456789abcdef.partial");
+        let parked = create(".airgap-b2-verified-4123456789abcdef");
+        let unproven = create(".airgap-b2-work-v1-7123456789abcdef.partial");
+        fs::remove_file(unproven.join(B2_WORK_MARKER)).unwrap();
+        let azure = create(".airgap-azure-stage-5123456789abcdef0123456789abcdef");
+        let named_link = root.join(".airgap-b2-work-v1-6123456789abcdef.partial");
+        std::os::unix::fs::symlink(&old_style, &named_link).unwrap();
+        let lease = fs::File::open(&busy).unwrap();
+        lease.lock_shared().unwrap();
+        let mounts = format!(
+            "31 29 8:1 / {}/packs rw - ext4 /dev/test rw",
+            mounted.display()
+        );
+        let created = fs::metadata(&dead).unwrap().ctime();
+        prune_b2_work(&root, &mounts, created);
+        assert!(dead.exists());
+        prune_b2_work(&root, &mounts, created + B2_WORK_EXPIRY + 10);
+        assert!(!dead.exists());
+        for retained in [&busy, &mounted, &old_style, &parked, &azure, &unproven] {
+            assert_eq!(fs::read(retained.join("config.json")).unwrap(), b"fixture");
+        }
+        assert!(fs::symlink_metadata(named_link).unwrap().is_symlink());
+        drop(lease);
+        prune_b2_work(&root, &mounts, created + B2_WORK_EXPIRY + 10);
+        assert!(!busy.exists());
+    }
 
     #[test]
     fn completed_backup_refreshes_points_between_full_inventory_runs() {

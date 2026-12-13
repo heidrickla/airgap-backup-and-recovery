@@ -148,6 +148,7 @@ pub fn load(results: &str, requests: &str) -> Vec<ActResult> {
                 id: r.id.clone(),
                 kind: r.action.kind().into(),
                 summary: r.action.summary(),
+                archive_operation: r.action.archive_operation(),
                 requested_by: r.requested_by,
                 requested_at: r.requested_at,
                 state: "queued".into(),
@@ -168,13 +169,14 @@ pub fn settle(
     t: i64,
     units: impl FnOnce(&[String]) -> Option<BTreeMap<String, UnitState>>,
 ) -> (Vec<ActResult>, Vec<String>) {
-    let open: Vec<String> = load(results, requests)
-        .into_iter()
+    let initial = load(results, requests);
+    let open: Vec<String> = initial
+        .iter()
         .filter(|a| a.state == "running" || a.state == "queued")
-        .map(|a| a.id)
+        .map(|a| a.id.clone())
         .collect();
     if open.is_empty() {
-        return (load(results, requests), vec![]);
+        return (initial, vec![]);
     }
     let states = units(&open).unwrap_or_default();
     let mut all = load(results, requests);

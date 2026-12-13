@@ -1,6 +1,6 @@
 # airgap-backup-and-recovery
 
-A deduplicating, encrypted backup engine for vSphere VMs and Linux workstation files, with a web console for monitoring backups, checking recovery points and running restores.
+Airgap backs up vSphere VMs, Linux workstations, Ceph RBD and CephFS, thin LVM volumes and ZFS filesystems. Administrators can discover systems, edit multi-system jobs, monitor progress, manage copies and recover data in the web console.
 
 ![Airgap Console overview with synthetic recovery points, alerts, protected assets and storage targets](docs/images/console-overview.png)
 
@@ -9,7 +9,9 @@ A deduplicating, encrypted backup engine for vSphere VMs and Linux workstation f
 | `airgap-engine` (`engine/`) | Reads each VM through VADP (Changed Block Tracking on a snapshot, only changed 1 MiB blocks) via per-host proxies, NBDSSL or HTTP, into its own content-defined, deduplicated, zstd-compressed store sealed with XChaCha20-Poly1305; verifies, mounts snapshots read-only, copies single files out of guest disks, boot-checks restores on a port group with no uplinks, runs a VM straight from a snapshot over NFS, restores to vSphere or to KVM, and copies the store to an S3-compatible bucket with Object Lock |
 | `airgap-console` (`console/`) | The administrator dashboard: HTTPS with OpenID Connect sign-in, backup state, recovery points, storage, schedule and run history, and the actions above as audited requests run by systemd |
 
-The static design of the console is `dashboard/mockup.html`. Design documents: [docs/ENGINE.md](docs/ENGINE.md) (the engine) and [docs/DESIGN.md](docs/DESIGN.md) (the console).
+Start with [Inventory, Jobs and Storage](docs/INVENTORY.md). Additional vCenter, standalone ESXi, Docker, Proxmox VE, Hyper-V and individual server connections support discovery and backup through mapped services. Local disks and mounted NFS or SMB shares can hold the working repository. Backblaze B2 can serve as primary with a working copy, or as a separate archive. Azure Blob Archive uses independent archive jobs.
+
+See [feature coverage and limits](docs/COMPARISON.md), [engine design](docs/ENGINE.md) and [Console design](docs/DESIGN.md).
 
 ## Workstation backups
 

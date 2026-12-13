@@ -444,6 +444,114 @@ fn verify(c: &Client, key: &str, path: &Path, d: &digest::FileDigest, lock: &Loc
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Retention {
+    Extended,
+    AlreadyProtected(u64),
+}
+
+/// A rejected or ambiguous PUT is safe only if B2 confirms the requested compliance term.
+fn retention_result(
+    put: Res<s3::Response>,
+    until: u64,
+    head: impl FnOnce() -> Res<s3::Response>,
+) -> Res<Retention> {
+    let why = match put {
+        Ok(response) if response.status == 200 => return Ok(Retention::Extended),
+        Ok(response) => response.why(),
+        Err(error) => error,
+    };
+    if let Ok(response) = head()
+        && response.status == 200
+        && response.header("x-amz-object-lock-mode") == Some("COMPLIANCE")
+        && let Some(held) = response
+            .header("x-amz-object-lock-retain-until-date")
+            .and_then(parse_rfc3339)
+        && held >= until
+    {
+        return Ok(Retention::AlreadyProtected(held));
+    }
+    Err(why)
+}
+
+fn extend_due(
+    client: &Client,
+    prefix: &str,
+    jobs: usize,
+    referenced: &BTreeSet<String>,
+    objects: &mut BTreeMap<String, Obj>,
+    errors: &mut Vec<String>,
+) -> Res<usize> {
+    let now = unix_now();
+    let due: Vec<_> = objects
+        .iter()
+        .filter_map(|(key, object)| {
+            let current = object.retain_until.as_deref().and_then(parse_rfc3339);
+            let until = extension(&Lock::Enabled, referenced.contains(key), current, now)?;
+            Some((key.clone(), until))
+        })
+        .collect();
+    let total = due.len();
+    if total == 0 {
+        log("Object Lock retention: no objects need an extension");
+        return Ok(0);
+    }
+    log(&format!(
+        "Object Lock retention: checking {total} referenced objects with {} workers",
+        jobs.min(total)
+    ));
+    let (mut checked, mut extended, mut kept, mut failed) = (0, 0, 0, 0);
+    let started = Instant::now();
+    let mut last_log = started;
+    pool(
+        &due,
+        jobs,
+        |(relative, until)| {
+            let key = format!("{prefix}{relative}");
+            retention_result(client.put_retention(&key, &rfc3339(*until)), *until, || {
+                client.head(&key)
+            })
+        },
+        |(relative, until), result| {
+            let confirmed = match result {
+                Ok(Retention::Extended) => {
+                    extended += 1;
+                    Some(*until)
+                }
+                Ok(Retention::AlreadyProtected(held)) => {
+                    kept += 1;
+                    Some(held)
+                }
+                Err(why) => {
+                    failed += 1;
+                    let message = format!(
+                        "{relative}: retention not extended: {}",
+                        client.redact(&why)
+                    );
+                    log(&message);
+                    errors.push(message);
+                    None
+                }
+            };
+            if let Some(confirmed) = confirmed
+                && let Some(object) = objects.get_mut(relative)
+            {
+                object.retain_until = Some(rfc3339(confirmed));
+            }
+            checked += 1;
+            if checked == total || checked % 100 == 0 || last_log.elapsed().as_secs() >= 30 {
+                log(&format!(
+                    "Object Lock retention: {checked}/{total} checked, {extended} extended, {kept} already protected, {failed} failed ({:.1} s)",
+                    started.elapsed().as_secs_f64()
+                ));
+                last_log = Instant::now();
+            }
+            Ok(())
+        },
+    )?;
+    Ok(extended)
+}
+
 pub fn run(o: &Options) -> Res<bool> {
     if !valid_prefix(&o.prefix) {
         return Err(format!(
@@ -606,59 +714,17 @@ pub fn run(o: &Options) -> Res<bool> {
     }
     let wall_secs = wall.elapsed().as_secs_f64();
 
-    let mut extended = 0usize;
-    if lock == Lock::Enabled && !o.test_subset {
+    let extended = if lock == Lock::Enabled && !o.test_subset {
         match referenced() {
-            Ok(refs) => {
-                let now = unix_now();
-                let keys: Vec<String> = st.objects.keys().cloned().collect();
-                for k in keys {
-                    let cur = st.objects[&k]
-                        .retain_until
-                        .as_deref()
-                        .and_then(parse_rfc3339);
-                    let Some(until) = extension(&lock, refs.contains(&k), cur, now) else {
-                        continue;
-                    };
-                    let key = format!("{}{k}", o.prefix);
-                    let until_s = rfc3339(until);
-                    match c.put_retention(&key, &until_s) {
-                        Ok(r) if r.status == 200 => {
-                            extended += 1;
-                            if let Some(v) = st.objects.get_mut(&k) {
-                                v.retain_until = Some(until_s);
-                            }
-                        }
-                        other => {
-                            // A later retention already set (by hand, say) refuses a shorter one:
-                            // read and keep what the object holds.
-                            let why = match other {
-                                Ok(r) => r.why(),
-                                Err(e) => e,
-                            };
-                            let held = c.head(&key).ok().and_then(|h| {
-                                h.header("x-amz-object-lock-retain-until-date")
-                                    .map(str::to_string)
-                            });
-                            match held.as_deref().and_then(parse_rfc3339) {
-                                Some(t) if t >= until => {
-                                    if let Some(v) = st.objects.get_mut(&k) {
-                                        v.retain_until = Some(rfc3339(t));
-                                    }
-                                }
-                                _ => errors.push(format!(
-                                    "{k}: retention not extended: {}",
-                                    c.redact(&why)
-                                )),
-                            }
-                        }
-                    }
-                }
-                log(&format!("retention extended on {extended} objects"));
+            Ok(refs) => extend_due(&c, &o.prefix, jobs, &refs, &mut st.objects, &mut errors)?,
+            Err(e) => {
+                errors.push(format!("retention: the store could not be read: {e}"));
+                0
             }
-            Err(e) => errors.push(format!("retention: the store could not be read: {e}")),
         }
-    }
+    } else {
+        0
+    };
 
     let finished = unix_now();
     let names: HashSet<&str> = st.objects.keys().map(String::as_str).collect();
@@ -946,6 +1012,45 @@ mod tests {
             lock_from_reply(404, "<Error><Code>NoSuchBucket</Code></Error>"),
             Lock::Unreadable(_)
         ));
+    }
+
+    #[test]
+    fn retention_requires_a_successful_write_or_compliance_readback() {
+        let target = 1_794_700_800;
+        let make = |status, mode: &str, until| s3::Response {
+            status,
+            headers: vec![
+                ("x-amz-object-lock-mode".into(), mode.into()),
+                ("x-amz-object-lock-retain-until-date".into(), rfc3339(until)),
+            ],
+            body: Vec::new(),
+        };
+        assert_eq!(
+            retention_result(Ok(make(200, "", 0)), target, || panic!("extra HEAD")),
+            Ok(Retention::Extended)
+        );
+        assert_eq!(
+            retention_result(Ok(make(403, "", 0)), target, || {
+                Ok(make(200, "COMPLIANCE", target + DAY))
+            }),
+            Ok(Retention::AlreadyProtected(target + DAY))
+        );
+        for response in [
+            make(200, "GOVERNANCE", target + DAY),
+            make(403, "COMPLIANCE", target + DAY),
+            make(200, "COMPLIANCE", target - 1),
+        ] {
+            assert_eq!(
+                retention_result(Err("ambiguous PUT".into()), target, || Ok(response)),
+                Err("ambiguous PUT".into())
+            );
+        }
+        assert_eq!(
+            retention_result(Ok(make(403, "", 0)), target, || Err(
+                "unreadable HEAD".into()
+            )),
+            Err("HTTP 403".into())
+        );
     }
 
     #[test]

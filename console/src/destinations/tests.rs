@@ -163,3 +163,35 @@ fn parser_rejects_bad_results_and_canonical_task_shape_contains_no_extra_confirm
         .is_err()
     );
 }
+
+#[test]
+fn exact_lookup_is_read_only_and_provider_specific() {
+    let state = state();
+    let check = |id: &str, set: &str| {
+        Task::Status {
+            id: id.into(),
+            set: set.into(),
+            revision: "current".into(),
+        }
+        .check(&state)
+    };
+    assert!(check(B2, "old-set.1").is_ok());
+    assert!(check(AZURE, "1700000000-fedadede111122223333444455556666").is_ok());
+    assert!(check(AZURE, "old-set.1").is_err());
+    for s in ["", "../outside", "nested/name", "-o", "**", "not a set"] {
+        assert!(check(B2, s).is_err());
+    }
+}
+#[test]
+fn last_commit_must_match_the_active_profile() {
+    let v = serde_json::to_vec(
+        &json!({"profile":B2,"time":44,"committed":true,"ok":false,"message":"private"}),
+    )
+    .unwrap();
+    assert_eq!(
+        primary_receipt(B2, &v),
+        Some(json!({"time":44,"ok":false,"committed":true}))
+    );
+    assert!(primary_receipt(AZURE, &v).is_none());
+    assert!(primary_receipt(B2, b"{}").is_none());
+}

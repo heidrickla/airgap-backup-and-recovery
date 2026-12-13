@@ -14,6 +14,45 @@ const SSH_CONFIG: &str = "/etc/airgap/inventory_ssh_config";
 const BACKUP_UNIT: &str = "airgap-engine-tree-backup.service";
 const SCRUB_UNIT: &str = "airgap-engine-tree-scrub.service";
 const RESTORE_UNIT_PREFIX: &str = "airgap-workstation-restore-";
+pub(crate) const REQUEST_UNIT_PREFIX: &str = "airgap-workstation-request@";
+
+pub(crate) fn backup_request_template_installed() -> bool {
+    crate::maintenance::unit_file_exists(REQUEST_UNIT_PREFIX)
+}
+
+pub(crate) fn active_backup_request_units() -> Vec<String> {
+    system_command(SYSTEMCTL)
+        .and_then(|mut cmd| {
+            system_output(cmd.args([
+                "--system",
+                "--full",
+                "--plain",
+                "--no-pager",
+                "--no-legend",
+                "list-units",
+                "--type=service",
+                "--state=active,activating,reloading,deactivating",
+                "airgap-workstation-request@*.service",
+            ]))
+        })
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|body| {
+            body.lines()
+                .filter_map(|line| line.split_ascii_whitespace().next())
+                .filter(|unit| backup_request_id(unit).is_some())
+                .take(16)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn backup_request_id(unit: &str) -> Option<&str> {
+    unit.strip_prefix(REQUEST_UNIT_PREFIX)?
+        .strip_suffix(".service")
+        .filter(|id| validate::id_ok(id))
+}
 const RESTORE_ROOT: &str = "/var/lib/airgap-engine/workstation-restores";
 const DISPATCH_ROOT: &str = "/run/airgap-workstation-requests";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -362,7 +401,8 @@ fn workstation_unit(unit: &str) -> bool {
     matches!(
         unit,
         BACKUP_UNIT | SCRUB_UNIT | "airgap-workstation-backup.service"
-    ) || unit.starts_with(RESTORE_UNIT_PREFIX) && unit.ends_with(".service")
+    ) || backup_request_id(unit).is_some()
+        || unit.starts_with(RESTORE_UNIT_PREFIX) && unit.ends_with(".service")
 }
 
 fn ensure_idle() -> Result<(), Refusal> {
@@ -413,17 +453,27 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
         Task::Check {} => return Err(Refusal::Invalid),
         Task::Backup {} | Task::Scrub {} => {
             let mut command = system_command(SYSTEMCTL)?;
+            let unit = if matches!(request.task, Task::Scrub {}) {
+                SCRUB_UNIT.to_owned()
+            } else if backup_request_template_installed() {
+                let instance = format!("{REQUEST_UNIT_PREFIX}{}.service", request.id);
+                let mut check = system_command(SYSTEMCTL)?;
+                if system_output(check.args(["show", "-p", "LoadState", "--value", &instance]))?
+                    != b"loaded\n"
+                {
+                    return Err(Refusal::Unavailable);
+                }
+                instance
+            } else {
+                BACKUP_UNIT.to_owned()
+            };
             command.args([
                 "--system",
                 "--no-ask-password",
                 "--no-block",
                 "--job-mode=fail",
                 "start",
-                if matches!(request.task, Task::Backup {}) {
-                    BACKUP_UNIT
-                } else {
-                    SCRUB_UNIT
-                },
+                &unit,
             ]);
             command
         }
@@ -500,6 +550,22 @@ mod tests {
 
     const ID: &str = "20261213T050000-a1b2c3";
     const RUN: &str = "20261213-050000-a1b2c3d4";
+
+    #[test]
+    fn a_workstation_backup_instance_requires_the_closed_request_id() {
+        assert_eq!(
+            backup_request_id(&format!("{REQUEST_UNIT_PREFIX}{ID}.service")),
+            Some(ID)
+        );
+        for unit in [
+            "airgap-engine-tree-backup.service",
+            "airgap-workstation-request@.service",
+            "airgap-workstation-request@20261213T050000-a1b2c3.socket",
+            "airgap-workstation-request@20261213T050000-aaaaaa.service.service",
+        ] {
+            assert!(backup_request_id(unit).is_none(), "{unit}");
+        }
+    }
 
     #[test]
     fn retry_only_definite_refusals_of_a_backup() {

@@ -111,8 +111,16 @@ pub fn backup(
     let plan = txn::planned_config(&stage, &cfg)?;
     let key = plan.store_key()?;
     let publisher = plan.publisher(b2::Access::Backup)?;
-    let run = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)?;
+    let (run, terminal) = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation)?;
     println!("tree backup committed: {run}");
+    if std::env::var("AIRGAP_WORKSTATION_RECEIPTS").as_deref() == Ok("1")
+        && let Some(sha256) = terminal
+    {
+        println!(
+            "tree backup receipt: {}",
+            serde_json::json!({"run":run,"sha256":sha256})
+        );
+    }
     Ok(())
 }
 

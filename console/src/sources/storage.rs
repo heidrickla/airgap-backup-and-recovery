@@ -87,6 +87,10 @@ impl Target {
         })
     }
     pub(crate) fn capture(&self, identity: &str, log: &mut Log) -> Res<String> {
+        self.capture_point(identity, log)?;
+        Ok(format!("Verified storage backup of {}", self.name))
+    }
+    pub(crate) fn capture_point(&self, identity: &str, log: &mut Log) -> Res<Option<String>> {
         self.validate()?;
         let mut cmd = sys::cmd(adapter_engine())?;
         cmd.args([
@@ -96,8 +100,21 @@ impl Target {
             &self.target,
             identity,
         ]);
-        crate::act::stream_redacted(&mut cmd, log, &sys::cred_values()?)?;
-        Ok(format!("Verified storage backup of {}", self.name))
+        let mut point = None;
+        let mut ambiguous = false;
+        crate::act::stream_observe(&mut cmd, log, &sys::cred_values()?, |line| {
+            if let Some(snapshot) = self.receipt_point(line) {
+                ambiguous |= point.replace(snapshot).is_some();
+            }
+        })?;
+        // Older adapters only return an exit code. Never infer a point from the time.
+        Ok(if ambiguous { None } else { point })
+    }
+    fn receipt_point(&self, line: &str) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let snapshot = value["snapshot"].as_str()?;
+        let (_, source) = crate::engine::split_snapshot(snapshot)?;
+        (validate::snapshot_ok(snapshot) && source == self.slot()).then(|| snapshot.to_owned())
     }
 }
 
@@ -247,6 +264,25 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_receipt_belongs_to_the_registered_driver_and_name() {
+        let t = Target {
+            name: "pool".into(),
+            driver: "rbd".into(),
+            target: "vm-rbd/image".into(),
+        };
+        for (name, ok) in [
+            ("20261213-011917_rbd-pool", true),
+            ("20261213-011917_rbd-other", false),
+            ("20261213-011917_lvm-pool", false),
+            ("20261213-011917_rbd-pool/..", false),
+            ("rbd-pool", false),
+        ] {
+            let line = serde_json::json!({"snapshot":name,"read_bytes":12}).to_string();
+            assert_eq!(t.receipt_point(&line).as_deref(), ok.then_some(name));
+        }
+        assert_eq!(t.receipt_point("done"), None);
+    }
     #[test]
     fn storage_target_is_typed_and_unambiguous() {
         for (driver, target, ok) in [

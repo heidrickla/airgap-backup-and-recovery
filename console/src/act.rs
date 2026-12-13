@@ -34,6 +34,10 @@ pub struct ActResult {
     pub download: Option<String>,
     pub download_name: Option<String>,
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::destinations::recovery::Archive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_operation: Option<crate::destinations::recovery::Operation>,
     /// Refused at validation (bad input or a mistyped confirmation): shown in the log, never
     /// an alert, since nothing ran.
     #[serde(default)]
@@ -148,6 +152,7 @@ pub fn main(id: Option<&String>) -> ExitCode {
     };
     res.kind = req.action.kind().into();
     res.summary = req.action.summary();
+    res.archive_operation = req.action.archive_operation();
     res.requested_by = req.requested_by.clone();
     res.requested_at = req.requested_at;
     save(&res);
@@ -383,6 +388,50 @@ pub(crate) fn stream_redacted(
     log: &mut Log,
     secrets: &[String],
 ) -> Result<(), String> {
+    stream_observe(c, log, secrets, |_| {})
+}
+
+/// Unbuffered tools use carriage returns, regular commands use newlines.
+/// A pathological frame is omitted in full so a partial secret cannot be logged.
+fn frames(mut input: impl BufRead, mut emit: impl FnMut(String)) -> std::io::Result<()> {
+    const MAX: usize = 64 * 1024;
+    let mut frame = Vec::new();
+    let mut overflow = false;
+    loop {
+        let data = input.fill_buf()?;
+        let n = data
+            .iter()
+            .position(|c| matches!(c, b'\r' | b'\n'))
+            .unwrap_or(data.len());
+        if frame.len() + n > MAX {
+            overflow = true;
+        } else if !overflow {
+            frame.extend_from_slice(&data[..n]);
+        }
+        let end = n < data.len();
+        if end || data.is_empty() {
+            if overflow {
+                emit("[oversize output line omitted]".into());
+            } else if !frame.is_empty() {
+                emit(String::from_utf8_lossy(&frame).into_owned());
+            }
+            frame.clear();
+            overflow = false;
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        input.consume(n + usize::from(end));
+    }
+}
+
+/// Keep structured stdout separate from diagnostics, bounding the queue for slow logs.
+pub(crate) fn stream_observe(
+    c: &mut Command,
+    log: &mut Log,
+    secrets: &[String],
+    mut stdout: impl FnMut(&str),
+) -> Result<(), String> {
     let prog = c.get_program().to_string_lossy().to_string();
     let mut child = c
         .stdin(Stdio::null())
@@ -390,36 +439,31 @@ pub(crate) fn stream_redacted(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{prog}: {e}"))?;
-    let err = child.stderr.take();
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(32);
     let tx2 = tx.clone();
     let t1 = child.stdout.take().map(|o| {
         std::thread::spawn(move || {
-            // Split on carriage returns too, so a redrawn progress line arrives frame by frame.
-            for chunk in BufReader::new(o).split(b'\r').map_while(Result::ok) {
-                for l in String::from_utf8_lossy(&chunk).split('\n') {
-                    if !l.trim().is_empty() {
-                        let _ = tx.send(l.to_string());
-                    }
-                }
-            }
+            frames(BufReader::new(o), |l| {
+                let _ = tx.send((true, l));
+            })
         })
     });
-    let t2 = err.map(|o| {
+    let t2 = child.stderr.take().map(|o| {
         std::thread::spawn(move || {
-            // Split on carriage returns too, so a redrawn progress line arrives frame by frame.
-            for chunk in BufReader::new(o).split(b'\r').map_while(Result::ok) {
-                for l in String::from_utf8_lossy(&chunk).split('\n') {
-                    if !l.trim().is_empty() {
-                        let _ = tx2.send(l.to_string());
-                    }
-                }
-            }
+            frames(BufReader::new(o), |l| {
+                let _ = tx2.send((false, l));
+            })
         })
     });
     let mut last_progress: Option<std::time::Instant> = None;
-    for l in rx {
-        let l = last_frame(&l);
+    for (out, line) in rx {
+        let l = last_frame(&line);
+        if l.trim().is_empty() {
+            continue;
+        }
+        if out {
+            stdout(&l);
+        }
         if is_progress(&l) {
             if last_progress.is_some_and(|t| t.elapsed().as_secs() < 30) {
                 continue;
@@ -428,13 +472,15 @@ pub(crate) fn stream_redacted(
         }
         log.line(&alertmail::scrub(&l, secrets));
     }
-    if let Some(t) = t1 {
-        let _ = t.join();
-    }
-    if let Some(t) = t2 {
-        let _ = t.join();
-    }
+    let complete = [t1, t2]
+        .into_iter()
+        .flatten()
+        .map(|t| matches!(t.join(), Ok(Ok(()))))
+        .fold(true, |ok, next| ok & next);
     let st = child.wait().map_err(|e| e.to_string())?;
+    if !complete {
+        return Err(format!("Could not read all output from {prog}"));
+    }
     if st.success() {
         Ok(())
     } else {
@@ -528,14 +574,9 @@ fn execute(
 ) -> Result<String, String> {
     let id = req.id.as_str();
     match &req.action {
-        Action::Protection { task } => task.execute(&req.id),
-        Action::Destination { task } => {
-            let result = task.execute(id)?;
-            if task.stages_restore() {
-                res.stage = Some(id.to_string());
-            }
-            Ok(result)
-        }
+        Action::Protection { task } => task.execute(&req.id, log),
+        Action::Destination { task } => task.execute(id, res),
+        Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),
         Action::StorageChange { change } => change.execute(),
         Action::StorageAdd { target } => crate::sources::storage::enroll(&req.id, target),
         Action::Maintenance { task, .. } => task.execute(log),
@@ -544,6 +585,7 @@ fn execute(
             crate::workstation_ops::send(&crate::sources::workstation(source, task)?, id, task)
         }
         Action::InventoryRegister { .. }
+        | Action::InventoryProbe { .. }
         | Action::InventoryAdd { .. }
         | Action::InventoryRescan { .. }
         | Action::InventoryRemove { .. }
@@ -753,6 +795,7 @@ fn execute(
             if !stage_finished(stage) {
                 return Err("Wait for the staging action to finish".into());
             }
+            let _exclusive = crate::destinations::recovery::stage_lock(stage, true)?;
             let dir = format!("{RESTORE}/{stage}");
             std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {dir}: {e}"))?;
             Ok(format!("removed {dir}"))
@@ -844,7 +887,7 @@ fn execute(
     }
 }
 
-fn finish_download(path: &str) -> Result<(), String> {
+pub(crate) fn finish_download(path: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
         .map_err(|e| e.to_string())?;
@@ -1372,6 +1415,32 @@ mod tests {
             err.contains("differs from tool-pxe-restored-20250304"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn frames_are_bounded_across_delimiters_and_pipe_reads() {
+        let data = format!("a\rb\r\nc\n{}private\nd", "x".repeat(65537));
+        for capacity in [1, 7, 8192, 70000] {
+            let mut rows = vec![];
+            frames(BufReader::with_capacity(capacity, data.as_bytes()), |s| {
+                rows.push(s)
+            })
+            .unwrap();
+            assert_eq!(rows, ["a", "b", "c", "[oversize output line omitted]", "d"]);
+        }
+    }
+
+    #[test]
+    fn observes_only_stdout_and_propagates_failures() {
+        let mut rows = vec![];
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'out\\n'; printf 'diag\\n' >&2; exit 3"]);
+        let err = stream_observe(&mut cmd, &mut Log::journal(), &[], |s| {
+            rows.push(s.to_owned())
+        })
+        .unwrap_err();
+        assert!(err.contains("exited 3"));
+        assert_eq!(rows, ["out"]);
     }
 
     #[test]

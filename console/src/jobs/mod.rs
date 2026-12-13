@@ -106,6 +106,12 @@ pub enum Task {
         id: String,
         revision: String,
     },
+    Retry {
+        id: String,
+        revision: String,
+        run: String,
+        members: Vec<usize>,
+    },
     Access {
         source: String,
         object: String,
@@ -251,6 +257,13 @@ fn describe(id: &str, j: &Job) -> Value {
     let mut timer = timers::view(id);
     let rev = revision(id, j, &timer);
     let (running, last) = runner::status(id);
+    let retry = (!running && kind(id) != "service")
+        .then(|| serde_json::from_value::<batch::Batch>(last.clone()).ok())
+        .flatten()
+        .and_then(|b| {
+            let members = b.retry_members(j);
+            (!members.is_empty()).then(|| json!({"run":b.retry_token(),"members":members}))
+        });
     if timer["calendar"].as_array().is_some_and(Vec::is_empty) {
         timer["calendar"] = Value::Null;
     }
@@ -266,7 +279,7 @@ fn describe(id: &str, j: &Job) -> Value {
             "Each system uses its assigned backup service. VMware members share a single engine run."
         }
     };
-    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last})
+    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
 }
 
 pub fn view(infra: &Value) -> Value {
@@ -365,6 +378,7 @@ impl Task {
             ),
             Self::Remove { id, .. } => format!("remove backup job {id}"),
             Self::Run { id, .. } => format!("run backup job {id}"),
+            Self::Retry { id, .. } => format!("retry selected systems in backup job {id}"),
             Self::Access { object, .. } => format!("assign and test backup access for {object}"),
             Self::TestAccess { object, .. } => format!("test backup access for {object}"),
         }
@@ -396,7 +410,8 @@ impl Task {
             Self::Save { id, revision, .. }
             | Self::Toggle { id, revision, .. }
             | Self::Remove { id, revision, .. }
-            | Self::Run { id, revision } => (id, revision),
+            | Self::Run { id, revision }
+            | Self::Retry { id, revision, .. } => (id, revision),
         };
         if let Self::Save { window_minutes, .. } = self {
             check_window(*window_minutes)?;
@@ -412,7 +427,11 @@ impl Task {
             if *rev != revision(id, job, &timer) {
                 return Err("The job changed. Refresh before editing it.".into());
             }
-            if matches!(self, Self::Remove { .. } | Self::Run { .. }) && runner::status(id).0 {
+            if matches!(
+                self,
+                Self::Remove { .. } | Self::Run { .. } | Self::Retry { .. }
+            ) && runner::status(id).0
+            {
                 return Err("The job is already running.".into());
             }
             if matches!(self, Self::Toggle { .. }) && timer["installed"] != true {
@@ -439,11 +458,19 @@ impl Task {
             Self::Remove { confirm, .. } if !timers::is_job_id(id) || confirm != id => {
                 Err("Confirm removal of a console-created job".into())
             }
+            Self::Retry {
+                id, run, members, ..
+            } => {
+                let job = all.get(id).ok_or("Job is no longer available")?;
+                runner::load(id)?
+                    .ok_or("No recorded run to retry")?
+                    .reviewed(job, run, members)
+            }
             _ => Ok(()),
         }
     }
 
-    pub fn execute(&self, request: &str) -> Res<String> {
+    pub fn execute(&self, request: &str, log: &mut crate::act::Log) -> Res<String> {
         match self {
             Self::Access {
                 source,
@@ -458,6 +485,14 @@ impl Task {
                 selection,
                 revision,
             } => return access::test(request, source, object, selection, revision, None),
+            Self::Retry {
+                id,
+                revision,
+                run,
+                members,
+            } => {
+                return runner::manual(id, revision, run, members, request, log);
+            }
             _ => {}
         }
         let _guard = lock()?;

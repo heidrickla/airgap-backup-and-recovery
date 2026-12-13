@@ -421,10 +421,10 @@ header{column-gap:14px}
   .infra-top{padding-top:0}
 }
 @media(max-width:610px){
-  .views{gap:5px}
-  .views button.nav{padding:8px 6px;font-size:10px;letter-spacing:0;flex:auto}
+  .views{gap:6px}
+  .views button.nav{min-height:42px;padding:8px 4px;font-size:11px;letter-spacing:0;flex:1 0 calc(25% - 5px)}
   .views button.nav#nav-home::before{content:none}
-  .views{flex-wrap:nowrap;overflow:auto}
+  body[data-view=home] .views button.nav{flex-basis:calc(33.333% - 5px)}
   .iv-detail .infra-tools button{min-height:40px}
   .iv-table .iv-col{display:none}
   .iv-table button{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);padding:12px;gap:4px 12px}

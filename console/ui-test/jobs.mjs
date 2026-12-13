@@ -430,6 +430,115 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     }
     expect(pageErrors().length === errors,JSON.stringify(pageErrors().slice(errors)));
   });
+
+  await check("Jobs retries reviewed unsuccessful members and links the exact outcome",async()=>{
+    const stage = run => evaluate(`(() => {
+      D = structuredClone(D);
+      const job = D.protection.jobs.find(row=>row.id==="nightly");
+      const [first,second] = job.members;
+      const finished = {...first,name:"Finished guest",object:"finished"};
+      const waiting = {...first,name:"In-flight guest",object:"queued"};
+      const point = pointsOf(D,"engine")[0].key;
+      job.members = [first,second,finished,waiting];
+      job.last = {started:D.now-60,time:D.now,partial:true,message:"One system completed.",results:[
+        {member:first,state:"failed",message:"Fixture failure",retry_action:"20261117T020000-aaaaaa"},
+        {member:second,state:"missing",message:"Fixture unavailable"},
+        {member:finished,state:"done",message:"Fixture finished",point:{kind:"engine",id:point}},
+        {member:waiting,state:"queued",message:"Awaiting confirmation"}
+      ]};
+      job.retry = {run:${JSON.stringify(run)},members:[0,1]};
+      go("jobs");
+      document.querySelector('[data-jb-job="nightly"]').click();
+    })()`);
+    const press = async (key, code, text) => {
+      await s("Input.dispatchKeyEvent",{type:"keyDown",key,code:key,windowsVirtualKeyCode:code,text});
+      await s("Input.dispatchKeyEvent",{type:"keyUp",key,code:key,windowsVirtualKeyCode:code});
+    };
+    const n = posted.length;
+    for (const width of [1400,390]) {
+      try {
+        await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+        await stage("fixture-run");
+        await js(() => document.querySelector('[data-jb-action="retry"]').focus());
+        await press("Enter",13,"\r");
+        const form = await js(()=>({
+          focus:document.activeElement.value,count:$("ir-fields").querySelectorAll("input").length,
+          disabled:$("ir-ok").disabled,content:$("ir-fields").innerText
+        }));
+        expect(form.focus==="0" && form.count===2 && form.disabled && !/Finished guest|In-flight guest/.test(form.content),JSON.stringify(form));
+        await js(()=>{ D=structuredClone(D); D.now+=1; renderJobs(D); });
+        await press("Escape",27);
+        await sleep(100);
+        expect(await js(()=>document.activeElement.dataset.jbAction==="retry" && !$("ir-dialog").open),
+          "Escape lost retry focus at "+width+"px");
+        expect(posted.length===n,"Closing retry submitted an action");
+      } finally { await s("Emulation.clearDeviceMetricsOverride"); }
+    }
+
+    await stage("fixture-run");
+    await useAction("retry");
+    await js(() => $("ir-fields").querySelector('input[value="1"]').click());
+    await submit();
+    const review = await js(()=>$("dlg").open && $("dlg-b").textContent);
+    expect(review.includes("Netbox") && !review.includes("CertManager"),JSON.stringify(review));
+    await confirm();
+    await checkAction(n,{op:"retry",id:"nightly",revision:"job-nightly-r1",run:"fixture-run",members:[1]});
+
+    await stage("another-run");
+    await useAction("retry");
+    await js(()=>{
+      $("ir-fields").querySelector("input").click();
+      D = structuredClone(D);
+      D.protection.jobs.find(row=>row.id==="nightly").retry.run = "new-run";
+      renderJobs(D);
+    });
+    await submit();
+    expect(await js(()=>$("ir-dialog").open && !$("dlg").open && $("ir-error").textContent.includes("backup run changed")) &&
+      posted.length===n+1,"A stale run reached review or submission");
+    await cancel();
+
+    await stage("evidence");
+    await js(()=>document.querySelector("[data-jb-receipt]").click());
+    for (let i=0;i<30 && !await js(()=>$("jb-receipt-log").textContent.includes("line two"));i++) await sleep(25);
+    expect(await js(()=>$("jb-receipt-log").textContent.includes("line two")),"Retry receipt log failed");
+    await cancel();
+    const exact = await js(()=>{
+      const button = document.querySelector("[data-jb-point]");
+      const [,id] = JSON.parse(button.dataset.jbPoint);
+      button.click();
+      return {view:W.view,kind:W.kind,selected:W.sel.engine,focus:document.activeElement.dataset.rp,id};
+    });
+    expect(exact.view==="restore" && exact.kind==="engine" && exact.selected===exact.id && exact.focus===exact.id,JSON.stringify(exact));
+    expect(pageErrors().length===errors,JSON.stringify(pageErrors().slice(errors)));
+  });
+  await check("Jobs distinguishes a confirmed workstation receipt from an observed point",async()=>{
+    for (const correlated of [false,true]) {
+      const row = await evaluate(`(() => {
+        D = structuredClone(D);
+        const source = D.infrastructure.sources.find(row=>row.report);
+        const job = D.protection.jobs.find(row=>row.id==="nightly");
+        const name = source.label;
+        const member = {source:source.id,object:"server",selection:"fixture",name};
+        const point = source.status.points[0].run;
+        const ok = ${correlated};
+        job.members = [member];
+        job.last = {started:D.now-70,time:D.now,ok,unconfirmed:ok ? 0 : 1,message:"Workstation fixture",results:[
+          {member,state:ok ? "done" : "unconfirmed",point:{kind:ok ? "workstation" : "tree",id:point}}
+        ]};
+        go("jobs");
+        document.querySelector('[data-jb-job="nightly"]').click();
+        const visible = $("jb-detail").innerText;
+        const button = document.querySelector('[data-jb-point]');
+        const label = button.innerText;
+        button.click();
+        return {visible,label,view:W.view,selected:W.sel.tree,point:source.id+"|"+point};
+      })()`);
+      expect(row.visible.includes(correlated ? "Backed up" : "Outcome unknown") &&
+        row.label.includes("Observed recovery point") !== correlated &&
+        row.view==="restore" && row.selected===row.point,JSON.stringify(row));
+    }
+  });
   await cancel();
+  await evaluate("load()");
   await evaluate('go("home")');
 }

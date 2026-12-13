@@ -7,6 +7,8 @@ export function withDestinations(overview) {
     next:enabled ? d.now+3600 : null,last:d.now-3600
   });
   const point = (id,status,age) => ({id,status,created:d.now-age,bytes:2_500_000_000,objects:14});
+  d.inventory.disk.stages.push({id:"20261117T030405-a1b2c3",bytes:4194304,time:d.now-1,
+    archive:{profile:"00000000000000ae",name:"Removed archive",provider:"azure",set:"1700000000-0123456789abcdef0123456789abcdef"}});
   d.destinations = {
     revision:REVISION,primary:"local",error:null,
     network:{current:"local",targets:[
@@ -19,7 +21,7 @@ export function withDestinations(overview) {
       {id:"deep-store",label:"Azure site connection",provider:"azure"}
     ],
     profiles:[
-      {id:"b2-archive",name:"Independent B2",provider:"b2",prefix:"archives/offsite-b2/",
+      {id:"b2-archive",name:"Independent B2",provider:"b2",truncated:true,prefix:"archives/offsite-b2/",
         timer:timer([1,3,5],"03:15",6),last:{time:d.now-3600,ok:true,message:"Verified committed set."},
         sets:[point("b2-new","online",300),point("b2-old","online",900)]},
       {id:"azure-archive",name:"Quarterly Azure",provider:"azure",account:"fixturesyntheticarchiveaccount",container:"recovery",
@@ -292,6 +294,84 @@ export async function testDestinations({evaluate,check:checkCase,expect,s,sleep,
     await cleanup();
     await evaluate("load()");
     expect(posted.length === n && (blocked || notice.includes("Storage settings changed")),JSON.stringify({notice,submitted:posted[n]}));
+  });
+
+  await check("Find set validates an older ID and asks the selected provider without changing profiles",async () => {
+    const n=posted.length;
+    await click("find","b2-archive");
+    await evaluate('$("st-find-id").value="../outside"; $("ir-ok").click()');
+    expect(await js(()=>$("ir-dialog").open && !!$("ir-error").textContent) && posted.length===n,"accepted invalid ID");
+    await evaluate('$("st-find-id").value="older-commit"; $("ir-ok").click()');
+    await action(n,{op:"status",id:"b2-archive",set:"older-commit"},{pending:true});
+    expect(await js(()=>!!document.querySelector(".st-profile .st-note")?.textContent.includes("older copies")),"no truncated-list note");
+  });
+
+  await check("Staged archives read the selected stage after its profile is gone, review restore and offer a matching download",async()=>{
+    const n=posted.length, stage="20261117T030405-a1b2c3", point="20261117-010101_database";
+    const press=op=>evaluate(`document.querySelector('[data-archive="${op}"]').click()`);
+    const waiting=async op=>until(()=>evaluate(`!!document.querySelector('[data-archive="${op}"]:not([aria-disabled])')`),"no ready "+op);
+    try {
+      await s("Emulation.setDeviceMetricsOverride",{width:390,height:850,deviceScaleFactor:1,mobile:true});
+      await js(()=>{const b=document.querySelector('[data-st-op="open"]'); b.focus(); b.click();});
+      await waiting("files");
+      await press("verify");
+      await until(()=>js(()=>$("st-browser-status").textContent==="Point checked"),"no verification receipt");
+      await press("files");
+      await waiting("restore");
+      const state=await js(async ()=>{
+        const target=document.querySelector('[data-archive="restore"]');
+        target.focus(); await load();
+        return {retained:document.activeElement===target, noOverflow:$("ir-dialog").scrollWidth <= $("ir-dialog").clientWidth+1,
+          text:$("st-browser-view").textContent, escaped:!$("st-browser-view").querySelector("img")};
+      });
+      expect(state.retained && state.noOverflow && state.escaped && state.text.includes("raw<img>"),JSON.stringify(state));
+      await press("restore");
+      expect(await close("dlg","dlg-no") && posted.length===n+3,"cancel sent an action");
+      await press("restore");
+      await confirm();
+      await until(()=>js(()=>!!$("st-browser-download").querySelector('a[href="/api/download/20261117T020000-cccccc"]')),"no download link");
+      const sent=posted.slice(n);
+      expect(sent.length===4 && sent.every(a=>a.kind==="archive-recovery" && a.stage===stage) &&
+        sent.map(a=>a.task.op).join(",")==="list,verify,files,restore" &&
+        sent.slice(1).every(a=>a.task.snapshot===point) && sent[3].task.index===0 && sent[3].task.bytes===4194304 && sent[3].task.name.endsWith("raw<img>"),JSON.stringify(sent));
+      await press("back"); await waiting("files");
+      await close("ir-dialog","ir-cancel");
+      expect(await js(()=>document.activeElement?.dataset.stOp==="open"),"stage opener lost focus");
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
+  });
+
+  await check("Storage keeps unexpired archive downloads and copy outcomes after a refresh",async () => {
+    const result=await js(()=>{
+      const copy=structuredClone(D), id="20261117T020000-cccccc";
+      copy.inventory.disk.stages=[];
+      copy.destinations.primary="b2-archive";
+      copy.destinations.primary_receipt={time:copy.now-90,ok:true,committed:false};
+      copy.destinations.profiles[0].last_copy={time:copy.now-50,ok:false,message:"Copy failed before test"};
+      const finished={id,state:"ok",download:id+".archive",download_name:"disk<img>.raw",finished:copy.now-100,
+        archive_operation:{stage:"20261117T030405-a1b2c3",snapshot:"20261117-010101_database",member:0}};
+      copy.archive_actions=[finished,{...finished,id:"20261117T020001-cccccc",state:"running",finished:null}];
+      try {
+        renderStorage(copy);
+        const root=$("storage-root"), a=root.querySelector(".st-stages a");
+        const state={href:a?.getAttribute("href"),name:a?.textContent,clean:!root.querySelector(".st-stages img"),
+          unconfirmed:root.textContent.includes("Commit unconfirmed"), copy:root.textContent.includes("Copy failed before test"),
+          running:root.textContent.includes("Running"), count:root.querySelectorAll(".st-stages a").length};
+        a?.focus();
+        renderStorage(copy);
+        state.focus=document.activeElement?.getAttribute("href")===state.href;
+        copy.now+=7100;
+        copy.destinations.primary_receipt.committed=true;
+        renderStorage(copy);
+        state.expired=!root.querySelector(".st-stages a");
+        state.verified=root.textContent.includes("Commit verified");
+        return state;
+      } finally { renderStorage(D); }
+    });
+    expect(result.href==="/api/download/20261117T020000-cccccc" && result.name==="Download disk<img>.raw" &&
+      result.count===1 && result.unconfirmed && result.copy && result.clean && result.running && result.expired &&
+      result.verified && result.focus,JSON.stringify(result));
   });
 
   await check("Storage retains selected set and focus and fits the page and dialogs at phone widths",async () => {
