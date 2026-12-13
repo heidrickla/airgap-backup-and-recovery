@@ -7,11 +7,11 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console act "$$1"' airgap-act %i
+ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/bin/airgap-console act "$$1"' airgap-act %i
 # A VM deploy streams up to ~30 GB from B2 into ESXi.
 TimeoutStartSec=6h
 # An engine action killed at its limit (a backup, a restore, a boot check) is reconciled from
 # the job journal. For any other action the journal has nothing open and this exits without
 # reading credentials or calling vCenter; with a job holding the engine lock it exits at once.
-ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait
+ExecStopPost=-/usr/bin/airgap-engine reconcile --no-wait
 TimeoutStopSec=30min

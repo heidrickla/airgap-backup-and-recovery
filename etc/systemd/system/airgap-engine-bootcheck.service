@@ -9,10 +9,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/airgap-engine bootcheck
-ExecStopPost=/usr/local/bin/airgap-engine cleanup
+ExecStart=/usr/bin/airgap-engine bootcheck
+ExecStopPost=/usr/bin/airgap-engine cleanup
 # Then what the journal holds for a check that died (hot-added disks, powered-on proxies).
-ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait
+ExecStopPost=-/usr/bin/airgap-engine reconcile --no-wait
 TimeoutStopSec=30min
 TimeoutStartSec=10h
 Nice=10

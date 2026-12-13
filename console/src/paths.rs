@@ -49,7 +49,8 @@ pub const HA_CONFIG_DIR: &str = "/homeassistant";
 pub const GROUP: &str = "airgap";
 
 /// The backup engine (ENGINE.md): its binary, state files, store and mounts.
-pub const ENGINE_BIN: &str = "/usr/local/bin/airgap-engine";
+pub const ENGINE_BIN: &str = "/usr/bin/airgap-engine";
+pub const CONSOLE_BIN: &str = "/usr/bin/airgap-console";
 
 /// A site can roll out the new import and conversion code independently of
 /// scheduled VM jobs, their reconciler and the matching mount services.

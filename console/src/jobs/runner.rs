@@ -78,6 +78,21 @@ fn retry_running(last: &Value) -> bool {
         .is_some_and(|action| action["state"] == "running")
 }
 
+fn launcher(id: &str) -> String {
+    format!(
+        "# Managed by Airgap Console\n[Service]\nExecStart=\nExecStart=/bin/bash -c 'set -ae; . /etc/backups/creds.env; set +a; exec {CONSOLE_BIN} run-job \"$$1\"' airgap-job {id}\n"
+    )
+}
+
+fn stock_command(id: &str, original: &str) -> bool {
+    let expected = match id {
+        ENGINE => format!("{ENGINE_BIN} backup"),
+        IMAGE => "/opt/backups/run.sh".into(),
+        _ => return false,
+    };
+    original.contains(&format!("argv[]={expected} ;")) && original.matches("argv[]=").count() == 1
+}
+
 /// A first edit opts an existing job into the managed launcher. Keep service
 /// dependencies, timeout, notifications, user and resource limits intact.
 pub(super) fn install(id: &str) -> Res<Option<PathBuf>> {
@@ -93,12 +108,10 @@ pub(super) fn install(id: &str) -> Res<Option<PathBuf>> {
     let unit = format!("{id}.service");
     let dir = Path::new("/etc/systemd/system").join(format!("{unit}.d"));
     let path = dir.join("90-airgap-console.conf");
-    let body = format!(
-        "# Managed by Airgap Console\n[Service]\nExecStart=\nExecStart=/bin/bash -c 'set -ae; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console run-job \"$$1\"' airgap-job {id}\n"
-    );
+    let body = launcher(id);
     let readback = || -> Res<()> {
         let loaded = manager(&["show", "-p", "ExecStart", "--value", &unit])?;
-        if loaded.contains("/usr/local/bin/airgap-console run-job ") && loaded.contains(id) {
+        if loaded.contains(&format!("{CONSOLE_BIN} run-job ")) && loaded.contains(id) {
             Ok(())
         } else {
             Err("The job service has a conflicting launch override".into())
@@ -113,15 +126,8 @@ pub(super) fn install(id: &str) -> Res<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let expected = if id == ENGINE {
-        "/usr/local/bin/airgap-engine backup"
-    } else {
-        "/opt/backups/run.sh"
-    };
     let original = manager(&["show", "-p", "ExecStart", "--value", &unit])?;
-    if !original.contains(&format!("argv[]={expected} ;"))
-        || original.matches("argv[]=").count() != 1
-    {
+    if !stock_command(id, &original) {
         return Err("The installed service uses a customized backup command. Its settings have not been changed.".into());
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -628,4 +634,34 @@ fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
         return Err("A backup failed. Check the individual systems in Jobs.".into());
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchers_match_the_packaged_units_and_preserve_custom_jobs() {
+        let unit = include_str!("../../../etc/systemd/system/airgap-engine-backup.service");
+        let cmd = unit
+            .lines()
+            .find_map(|s| s.strip_prefix("ExecStart="))
+            .unwrap();
+        assert_eq!(cmd, "/usr/bin/airgap-engine backup");
+        assert!(stock_command(ENGINE, &format!("{{ argv[]={cmd} ; }}")));
+        assert!(stock_command(IMAGE, "argv[]=/opt/backups/run.sh ;"));
+        assert!(!stock_command(
+            ENGINE,
+            &format!("argv[]={cmd} --vms custom ;")
+        ));
+        assert!(!stock_command(
+            ENGINE,
+            &format!("argv[]={cmd} ; argv[]=extra ;")
+        ));
+        for id in [ENGINE, IMAGE] {
+            let body = launcher(id);
+            assert!(body.contains("exec /usr/bin/airgap-console run-job "));
+            assert!(body.ends_with(&format!("airgap-job {id}\n")));
+        }
+    }
 }

@@ -48,7 +48,7 @@ Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for ide
 
 | Path | What |
 |---|---|
-| `/usr/local/bin/airgap-engine` | the binary (static musl build) |
+| `/usr/bin/airgap-engine` | the binary (static musl build) |
 | `/etc/airgap-engine/store.key` | the store's master key, 64 hex digits, root 600; keep a copy off the backups VM, since without it the store cannot be read |
 | `/etc/airgap/site.json` | this deployment's values: vCenter, the VMs, addresses, guest logins (see Site file) |
 | `/etc/airgap-engine/workers.json` | remote hash workers (optional; absent means CPU only) |

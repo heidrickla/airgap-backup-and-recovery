@@ -1262,7 +1262,10 @@ mod tests {
             "ssh-ed25519 AAAAH h",
         );
         assert!(u.starts_with("#cloud-config\n"));
-        assert!(u.contains("command=\"/usr/local/bin/airgap-engine proxy-serve\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAAC c"));
+        assert!(
+            u.contains("install -m 0755 /mnt/airgap-seed/airgap-engine /usr/bin/airgap-engine ")
+        );
+        assert!(u.contains("command=\"/usr/bin/airgap-engine proxy-serve\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAAC c"));
         assert!(u.contains("    -----BEGIN-----\n    x\n"));
         assert!(u.contains("hostname: airgap-proxy-192-0-2-13"));
     }

@@ -1,0 +1,11 @@
+Package: airgap-backup-and-recovery
+Section: admin
+Priority: optional
+Architecture: amd64
+Maintainer: heidrickla <heidrickla@users.noreply.github.com>
+Homepage: https://github.com/heidrickla/airgap-backup-and-recovery
+Suggests: systemd, polkitd, ca-certificates, curl
+Description: Encrypted backups and recovery with a web console
+ Airgap schedules backups, stores duplicate chunks once and restores files
+ and virtual machines. This package includes the engine, the console and
+ systemd units. Administrators configure the server and enable jobs separately.

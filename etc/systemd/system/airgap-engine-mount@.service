@@ -7,9 +7,9 @@ After=local-fs.target
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/airgap-engine mount-serve %i
+ExecStart=/usr/bin/airgap-engine mount-serve %i
 # A busy mount (a reader still closing) is not a failure: ExecStopPost unmounts it lazily.
-ExecStop=-/usr/local/bin/airgap-engine mount-stop %i
-ExecStopPost=/usr/local/bin/airgap-engine mount-stop %i --post
+ExecStop=-/usr/bin/airgap-engine mount-stop %i
+ExecStopPost=/usr/bin/airgap-engine mount-stop %i --post
 TimeoutStartSec=180
 TimeoutStopSec=60

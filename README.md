@@ -8,11 +8,14 @@ The [engine](docs/ENGINE.md#the-store) stores duplicate chunks once and compress
 
 ## Try it on Linux
 
-Install Git, Rust 1.100.1 with Cargo, and a [C toolchain](docs/SETUP.md#requirements) for native dependencies. On Ubuntu, `build-essential` supplies the C toolchain.
+For Debian 13 or Ubuntu 24.04 on x86-64, use the `airgap-debian-amd64` artifact from a successful CI run. Extract the `.deb` and matching `.sha256` into an empty directory and run these commands there.
 
 ```sh
-cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery airgap-engine airgap-console
+sha256sum -c airgap-backup-and-recovery_*_amd64.deb.sha256 &&
+sudo apt install ./airgap-backup-and-recovery_*_amd64.deb
 ```
+
+The package installs the engine and console in `/usr/bin`. No compiler is required. You choose when to configure the server and enable backups. [Upgrading a manual install](docs/SETUP.md#move-an-existing-installation) or [building from source](docs/SETUP.md#build-from-source) is also supported.
 
 Try a local hash benchmark without a VM, cloud account or backup credentials.
 

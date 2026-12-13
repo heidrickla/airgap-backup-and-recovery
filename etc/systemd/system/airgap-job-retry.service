@@ -3,5 +3,5 @@ Description=Dispatch outstanding Airgap catch-ups
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/airgap-console retry-jobs
+ExecStart=/usr/bin/airgap-console retry-jobs
 TimeoutStartSec=2min

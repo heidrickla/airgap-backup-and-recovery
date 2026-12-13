@@ -9,7 +9,7 @@ After=network-online.target
 [Service]
 User=airgap
 Group=airgap
-ExecStart=/usr/local/bin/airgap-console serve
+ExecStart=/usr/bin/airgap-console serve
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

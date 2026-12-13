@@ -8,12 +8,12 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/airgap-engine backup
+ExecStart=/usr/bin/airgap-engine backup
 # A killed or crashed run is reconciled from the job journal: its source snapshot, clone,
 # hot-added disks and powered-on proxies are removed and its runs.jsonl line written. It takes
 # the engine lock without waiting: a job that already holds it reconciled at its own start.
 # --sweep also removes what no journal knows. "-": a failure here is recorded, not the unit's.
-ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait --sweep
+ExecStopPost=-/usr/bin/airgap-engine reconcile --no-wait --sweep
 # Reconcile may consolidate a snapshot or power off a proxy; the 90 s default is too short.
 TimeoutStopSec=30min
 # Incrementals read megabytes per VM. Started at 01:00 Central, 3 h 30 min ends the run by

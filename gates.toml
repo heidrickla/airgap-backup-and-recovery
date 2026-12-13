@@ -34,7 +34,7 @@ paths = ["console/**", "shared/**", "gates.toml"]
 [[gate]]
 name = "console-test"
 command = ["cargo", "test", "--offline", "--locked", "--manifest-path", "console/Cargo.toml"]
-paths = ["console/**", "shared/**", "gates.toml"]
+paths = ["console/**", "shared/**", "etc/systemd/system/**", "gates.toml"]
 
 [[gate]]
 name = "node-check"
@@ -45,3 +45,8 @@ paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml
 name = "ui-test"
 command = ["bash", "tools/gate.sh", "ui-test"]
 paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml"]
+
+[[gate]]
+name = "debian-package"
+command = ["make", "-f", "packaging/debian.mk", "check"]
+paths = ["packaging/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]

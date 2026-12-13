@@ -39,7 +39,17 @@ const MAX_N: u32 = 1 << 16;
 /// Requests in flight per stream: enough to keep the proxy busy across a round trip, few
 /// enough that a reader that stops never leaves the sender blocked on a full pipe.
 const WINDOW: usize = 4;
-pub const PROXY_BIN: &str = "/usr/local/bin/airgap-engine";
+pub const PROXY_BIN: &str = "/usr/bin/airgap-engine";
+
+/// Older proxies still start the engine from their original forced command.
+/// Update that executable until the proxy is rebuilt with a new seed.
+pub fn proxy_update_path(exe: &Path) -> Res<&Path> {
+    if exe == Path::new(PROXY_BIN) || exe == Path::new("/usr/local/bin/airgap-engine") {
+        Ok(exe)
+    } else {
+        Err("Unknown proxy executable location".into())
+    }
+}
 
 fn io(e: std::io::Error) -> String {
     e.to_string()
@@ -924,6 +934,21 @@ impl Drop for ProxyConn {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn updates_stay_at_the_proxy_install_location() {
+        for bin in ["/usr/bin/airgap-engine", "/usr/local/bin/airgap-engine"] {
+            let path = Path::new(bin);
+            assert_eq!(proxy_update_path(path).unwrap(), path);
+        }
+        for bin in [
+            "airgap-engine",
+            "/tmp/airgap-engine",
+            "/usr/bin/airgap-console",
+        ] {
+            assert!(proxy_update_path(Path::new(bin)).is_err());
+        }
+    }
 
     #[test]
     fn vpd_page_83_gives_the_naa_id() {

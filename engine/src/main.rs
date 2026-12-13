@@ -655,10 +655,12 @@ fn dispatch(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         ("proxy-serve", []) => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let bin = proxyproto::proxy_update_path(&exe)?;
             proxyproto::harden();
             proxyproto::serve(
                 &proxyproto::SysBlock,
-                std::path::Path::new(proxyproto::PROXY_BIN),
+                bin,
                 std::io::stdin().lock(),
                 std::io::stdout().lock(),
             )

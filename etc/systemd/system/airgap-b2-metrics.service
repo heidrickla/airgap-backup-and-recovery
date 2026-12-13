@@ -9,7 +9,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console b2-metrics'
+ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/bin/airgap-console b2-metrics'
 TimeoutStartSec=5min
 Nice=10
 IOSchedulingClass=idle

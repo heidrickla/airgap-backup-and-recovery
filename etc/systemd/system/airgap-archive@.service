@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/airgap-console archive-job %i
+ExecStart=/usr/bin/airgap-console archive-job %i
 TimeoutStartSec=6h
 UMask=0077
 NoNewPrivileges=true

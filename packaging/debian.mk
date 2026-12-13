@@ -1,0 +1,101 @@
+# Run make -f packaging/debian.mk check from the repository root.
+SHELL := /bin/bash
+.SHELLFLAGS := -euo pipefail -c
+.ONESHELL:
+.PHONY: deb check
+package := airgap-backup-and-recovery
+target := x86_64-unknown-linux-musl
+export CARGO_TARGET_DIR ?= $(CURDIR)/target
+export CC_x86_64_unknown_linux_musl ?= musl-gcc
+export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct)
+# Avoid embedding the maintainer's home or checkout in release diagnostics.
+export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(CURDIR)=/src/airgap --remap-path-prefix=$(shell rustc --print sysroot)=/rust --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)=/cargo
+MUSL_COPYRIGHT ?= /usr/share/doc/musl/copyright
+out := $(CARGO_TARGET_DIR)/debian
+bin := $(CARGO_TARGET_DIR)/$(target)/release
+version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
+# Bump the revision when publishing another build of the same Cargo version.
+revision := 1
+name := $(package)_$(version)-$(revision)_amd64.deb
+export LC_ALL := C
+
+deb:
+	umask 022
+	test "$$(dpkg --print-architecture)" = amd64
+	test -n "$(version)"
+	mkdir -p "$(out)"
+	dir=$$(mktemp -d "$(out)/stage.XXXXXXXX")
+	trap 'rm -rf -- "$$dir"' EXIT
+	root="$$dir/root"
+	doc="$$root/usr/share/doc/$(package)"
+	share="$$root/usr/share/airgap"
+	units="$$root/usr/lib/systemd/system"
+	install -d "$$root/DEBIAN" "$$root/usr/bin" "$$doc" "$$share/workstation" "$$units"
+	for crate in engine console; do
+		cargo build --manifest-path "$$crate/Cargo.toml" --locked --release --target $(target)
+		cargo metadata --manifest-path "$$crate/Cargo.toml" --locked --format-version 1 --filter-platform $(target) > "$$dir/$$crate.json"
+		jq -e '.resolve.root as $$id | .packages[] | select(.id == $$id) | .version == "$(version)"' "$$dir/$$crate.json" > /dev/null
+		exe="$(bin)/airgap-$$crate"
+		readelf -d "$$exe" > "$$dir/dynamic"
+		if grep -q NEEDED "$$dir/dynamic"; then echo "$$exe is dynamically linked" >&2; exit 1; fi
+		install -m755 "$$exe" "$$root/usr/bin/"
+	done
+	for unit in etc/systemd/system/airgap-*.{service,timer}; do
+		case "$$unit" in
+			*/airgap-engine-tree-*|*/airgap-workstation-request@.service) dest="$$share/workstation" ;;
+			*) dest="$$units" ;;
+		esac
+		install -m644 "$$unit" "$$dest/"
+	done
+	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
+	install -m644 docs/*.md engine/NOTICE "$$doc/"
+	install -m644 packaging/README.Debian "$$doc/"
+	# Carry the license terms of the locked crates used by both static builds.
+	jq -r '.packages[] | select(.source != null) | .manifest_path' "$$dir/"*.json | sort -u > "$$dir/deps"
+	{
+		echo "Source: https://github.com/heidrickla/airgap-backup-and-recovery"
+		cat LICENSE engine/NOTICE "$(MUSL_COPYRIGHT)"
+		shopt -s nocaseglob nullglob
+		while IFS= read -r manifest; do
+			dep=$$(dirname "$$manifest")
+			licenses=("$$dep"/{LICENSE,COPYING,NOTICE,UNLICENSE}*)
+			if (( !$${#licenses[@]} )); then echo "No license for $$(basename "$$dep")" >&2; exit 1; fi
+			printf '\n\n%s\n' "$$(basename "$$dep")"
+			cat "$${licenses[@]}"
+		done < "$$dir/deps"
+	} > "$$doc/copyright"
+	install -m644 packaging/control "$$root/DEBIAN/control"
+	echo "Version: $(version)-$(revision)" >> "$$root/DEBIAN/control"
+	echo "Installed-Size: $$(du -sk --apparent-size "$$root/usr" | cut -f1)" >> "$$root/DEBIAN/control"
+	(cd "$$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+	dpkg-deb -Zxz --root-owner-group --build "$$root" "$$dir/$(name)"
+	mv -f "$$dir/$(name)" "$(out)/$(name)"
+	(cd "$(out)" && sha256sum "$(name)" > "$(name).sha256")
+	echo "Built $(out)/$(name)"
+
+check: deb
+	dir=$$(mktemp -d "$(out)/smoke.XXXXXXXX")
+	trap 'rm -rf -- "$$dir"' EXIT
+	(cd "$(out)" && sha256sum -c "$(name).sha256")
+	dpkg-deb -R "$(out)/$(name)" "$$dir"
+	(cd "$$dir" && md5sum --quiet -c DEBIAN/md5sums)
+	test ! -e "$$dir/etc"
+	test ! -e "$$dir/usr/local"
+	units="$$dir/usr/lib/systemd/system"
+	test -f "$$units/airgap-console.service"
+	test -f "$$units/airgap-engine-backup.service"
+	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
+	if grep -rl '/usr/local/bin/airgap-' "$$dir/usr/lib" "$$dir/usr/share/airgap"; then exit 1; fi
+	for unit in etc/systemd/system/airgap-*.{service,timer}; do
+		file=$$(basename "$$unit")
+		installed="$$units/$$file"
+		if [ ! -e "$$installed" ]; then installed="$$dir/usr/share/airgap/workstation/$$file"; fi
+		cmp "$$unit" "$$installed"
+	done
+	for exe in engine console; do
+		cmp "$(bin)/airgap-$$exe" "$$dir/usr/bin/airgap-$$exe"
+	done
+	AIRGAP_STATE_DIR="$$dir" AIRGAP_WORKERS_CONF="$$dir/workers.json" RAYON_NUM_THREADS=2 "$$dir/usr/bin/airgap-engine" bench-hash
+	now=$$(date +%s)
+	printf '{"observed_at":%s,"job":{"phase":"running","started":%s,"read_bytes":333}}\n' "$$now" "$$now" | "$$dir/usr/bin/airgap-console" backup-progress receive "$$dir/readback.json"
+	jq -e '.job.read_bytes == 333' "$$dir/readback.json"

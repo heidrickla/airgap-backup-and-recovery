@@ -9,7 +9,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/airgap-console guest-serve %i
-ExecStop=-/usr/local/bin/airgap-console guest-stop %i
+ExecStart=/usr/bin/airgap-console guest-serve %i
+ExecStop=-/usr/bin/airgap-console guest-stop %i
 TimeoutStartSec=60
 TimeoutStopSec=60

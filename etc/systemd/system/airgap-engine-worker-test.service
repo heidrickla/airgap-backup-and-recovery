@@ -7,6 +7,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/airgap-engine worker-test all
+ExecStart=/usr/bin/airgap-engine worker-test all
 TimeoutStartSec=15min
 Nice=10

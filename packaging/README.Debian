@@ -1,0 +1,22 @@
+Airgap Backup & Recovery
+
+The package installs /usr/bin/airgap-engine and /usr/bin/airgap-console.
+It does not enable timers, modify /etc, initialize storage or restart a service.
+
+For a new server, read SETUP.md and review /usr/share/airgap/site.example.json.
+Use the polkit rule there only after preparing the dedicated airgap account.
+Server units are in /usr/lib/systemd/system. Workstation templates are in
+/usr/share/airgap/workstation and must be installed only on the workstation.
+
+Before replacing a manual installation, back up the configuration and stop
+scheduling new work. Let running jobs finish. Check /etc/systemd/system,
+its drop-ins and restricted progress commands for old executable paths.
+Keep site overrides and update the two Airgap executable paths to /usr/bin.
+Move the old local executables outside PATH after checking their consumers.
+The package never takes ownership of /usr/local. Keep the previous package
+or binaries with the configuration backup for rollback.
+
+After installation, run systemctl daemon-reload. Restart the configured
+console when idle, check /healthz and confirm the schedules before resuming
+them. Disable the relevant timers and stop idle services before removal.
+Keep the original repository key for existing recovery points.

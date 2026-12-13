@@ -7,7 +7,7 @@ After=network-online.target zfs-mount.service
 Type=oneshot
 LoadCredentialEncrypted=airgap-workstation-b2.json:/etc/airgap-engine/workstation-credentials/airgap-workstation-b2.json
 LoadCredentialEncrypted=airgap-workstation-store-key:/etc/airgap-engine/workstation-credentials/airgap-workstation-store-key
-ExecStart=/usr/local/bin/airgap-engine tree-backup
+ExecStart=/usr/bin/airgap-engine tree-backup
 # Recovery resumes held snapshots across attempts.
 TimeoutStartSec=12h
 UMask=0077

@@ -59,6 +59,32 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           cargo check --offline --locked --target x86_64-pc-windows-msvc --all-targets
 
+  debian:
+    name: Debian package (amd64)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    needs: [rust, ui]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static binaries and check the installer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools jq
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          CARGO_TARGET_DIR="$PWD/target" make -f packaging/debian.mk check
+          sudo dpkg --install target/debian/*.deb
+          dpkg --verify airgap-backup-and-recovery
+          sudo dpkg --remove airgap-backup-and-recovery
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: airgap-debian-amd64
+          path: target/debian/*.deb*
+          if-no-files-found: error
+
   ui:
     name: Console UI
     if: github.server_url == 'https://github.com'
