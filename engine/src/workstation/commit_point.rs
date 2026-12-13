@@ -107,10 +107,48 @@ impl<T: Read> Read for HashRead<'_, T> {
     }
 }
 
+// Bind the exact immutable version and every referenced extent to the
+// authenticated previous tree. Keep only one digest per pack between scans.
+fn proof(p: &PackRef, chunks: &[&Chunk]) -> Res<[u8; 32]> {
+    let mut h = blake3::Hasher::new_derive_key("airgap pack extents v1");
+    h.update(&serde_json::to_vec(p).map_err(|e| e.to_string())?);
+    for c in chunks {
+        h.update(&c.id);
+        h.update(&c.offset.to_le_bytes());
+        h.update(&c.sealed_len.to_le_bytes());
+        h.update(&c.len.to_le_bytes());
+    }
+    Ok(*h.finalize().as_bytes())
+}
+pub(super) fn proofs(m: &Manifest) -> Res<BTreeMap<String, [u8; 32]>> {
+    if std::env::var_os("AIRGAP_REUSE_INDEX").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return Ok(BTreeMap::new());
+    }
+    extent_proofs(m)
+}
+pub(super) fn extent_proofs(m: &Manifest) -> Res<BTreeMap<String, [u8; 32]>> {
+    let mut needed: BTreeMap<&str, Vec<&Chunk>> = BTreeMap::new();
+    for e in &m.entries {
+        if let Kind::File { chunks, .. } = &e.kind {
+            for c in chunks {
+                needed.entry(&c.pack).or_default().push(c);
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    for p in &m.packs {
+        if let Some(chunks) = needed.remove(p.name.as_str()) {
+            result.insert(p.name.clone(), proof(p, &chunks)?);
+        }
+    }
+    Ok(result)
+}
+
 pub struct Evidence<'a> {
     pub descriptor: &'a Verified,
     pub manifest: &'a Verified,
     pub packs: &'a BTreeMap<String, PackRef>,
+    pub prior_checks: &'a BTreeMap<String, [u8; 32]>,
     pub verification: Option<VerificationJournal<'a>>,
 }
 
@@ -164,6 +202,7 @@ pub fn build(
         descriptor,
         manifest,
         packs,
+        prior_checks,
         mut verification,
     } = evidence;
     m.validate()?;
@@ -205,6 +244,11 @@ pub fn build(
     let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<Retained> {
         let rel = format!("packs/{}.pack", p.name);
         let verified = publisher.verify_existing(&rel, p, &pack_deadline)?;
+        if let Some(previous) = prior_checks.get(&p.name)
+            && *previous == proof(p, chunks)?
+        {
+            return Ok(verified.retained());
+        }
         let entries = publisher.read_index(p, keys)?;
         let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
         for c in chunks {
@@ -322,4 +366,51 @@ pub fn read(publisher: &Publisher, repo: &str, run: &str) -> Res<(Record, String
         return Err("terminal version retention is short".into());
     }
     Ok((r, version.clone()))
+}
+
+pub(super) fn scrub(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<()> {
+    let tree =
+        super::txn::previous(publisher, keys, repository)?.ok_or("no committed recovery point")?;
+    let mut total = 0u64;
+    for p in &tree.packs {
+        let rel = format!("packs/{}.pack", p.name);
+        if !publisher.matches_digest(&rel, &p.version, p.size, &p.sha256)? {
+            return Err(format!("pack {} failed exact-version digest check", p.name));
+        }
+        publisher.read_index(p, keys)?;
+        total = total
+            .checked_add(p.size)
+            .ok_or("scrub byte count overflow")?;
+    }
+    println!(
+        "scrubbed {} packs, {total} bytes for {}",
+        tree.packs.len(),
+        tree.run
+    );
+    Ok(())
+}
+
+#[test]
+fn prior_proof_binds_exact_version_and_extent() -> Res<()> {
+    let mut p = PackRef {
+        name: "p".into(),
+        version: "1".into(),
+        size: 100,
+        sha256: "digest".into(),
+    };
+    let mut c = Chunk {
+        id: [1; 32],
+        len: 4,
+        pack: "p".into(),
+        offset: 10,
+        sealed_len: 20,
+    };
+    let original = proof(&p, &[&c])?;
+    assert_eq!(original, proof(&p, &[&c])?);
+    p.version = "2".into();
+    assert_ne!(original, proof(&p, &[&c])?);
+    p.version = "1".into();
+    c.offset += 1;
+    assert_ne!(original, proof(&p, &[&c])?);
+    Ok(())
 }

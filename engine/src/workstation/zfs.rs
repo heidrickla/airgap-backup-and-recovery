@@ -1,3 +1,6 @@
+mod incremental;
+pub(super) use incremental::{Reuse, Sources};
+
 use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::FromRawFd;
@@ -135,6 +138,14 @@ impl Owner {
         }
         let anchor = unsafe { File::from_raw_fd(fd) };
         let path = Path::new(".zfs/snapshot").join(name).join(rel);
+        Self::beneath(
+            &anchor,
+            &path,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
+        )
+    }
+
+    fn beneath(anchor: &File, path: &Path, flags: i32) -> Res<File> {
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         #[repr(C)]
         struct OpenHow {
@@ -143,14 +154,14 @@ impl Owner {
             resolve: u64,
         }
         let how = OpenHow {
-            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOATIME) as u64,
+            flags: (flags | libc::O_CLOEXEC) as u64,
             mode: 0,
             resolve: 0x08 | 0x04 | 0x02,
         };
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_openat2,
-                std::os::fd::AsRawFd::as_raw_fd(&anchor),
+                std::os::fd::AsRawFd::as_raw_fd(anchor),
                 path.as_ptr(),
                 &how,
                 std::mem::size_of::<OpenHow>(),

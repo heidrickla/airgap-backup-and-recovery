@@ -77,6 +77,16 @@ use crate::util::Res;
 
 const CONFIG: &str = "/etc/airgap-engine/workstation.json";
 
+pub fn scrub() -> Res<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("tree-scrub requires root".into());
+    }
+    let cfg = txn::Config::load(Path::new(CONFIG))?;
+    let key = cfg.store_key()?;
+    let publisher = cfg.publisher(b2::Access::Restore)?;
+    commit_point::scrub(&publisher, &key.keys(), &cfg.repository)
+}
+
 pub fn backup(
     jobs: Option<&str>,
     uploads: Option<&str>,

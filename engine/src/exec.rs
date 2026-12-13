@@ -448,8 +448,7 @@ pub fn run_once(cmd: &mut Command, stdin: Option<&[u8]>, spec: &Spec) -> Res<Raw
     let out = child.stdout.take().map(|mut o| {
         std::thread::spawn(move || {
             let mut v = Vec::new();
-            let _ = o.read_to_end(&mut v);
-            v
+            o.read_to_end(&mut v).map(|_| v)
         })
     });
     let err = child.stderr.take().map(drain_stderr);
@@ -470,7 +469,12 @@ pub fn run_once(cmd: &mut Command, stdin: Option<&[u8]>, spec: &Spec) -> Res<Raw
     if let Some(h) = input {
         let _ = h.join();
     }
-    let stdout = out.and_then(|h| h.join().ok()).unwrap_or_default();
+    // A partial change report could make an incomplete backup look valid.
+    let stdout = out
+        .ok_or("child stdout was not piped")?
+        .join()
+        .map_err(|_| "child stdout reader panicked")?
+        .map_err(|e| format!("child stdout: {e}"))?;
     let stderr = err.and_then(|h| h.join().ok()).unwrap_or_default();
     Ok(Raw {
         code: status.code(),

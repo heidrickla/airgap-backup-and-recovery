@@ -146,6 +146,26 @@ pub fn parse_changed(xml: &str) -> Res<ChangeInfo> {
     Ok((start, length, areas))
 }
 
+fn checked_window(
+    cursor: u64,
+    capacity: u64,
+    start: u64,
+    len: u64,
+    areas: &[(u64, u64)],
+) -> Res<u64> {
+    let end = start.checked_add(len).ok_or("CBT window overflow")?;
+    if start != cursor
+        || end <= cursor
+        || end > capacity
+        || areas
+            .iter()
+            .any(|&(o, n)| o < start || o >= end || n == 0 || n > end - o)
+    {
+        return Err("CBT window is incomplete or out of bounds".into());
+    }
+    Ok(end)
+}
+
 pub struct Vc {
     fqdn: String,
     user: String,
@@ -320,11 +340,8 @@ impl Vc {
                 xml_escape(change_id)
             ))?;
             let (s, len, areas) = parse_changed(&t)?;
-            if len == 0 {
-                return Err("QueryChangedDiskAreas returned an empty window".into());
-            }
+            start = checked_window(start, capacity, s, len, &areas)?;
             out.extend(areas);
-            start = s + len;
         }
         Ok(out)
     }
@@ -453,7 +470,7 @@ pub fn blocks_touched(areas: &[(u64, u64)], capacity: u64) -> Vec<u64> {
         if l == 0 || s >= capacity {
             continue;
         }
-        let e = (s + l).min(capacity);
+        let e = s.saturating_add(l).min(capacity);
         v.extend(s / BLOCK..e.div_ceil(BLOCK).min(n));
     }
     v.sort_unstable();
@@ -1653,6 +1670,18 @@ mod tests {
     use crate::hash::{Cpu, pseudo_random};
     use crate::store::tests::small_repo;
     use crate::testdir::TempDir;
+
+    #[test]
+    fn changed_windows_require_complete_coverage() {
+        assert_eq!(checked_window(4, 8, 4, 4, &[(4, 4)]), Ok(8));
+        assert_eq!(checked_window(4, 8, 4, 4, &[]), Ok(8));
+        for (start, len) in [(0, 4), (5, 3), (4, 0), (4, u64::MAX), (4, 5)] {
+            assert!(checked_window(4, 8, start, len, &[]).is_err());
+        }
+        for range in [(3, 2), (4, 0), (8, 1), (6, u64::MAX)] {
+            assert!(checked_window(4, 8, 4, 4, &[range]).is_err());
+        }
+    }
 
     #[test]
     fn parses_disk_change_info() {

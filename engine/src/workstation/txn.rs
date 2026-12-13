@@ -32,7 +32,7 @@ use crate::store::{
 use crate::util::{Res, rfc3339, unix_now};
 use crate::workstation_progress::Phase;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: String,
@@ -53,6 +53,8 @@ pub struct Config {
     pub store_key_file: PathBuf,
     #[serde(default = "default_staging")]
     pub staging: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zfs_incremental: bool,
     pub roots: Vec<Root>,
     pub retention_days: u64,
     pub pack_target: u64,
@@ -167,6 +169,12 @@ struct Checkpoint {
     plan: Config,
     run: String,
     snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sources: Option<zfs::Sources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_sources: Option<zfs::Sources>,
     deadline: String,
     phase: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -519,6 +527,7 @@ struct Ingest<'a> {
     known: HashMap<Id, Chunk>,
     packs: BTreeMap<String, PackRef>,
     pack_receipts: usize,
+    reuse: zfs::Reuse,
     pipeline: Pipeline<'a>,
     open: Option<(PackWriter, String, Vec<Chunk>)>,
 }
@@ -975,7 +984,7 @@ impl SourceEntry {
     }
 }
 
-fn source_stat(directory: &File, name: Option<&OsStr>) -> Res<libc::stat> {
+pub(super) fn source_stat(directory: &File, name: Option<&OsStr>) -> Res<libc::stat> {
     let mut metadata = std::mem::MaybeUninit::uninit();
     let fd = directory.as_raw_fd();
     let status = match name {
@@ -1421,7 +1430,18 @@ impl SourceScan<'_, '_> {
     fn visit(&mut self, entry: SourceEntry) -> Res<()> {
         if matches!(entry.kind, SourceKind::File) && entry.size() > MIN_CHUNK as u64 {
             self.flush()?;
-            let item = scan_large(self.root, entry, self.preparation, self.ingest, self.meter)?;
+            let item = if let Some(kind) =
+                self.ingest
+                    .reuse
+                    .unchanged(self.root, &entry.path, &entry.metadata)
+            {
+                let mut metadata = entry_metadata(self.root, &entry)?;
+                metadata.kind = kind;
+                self.meter.done_bytes += entry.size();
+                metadata
+            } else {
+                scan_large(self.root, entry, self.preparation, self.ingest, self.meter)?
+            };
             self.add(item);
         } else {
             self.batch.push(entry);
@@ -1458,7 +1478,11 @@ fn scan(
     Ok(())
 }
 
-fn previous(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<Option<Manifest>> {
+pub(super) fn previous(
+    publisher: &Publisher,
+    keys: &Keys,
+    repository: &str,
+) -> Res<Option<Manifest>> {
     let mut runs = publisher
         .list_keys("runs/")?
         .into_iter()
@@ -1489,6 +1513,14 @@ fn previous(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<Option<
 }
 
 fn finish_snapshots(zfs: &zfs::Owner, cfg: &Config, cp: &Checkpoint) -> Res<()> {
+    let done = cp.phase == "done";
+    if done && cfg.zfs_incremental && cp.sources.is_none() {
+        return Err("committed ZFS source binding missing".into());
+    }
+    zfs::Sources::finish(zfs, cp.sources.as_ref(), cp.previous_sources.as_ref(), done)?;
+    if cfg.zfs_incremental {
+        return Ok(());
+    }
     for dataset in cfg.datasets() {
         zfs.release_owned(&dataset, &cp.snapshot)?;
         zfs.destroy_owned(&dataset, &cp.snapshot)?;
@@ -1533,6 +1565,9 @@ pub fn backup(
             schema: 3,
             plan: cfg.clone(),
             snapshot: format!("airgap-{run}"),
+            source_owner: cfg.zfs_incremental.then(|| to_hex(&random::<16>())),
+            sources: None,
+            previous_sources: None,
             run,
             deadline: rfc3339(unix_now() + cfg.retention_days * 86_400),
             phase: "planned".into(),
@@ -1574,9 +1609,19 @@ pub fn backup(
     cp.owned_names.retain(|name| keep.contains(&name.as_str()));
     cp.migrate_receipts(stage)?;
     let datasets = cfg.datasets();
-    zfs.ensure_snapshots(&datasets, &cp.snapshot)?;
-    for d in &datasets {
-        zfs.ensure_hold(d, &cp.snapshot)?;
+    if cfg.zfs_incremental {
+        cp.sources = Some(zfs.prepare(
+            &datasets,
+            &cp.snapshot,
+            cp.source_owner.as_deref().ok_or("missing ZFS owner")?,
+            &cfg.roots,
+            cp.sources.as_ref(),
+        )?);
+    } else {
+        zfs.ensure_snapshots(&datasets, &cp.snapshot)?;
+        for d in &datasets {
+            zfs.ensure_hold(d, &cp.snapshot)?;
+        }
     }
     cp.phase = "held".into();
     cp.save(stage)?;
@@ -1609,13 +1654,47 @@ pub fn backup(
     let mut known = HashMap::new();
     let mut packs = BTreeMap::new();
     // Release the previous tree before building or reopening the current manifest.
-    if let Some(prev) = previous(publisher, &keys, &cfg.repository)? {
+    let mut reuse = zfs::Reuse::default();
+    let mut prior_checks = BTreeMap::new();
+    let previous = match previous(publisher, &keys, &cfg.repository) {
+        Err(_) if needs_source_scan && cfg.zfs_incremental => {
+            progress(
+                &cp.run,
+                format_args!("prior manifest unavailable, reading all files"),
+            );
+            None
+        }
+        result => result?,
+    };
+    if let Some(prev) = previous {
+        prior_checks = commit_point::proofs(&prev)?;
         for p in prev.packs {
             packs.insert(p.name.clone(), p);
         }
         if needs_source_scan {
+            cp.previous_sources = prev
+                .sources
+                .filter(|s| prev.run != cp.run && s.belongs_to(&prev.run));
+            cp.save(stage)?;
+            if let (Some(old), Some(current)) = (&cp.previous_sources, &cp.sources) {
+                match zfs::Reuse::between(zfs, old, current) {
+                    Ok(base) => reuse = base,
+                    Err(_) => progress(
+                        &cp.run,
+                        format_args!("ZFS change list unavailable, reading all files"),
+                    ),
+                }
+            }
             for e in prev.entries {
-                if let Kind::File { chunks, .. } = e.kind {
+                if let Kind::File { size, chunks, .. } = &e.kind
+                    && *size > MIN_CHUNK as u64
+                    && cp.sources.is_some()
+                {
+                    for c in chunks {
+                        known.entry(c.id).or_insert_with(|| c.clone());
+                    }
+                    reuse.remember(e.dataset, e.path, e.kind);
+                } else if let Kind::File { chunks, .. } = e.kind {
                     for c in chunks {
                         known.entry(c.id).or_insert(c);
                     }
@@ -1689,6 +1768,7 @@ pub fn backup(
                 known,
                 packs,
                 pack_receipts,
+                reuse,
                 pipeline: Pipeline::new(&dispatch, uploads),
                 open: None,
             };
@@ -1714,6 +1794,13 @@ pub fn backup(
                     &mut entries,
                     &mut meter,
                 )?;
+            }
+            if let Some(current) = &ingest.cp.sources {
+                current.validate(zfs)?;
+                progress(
+                    &ingest.cp.run,
+                    format_args!("ZFS reused bytes={}", ingest.reuse.saved),
+                );
             }
             drop(sources); // Close the snapshot roots before the transaction can tear them down.
             ingest.drain()?;
@@ -1742,6 +1829,7 @@ pub fn backup(
             schema: 1,
             repository: cfg.repository.clone(),
             run: cp.run.clone(),
+            sources: cp.sources.clone(),
             packs: refs,
             entries,
         };
@@ -1758,6 +1846,9 @@ pub fn backup(
         )?;
         (manifest, receipt, verified_packs)
     };
+    if manifest.sources != cp.sources {
+        return Err("manifest does not match the held snapshot set".into());
+    }
     let cp = &mut cp;
     progress(
         &cp.run,
@@ -1777,6 +1868,7 @@ pub fn backup(
             descriptor: &descriptor,
             manifest: &manifest_receipt,
             packs: &verified_packs,
+            prior_checks: &prior_checks,
             verification: Some(VerificationJournal {
                 stage,
                 checkpoint: cp,
@@ -1934,6 +2026,7 @@ mod tests {
             app_key_file: PathBuf::new(),
             store_key_file: PathBuf::new(),
             staging: t.join("stage"),
+            zfs_incremental: false,
             roots: vec![],
             retention_days: 10,
             pack_target: 32 << 20,
@@ -1942,6 +2035,9 @@ mod tests {
             schema: 2,
             plan: cfg.clone(),
             run: "run".into(),
+            source_owner: None,
+            sources: None,
+            previous_sources: None,
             snapshot: "snap".into(),
             deadline: "2099-01-01T00:00:00Z".into(),
             phase: "held".into(),
@@ -1964,6 +2060,7 @@ mod tests {
             known: HashMap::new(),
             packs: BTreeMap::new(),
             pack_receipts: 0,
+            reuse: zfs::Reuse::default(),
             pipeline: Pipeline::new(
                 &|_, _| panic!("unexpected upload"),
                 UploadBudget::new(UploadMode::Fixed(1)),
@@ -2020,6 +2117,7 @@ mod tests {
             schema: 1,
             repository: "fixture".into(),
             run: "run".into(),
+            sources: None,
             packs: vec![PackRef {
                 name,
                 version: "v1".into(),
@@ -2170,6 +2268,7 @@ mod tests {
             app_key_file: PathBuf::new(),
             store_key_file: key_file,
             staging: t.join("stage"),
+            zfs_incremental: false,
             roots: vec![Root {
                 name: "sensitive-root".into(),
                 dataset: "pool/a".into(),
@@ -2197,6 +2296,7 @@ mod tests {
             app_key_file: t.join("old-app-key"),
             store_key_file: t.join("old-store-key"),
             staging: t.join("stage"),
+            zfs_incremental: false,
             roots: vec![Root {
                 name: "original".into(),
                 dataset: "pool/old".into(),
@@ -2209,6 +2309,9 @@ mod tests {
             schema: 2,
             plan: original.clone(),
             run: "run".into(),
+            source_owner: None,
+            sources: None,
+            previous_sources: None,
             snapshot: "airgap-run".into(),
             deadline: "2099-01-01T00:00:00Z".into(),
             phase: "planned".into(),
@@ -2241,6 +2344,7 @@ mod tests {
             app_key_file: scratch.join("app-key"),
             store_key_file: scratch.join("store-key"),
             staging: scratch.join("stage"),
+            zfs_incremental: false,
             roots: vec![],
             retention_days: 14,
             pack_target: 32 << 20,
@@ -2271,6 +2375,9 @@ mod tests {
             schema: 2,
             plan: cfg,
             run: "fixture-run".into(),
+            source_owner: None,
+            sources: None,
+            previous_sources: None,
             snapshot: "airgap-fixture-run".into(),
             deadline: "2099-01-01T00:00:00Z".into(),
             phase: "held".into(),
@@ -2338,6 +2445,7 @@ mod tests {
             app_key_file: PathBuf::new(),
             store_key_file: PathBuf::new(),
             staging: t.join("stage"),
+            zfs_incremental: false,
             roots: vec![Root {
                 name: "files".into(),
                 dataset: "pool/files".into(),
@@ -2352,6 +2460,9 @@ mod tests {
             schema: 2,
             plan: cfg.clone(),
             run: "old".into(),
+            source_owner: None,
+            sources: None,
+            previous_sources: None,
             snapshot: "airgap-old".into(),
             deadline: "2020-01-01T00:00:00Z".into(),
             phase: "held".into(),

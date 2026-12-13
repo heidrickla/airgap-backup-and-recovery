@@ -429,7 +429,13 @@ impl Publisher {
         Ok(actual)
     }
 
-    fn matches_digest(&self, rel: &str, version: &str, size: u64, sha256: &str) -> Res<bool> {
+    pub(super) fn matches_digest(
+        &self,
+        rel: &str,
+        version: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Res<bool> {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         if size == 0 && !self.read(rel, version)?.is_empty() {
             return Ok(false);
@@ -1662,6 +1668,7 @@ esac
         )
         .unwrap();
         let cfg = Config {
+            zfs_incremental: false,
             repository: "fixture".into(),
             bucket: "bucket".into(),
             prefix: "prefix/".into(),
@@ -1854,6 +1861,9 @@ esac
         .err()
         .unwrap();
         assert!(error.contains("full digest check"));
+        let proofs = crate::workstation::commit_point::extent_proofs(&tree).unwrap();
+        assert!(!proofs.is_empty());
+        server.state.lock().unwrap().pack_ranges.clear();
         assert!(
             crate::workstation::commit_point::build(
                 &publisher,
@@ -1868,6 +1878,7 @@ esac
                         .iter()
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
+                    prior_checks: &proofs,
                     verification: None,
                 },
                 &preparation.workers,
@@ -1876,6 +1887,9 @@ esac
             .is_ok()
         );
         assert_eq!(server.state.lock().unwrap().pack_body_gets, 0);
+        assert!(server.state.lock().unwrap().pack_ranges.is_empty());
+        crate::workstation::commit_point::scrub(&publisher, &keys, "fixture").unwrap();
+        assert!(!server.state.lock().unwrap().pack_ranges.is_empty());
         {
             let mut state = server.state.lock().unwrap();
             state
@@ -1896,6 +1910,7 @@ esac
                         .iter()
                         .map(|p| (p.name.clone(), p.clone()))
                         .collect(),
+                    prior_checks: &proofs,
                     verification: None,
                 },
                 &preparation.workers,
@@ -1974,6 +1989,7 @@ esac
             )
             .unwrap();
             let cfg = Config {
+                zfs_incremental: false,
                 repository: "fixture".into(),
                 bucket: "bucket".into(),
                 prefix: "prefix/".into(),

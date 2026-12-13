@@ -378,6 +378,7 @@ mod tests {
             schema: 1,
             repository: "fixture".into(),
             run: "sparse".into(),
+            sources: None,
             packs: vec![PackRef {
                 name: "pack".into(),
                 version: "v1".into(),

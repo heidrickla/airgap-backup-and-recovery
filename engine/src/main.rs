@@ -7,6 +7,7 @@ mod workstation_progress;
 
 mod backup;
 mod bootcheck;
+mod changed;
 mod exec;
 mod fusefs;
 mod govc;
@@ -51,6 +52,9 @@ use crate::util::{Res, gb, log};
 const USAGE: &str = "\
 airgap-engine init                        create the store key (if absent) and the repository
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
+airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
+airgap-engine cephfs-backup <name> <snapshot-subtree>
+airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
 airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
 airgap-engine gc                          apply retention and collect garbage
@@ -265,6 +269,10 @@ fn dispatch(args: &[String]) -> Res<bool> {
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
     match (cmd.as_str(), a.pos.as_slice()) {
+        ("cephfs-backup", [name, path]) => {
+            changed::cephfs::backup(name, Path::new(path)).map(|_| true)
+        }
+        ("tree-scrub", []) => workstation::scrub().map(|_| true),
         ("tree-backup", []) => workstation::backup(
             a.opt("--jobs"),
             a.opt("--upload-jobs"),
@@ -273,6 +281,9 @@ fn dispatch(args: &[String]) -> Res<bool> {
         )
         .map(|_| true),
         ("init", []) => init().map(|_| true),
+        ("image-backup", [kind, name, path, rest @ ..]) if rest.len() <= 1 => {
+            changed::backup(kind, name, Path::new(path), rest.first().copied()).map(|_| true)
+        }
         ("backup", []) => {
             let transport = match a.opt("--transport").unwrap_or("auto") {
                 "auto" => backup::Transport::Auto,

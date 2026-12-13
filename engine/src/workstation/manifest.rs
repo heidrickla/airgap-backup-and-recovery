@@ -66,6 +66,8 @@ pub struct Manifest {
     pub schema: u32,
     pub repository: String,
     pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sources: Option<super::zfs::Sources>,
     pub packs: Vec<PackRef>,
     pub entries: Vec<Entry>,
 }
@@ -365,6 +367,7 @@ mod tests {
             schema: 1,
             repository: "fixture".into(),
             run: "scale".into(),
+            sources: None,
             packs: vec![PackRef {
                 name: pack,
                 version: "version".into(),

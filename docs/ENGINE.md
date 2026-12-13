@@ -2,6 +2,33 @@
 
 `airgap-engine` (Rust, `engine/`) backs up the vSphere VMs the site file lists into its own deduplicated, encrypted store on the backups VM. It reads VMs through VADP (Changed Block Tracking on a snapshot), mounts any snapshot read-only, copies single files out of guest images, boot-checks restores on an isolated port group, runs a VM straight from a snapshot, and reports how ready each guest is for a KVM hypervisor. The dashboard (`console/`, on `main`) reads the JSON state files below.
 
+## Incremental sources
+
+Use a stable, unique name per disk. Run one job per image or shared directory from a backup host with its own repository. Keep that repository and its offsite copy independent of the source storage. The source adapters do not configure a cluster, create a guest consistency point, schedule a hypervisor job or move a VM. A caller backing up a running VM must first coordinate guest freeze, snapshots of all disks, thaw and retention of its VM configuration. A raw disk by itself does not contain that configuration.
+
+```
+airgap-engine image-backup rbd guest-100-disk-0 /dev/rbd0
+airgap-engine image-backup rbd guest-100-disk-0 /dev/rbd1 PREVIOUS_SNAPSHOT
+airgap-engine cephfs-backup media /mnt/shared/.snap/backup-1
+airgap-engine restore SNAPSHOT disk.raw /recovery/guest.raw
+airgap-engine restore MEDIA_SNAPSHOT template/iso/install.iso /recovery/install.iso
+```
+
+The first disk run reads all bytes. Supply the prior Airgap snapshot name to request reuse on subsequent runs. The engine authenticates that manifest, checks block geometry and pack references, and rereads every touched 1 MiB block including discarded data. It prints the snapshot name and read and reused bytes. Each resulting raw image has a complete chunk list and can be restored after the previous manifest expires. Missing or uncertain delta evidence triggers a full read. A changed or unsafe current source aborts publication. Use a new destination for restore. Run `airgap-engine verify` for independent store checks.
+
+- Ceph RBD uses a read-only Linux kernel mapping of a named user snapshot of a format 2 image in the default namespace. Retain both snapshots without renames until commit. Use Linux with BLKGETDISKSEQ and configure the ceph and rbd clients for the same cluster. The engine compares cluster, pool, image and snapshot IDs around [rbd diff](https://docs.ceph.com/en/latest/man/8/rbd/). Matching pool names on different sites never imply continuity. An unproven lineage after promotion starts a full read. Airgap does not enable features or change mirroring.
+- CephFS reads regular files under an existing [snapshot](https://docs.ceph.com/en/latest/cephfs/snapshots/) on a read-only kernel mount. Supply an absolute path containing `/.snap/NAME`. Run this once for shared ISOs and templates. The engine reads and deduplicates file contents and verifies them by restoring to a sink. It rejects links, special files and mount crossings. Empty directories, permissions and ACLs are outside this content-only format.
+- For QEMU or a Proxmox guest using standalone qcow2, use `image-backup qemu NAME PATH [PREVIOUS_SNAPSHOT]` with the disk offline. Requires qemu-img and qemu-nbd with persistent bitmap support. Before any further writes, add the reported next_bitmap to the exact same offline image using `qemu-img bitmap --add -f qcow2 PATH BITMAP`. Only supply the prior snapshot if recording has continued uninterrupted. Never recreate or clear a missed bitmap to claim continuity. Omit the base to restart. Airgap does not arm or delete bitmaps. Remove obsolete bitmaps separately when their checkpoints are retired.
+- For LVM use `image-backup lvm NAME PATH [PREVIOUS_SNAPSHOT]` on active read-only thin snapshots kept on the same boot. The comparison uses a short-lived thin pool metadata reservation and thin_delta. Check any reported reservation cleanup error even if the full read finishes.
+- For Windows file-level change tracking, see [NTFS staging](../tools/airgap-ntfs/README.md). This helper needs an existing VSS shadow and separate secure storage for its manifest and objects.
+- vSphere continues to use the backup command. Invalid CBT windows cause the engine to retry from allocated blocks or use the configured transport fallback.
+
+### Workstation options
+
+Set `zfs_incremental` to true in workstation.json to retain one coordinated ZFS snapshot set after commit. Budget pool space for changed blocks. The first run builds the baseline. Subsequent runs walk the tree and reuse eligible large, single-link files only when the authenticated root mapping, held snapshot GUIDs, ZFS diff and file metadata agree. Missing or ambiguous change evidence causes reads. Turning the option off retires the owned base after the next successful backup.
+
+Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for identical pack versions and identical ordered chunk extents. Each pack still requires a fresh retention check, except where the existing same-run verification journal applies. The default checks indexes again. Run `airgap-engine tree-scrub` independently to read every pack in the latest committed workstation tree, compare full digests and authenticate indexes. The optional monthly systemd units in etc/systemd/system use the workstation credentials. Review download costs and bandwidth before enabling the timer.
+
 ## Decisions
 
 - The store is the engine's own, in Rust. Kopia was tried and removed; no Kopia code, package or repository remains.

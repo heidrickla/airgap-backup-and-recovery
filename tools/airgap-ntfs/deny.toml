@@ -1,0 +1,9 @@
+[licenses]
+allow = ["MIT", "Unicode-3.0"]
+
+[bans]
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
