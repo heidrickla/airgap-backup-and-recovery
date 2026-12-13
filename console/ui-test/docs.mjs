@@ -16,7 +16,15 @@ function docsOverview(fixture) {
   const now=d.now;
   d.user="Demo operator";
   d.alerts=[];
-  d.actions=[];
+  d.actions=[
+    ["engine-bootcheck","Boot check CertManager"],
+    ["engine-verify","Verify snapshot Netbox"],
+    ["engine-backup","Back up CertManager"],
+    ["verify-mirror","Verify mirror repo-a"]
+  ].map(([kind,summary],i)=>({
+    kind,summary,id:"20261117T01"+(50-i*10)+"00-00000"+i,
+    requested_at:now-(10+i*10)*60,requested_by:d.user,state:"ok"
+  }));
   d.archive_actions=[];
   d.inventory.disk.stages=[];
   Object.assign(d.inventory.mirrors,{raw_bytes:2.4*GB,pack_bytes:1.6*GB,ratio:1.5});
@@ -24,22 +32,38 @@ function docsOverview(fixture) {
   d.backup_progress.jobs=d.backup_progress.jobs.filter(j=>j.name==="Project files");
   assert.equal(d.backup_progress.jobs.length,1,"The synthetic Project files progress fixture is missing");
   const [active]=d.backup_progress.jobs;
-  active.host="File server";
-  active.work.entries=null;
-  active.work.completion_eta_seconds=null;
+  Object.assign(active,{host:"File server",read_bytes:156*GB,written_bytes:64*GB});
+  Object.assign(active.work,{
+    bytes:{done:156*GB,total:200*GB},entries:{done:380140,total:460000},
+    eta_seconds:180,completion_eta_seconds:420
+  });
   d.backup_progress.unavailable=[];
 
-  const daily=[60,82,71,93,55,38,46,80,91,69,85,60,42,76];
+  const daily=[18,40,31,38,22,12,15,27,43,26,37,23,12,24];
   d.engine.activity=daily.map((size,i)=>({
     started:now-(daily.length-1-i)*DAY-3600,runs:i%3+3,failed:0,unknown:0,stored_bytes:size*GB
   }));
   const enginePoint=d.engine.points.find(p=>p.vm===VM && p.in_store);
+  const network=d.engine.points.find(p=>p.vm==="Netbox");
+  Object.assign(network,{consistency:"powered-off",hash_backend:"cpu"});
+  const [vm]=d.engine.vcenter.vms;
+  d.engine.vcenter.vms=d.engine.vms.map(name=>({
+    ...vm,vm:name,cbt:name!=="zabbix",host:name==="zabbix"?"/DC1/host/Compute/192.0.2.12":vm.host,
+    power:name===network.vm?"poweredOff":"poweredOn",
+    tools:name===network.vm?"guestToolsNotRunning":"guestToolsRunning"
+  }));
   const monitoring={...enginePoint,vm:"zabbix",snapshot:enginePoint.run+"_zabbix",time:now-3300};
   d.engine.points.push(monitoring);
   for (const p of d.engine.points.filter(p=>!p.media)) {
     const size=p.vm===VM?6.7*GB:8.4*GB;
-    Object.assign(p,{stored_bytes:size,read_bytes:2*size,compression_ratio:2,dedup_ratio:p.logical_bytes/size});
+    Object.assign(p,{stored_bytes:size,new_bytes:2*size,read_bytes:2*size,compression_ratio:2,
+      ingest_mb_per_s:Math.round(2*size/p.seconds/1e6),dedup_ratio:p.logical_bytes/size});
   }
+  Object.assign(d.engine.store,{bytes:158*GB,packs:1720,chunks:324000});
+  Object.assign(d.engine.points.find(p=>p.media),{transport:"Ceph RBD",stored_bytes:900_000_000});
+  d.engine.timers=d.engine.timers.filter(t=>t.unit.endsWith(".timer"));
+  Object.assign(d.engine.timers[0],{next:now+23*3600,last:now-3600,calendar:["*-*-* 01:00:00 UTC"]});
+  d.engine.offsite="offsite: 158 GB in B2 under airgap-store/, 0 pending; Object Lock enabled";
   d.inventory.engine.snapshots=d.engine.points.filter(p=>p.in_store).map(p=>p.snapshot);
 
   const image=d.inventory.b2;
@@ -61,6 +85,28 @@ function docsOverview(fixture) {
   image.ratio_stored_bytes=images.filter(p=>p.complete).reduce((total,p)=>total+p.bytes,0);
   image.ratio_raw_bytes=Math.round(image.ratio_stored_bytes*image.ratio);
 
+  const repos=d.inventory.mirrors.groups.flatMap(g=>g.repos);
+  repos[1].stored_bytes=d.inventory.mirrors.pack_bytes-repos[0].stored_bytes;
+  Object.assign(d.inventory.ca[0],{file:"demo-ca-20261116.tar",bytes:4_000_000});
+  for (const [id,points,bytes] of [
+    ["vm",images.filter(p=>p.complete),image.total_bytes],
+    ["engine",d.engine.points,d.engine.store.bytes],
+    ["ca",d.inventory.ca,d.inventory.ca[0].bytes],
+    ["repo",repos.map(r=>({time:r.fetched})),d.inventory.mirrors.pack_bytes]
+  ]) {
+    const type=d.recovery.types.find(t=>t.id===id);
+    const times=points.map(p=>p.time);
+    Object.assign(type.count,{value:points.length,at:now,every:3600,why:""});
+    Object.assign(type.bytes,{value:bytes,at:now,why:""});
+    type.stale=[];
+    if (id!=="repo") type.state="ok";
+    type.growth_bytes_30d=null;
+    Object.assign(type,{oldest:Math.min(...times),newest:Math.max(...times),added_points_30d:points.filter(p=>p.time>=now-30*DAY).length});
+  }
+  const {recovery}=d;
+  recovery.left_out=[];
+  recovery.total_bytes=recovery.types.reduce((n,t)=>n+t.bytes.value,0);
+  recovery.arcs=recovery.types.map(t=>({id:t.id,frac:t.bytes.value/recovery.total_bytes}));
   const imageBucket="demo-vm-images", storeBucket="demo-engine-store";
   image.bucket=imageBucket;
   const [imagesBucket,engineBucket]=d.b2meta.buckets;
@@ -95,6 +141,13 @@ function docsOverview(fixture) {
     Object.assign(asset,{state:"ok",last_good:point.time,points:1,note:""});
   }
   const source=d.infrastructure.sources.find(s=>s.primary);
+  for (const o of source.objects.filter(o=>o.kind==="vm")) {
+    const point=d.engine.points.find(p=>p.vm===o.name);
+    if (point) o.disk_bytes=point.logical_bytes;
+    if (o.name===network.vm) o.state="poweredOff";
+  }
+  const edge=d.infrastructure.sources.find(s=>s.platform==="esxi");
+  Object.assign(edge.objects.find(o=>o.kind==="vm"),{name:"Edge DNS",address:"192.0.2.51"});
   for (const object of source.objects.filter(o=>o.access)) {
     Object.assign(object.access,{status:"ready",message:"Backup access verified.",
       checks:[{name:"Read disk",ok:true,message:"The service can read the disk."}]});
@@ -139,13 +192,17 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
   const before=posted.length;
   const size=(width,height,mobile=false)=>s("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile});
   async function save(name,clip) {
-    const shot=await s("Page.captureScreenshot",{format:"png",captureBeyondViewport:true,clip:{...clip,scale:1}});
+    assert.equal(await evaluate('$("toast").getClientRects().length'),0,`Unexpected notification on ${name}`);
+    // Let Chrome keep the actual viewport for popovers, which close on resize.
+    const outside=clip.y+clip.height>await evaluate("innerHeight");
+    const shot=await s("Page.captureScreenshot",{format:"png",captureBeyondViewport:outside,clip:{...clip,scale:1}});
     const file=join(output,name+".png");
     await writeFile(file,Buffer.from(shot.data,"base64"));
     console.log("screenshot "+file);
   }
-  const full=(name,height)=>save(name,{x:0,y:0,width:1536,height});
+  const desktop=1280;
   async function progress(name) {
+    assert.ok(await evaluate('$("active-backups").scrollHeight <= $("active-backups").clientHeight'),`Clipped backup status on ${name}`);
     const clip=await evaluate(`(() => {
       const r=document.querySelector('[data-card="backup-progress"]').getBoundingClientRect();
       return {x:Math.floor(r.left+scrollX),y:Math.floor(r.top+scrollY),width:Math.ceil(r.width),height:Math.ceil(r.height)};
@@ -154,15 +211,16 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
   }
   const paint=()=>evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   async function view(name,expression,ready,lastElement) {
-    await evaluate(expression);
+    if (expression) await evaluate(expression);
     await paint();
     assert.ok(await evaluate(ready),`The ${name} screenshot did not reach its expected console view`);
     const height=await evaluate(`Math.ceil((${lastElement || '$("foot")'}).getBoundingClientRect().bottom+scrollY+8)`);
-    await full(name,height);
+    await save(name,{x:0,y:0,width:await evaluate("innerWidth"),height});
   }
   try {
     await mkdir(output,{recursive:true});
-    await size(1536,1120);
+    await s("Emulation.setScrollbarsHidden",{hidden:true});
+    await size(desktop,1120);
     await s("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
     await s("Input.dispatchMouseEvent",{type:"mouseMoved",x:0,y:0});
     await evaluate(`(() => {
@@ -178,12 +236,42 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
     })()`);
     await evaluate("load()");
     await view("console-overview",'go("home","summary");document.activeElement.blur()',
-      '$("backup-progress-data").textContent.includes("Project files") && $("activity-days").children.length===14 && $("k-next-l").textContent.includes("Nightly workloads")');
+      '$("backup-progress-data").textContent.includes("Project files") && $("activity-days").children.length===14 && $("k-next-l").textContent.includes("Nightly workloads")',
+      'document.querySelector(\'[data-card="alerts"]\')');
     await progress("backup-progress");
-    await size(390,844,true);
+    await size(412,915,true);
     await paint();
     await progress("backup-progress-mobile");
-    await size(1536,1120);
+    await size(desktop,1120);
+    await view("recovery-points",`go("points");$("rp-clear").click();
+      $("rp-capacity").open=false;
+      $("rp-chips").querySelector('[data-rpt="engine"]').click();`,
+      '$("rp-table").innerText.includes("CertManager") && $("rp-table").innerText.includes("Netbox")',
+      '$("rp-browser")');
+    await size(1920,1170);
+    await evaluate(`(() => {
+      go("home","engine");
+      document.querySelector(".engine-history").open=false;
+      const button=$("eng-points").querySelector('[data-point-system="vm:CertManager"]');
+      if (button.getAttribute("aria-expanded")==="false") button.click();
+    })()`);
+    await paint();
+    const pointInRow=await evaluate(`(() => {
+      const row=$("eng-points").querySelector('[data-point-system="vm:CertManager"]').closest("tr");
+      const box=row.cells[0].getBoundingClientRect();
+      return {x:box.left+50,y:box.bottom-2};
+    })()`);
+    for (const type of ["mousePressed","mouseReleased"]) {
+      await s("Input.dispatchMouseEvent",{type,button:"right",buttons:type==="mousePressed"?2:0,clickCount:1,...pointInRow});
+    }
+    await view("snapshot-history",null,
+      `$("eng-points").innerText.includes("Powered off") && $("eng-points").innerText.includes("Quiesced")
+        && $("eng-points").clientWidth <= $("eng-points").parentElement.clientWidth
+        && $("eng-points").querySelector("[data-row-menu]:not([hidden])")?.textContent.includes("Restore")`,
+      'document.querySelector(\'[data-card="timeline"]\')');
+    await evaluate("closeRowMenu()");
+    await s("Input.dispatchMouseEvent",{type:"mouseMoved",x:0,y:0});
+    await size(desktop,1120);
     const primary=docs.infrastructure.sources.find(s=>s.primary);
     await view("inventory",`go("inventory");ivNavigate("");ivNotice("");
       [...$("iv-list").querySelectorAll("[data-row]")].find(button=>button.dataset.row===${JSON.stringify(primary.id+"|vm-1")}).click();`,
@@ -196,6 +284,15 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
       const summary=$("ar-groups").querySelector("summary");if(summary && !summary.parentElement.open) summary.click();`,
       '$("ar-groups").innerText.includes("Lab gateway") && $("ar-count").textContent.includes("1 missing from inventory")',
       '$("archive")');
+    await view("operations",`go("operations");
+      for (const id of ["op-search","op-group","op-availability","op-history-search","op-history-state"]) {
+        $(id).value="";
+        $(id).dispatchEvent(new Event("input",{bubbles:true}));
+      }`,
+      '$("op-tools").innerText.includes("Copy the VM store offsite") && $("op-history").innerText.includes("CertManager")');
+    await view("backup",'go("protect")',
+      '$("pane-protect").innerText.includes("Powered off") && $("pane-protect").innerText.includes("Enable CBT") && !$("pane-protect").innerText.includes("ago ago")',
+      '$("pane-protect").querySelector(".card")');
     const point=docs.engine.points.find(p=>p.vm===VM && p.in_store);
     await view("restore",`pick("engine",${JSON.stringify(point.snapshot)});go("restore")`,
       '$("rs-act").textContent.includes("Export to KVM") && $("rs-points").querySelector("button.on")!=null',
@@ -205,6 +302,7 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
     restoreOverview();
     await evaluate("window.restoreDocsClock?.()");
     await s("Emulation.setEmulatedMedia",{features:[]});
+    await s("Emulation.setScrollbarsHidden",{hidden:false});
     await s("Emulation.clearDeviceMetricsOverride");
   }
 }

@@ -1,6 +1,6 @@
 # Inventory, jobs, and storage
 
-Start with a [Console overview](../README.md) or compare [coverage with Veeam Backup & Replication](COMPARISON.md). The following screens use synthetic systems and include examples of unavailable workloads.
+Start with a [Console overview](../README.md) or compare [Airgap, Veeam and NAKIVO](COMPARISON.md). The following screens use synthetic systems and include examples of unavailable workloads.
 
 ![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
 
@@ -11,6 +11,8 @@ Start with a [Console overview](../README.md) or compare [coverage with Veeam Ba
 - In Restore, pick a type and filter by VM or search for a run. Check the selected identifier before confirming. When a new backup arrives, the selection stays put. If the selected point is removed, select another point explicitly. Only requests tied to the exact point appear here. Operations keeps the broader action history.
 - For an engine snapshot, Boot check tests the selected point on the isolated network. It cannot substitute the newest snapshot. The separate VM-level check tests the latest backup. A historical check leaves the scheduled alert state unchanged.
 - For a Home Assistant file, search the current page or use Older and Newer. The first page lists up to 400 versions. Earlier pages contain up to 100. Latest starts again from the newest inventory. Review the diff before confirming a rollback by file path.
+
+![Recovery points filtered to engine snapshots with storage locations and verification results](images/recovery-points.png)
 
 ![Restore workspace showing the selected point and available actions](images/restore.png)
 
@@ -24,7 +26,9 @@ A verified stage and its original receipt remain usable after the source export 
 
 ## VM snapshot consistency
 
-In Back up and Inventory, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Protect or Engine, or select a recovery point in Restore, to see the explanation.
+![Back up shows CBT controls and different snapshot states for powered-off and running guests](images/backup.png)
+
+In Back up and Inventory, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Back up or Engine, or select a recovery point in Restore, to see the explanation.
 
 | Label | What Airgap observed |
 |---|---|
@@ -38,6 +42,8 @@ In Back up and Inventory, a VM with changed block tracking disabled has an `Enab
 | Not recorded | The point has no recognized consistency record. |
 
 Older points keep their original manifests. An administrator with verified vCenter events may add a read-only `snapshot-power.json` beside `runs.jsonl`. Schema 1 has a `points` object keyed by exact snapshot name. Each entry needs `source` set to `vcenter-events`, the matching `vm` and `run`, and UTC epoch seconds for `powered_off_at` and `checked_through`. Check the complete event interval for a later power change before adding evidence. Only successful legacy VM captures fully covered by that interval can display Powered off. Removing the file restores the original display. Current inventory power never changes a point’s label.
+
+![Expanded snapshot history with the recovery menu open, boot status and a 30-day timeline](images/snapshot-history.png)
 
 ## Discover a server
 
@@ -129,7 +135,7 @@ airgap-console inventory-probe docker-lab
 
 ### Workstation
 
-Configure the workstation's ZFS roots, backup service and protected B2 credentials. Install the progress reporter even when the workstation runs on its own schedule. Use the guide for its local configuration and credentials. [Workstation backup configuration](../README.md#workstation-backups) · [Workstation credential setup](ENGINE.md#workstation-design-limits)
+Configure the workstation's ZFS roots, backup service and protected B2 credentials. Install the progress reporter even when the workstation runs on its own schedule. Use the guide for its local configuration and credentials. [Workstation backup configuration](SETUP.md#workstation-backups) · [Workstation credential setup](ENGINE.md#workstation-design-limits)
 
 Add the short host ID and label to `/etc/airgap-console/console.json` on the backup server.
 
@@ -276,6 +282,8 @@ On `Storage`, select the archive profile, choose `Refresh archive sets`, and pic
 In `Staged archives`, choose `Open points`. Select a point and use `Browse files` to list its snapshot members, or `Verify point` to check it. Select a member and choose `Restore file`, then use `Download` when the result is ready. A member can be a whole disk. The backup disk must have room for the full restored member with 15 GB left in reserve. Download links expire two hours after completion. You can close the dialog and follow the request under `Archive activity`. The request and download remain there even if newer work has moved the request out of the short action log.
 
 ## Monitor and test
+
+![Operations with backup and diagnostic tasks alongside their action history](images/operations.png)
 
 Use `Operations` to inspect the installed maintenance, recovery and diagnostic tasks. Select `Test alert delivery` and review the recipient configuration before sending a test. This checks the delivery route without creating or clearing a production alert.
 

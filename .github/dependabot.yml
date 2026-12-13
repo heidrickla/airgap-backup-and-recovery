@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    directories: ["/engine", "/console"]
+    directories: ["/engine", "/console", "/tools/airgap-ntfs"]
     schedule:
       interval: "weekly"
     cooldown:

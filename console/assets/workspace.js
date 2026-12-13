@@ -158,8 +158,7 @@ function pick(kind, key, vm) {
 
 function agoText(t, now) {
   if (!t) return "never";
-  const [n, u] = ago(t, now);
-  return `${n} ${u} ago`;
+  return ago(t, now).join(" ");
 }
 
 const vmInfo = (d, name) => (((d.engine && d.engine.vcenter) || {}).vms || []).find((v) => v.vm === name);

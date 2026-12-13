@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [engine, console]
+        crate: [engine, console, tools/airgap-ntfs]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}
@@ -53,6 +53,12 @@ jobs:
       - name: Tests
         run: cargo test --offline --locked
 
+      - name: Check the Windows snapshot reader
+        if: matrix.crate == 'tools/airgap-ntfs'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --offline --locked --target x86_64-pc-windows-msvc --all-targets
+
   ui:
     name: Console UI
     if: github.server_url == 'https://github.com'
@@ -79,5 +85,5 @@ jobs:
       - name: Allow user namespaces for Chrome's sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: The page in headless Chrome
-        run: bash tools/gate.sh ui-test
+      - name: Console and documentation screenshots in Chrome
+        run: AIRGAP_UI_DOCS="$RUNNER_TEMP/airgap-docs" bash tools/gate.sh ui-test

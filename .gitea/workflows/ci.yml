@@ -49,7 +49,7 @@ jobs:
             ~/airgap-gate-target
           key: >-
             ${{ runner.os }}-airgap-${{ env.RUSTUP_TOOLCHAIN }}-${{
-            hashFiles('engine/Cargo.lock', 'console/Cargo.lock') }}
+            hashFiles('engine/Cargo.lock', 'console/Cargo.lock', 'tools/airgap-ntfs/Cargo.lock') }}
 
       - name: Fetch locked dependencies
         timeout-minutes: 10
@@ -69,7 +69,7 @@ jobs:
           for gate in fmt clippy clippy-gpu engine-test console-test node-check; do
             bash tools/gate.sh "$gate"
           done
-          git diff --exit-code -- engine/Cargo.lock console/Cargo.lock
+          git diff --exit-code -- engine/Cargo.lock console/Cargo.lock tools/airgap-ntfs/Cargo.lock
 
       # Ubuntu's Chromium package delegates to snap. Run the pinned browser in the job container.
       - name: Console UI in Chrome for Testing
@@ -98,5 +98,5 @@ jobs:
           ln -s "$browser_dir/chrome-linux64/chrome" "$browser_dir/google-chrome"
           export PATH="$browser_dir:$PATH"
           google-chrome --version | grep -F "$version"
-          bash tools/gate.sh ui-test
-          git diff --exit-code -- engine/Cargo.lock console/Cargo.lock
+          AIRGAP_UI_DOCS="$RUNNER_TEMP/airgap-docs" bash tools/gate.sh ui-test
+          git diff --exit-code -- engine/Cargo.lock console/Cargo.lock tools/airgap-ntfs/Cargo.lock

@@ -56,6 +56,9 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  if (url.pathname === "/api/ha/files" && url.searchParams.has("rev")) {
+    return send(200, "application/json", JSON.stringify(["configuration.yaml","automations.yaml"]));
+  }
   if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
     let payload="";
     req.on("data",b=>{payload+=b;});
@@ -685,6 +688,19 @@ async function main() {
     expect(r.history.join() === expected.join() && r.list.join() === expected.join() && r.initial === "snapshot-0", JSON.stringify(r));
     expect(r.currentPower === "poweredOn" && r.protect === "Powered off" && r.tone, JSON.stringify(r));
     expect(r.note === "Running without VMware Tools <example>." && !r.hasMarkup, JSON.stringify(r));
+  });
+
+  await check("Back up shows the elapsed time once for snapshots and OVF images", async () => {
+    const {labels,tiles} = await evaluate(`(() => {
+      const now = D.now;
+      renderProtect(D);
+      return {
+        labels: [0, now-60, now-7200, now-3*DAY].map(t => agoText(t,now)),
+        tiles: $("pane-protect").querySelector(".vmt").textContent
+      };
+    })()`);
+    expect(labels.join("|") === "never|1 min ago|2 h ago|3 d ago", labels.join("|"));
+    expect(tiles.includes("ago") && !tiles.includes("ago ago"), tiles);
   });
 
   await check("consistency details open by keyboard without submitting an action", async () => {
