@@ -25,10 +25,14 @@ sub resources {
     }
     return \@selected;
 }
-my $members = resources("/cluster/status", qr/\Anode\z/, qw(name nodeid ip));
+my $status = resources("/cluster/status", qr/\A(?:node|cluster)\z/, qw(type name nodeid ip cluster-id));
+my $members = [grep { $_->{type} eq "node" } @$status];
+my %identities = map { $_->{"cluster-id"} => 1 } grep { defined($_->{"cluster-id"}) } @$status;
+die "inconsistent Proxmox cluster identity\n" if keys(%identities) > 1;
+my ($cluster_id) = keys %identities;
 my $inventory = resources("/cluster/resources", qr/\A(?:node|qemu|lxc)\z/,
     qw(type node vmid name status maxcpu maxmem maxdisk uid));
-print encode_json({members => $members, resources => $inventory}), "\n";
+print encode_json({cluster_id => $cluster_id, members => $members, resources => $inventory}), "\n";
 '"#;
 
 // Avoid shell-dependent variable expansion in the command passed to OpenSSH.
@@ -46,15 +50,19 @@ const HYPERV_COMMAND: &str = concat!(
 pub(super) fn collect(
     kind: Platform,
     run: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<Vec<Object>, String> {
-    match kind {
-        Platform::Docker => parse_docker(&run(DOCKER_COMMAND)?),
-        Platform::Proxmox => parse_proxmox(&run(PROXMOX_COMMAND)?),
-        Platform::Hyperv => parse_hyperv(&run(HYPERV_COMMAND)?),
+) -> Result<super::collect::Scan, String> {
+    let objects = match kind {
+        Platform::Docker => parse_docker(&run(DOCKER_COMMAND)?)?,
+        Platform::Proxmox => return parse_proxmox(&run(PROXMOX_COMMAND)?),
+        Platform::Hyperv => parse_hyperv(&run(HYPERV_COMMAND)?)?,
         Platform::Storage | Platform::Server | Platform::Vcenter | Platform::Esxi => {
-            Err("platform has no SSH inventory collector here".into())
+            return Err("platform has no SSH inventory collector here".into());
         }
-    }
+    };
+    Ok(super::collect::Scan {
+        instance: None,
+        objects,
+    })
 }
 
 #[derive(Deserialize)]
@@ -92,6 +100,7 @@ fn parse_docker(output: &str) -> Result<Vec<Object>, String> {
 
 #[derive(Deserialize)]
 struct ProxmoxInventory {
+    cluster_id: Option<String>,
     members: Vec<ProxmoxMember>,
     resources: Vec<ProxmoxResource>,
 }
@@ -117,7 +126,7 @@ struct ProxmoxResource {
     uid: Option<String>,
 }
 
-fn parse_proxmox(output: &str) -> Result<Vec<Object>, String> {
+fn parse_proxmox(output: &str) -> Result<super::collect::Scan, String> {
     let inventory: ProxmoxInventory =
         serde_json::from_str(output).map_err(|_| "invalid Proxmox inventory document")?;
     let mut members = BTreeMap::new();
@@ -186,7 +195,10 @@ fn parse_proxmox(output: &str) -> Result<Vec<Object>, String> {
     if nodes.len() != members.len() {
         return Err("Proxmox membership and resource lists differ".into());
     }
-    Ok(objects)
+    Ok(super::collect::Scan {
+        instance: inventory.cluster_id,
+        objects,
+    })
 }
 
 #[derive(Deserialize)]
@@ -259,7 +271,8 @@ mod tests {
             assert_eq!(command, DOCKER_COMMAND);
             Ok(DOCKER_ROWS.into())
         })
-        .unwrap();
+        .unwrap()
+        .objects;
         assert_eq!(objects.len(), 2);
         assert_eq!(objects[0].kind, "container");
         assert_eq!(objects[0].id.len(), 64);
@@ -278,7 +291,8 @@ mod tests {
             assert_eq!(command, PROXMOX_COMMAND);
             Ok(PROXMOX_ROWS.into())
         })
-        .unwrap();
+        .unwrap()
+        .objects;
         assert_eq!(objects.len(), 5);
         assert_eq!(objects[0].id, "qemu:100");
         assert_eq!(objects[0].kind, "vm");
@@ -299,8 +313,18 @@ mod tests {
             r#""node":"pve-b","vmid":100"#,
         ))
         .unwrap();
+        let migrated = migrated.objects;
         assert_eq!(migrated[0].id, objects[0].id);
         assert_eq!(migrated[0].parent.as_deref(), Some("node:2"));
+    }
+
+    #[test]
+    fn proxmox_pins_a_reported_cluster_and_checks_membership_before_any_action() {
+        let rows = PROXMOX_ROWS.replacen('{', r#"{"cluster_id":"primary-cluster","#, 1);
+        let scan = parse_proxmox(&rows).unwrap().validated().unwrap();
+        assert_eq!(scan.instance.as_deref(), Some("primary-cluster"));
+        let duplicate = rows.replace(r#""vmid":102"#, r#""vmid":100"#);
+        assert!(parse_proxmox(&duplicate).unwrap().validated().is_err());
     }
 
     #[test]
@@ -309,9 +333,9 @@ mod tests {
             "members":[{"name":"pve","nodeid":0}],
             "resources":[{"type":"node","node":"pve","status":"unknown"}]
         }"#;
-        assert_eq!(parse_proxmox(single).unwrap()[0].id, "node:0");
+        assert_eq!(parse_proxmox(single).unwrap().objects[0].id, "node:0");
         let missing_id = single.replace(r#","nodeid":0"#, "");
-        assert_eq!(parse_proxmox(&missing_id).unwrap()[0].id, "node:0");
+        assert_eq!(parse_proxmox(&missing_id).unwrap().objects[0].id, "node:0");
         assert!(parse_proxmox(r#"{"members":[],"resources":[]}"#).is_err());
         assert!(
             parse_proxmox(
@@ -333,7 +357,8 @@ mod tests {
             assert_eq!(command, HYPERV_COMMAND);
             Ok(HYPERV_ROWS.into())
         })
-        .unwrap();
+        .unwrap()
+        .objects;
         assert_eq!(objects.len(), 2);
         assert_eq!(objects[0].id, "61fab13a-11b2-4da4-bb60-f1e87512f2c3");
         assert_eq!(objects[0].kind, "vm");

@@ -10,6 +10,20 @@ pub(super) struct Scan {
     pub objects: Vec<Object>,
 }
 
+impl Scan {
+    pub(super) fn validated(mut self) -> Res<Self> {
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|s| !super::bounded(s, 512))
+        {
+            return Err("Invalid source identity".into());
+        }
+        super::validate_objects(&mut self.objects)?;
+        Ok(self)
+    }
+}
+
 const LIMIT: u64 = 32 * 1024 * 1024;
 
 fn tool(program: &str) -> Res<Command> {
@@ -139,7 +153,7 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
                 ..Object::default()
             }]
         }
-        other => platforms::collect(other, |cmd| ssh(p, cmd))?,
+        other => return platforms::collect(other, |cmd| ssh(p, cmd)),
     };
     Ok(Scan {
         instance: None,

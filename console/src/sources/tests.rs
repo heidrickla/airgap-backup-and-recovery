@@ -41,6 +41,38 @@ pub(super) fn fixture() -> (Catalog, Profiles) {
 }
 
 #[test]
+fn a_proxmox_guest_without_a_uid_remains_visible_but_cannot_be_targeted() {
+    let profile = Profile {
+        platform: Platform::Proxmox,
+        primary: false,
+        ssh: Some("lab".into()),
+        jobs: BTreeMap::from([("vm-9".into(), "airgap-inventory-mail".into())]),
+        ..home()
+    };
+    let mut c = Catalog::default();
+    let mut row = guest();
+    row.identity = None;
+    c.add(ID, "lab", "Test", &profile, || scan(vec![row]))
+        .unwrap();
+    let p = Profiles::from([("lab".into(), profile)]);
+    let get = |c: &Catalog| document(c, &p, now())["sources"][0]["objects"][0].clone();
+    let old = get(&c);
+    assert_eq!(old["name"], "mail");
+    assert!(
+        old["access"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("guest UID")
+    );
+    assert!(old["backup_token"].is_null() && old["job_type"].is_null());
+    c.sources[0].scan(scan(vec![guest()])).unwrap();
+    let updated = get(&c);
+    assert_eq!(updated["job_type"], "job");
+    assert_ne!(updated["selection"], old["selection"]);
+    assert!(updated["backup_token"].is_string());
+}
+
+#[test]
 fn refreshed_inventory_replaces_rows_but_a_failure_keeps_the_last_good_scan() {
     let (mut c, p) = fixture();
     assert!(document(&c, &p, now())["sources"][0]["current"] == true);

@@ -101,6 +101,7 @@ impl<'a> Access<'a> {
         // from a different endpoint as interchangeable, even for identical names.
         for (id, a) in profiles {
             if a.matches(s)
+                && !needs_guest_identity(s, o)
                 && a.check().is_ok()
                 && let Some(unit) = a.jobs.get(&o.id)
             {
@@ -187,6 +188,12 @@ impl<'a> Access<'a> {
         doc
     }
 }
+fn needs_guest_identity(s: &Source, o: &Object) -> bool {
+    s.platform == Platform::Proxmox
+        && matches!(o.kind.as_str(), "vm" | "container")
+        && o.identity.is_none()
+}
+
 pub(super) fn decorate(
     row: &mut Value,
     s: &Source,
@@ -206,6 +213,11 @@ pub(super) fn decorate(
         return;
     }
     row["access"] = access.describe();
+    if needs_guest_identity(s, o) {
+        row["access"]["message"] = json!(
+            "Proxmox did not report a guest UID. This guest is visible in inventory. Backup requires a stable identity because Proxmox can reuse a VMID."
+        );
+    }
     row["selection"] = json!(access.selection);
     if let Some(t) = &p.storage {
         row["storage_slot"] = json!(t.slot());
@@ -340,7 +352,7 @@ pub(super) fn verify_service_target(s: &Source, id: &str, profiles: &Profiles) -
     if alt == s.connection {
         return Ok(());
     }
-    let fresh = collect::scan(profiles.get(alt).ok_or("Missing service profile")?)?;
+    let fresh = collect::scan(profiles.get(alt).ok_or("Missing service profile")?)?.validated()?;
     if fresh.instance != s.instance
         || !fresh.objects.iter().any(|r| {
             r.id == o.id && r.kind == o.kind && r.name == o.name && r.identity == o.identity
@@ -440,7 +452,7 @@ fn check(
     let profile = p
         .get(b.id.strip_prefix("job.").unwrap_or(&s.connection))
         .ok_or("Missing connection")?;
-    let scan = collect::scan(profile)?;
+    let scan = collect::scan(profile)?.validated()?;
     if s.instance != scan.instance
         || !scan.objects.iter().any(|r| {
             r.id == o.id

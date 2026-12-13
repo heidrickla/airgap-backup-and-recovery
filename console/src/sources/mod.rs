@@ -423,7 +423,7 @@ impl Source {
             {
                 row.name = self.label.clone()
             }
-            validate_objects(&mut scan.objects)?;
+            let scan = scan.validated()?;
             self.instance = scan.instance;
             self.objects = scan.objects;
             self.scanned = self.attempted;
@@ -794,8 +794,7 @@ pub fn probe(id: &str) -> Res<String> {
     let profiles = profiles()?;
     let p = profiles.get(id).ok_or("Unknown inventory connection")?;
     p.check()?;
-    let mut scan = collect::scan(p)?;
-    validate_objects(&mut scan.objects)?;
+    let scan = collect::scan(p)?.validated()?;
     let mut counts = BTreeMap::new();
     for o in scan.objects {
         *counts.entry(o.kind).or_insert(0usize) += 1;

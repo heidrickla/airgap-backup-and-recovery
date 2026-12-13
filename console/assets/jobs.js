@@ -180,7 +180,7 @@ function renderJobs(d) {
   jobReplace($("jb-list"), rows.length ? rows.map(job => {
     const [state,color] = jobState(job);
     return `<button type="button" class="jb-job${job.id === selected?.id ? " current" : ""}" aria-pressed="${job.id === selected?.id}" data-jb-job="${esc(job.id)}">
-      <span><strong>${esc(job.name)}</strong><small>${esc(JOB_KINDS[job.kind] || job.kind)}${job.kind === "service" ? "" : ` · ${job.members?.length || 0} systems`}</small></span>
+      <span><strong>${esc(job.name)}</strong><small>${esc(JOB_KINDS[job.kind] || job.kind)}${job.kind === "service" ? "" : ` · ${job.members?.length || 0} ${job.members?.length === 1 ? "system" : "systems"}`}</small></span>
       ${jobStatus(state,color)}<span class="jb-next"><small>Next run</small>${esc(jobDate(job.timer?.next))}</span></button>`;
   }).join("") : `<div class="ir-empty"><h3>${jobs.length ? "No matching jobs" : "No backup jobs available"}</h3>
     <p>${jobs.length ? "Change the search or job type." : admin ? "Create a job to schedule backups for inventory systems." : "Backup job administration is limited to site admins."}</p></div>`);
@@ -376,7 +376,7 @@ function jobPicker(kind, selected) {
       <input type="checkbox" data-jb-pick="${esc(key)}"${selected.has(key) ? " checked" : ""}>
       <span><strong>${esc(row.object.name)}</strong><small>${esc(row.source.label)} · ${esc(jobSystemType(row.object))}</small></span></label>`
     ).join("") || "<p>No eligible systems match.</p>");
-    jobReplace(footer,`<small>${entries.length ? first + 1 : 0}–${Math.min(first + pageSize,entries.length)} of ${entries.length} systems</small>` +
+    jobReplace(footer,`<small>${entries.length ? first + 1 : 0}–${Math.min(first + pageSize,entries.length)} of ${entries.length} ${entries.length === 1 ? "system" : "systems"}</small>` +
       (entries.length > pageSize ? `<span><button type="button" class="g" data-jb-page="-1"${page ? "" : " disabled"}>Previous</button>
       <button type="button" class="g" data-jb-page="1"${first + pageSize < entries.length ? "" : " disabled"}>Next</button></span>` : ""));
   };
