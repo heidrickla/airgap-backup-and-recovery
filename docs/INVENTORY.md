@@ -159,6 +159,20 @@ Define `control-workstation-a` in `/etc/airgap/inventory_ssh_config`. On the wor
 
 For attributable results, upgrade the backup server's report receiver before the workstation's reporter. Install [the request service template](../etc/systemd/system/airgap-workstation-request@.service) alongside the existing scheduled service. Match the writer binary and resource limits to the host. Keep the scheduled service for normal timer runs. The reporter must be able to read the writer's system journal. Only a verified transaction tied to the matching workstation request can complete the member. When an older workstation reports a newer point without a matching receipt, review it as an observed point.
 
+#### Check delivery without starting a backup
+
+1. On the backup server, read the report twice, allowing one reporting interval between reads. This example shows the observation time, whether the reporter found the request service template and the committed run IDs. Adjust the host ID to match your configuration.
+
+   ```sh
+   jq '{observed_at, request_template: (.request_receipts // false), runs: [.committed_points[]?.run]}' \
+     /var/lib/airgap-backup-progress/workstation-a/status.json
+   ```
+
+2. Check that `observed_at` advances, then match the run IDs to `Engine` in the console. An idle workstation can still have recovery points. The template flag only indicates support for request receipts. A specific job needs its own matching receipt.
+3. If the time stops advancing, check the reporter timer, the service exit status, its access to the system journal and the authenticated delivery path. Compare the service duration with its timeout. If the time advances but a point is missing, check that the reporter watches the right writer service and that its commit is still in the journal.
+
+#### Start a workstation operation
+
 Console submissions require a current, idle workstation report. `Scrub latest` checks the latest committed workstation recovery point. To recover files, select a point and enter one to sixteen distinct relative paths beginning with the backup root name, such as `files/Documents/report.pdf`. The workstation stages them under `/var/lib/airgap-engine/workstation-restores/` in a private directory named for the request. Retrieve them on the workstation.
 
 ### Native storage sources
@@ -250,6 +264,8 @@ Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storag
 3. Use `Pending images` for active transfers and exports awaiting inventory. `Incomplete images` lists interrupted or incomplete points separately. A complete listing confirms the descriptor and files are present. Use Verify to test a point. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
 5. `Export review` saves the matching points across all pages, active filters, source timestamps and bucket context as JSON. Each system retains its overall totals and date range. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
+
+For example, to review a decommissioned VM, select `Missing from inventory`, search for the old name and set the cutoff date. Save the review and compare it with the retirement record and any replacement system. Clear the date filter and check for newer or undated backups before you approve any cleanup. Keep the last required recovery point and check the retention and legal hold status in the provider. If the listing is stale or a hold is unknown, leave the data in place.
 
 ![B2 archive with systems grouped by backup source and a review of individual points](images/b2-archive.png)
 
