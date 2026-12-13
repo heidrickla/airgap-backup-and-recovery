@@ -1,7 +1,7 @@
 //! Verify and copy one encrypted repository before changing its selected location.
 
 use crate::repository::{self, LOCAL_ID, Pinned, SELECTION_PATH, Selection, Target};
-use crate::store::{Repo, crypto};
+use crate::store::{Config, Repo, crypto};
 use crate::util::Res;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -128,7 +128,7 @@ fn active_source() -> Res<Pinned> {
     }
 }
 
-fn verify_repo(root: &Path) -> Res<Repo> {
+fn verified_config(root: &Path) -> Res<Config> {
     let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
     let repo = Repo::open(root, &key)?;
     let report = repo.verify();
@@ -138,7 +138,7 @@ fn verify_repo(root: &Path) -> Res<Repo> {
             report.errors.len()
         ));
     }
-    Ok(repo)
+    Ok(repo.cfg)
 }
 
 fn activate(id: &str, expected: &str) -> Res<Value> {
@@ -178,7 +178,7 @@ fn activate(id: &str, expected: &str) -> Res<Value> {
     let base = mount.directory(base_name)?;
     let source_root = source.io_path();
     let source_files = inventory(&source, true)?;
-    let source_repo = verify_repo(&source_root)?;
+    let source_config = verified_config(&source_root)?;
     let config_digest = repository::config_digest(&source_root)?;
     let generation = generation_id(&config_digest, &source_files);
     let destination = prepare_generation(&base, &generation)?;
@@ -194,8 +194,8 @@ fn activate(id: &str, expected: &str) -> Res<Value> {
     if inventory(&destination, false)? != source_files {
         return Err("the copied repository inventory does not match the selected source".into());
     }
-    let verified = verify_repo(&destination_root)?;
-    if verified.cfg != source_repo.cfg
+    let target_config = verified_config(&destination_root)?;
+    if target_config != source_config
         || repository::config_digest(&destination_root)? != config_digest
     {
         return Err("the copied repository has a different identity".into());

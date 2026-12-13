@@ -166,6 +166,40 @@ fn second_snapshot_of_a_changed_image_dedups() {
 }
 
 #[test]
+fn verify_reports_a_truncated_chunk_and_checks_the_rest_of_the_repository() {
+    let t = TempDir::new("verify-truncated-chunk");
+    let mut repo = small_repo(&t);
+    let data = pseudo_random(4, 1024 * 1024);
+    backup(&mut repo, "vm", "20261116-070000", &[("disk0.raw", &data)]);
+    let clean = repo.verify();
+    assert!(clean.errors.is_empty(), "{clean:?}");
+    assert_eq!(clean.plain_bytes, data.len() as u64);
+    assert!(repo.packs.len() > 1);
+    let pack = &repo.packs[0];
+    assert!(pack.entries.len() > 1);
+    let last = pack.entries.last().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pack.path)
+        .unwrap()
+        .set_len(last.offset + u64::from(last.sealed_len) - 1)
+        .unwrap();
+
+    let verified = repo.verify();
+    assert_eq!(verified.packs, clean.packs);
+    assert_eq!(verified.chunks, clean.chunks);
+    assert_eq!(verified.snapshots, clean.snapshots);
+    assert_eq!(
+        verified.plain_bytes,
+        clean.plain_bytes - u64::from(last.plain_len)
+    );
+    assert_eq!(
+        verified.errors,
+        [format!("pack {}: entry beyond end", pack.name)]
+    );
+}
+
+#[test]
 fn a_flipped_byte_in_a_pack_is_found_by_verify_and_refused_on_restore() {
     let t = TempDir::new("flip");
     let mut repo = small_repo(&t);

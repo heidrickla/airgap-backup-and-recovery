@@ -21,6 +21,7 @@ pub mod snapshot;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -545,20 +546,40 @@ impl Repo {
             .map(|p| {
                 let mut errs = Vec::new();
                 let mut bytes = 0u64;
-                let data = match fs::read(&p.path) {
-                    Ok(d) => d,
+                let open = || -> std::io::Result<_> {
+                    let file = fs::File::open(&p.path)?;
+                    let size = file.metadata()?.len();
+                    Ok((file, size))
+                };
+                let (file, size) = match open() {
+                    Ok(pack) => pack,
                     Err(e) => return (0, 0, vec![format!("pack {}: {e}", p.name)]),
                 };
+                let mut sealed = Vec::new();
                 for e in &p.entries {
-                    let s = e.offset as usize;
-                    let end = s + e.sealed_len as usize;
-                    let Some(sealed) = data.get(s..end) else {
+                    if e.offset
+                        .checked_add(u64::from(e.sealed_len))
+                        .is_none_or(|end| end > size)
+                    {
                         errs.push(format!("pack {}: entry beyond end", p.name));
                         continue;
-                    };
+                    }
+                    let len = e.sealed_len as usize;
+                    if len > sealed.len() {
+                        if let Err(error) = sealed.try_reserve_exact(len - sealed.len()) {
+                            errs.push(format!("pack {}: chunk {}: {error}", p.name, to_hex(&e.id)));
+                            continue;
+                        }
+                        sealed.resize(len, 0);
+                    }
+                    let chunk = &mut sealed[..len];
+                    if let Err(error) = file.read_exact_at(chunk, e.offset) {
+                        errs.push(format!("pack {}: chunk {}: {error}", p.name, to_hex(&e.id)));
+                        continue;
+                    }
                     match self
                         .keys
-                        .open_compressed(sealed, &e.id, e.plain_len as usize)
+                        .open_compressed(chunk, &e.id, e.plain_len as usize)
                     {
                         Ok(plain) if cpu_hash(&plain) == e.id => bytes += plain.len() as u64,
                         Ok(_) => errs.push(format!(

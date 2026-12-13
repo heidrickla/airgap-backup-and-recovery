@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn storage_invocations_run_under_the_real_timeout_and_limit_output() {
+    let json = r#"{"status":"available"}"#;
+    assert_eq!(
+        invoke("/usr/bin/printf", &["%s", json], "test").unwrap()["status"],
+        "available"
+    );
+    assert!(engine_process("/usr/bin/false", &[], "failure").is_err());
+    let overflow =
+        engine_process("/usr/bin/head", &["-c", "3145728", "/dev/zero"], "list").unwrap_err();
+    assert!(overflow.contains("2 MiB"));
+}
+
 const B2: &str = "0000000000000001";
 const AZURE: &str = "0000000000000002";
 

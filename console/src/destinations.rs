@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
@@ -677,19 +678,39 @@ fn stage_path(request: &str) -> Res<PathBuf> {
 }
 
 fn engine_process(program: &str, args: &[&str], action: &str) -> Res<Vec<u8>> {
-    let result = sys::cmd("/usr/bin/timeout")?
-        .args(["--kill-after=10s", "5h50m", program])
+    const MAX_REPLY: u64 = 2 * 1024 * 1024;
+    // GNU timeout accepts a single duration. Leave ten minutes for the six-hour unit to finish.
+    let mut child = sys::cmd("/usr/bin/timeout")?
+        .args(["--kill-after=10s", "350m", program])
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|_| format!("Cannot start the {action}."))?;
-    if !result.status.success() || result.stdout.len() > 2 * 1024 * 1024 {
+    // Drain an oversized response so a running copy can finish. Never buffer it all.
+    let output = (|| -> io::Result<Vec<u8>> {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("No engine pipe"))?;
+        let mut bytes = Vec::new();
+        stdout
+            .by_ref()
+            .take(MAX_REPLY + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_REPLY {
+            io::copy(&mut stdout, &mut io::sink())?;
+            return Err(io::Error::other("Engine response exceeds the 2 MiB limit"));
+        }
+        Ok(bytes)
+    })();
+    if !child.wait().is_ok_and(|status| status.success()) {
         return Err(format!(
             "The {action} did not return a verified result. Check the engine, storage access and provider setup."
         ));
     }
-    Ok(result.stdout)
+    output.map_err(|_| format!("The {action} response could not be read within the 2 MiB limit."))
 }
 
 fn invoke(program: &str, args: &[&str], action: &str) -> Res<Value> {
