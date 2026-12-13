@@ -714,7 +714,7 @@ function renderReadiness(d) {
   const R = (d.engine && d.engine.readiness) || { rows: [] };
   $("rd-r").textContent = (R.target || "") + (R.updated ? ", read " + when(R.updated) : "");
   $("rd").innerHTML = R.rows.length
-    ? R.rows.map((r) => `<div class="tgt" style="grid-template-columns:1fr auto;align-items:start;margin-bottom:8px"><div><b>${esc(r.vm)}</b><span>${esc([r.os, r.firmware, r.kernel, r.snapshot].filter(Boolean).join(", ") || (r.inspected ? "" : "no report"))}</span>${r.missing.map((m) => `<div class="miss"><b>Missing:</b> ${esc(m.item)}</div>${m.fix ? `<div class="fix">${esc(m.fix)}</div>` : ""}`).join("")}${r.notes.length ? `<div class="calm" style="font-size:11px;margin-top:4px">${esc(r.notes.join("; "))}</div>` : ""}${liveLine(r)}${OPEN.has("rdy:" + r.vm) ? readyBox(d, r) : ""}</div><div>${readyBadge(d, r)}</div></div>`).join("") +
+    ? R.rows.map((r) => `<div class="tgt" style="grid-template-columns:1fr auto;align-items:start;margin-bottom:8px"><div><b>${esc(r.vm)}</b><span>${esc([r.os, r.firmware, r.kernel, r.snapshot].filter(Boolean).join(", ") || (r.inspected ? "" : "no report"))}</span>${r.missing.map((m) => `<div class="miss"><b>Missing:</b> ${esc(m.item)}</div>${m.fix ? `<div class="fix">${esc(m.fix)}</div>` : ""}`).join("")}${r.notes.length ? `<div class="calm" style="font-size:11px;margin-top:4px">${esc(r.notes.join("; "))}</div>` : ""}${liveLine(r)}${r.inspected && (r.state === "not ready" || r.state === "ready by conversion") && OPEN.has("rdy:" + r.vm) ? readyBox(d, r) : ""}</div><div>${readyBadge(d, r)}</div></div>`).join("") +
       '<div class="calm" style="font-size:11px">Make ready fixes a VM live in its guest, under a vCenter snapshot it reverts to if a step fails, or marks it for conversion by virt-v2v-in-place when it is restored for KVM.</div>'
     : '<div class="calm">readiness.json not written yet.</div>';
 }
@@ -747,15 +747,15 @@ function readyBox(d, r) {
 const INSPECTING = new Set();
 const READY_TAG = { "ready": "t", "ready by conversion": "t", "fixed, waiting for the next backup": "a", "fixing": "a", "not ready": "x" };
 function readyBadge(d, r) {
+  const busy = INSPECTING.has(r.vm) || d.actions.some((a) => a.kind === "engine-readiness" && (a.state === "running" || a.state === "queued") && a.summary === `readiness of ${r.vm}`);
+  if (busy) return '<span class="tag a" title="reading the newest snapshot with libguestfs">inspecting</span>';
   if (r.inspected) {
     const tag = `<span class="tag ${READY_TAG[r.state] || "x"}">${esc(r.state)}</span>`;
     // A live fix waits for a snapshot taken after it; Inspect again reads the newest one.
-    if (r.state === "fixed, waiting for the next backup") return `${tag}<br><button class="tag a" style="margin-top:6px" data-inspect="${esc(r.vm)}">Inspect again</button>`;
+    if (r.state === "ready" || r.state === "fixed, waiting for the next backup") return `${tag}<br><button class="tag a" style="margin-top:6px" data-inspect="${esc(r.vm)}">Inspect again</button>`;
     if (r.state === "not ready" || r.state === "ready by conversion") return `${tag}<br><button class="tag a" style="margin-top:6px" data-mkready="${esc(r.vm)}">${OPEN.has("rdy:" + r.vm) ? "Close" : r.state === "not ready" ? "Make ready" : "Change"}</button>`;
     return tag;
   }
-  const busy = INSPECTING.has(r.vm) || d.actions.some((a) => a.kind === "engine-readiness" && (a.state === "running" || a.state === "queued") && a.summary === `readiness of ${r.vm}`);
-  if (busy) return '<span class="tag a" title="reading the newest snapshot with libguestfs">inspecting</span>';
   return `<button class="tag a" data-inspect="${esc(r.vm)}" title="Read ${esc(r.vm)}'s newest snapshot for a Proxmox move. Read-only; about a minute.">Inspect</button>`;
 }
 

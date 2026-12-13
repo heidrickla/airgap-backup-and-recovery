@@ -1394,11 +1394,24 @@ fn derived_missing(r: &Value) -> Vec<Missing> {
 }
 
 fn readiness(v: &Value, fixes: &Value, points: &[PointView]) -> ReadinessView {
+    let mut latest = BTreeMap::<&str, &str>::new();
+    for p in points.iter().filter(|p| p.in_store) {
+        let name = p.snapshot.as_str();
+        latest
+            .entry(&p.vm)
+            .and_modify(|old| *old = name.max(*old))
+            .or_insert(name);
+    }
     let mut rows: Vec<ReadyRow> = v["vms"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(vm, r)| {
+            if let Some(name) = latest.remove(vm.as_str())
+                && r["snapshot"].as_str() != Some(name)
+            {
+                return uninspected(vm, name, fixes, "The latest backup needs a new inspection.");
+            }
             let missing: Vec<Missing> = match r["missing"].as_array() {
                 Some(a) => a
                     .iter()
@@ -1450,23 +1463,8 @@ fn readiness(v: &Value, fixes: &Value, points: &[PointView]) -> ReadinessView {
             row
         })
         .collect();
-    let seen: BTreeSet<String> = rows.iter().map(|r| r.vm.clone()).collect();
-    let known: BTreeSet<&String> = points
-        .iter()
-        .filter(|p| p.in_store)
-        .map(|p| &p.vm)
-        .collect();
-    for vm in known {
-        if !seen.contains(vm) {
-            let mut row = ReadyRow {
-                vm: vm.clone(),
-                verdict: "not inspected".into(),
-                notes: vec!["no readiness report yet".into()],
-                ..Default::default()
-            };
-            fix_fields(&mut row, &fixes["vms"][vm.as_str()]);
-            rows.push(row);
-        }
+    for (vm, name) in latest {
+        rows.push(uninspected(vm, name, fixes, "no readiness report yet"));
     }
     rows.sort_by(|a, b| a.vm.cmp(&b.vm));
     ReadinessView {
@@ -1474,6 +1472,18 @@ fn readiness(v: &Value, fixes: &Value, points: &[PointView]) -> ReadinessView {
         target: s(v, "target"),
         rows,
     }
+}
+
+fn uninspected(vm: &str, name: &str, fixes: &Value, note: &str) -> ReadyRow {
+    let mut row = ReadyRow {
+        vm: vm.into(),
+        snapshot: Some(name.into()),
+        verdict: "not inspected".into(),
+        notes: vec![note.into()],
+        ..Default::default()
+    };
+    fix_fields(&mut row, &fixes["vms"][vm]);
+    row
 }
 
 /// The readyfix.json fields of one card, and its state.
@@ -2275,6 +2285,31 @@ mod tests {
     /// snapshot taken after it is inspected (an Inspect of the old snapshot right after the fix
     /// still waits); then that snapshot's verdict decides. A conversion mark makes the card
     /// "ready by conversion"; a listed VM's live fix asks for its name.
+    #[test]
+    fn readiness_requires_the_newest_stored_point() {
+        let report = serde_json::json!({"vms": {
+            "a": {"verdict":"ready","snapshot":"01_a"},
+            "b": {"verdict":"not ready","snapshot":"01_b","live_fix_login":true},
+            "c": {"verdict":"ready","snapshot":"02_c","missing":[]},
+            "d": {"verdict":"ready"}
+        }});
+        let points =
+            ["02_a", "01_a", "02_b", "03_c", "02_c", "02_d", "02_e"].map(|name| PointView {
+                vm: name[3..].into(),
+                snapshot: name.into(),
+                in_store: name != "03_c",
+                ..Default::default()
+            });
+        let rows = readiness(&report, &Value::Null, &points).rows;
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            assert_eq!(row.snapshot.unwrap(), format!("02_{}", row.vm));
+            assert_eq!(row.ready, row.vm == "c");
+            assert_eq!(row.inspected, row.vm == "c");
+            assert!(!row.live_fix_login);
+        }
+    }
+
     #[test]
     fn readiness_cards_follow_the_live_fix_and_the_conversion_mark() {
         let _site = crate::site::TestSite::new(Some(r#"{"confirm_fix_vms": ["vault"]}"#));

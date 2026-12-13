@@ -206,6 +206,31 @@ async function main() {
     expect(errs.length === 0, "errors: " + errs.join(" | "));
   });
 
+  await check("ready backups can be reinspected and stale cards hide live repair controls", async () => {
+    const states = await evaluate(`(() => {
+      const r = {vm:"example", inspected:true, state:"ready", missing:[], notes:[]};
+      const d = {engine:{readiness:{rows:[r]}}, actions:[]};
+      const read = () => { renderReadiness(d); return document.querySelector("#rd").innerHTML; };
+      try {
+        const ready = read();
+        INSPECTING.add(r.vm);
+        const busy = read();
+        INSPECTING.delete(r.vm);
+        OPEN.add("rdy:" + r.vm);
+        r.inspected = false;
+        r.state = "not inspected";
+        return [ready, busy, read()];
+      } finally {
+        INSPECTING.delete(r.vm);
+        OPEN.delete("rdy:" + r.vm);
+        renderReadiness(D);
+      }
+    })()`);
+    expect(states[0].includes("Inspect again"), "ready VM cannot refresh its inspection");
+    expect(states[1].includes("inspecting") && !states[1].includes("data-inspect"), "duplicate inspection enabled");
+    expect(states[2].includes("data-inspect") && !states[2].includes("data-mkready") && !states[2].includes("Convert at restore"), "stale repair controls");
+  });
+
   await check("active backups show measured activity, historical estimates, and unavailable sources", async () => {
     const rows = await evaluate(`[...document.querySelectorAll(".backup-progress-row")].map((r) => r.innerText)`);
     expect(rows.some((r) => r.includes("Workstation") && r.includes("ETA unavailable") && r.includes("6.0 GB written") && r.includes("Local disk I/O")), JSON.stringify(rows));

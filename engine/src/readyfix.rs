@@ -1770,6 +1770,15 @@ pub fn fix(
     ))
 }
 
+fn require_latest(vm: &str, row: &Value, latest: &str) -> Res<()> {
+    if row["snapshot"].as_str() != Some(latest) {
+        return Err(format!(
+            "{vm}: inspect the latest backup {latest} before a live fix"
+        ));
+    }
+    Ok(())
+}
+
 fn readiness_row(vm: &str) -> Res<Value> {
     let path = Path::new(STATE_DIR).join("readiness.json");
     let v = read_json_shaped(&path, "an object with a vms object", |v| {
@@ -1789,7 +1798,17 @@ pub fn live(vm: &str, confirm: Option<&str>) -> Res<bool> {
         return Err(format!("{vm:?} is not a VM name"));
     }
     confirmed(vm, confirm)?;
+    let guard = crate::journal::job("ready-fix", None)?;
+    let result = live_locked(vm, &guard.id);
+    guard.end(result.is_ok(), result.as_ref().err().map(String::as_str));
+    result
+}
+
+// Keep the snapshot check and the guest change under the same engine lock.
+fn live_locked(vm: &str, job: &str) -> Res<bool> {
     let row = readiness_row(vm)?;
+    let latest = crate::bootcheck::latest(&crate::store::open_default()?, vm)?;
+    require_latest(vm, &row, &latest)?;
     match row["verdict"].as_str() {
         Some("ready") => {
             println!("{vm}: already ready; nothing to fix");
@@ -1828,16 +1847,13 @@ pub fn live(vm: &str, confirm: Option<&str>) -> Res<bool> {
     })?;
     let g = Govc::from_creds()?;
     let vc = GovcVc::with_login(&g, login);
-    let guard = crate::journal::job("ready-fix", None)?;
-    // Taken once the lock is held: the snapshot's time, from which reconcile's bound counts.
     let now = unix_now();
-    let mut t = Track::new(Journal::default_path(), &guard.id);
+    let mut t = Track::new(Journal::default_path(), job);
     let r = fix(&vc, &mut t, vm, &plan, now, &state_path());
     match &r {
         Ok(s) => println!("{s}"),
         Err(e) => log(e),
     }
-    guard.end(r.is_ok(), r.as_ref().err().map(String::as_str));
     r.map(|_| true)
 }
 

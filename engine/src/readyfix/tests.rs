@@ -5,6 +5,15 @@ use std::cell::RefCell;
 
 const VM: &str = "Wiki";
 
+#[test]
+fn live_fix_requires_the_latest_inspection() {
+    let mut row = linux_row();
+    assert!(require_latest(VM, &row, "02_Wiki").is_err());
+    row["snapshot"] = json!("01_Wiki");
+    assert!(require_latest(VM, &row, "02_Wiki").is_err());
+    assert!(require_latest(VM, &row, "01_Wiki").is_ok());
+}
+
 fn linux_row() -> Value {
     json!({
         "os": "linux", "verdict": "not ready",

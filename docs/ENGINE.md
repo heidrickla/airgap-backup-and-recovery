@@ -436,6 +436,8 @@ Results on 2026-11-16, read from the latest snapshot of each VM (Linux; no Windo
 
 ### Make ready
 
+Inspect the newest stored backup after every change. When a newer recovery point appears, the console asks for a new inspection and hides the old repair options. Inspect again also works on a ready VM. The engine checks the report against the newest snapshot under its job lock before applying a live fix.
+
 A VM that is not ready can be made ready by either of two routes. The console's Make ready button on its readiness card opens both under the card.
 
 Route a, the live fix: `airgap-engine ready-fix <vm> [--confirm <vm>]` (`readyfix.rs`) applies the fix of each missing item in the running guest through vCenter guest operations (VMware Tools), under a vCenter snapshot.
