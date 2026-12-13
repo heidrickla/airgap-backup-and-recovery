@@ -47,9 +47,11 @@ pub fn vm_points(entries: &[LsEntry]) -> BTreeMap<String, Vec<&LsEntry>> {
         }
     }
     out.retain(|_, files| {
-        files
-            .iter()
-            .any(|e| e.path.ends_with(".ovf") || e.path.ends_with(".vmdk"))
+        files.iter().any(|e| {
+            e.path.ends_with(".ovf")
+                || e.path.ends_with(".vmdk")
+                || e.path.ends_with(".ovf.uploading")
+        })
     });
     out
 }
@@ -525,7 +527,8 @@ mod tests {
             {"Path":"20261203-000000/photo.jpg","Size":44,"IsDir":false},
             {"Path":"20261204-000000/some.ovf","Size":-1,"IsDir":true},
             {"Path":"20261205-000000/guest/disk.vmdk","Size":0,"IsDir":false},
-            {"Path":"20261206-000000/guest.ovf","Size":9,"IsDir":false}
+            {"Path":"20261206-000000/guest.ovf","Size":9,"IsDir":false},
+            {"Path":"20261207-000000/guest.ovf.uploading","Size":9,"IsDir":false}
         ]"#,
         )
         .unwrap();
@@ -533,7 +536,7 @@ mod tests {
             let pts = vm_points(&entries);
             assert_eq!(
                 pts.keys().collect::<Vec<_>>(),
-                ["20261205-000000", "20261206-000000"]
+                ["20261205-000000", "20261206-000000", "20261207-000000"]
             );
             entries.rotate_left(1);
         }

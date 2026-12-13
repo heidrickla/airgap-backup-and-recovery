@@ -837,6 +837,7 @@ pub(crate) fn current() -> Option<Inventory> {
     if mtime(&format!("{ENGINE_STATE}/backups.json")).is_some_and(|time| time >= inv.generated) {
         refresh_points(&mut inv, snapshot_dir());
     }
+    crate::jobs::annotate_exports(&mut inv.b2, now());
     Some(inv)
 }
 

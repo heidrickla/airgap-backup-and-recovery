@@ -200,6 +200,10 @@ To retry a recorded failure or miss, open `Latest result` and choose `Retry unsu
 
 If a worker stops after dispatch could have started, the affected system shows `Outcome unknown`. Review the workload and its receipt. Airgap excludes it from automatic and manual retries for that run while the outcome is unknown. A later scheduled run can protect it again. A member whose dispatch never began stays eligible for a retry.
 
+A VM added to the daily job after its last run shows `Awaiting first scheduled backup` until the next trigger. Airgap checks the previous membership, saved job time, run history and timer. A missed trigger, earlier attempt or lost recovery point still raises an alert. Removing a VM from the job leaves its existing points available without a daily objective.
+
+The weekly image service receives the UTC attempt stamp in `AIRGAP_IMAGE_STAMP`. Use the same `YYYYMMDD-HHMMSS` folder name in the exporter. While that attempt runs, the console shows `Export in progress`. If it finishes after the last inventory, the image shows `Awaiting inventory` until the next listing. Only a matching complete export gets a link from the job to Restore. A failed transfer or an older overdue point still needs attention.
+
 ![Jobs with schedules, membership and member results](images/jobs.png)
 
 ## Primary storage and archive copies
@@ -243,7 +247,7 @@ Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storag
 
 1. Filter by `Missing from inventory` to find VM names absent from the latest successful VMware inventory. Check `Inventory uncertain` for duplicate names, case changes, templates and unavailable sources. Confirm the identity and any moves or renames in Inventory before deciding to retire a backup.
 2. Open `Point filters` to narrow the list to backups made before midnight on the selected Central date. Undated points are left out of a date search. Combine this with a system filter and choose individual points with incomplete images, active retention or a legal hold, unknown retention or hold status, or no match in the current store. Use `Clear filters` to return to all points. For the store comparison, a matching manifest name alone cannot verify the contents. Airgap pauses comparisons when their inputs are incomplete or stale.
-3. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
+3. Use `Pending images` for active transfers and exports awaiting inventory. `Incomplete images` lists interrupted or incomplete points separately. A complete listing confirms the descriptor and files are present. Use Verify to test a point. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
 5. `Export review` saves the matching points across all pages, active filters, source timestamps and bucket context as JSON. Each system retains its overall totals and date range. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
 

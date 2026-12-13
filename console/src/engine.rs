@@ -49,6 +49,7 @@ pub struct Files {
     pub json: BTreeMap<String, Value>,
     pub lines: BTreeMap<String, Vec<Value>>,
     pub notes: Vec<FileNote>,
+    bad_run_lines: usize,
 }
 
 impl Files {
@@ -78,6 +79,9 @@ pub fn load(dir: &Path) -> Files {
         };
         if name.ends_with(".jsonl") {
             let (rows, bad) = parse_jsonl(&text);
+            if *name == "runs.jsonl" {
+                f.bad_run_lines = bad;
+            }
             let detail = if bad > 0 {
                 format!("{} lines, {bad} unreadable and skipped", rows.len() + bad)
             } else {
@@ -653,6 +657,10 @@ pub struct EngineView {
     pub timers: Vec<TimerView>,
     /// VMs an engine backup or boot check may be asked for (the inventory's).
     pub vms: Vec<String>,
+    #[serde(skip)]
+    pub(crate) objective_vms: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub(crate) first_backup: Option<(i64, BTreeSet<String>)>,
     /// Remote workers a self-test may be asked for.
     pub workers: Vec<String>,
     pub instant: Vec<InstantView>,
@@ -691,13 +699,30 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
             .filter(|p| p.in_store && !p.media)
             .map(|p| p.vm.clone()),
     );
+    let now = timefmt::now();
+    let (objective_vms, first_backup) = if let Some(timer) = daily_timer(&timers) {
+        let site_vms = crate::site::string_list("vms").ok();
+        let history = backup_history(files, &points);
+        let mut known_vms = vms.clone();
+        known_vms.extend(history.iter().cloned());
+        known_vms.extend(site_vms.iter().flatten().cloned());
+        match crate::jobs::engine_enrollment(&known_vms) {
+            Some(enrollment) => {
+                let first = first_scheduled_backup(&enrollment, timer, files, &history, now);
+                (Some(enrollment.names), first)
+            }
+            None => (site_vms.map(|vms| vms.into_iter().collect()), None),
+        }
+    } else {
+        (None, None)
+    };
     let backends = backends(files);
     EngineView {
         present: !files.json.is_empty() || !files.lines.is_empty(),
         files: files.notes.clone(),
         store: store(files.get("backups.json")),
         runs: runs(files.rows("runs.jsonl")),
-        activity: activity(files.rows("runs.jsonl"), timefmt::now()),
+        activity: activity(files.rows("runs.jsonl"), now),
         transports: transports(files.get("transports.json")),
         proxies: proxies(files.json.get("proxies.json")),
         readiness: readiness(
@@ -728,6 +753,8 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
         mounts,
         timers,
         vms: vms.into_iter().collect(),
+        objective_vms,
+        first_backup,
         points,
         instant: instant(files.get("instant.json")),
         kvm_restores: kvm_restores(files.get("kvm-restores.json")),
@@ -1885,13 +1912,98 @@ fn backend_alert_kind(a: &str) -> String {
     a.split(':').next().unwrap_or(a).trim().to_string()
 }
 
-/// One asset row per VM with engine snapshots, placed after that VM's OVF row. Until the daily
-/// engine timer is enabled the rows carry no objective.
-pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
-    let scheduled = v
-        .timers
+fn daily_timer(timers: &[TimerView]) -> Option<&TimerView> {
+    timers.iter().find(|timer| {
+        timer.unit == "airgap-engine-backup.timer"
+            && matches!(timer.enabled.as_str(), "enabled" | "enabled-runtime")
+    })
+}
+
+fn backup_runs(files: &Files) -> impl Iterator<Item = &Value> {
+    files
+        .rows("runs.jsonl")
         .iter()
-        .any(|x| x.unit == "airgap-engine-backup.timer" && x.enabled == "enabled");
+        .chain(std::iter::once(&files.get("backups.json")["last_run"]))
+        .filter(|r| r.is_object() && crate::health::is_backup(r))
+}
+
+fn backup_history(files: &Files, points: &[PointView]) -> BTreeSet<String> {
+    let mut names: BTreeSet<_> = points
+        .iter()
+        .filter(|point| !point.media)
+        .map(|point| point.vm.clone())
+        .collect();
+    if let Some(vms) = files.get("backups.json")["vms"].as_object() {
+        names.extend(vms.keys().cloned());
+    }
+    for run in backup_runs(files) {
+        names.extend(strings(&run["requested"]));
+        names.extend(
+            run["vms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|vm| s(vm, "vm")),
+        );
+        names.extend(
+            strings(&run["retention"]["deleted"])
+                .iter()
+                .filter_map(|name| split_snapshot(name).map(|(_, vm)| vm.to_string())),
+        );
+    }
+    names
+}
+
+fn first_scheduled_backup(
+    enrollment: &crate::jobs::EngineEnrollment,
+    timer: &TimerView,
+    files: &Files,
+    history: &BTreeSet<String>,
+    now: i64,
+) -> Option<(i64, BTreeSet<String>)> {
+    let (previous, next, saved_at) = (timer.last?, timer.next?, enrollment.saved_at?);
+    if !timer.installed
+        || !(0 < previous && previous < saved_at && saved_at <= now && now < next)
+        || next - previous > RPO_ENGINE
+        || files.bad_run_lines > 0
+        || files.notes.iter().any(|note| {
+            matches!(note.file.as_str(), "runs.jsonl" | "backups.json") && note.state != "ok"
+        })
+    {
+        return None;
+    }
+    let mut names: BTreeSet<_> = enrollment.names.difference(history).cloned().collect();
+    // The previous invocation establishes what was scheduled before the definition changed.
+    // An engine run can omit preflight misses, while the managed batch records all its members.
+    match enrollment.previous.as_ref().ok()? {
+        Some((started, members))
+            if previous <= *started
+                && *started < saved_at
+                && *started - previous <= 60
+                && !members.is_empty() =>
+        {
+            names.retain(|vm| !members.contains(vm));
+        }
+        None if files.rows("runs.jsonl").iter().any(|run| {
+            crate::health::is_backup(run)
+                && run["job_request"].is_null()
+                && time(run, "started") == Some(previous)
+                && time(run, "finished").is_some_and(|end| previous <= end && end < saved_at)
+                && run["requested"].as_array().is_some_and(|vms| {
+                    !vms.is_empty()
+                        && vms
+                            .iter()
+                            .all(|vm| vm.as_str().is_some_and(|name| !name.is_empty()))
+                })
+        }) => {}
+        _ => return None,
+    }
+    Some((next, names))
+}
+
+/// Put engine rows after their image rows. Retained points remain visible after removal from a job.
+pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
+    let scheduled = daily_timer(&v.timers).is_some();
     let mut vms: BTreeSet<String> = v
         .points
         .iter()
@@ -1899,31 +2011,35 @@ pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
         .map(|p| p.vm.clone())
         .collect();
     if scheduled {
-        vms.extend(v.vms.iter().cloned());
+        match &v.objective_vms {
+            Some(enrolled) => vms.extend(enrolled.iter().cloned()),
+            None => vms.extend(v.vms.iter().cloned()),
+        }
     }
     for vm in vms {
         let pts: Vec<&PointView> = v
             .points
             .iter()
-            .filter(|p| p.vm == vm && p.in_store)
+            .filter(|p| p.vm == vm && p.in_store && !p.media)
             .collect();
         let newest = pts.iter().max_by_key(|p| p.time.unwrap_or(0));
         let last = newest.and_then(|p| p.time);
-        let (objective, state, note) = if scheduled {
-            let st = match last {
-                Some(l) if t - l <= RPO_ENGINE => "ok",
-                _ => "bad",
-            };
-            (Some(RPO_ENGINE), st.to_string(), snapshots(pts.len()))
-        } else {
-            (
-                None,
-                "off".to_string(),
-                format!(
-                    "{}; no objective until the daily engine timer is installed",
-                    snapshots(pts.len())
-                ),
-            )
+        let tracked = scheduled
+            && v.objective_vms
+                .as_ref()
+                .is_none_or(|enrolled| enrolled.contains(&vm));
+        let awaiting = pts.is_empty()
+            && v.first_backup
+                .as_ref()
+                .is_some_and(|(next, names)| t < *next && names.contains(&vm));
+        let objective = tracked.then_some(RPO_ENGINE);
+        let count = snapshots(pts.len());
+        let (state, note) = match (tracked, last, awaiting) {
+            (true, Some(last), _) if t - last <= RPO_ENGINE => ("ok", count),
+            (true, None, true) => ("pending", "Awaiting first scheduled backup".into()),
+            (true, _, _) => ("bad", count),
+            (false, _, _) if scheduled => ("off", format!("{count}; outside the engine schedule")),
+            (false, _, _) => ("off", format!("{count}; engine schedule is inactive")),
         };
         let row = Asset {
             name: vm.clone(),
@@ -1932,7 +2048,7 @@ pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
             points: pts.len(),
             target: "engine store".into(),
             objective_s: objective,
-            state,
+            state: state.into(),
             note,
             compression: ratio::label(newest.and_then(|p| p.dedup_ratio)),
             compression_note: newest
@@ -2857,6 +2973,166 @@ mod tests {
             b2.iter().find(|x| x.name == "CertManager").unwrap().state,
             "ok"
         );
+    }
+
+    fn first_backup_fixture() -> (Files, crate::jobs::EngineEnrollment, TimerView) {
+        let previous = timefmt::parse_iso("2026-12-13T07:00:00Z").unwrap();
+        let files = Files {
+            lines: BTreeMap::from([(
+                "runs.jsonl".into(),
+                vec![
+                    serde_json::json!({
+                        "started": previous - 86_400,
+                        "finished": previous - 85_000,
+                        "requested": ["failed"],
+                        "vms": [],
+                        "ok": false
+                    }),
+                    serde_json::json!({
+                        "started": previous,
+                        "finished": previous + 740,
+                        "requested": ["daily"],
+                        "vms": [{"vm": "daily", "ok": true}],
+                        "retention": {"deleted": ["20261130-070000_erased"]},
+                        "ok": true
+                    }),
+                ],
+            )]),
+            ..Default::default()
+        };
+        let enrollment = crate::jobs::EngineEnrollment {
+            names: ["new", "daily", "failed", "erased", "missing", "stale"]
+                .map(String::from)
+                .into(),
+            saved_at: Some(previous + 955),
+            previous: Ok(None),
+        };
+        let timer = TimerView {
+            unit: "airgap-engine-backup.timer".into(),
+            installed: true,
+            enabled: "enabled".into(),
+            last: Some(previous),
+            next: Some(previous + 86_400),
+            ..Default::default()
+        };
+        (files, enrollment, timer)
+    }
+
+    #[test]
+    fn engine_objectives_follow_enrollment_and_wait_only_for_the_first_trigger() {
+        let (files, enrollment, timer) = first_backup_fixture();
+        let now = enrollment.saved_at.unwrap() + 300;
+        let next = timer.next.unwrap();
+        let stored = |vm: &str, time| PointView {
+            vm: vm.into(),
+            time: Some(time),
+            in_store: true,
+            ..Default::default()
+        };
+        let points = vec![
+            stored("daily", now - 3_600),
+            stored("retained", now - RPO_ENGINE - 1),
+            stored("stale", now - RPO_ENGINE - 1),
+            PointView {
+                in_store: false,
+                ..stored("missing", now - 3_600)
+            },
+        ];
+        let history = backup_history(&files, &points);
+        let v = EngineView {
+            first_backup: first_scheduled_backup(&enrollment, &timer, &files, &history, now),
+            objective_vms: Some(enrollment.names),
+            timers: vec![timer],
+            points,
+            vms: vec!["image-only".into(), "retained".into()],
+            ..Default::default()
+        };
+        let mut assets = Vec::new();
+        merge_assets(&mut assets, &v, now);
+        let asset = |name| assets.iter().find(|a| a.name == name).unwrap();
+        let new = asset("new");
+        assert_eq!(new.state, "pending");
+        assert_eq!(new.note, "Awaiting first scheduled backup");
+        assert_eq!(
+            (new.points, new.last_good, new.objective_s),
+            (0, None, Some(RPO_ENGINE))
+        );
+        for name in ["failed", "erased", "missing", "stale"] {
+            assert_eq!(asset(name).state, "bad", "{name}");
+        }
+        assert_eq!(asset("daily").state, "ok");
+        assert_eq!(asset("retained").state, "off");
+        assert_eq!(asset("retained").points, 1);
+        assert_eq!(asset("retained").objective_s, None);
+        assert!(!assets.iter().any(|a| a.name == "image-only"));
+        assert!(v.vms.iter().any(|vm| vm == "image-only"));
+
+        assets.clear();
+        merge_assets(&mut assets, &v, next);
+        assert_eq!(
+            assets.iter().find(|a| a.name == "new").unwrap().state,
+            "bad"
+        );
+    }
+
+    #[test]
+    fn first_backup_requires_current_schedule_and_the_previous_membership() {
+        let (mut files, mut enrollment, mut timer) = first_backup_fixture();
+        let latest = timer.last.unwrap();
+        let next = timer.next.unwrap();
+        let now = enrollment.saved_at.unwrap() + 300;
+        let history = backup_history(&files, &[]);
+        let pending =
+            |enrollment: &crate::jobs::EngineEnrollment, timer: &TimerView, files: &Files, now| {
+                first_scheduled_backup(enrollment, timer, files, &history, now)
+            };
+
+        assert!(pending(&enrollment, &timer, &files, next).is_none());
+        timer.next = None;
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        timer.next = Some(latest + RPO_ENGINE + 1);
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        timer.next = Some(next);
+        timer.last = None;
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        timer.last = Some(latest);
+
+        enrollment.previous = Ok(Some((
+            latest + 1,
+            ["daily", "new"].map(String::from).into(),
+        )));
+        let (_, names) = pending(&enrollment, &timer, &files, now).unwrap();
+        assert!(
+            !names.contains("new"),
+            "a preflight miss was enrolled already"
+        );
+
+        enrollment.previous = Ok(Some((latest + 1, ["daily"].map(String::from).into())));
+        let (_, names) = pending(&enrollment, &timer, &files, now).unwrap();
+        assert!(names.contains("new"));
+
+        enrollment.previous = Err("invalid batch".into());
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        enrollment.previous = Ok(None);
+        files.bad_run_lines = 1;
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        files.bad_run_lines = 0;
+
+        enrollment.saved_at = Some(latest - 1);
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        enrollment.saved_at = Some(latest + 955);
+        let run = &mut files.lines.get_mut("runs.jsonl").unwrap()[1];
+        let requested = std::mem::replace(&mut run["requested"], serde_json::json!([]));
+        assert!(pending(&enrollment, &timer, &files, now).is_none());
+        files.lines.get_mut("runs.jsonl").unwrap()[1]["requested"] = requested;
+
+        timer.last = Some(next);
+        timer.next = Some(next + 86_400);
+        assert!(pending(&enrollment, &timer, &files, next + 1).is_none());
+        enrollment.saved_at = Some(next + 60);
+        assert!(pending(&enrollment, &timer, &files, next + 90).is_none());
+        enrollment.previous = Ok(Some((latest + 1, ["daily"].map(String::from).into())));
+        assert!(pending(&enrollment, &timer, &files, next + 90).is_none());
     }
 
     #[test]

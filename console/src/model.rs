@@ -94,8 +94,18 @@ pub struct VmAsset {
     pub points: Vec<VmPoint>,
 }
 
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportStatus {
+    Uploading,
+    AwaitingListing,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct VmPoint {
+    /// A live observation, never a persisted substitute for listing evidence.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub export_status: Option<ExportStatus>,
     pub stamp: String,
     pub time: i64,
     pub bytes: u64,

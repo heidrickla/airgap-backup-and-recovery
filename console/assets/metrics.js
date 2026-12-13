@@ -263,7 +263,7 @@ const renderPoints = (() => {
     const out = [];
     for (const v of inv.b2.vms)
       for (const p of v.points)
-        out.push({ type: "vm", time: p.time, title: v.name, sub: p.stamp, size: gb(p.bytes), loc: inB2(`${v.name}/${p.stamp}`), done: p.complete ? tag("t", "complete") : p.complete === false ? tag("a", "incomplete", "a file the .ovf names is missing or has no size") : tag("g", "unknown", "B2 could not be read for it"), pt: { vm: v.name, point: p.stamp } });
+        out.push({ type: "vm", time: p.time, title: v.name, sub: p.stamp, size: gb(p.bytes), loc: inB2(`${v.name}/${p.stamp}`), done: vmTransferLabel(p) ? tag("pending", vmTransferLabel(p)) : p.complete ? tag("t", "complete") : p.complete === false ? tag("a", "incomplete", "a file the .ovf names is missing or has no size") : tag("g", "unknown", "B2 could not be read for it"), pt: { vm: v.name, point: p.stamp } });
     const target = bucketOf("B2_AIRGAP");
     for (const p of enginePoints(d))
       out.push({ type: "engine", time: p.time || 0, title: p.vm, sub: p.run, size: "shared", sizeTip: `Snapshots share deduplicated chunks; this run stored ${p.stored_bytes != null ? gb(p.stored_bytes) : "?"} new of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}.`, loc: `${E.store?.path || "Engine store"}${target ? ` (B2 target ${target})` : ""}`, done: tag(p.ok === false ? "x" : inferred ? "a" : "t", p.ok === false ? "failed" : inferred ? "in store, inferred" : "in store", inferred ? "The store was not listed; membership comes from the engine's state files." : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : ""), pt: { snapshot: p.snapshot } });
@@ -306,11 +306,11 @@ const renderPoints = (() => {
     const change = growth == null ? "size change unknown" : (growth < 0 ? "-" : "+") + tb(Math.abs(growth));
     const recent = t.added_points_30d == null ? "unknown" : `${n0(t.added_points_30d)} ${t.added_short}, ${change}`;
     const state = t.state === "ok" ? tag("t","on schedule") : ["warn","bad"].includes(t.state)
-      ? tag(t.state === "bad" ? "x" : "a","stale") : tag("g","no objective");
+      ? tag(t.state === "bad" ? "x" : "a","stale") : t.state === "pending" ? tag("pending","pending") : tag("g","no objective");
     return `<section data-rptype="${esc(t.id)}">
       <h3><span class="swatch" style="background:${rpColor(t.id)}"></span>${esc(t.label)} ${state}</h3>
       <dl>
-        <dt>Points</dt><dd>${t.count?.value == null ? "" : n0(t.count.value)} ${mTag(t.count,now)}</dd>
+        <dt>${t.id==="vm" ? "Complete points" : "Points"}</dt><dd>${t.count?.value == null ? "" : n0(t.count.value)} ${mTag(t.count,now)}</dd>
         <dt>Size</dt><dd title="${esc(t.bytes_note)}">${esc(size)} ${t.bytes?.value == null ? "" : mTag(t.bytes,now)}</dd>
         <dt>Oldest</dt><dd>${t.oldest ? esc(when(t.oldest)) : "Unknown"}</dd>
         <dt>Newest</dt><dd>${t.newest ? esc(when(t.newest)) : "Unknown"}</dd>

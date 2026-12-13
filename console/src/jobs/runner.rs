@@ -278,12 +278,14 @@ fn perform(row: &mut Entry, route: &Route, log: &mut Log) {
     }
 }
 
-fn export(name: &str, log: &mut Log) -> Res<String> {
+fn export(name: &str, stamp: &str, log: &mut Log) -> Res<String> {
     if !crate::validate::name_ok(name, 64) {
         return Err("Invalid export VM name".into());
     }
     let mut command = sys::cmd("/opt/backups/run.sh")?;
-    command.args(["--vms", name]);
+    command
+        .args(["--vms", name])
+        .env("AIRGAP_IMAGE_STAMP", stamp);
     stream_redacted(&mut command, log, &sys::cred_values()?)?;
     Ok("Image export finished".into())
 }
@@ -437,7 +439,15 @@ fn process(
                 publish(id, b, &[i])?;
                 let row = &mut b.results[i];
                 if id == IMAGE {
-                    row.complete(export(&row.member.name, log));
+                    let stamp = crate::timefmt::stamp(row.attempt);
+                    let result = export(&row.member.name, &stamp, log);
+                    if result.is_ok() {
+                        row.point = Some(Point::Vm {
+                            id: stamp,
+                            finished: now(),
+                        });
+                    }
+                    row.complete(result);
                 } else {
                     perform(row, &route, log);
                 }

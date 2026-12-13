@@ -148,6 +148,52 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
     });
     expect(r.join()==="before",JSON.stringify(r));
   });
+  await check("Pending images cannot be mistaken for incomplete or usable backups",async()=>{
+    const r=await js(()=>{
+      const d=structuredClone(D);
+      const name="Lab gateway", stamp="20261116-034300";
+      const vm=d.inventory.b2.vms.find(v=>v.name===name);
+      const prior=vm.points.find(p=>p.complete);
+      const pending={stamp,time:d.now-60,bytes:72500,files:1,complete:false,export_status:"uploading"};
+      const link=jobOutcome({member:{name},state:"done",point:{kind:"vm",id:prior.stamp}});
+      const absent=jobOutcome({member:{name},state:"done",point:{kind:"vm",id:"other"}});
+      const partial=jobOutcome({member:{name},state:"done",point:{kind:"vm",id:vm.points.find(p=>!p.complete).stamp}});
+      const failed=jobOutcome({member:{name},state:"failed",point:{kind:"vm",id:prior.stamp}});
+      const selected=document.createElement("div");
+      selected.innerHTML=link;
+      const marker=JSON.parse(selected.querySelector("[data-jb-point]").dataset.jbPoint);
+      vm.points.push(pending);
+      const model=archiveModel(d,d.now);
+      const points=evidence=>arRows(model,{...arScope(),query:name,point_evidence:evidence}).flatMap(row=>row.points);
+      const image=points("pending")[0];
+      const chosen=pointsOf(d,"vm").find(p=>p.key===name+"|"+stamp);
+      const progress=actionsFor(d,"vm",chosen);
+      const summary=model.rows.find(row=>row.name===name);
+      const row=arDetail(summary,image);
+      pending.export_status="awaiting_listing";
+      const refresh=pointsOf(d,"vm").find(p=>p.key===name+"|"+stamp);
+      const waiting=actionsFor(d,"vm",refresh);
+      const older=points("incomplete");
+      const asset={name,kind:"VM image",state:"pending",note:"Image export in progress"};
+      try {
+        renderKpis(D);
+        const base=$("k-points").textContent;
+        renderKpis(d);
+        const same=base===$("k-points").textContent;
+        renderPosture({assets:[asset,{name:"A",state:"ok"}]});
+        const dot=$("legend").querySelector(".d-pending");
+        const ring=$("ring-n").textContent;
+        return {same,ring,mark:!!dot && dot.parentElement.textContent.includes("Pending") &&
+          $("rpo-list").textContent.includes(asset.note) && $("legend").querySelector(".d-bad").parentElement.querySelector("strong").textContent==="0",
+          exact:marker[0]==="vm" && marker[1]===name+"|"+prior.stamp && !(absent+partial+failed).includes("data-jb-point"),
+          visible:image.id===stamp && arEvidence(image).includes("Export in progress") && !row.includes("Open in Restore"),
+          older:older.length===1 && older[0].id!==stamp && summary.incomplete===1 && summary.pending===1,
+          safe:progress.includes("Export in progress") && waiting.includes("Awaiting inventory") &&
+               !progress.includes("data-ra") && !waiting.includes("data-ra")};
+      } finally {renderPosture(D);renderKpis(D);}
+    });
+    expect(r.exact && r.same && r.visible && r.older && r.safe && r.mark && r.ring==="1/2",JSON.stringify(r));
+  });
   await check("Point evidence filters require a current listing and keep unknown retention visible",async()=>{
     const r=await js(()=>{
       const d=structuredClone(D), fresh=archiveModel(d,d.now);

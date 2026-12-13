@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::Path,
     process::ExitCode,
 };
@@ -138,11 +139,16 @@ fn lock() -> Res<fs::File> {
     Ok(f)
 }
 fn read() -> Res<Jobs> {
-    let bytes = match fs::read(FILE) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Jobs::new()),
+    Ok(read_saved()?.map_or_else(Jobs::new, |(jobs, _)| jobs))
+}
+fn read_saved() -> Res<Option<(Jobs, Option<i64>)>> {
+    let mut file = match fs::File::open(FILE) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let jobs: Jobs = serde_json::from_slice(&bytes)
         .map_err(|_| "Cannot read saved jobs. No change was made.")?;
     if jobs
@@ -151,8 +157,54 @@ fn read() -> Res<Jobs> {
     {
         return Err("Invalid saved job identifier".into());
     }
-    Ok(jobs)
+    // Read the time from the same file descriptor as the atomic job definition.
+    let saved_at = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| i64::try_from(t.as_secs()).ok());
+    Ok(Some((jobs, saved_at)))
 }
+
+pub(crate) struct EngineEnrollment {
+    pub names: BTreeSet<String>,
+    pub saved_at: Option<i64>,
+    pub previous: Res<Option<(i64, BTreeSet<String>)>>,
+}
+
+pub(crate) fn engine_enrollment(known_vms: &BTreeSet<String>) -> Option<EngineEnrollment> {
+    let (mut jobs, saved_at) = read_saved().ok()??;
+    let job = jobs.remove(ENGINE)?;
+    let routes = access::resolve(&job.members, access::Resolution::Save(&job.members)).ok();
+    let names = job
+        .members
+        .into_iter()
+        .enumerate()
+        .filter_map(
+            |(index, member)| match routes.as_ref().and_then(|r| r.get(index)) {
+                Some(Ok(Route::Engine)) => Some(member.name),
+                Some(Ok(_)) => None,
+                _ if known_vms.contains(&member.name) => Some(member.name),
+                _ => None,
+            },
+        )
+        .collect();
+    let previous = runner::load(ENGINE).map(|batch| {
+        batch.map(|b| {
+            (
+                b.started,
+                b.results.into_iter().map(|r| r.member.name).collect(),
+            )
+        })
+    });
+    Some(EngineEnrollment {
+        names,
+        saved_at,
+        previous,
+    })
+}
+
 fn write(jobs: &Jobs) -> Res<()> {
     sys::write_atomic(
         FILE,
@@ -599,6 +651,53 @@ pub fn retry(instance: &str) -> ExitCode {
 pub fn dispatch() -> ExitCode {
     exit(runner::dispatch())
 }
+/// Join the current weekly worker to the same VM and the same dated folder.
+/// Never persist this observation or promote it to a complete recovery point.
+pub(crate) fn annotate_exports(b2: &mut crate::model::B2, t: i64) {
+    if let Ok(Some(batch)) = runner::load(IMAGE) {
+        mark_exports(b2, &batch, t);
+    }
+}
+
+fn mark_exports(b2: &mut crate::model::B2, batch: &batch::Batch, t: i64) {
+    use crate::model::ExportStatus;
+    use batch::{Point, State};
+    let Some(listed) = b2.listed_at else { return };
+    if !b2.listed || !(0..=crate::serve::api::INVENTORY_STALE_S).contains(&t.saturating_sub(listed))
+    {
+        return;
+    }
+    for vm in &mut b2.vms {
+        let Some(p) = vm.points.iter_mut().max_by_key(|p| p.time) else {
+            continue;
+        };
+        if p.complete != Some(false)
+            || p.time <= 0
+            || p.time > listed
+            || p.stamp != crate::timefmt::stamp(p.time)
+        {
+            continue;
+        }
+        let Some(row) = batch
+            .results
+            .iter()
+            .find(|r| r.member.name == vm.name && r.attempt == p.time)
+        else {
+            continue;
+        };
+        p.export_status = match (&row.state, &row.point) {
+            (State::Running, _) if row.worker.is_some() => Some(ExportStatus::Uploading),
+            // This listing predates completion. Any newer observation takes precedence.
+            (State::Done, Some(Point::Vm { id, finished }))
+                if id == &p.stamp && (listed..=t).contains(finished) =>
+            {
+                Some(ExportStatus::AwaitingListing)
+            }
+            _ => None,
+        };
+    }
+}
+
 pub fn alerts() -> Vec<crate::model::Alert> {
     runner::alerts()
 }

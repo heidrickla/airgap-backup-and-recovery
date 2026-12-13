@@ -1,4 +1,96 @@
 use super::*;
+
+#[test]
+fn weekly_progress_requires_fresh_matching_worker_or_unlisted_publication() {
+    use crate::model::{B2, ExportStatus, VmAsset, VmPoint};
+    use batch::{Batch, Point, State, Worker};
+    let stamp = crate::timefmt::stamp(1800000000);
+    let mut b = Batch::start(&sample_job(), true, 1800000000, None);
+    let worker = Worker::current().unwrap();
+    b.results[0].begin(1800000000, Some(&worker));
+    let base = B2 {
+        listed: true,
+        listed_at: Some(1800000700),
+        vms: vec![VmAsset {
+            name: "guest-0".into(),
+            points: vec![VmPoint {
+                time: 1800000000,
+                stamp: stamp.clone(),
+                complete: Some(false),
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    };
+    let status = |b: &Batch, data: &B2, t| {
+        let mut v = data.clone();
+        mark_exports(&mut v, b, t);
+        let p = &v.vms[0].points[0];
+        assert_eq!(p.complete, data.vms[0].points[0].complete);
+        let saved = serde_json::to_value(p).unwrap();
+        assert!(
+            serde_json::from_value::<VmPoint>(saved)
+                .unwrap()
+                .export_status
+                .is_none()
+        );
+        p.export_status
+    };
+    let t = 1800000800;
+    assert_eq!(status(&b, &base, t), Some(ExportStatus::Uploading));
+    assert_eq!(status(&b, &base, t + 3600), None);
+    assert_eq!(status(&b, &base, t - 200), None);
+    for change in 0..8 {
+        let mut data = base.clone();
+        match change {
+            0 => data.listed = false,
+            1 => data.listed_at = None,
+            2 => data.listed_at = Some(1799999999),
+            3 => data.vms[0].name = "other".into(),
+            4 => data.vms[0].points[0].stamp = crate::timefmt::stamp(1800000001),
+            5 => data.vms[0].points[0].complete = Some(true),
+            6 => data.vms[0].points[0].complete = None,
+            _ => data.vms[0].points.push(VmPoint {
+                time: t,
+                ..Default::default()
+            }),
+        }
+        assert_eq!(status(&b, &data, t), None, "case {change}");
+    }
+    let mut stopped = b.clone();
+    stopped.settle_workers(|_| true);
+    assert_eq!(status(&stopped, &base, t), None);
+    b.results[0].update(State::Failed, "Transfer failed");
+    assert_eq!(status(&b, &base, t), None);
+    b.results[0].complete(Ok("Done".into()));
+    assert_eq!(status(&b, &base, t), None);
+    for (id, finished) in [
+        (stamp.clone(), t + 1),
+        ("other".into(), t),
+        (stamp.clone(), t - 101),
+    ] {
+        b.results[0].point = Some(Point::Vm { id, finished });
+        assert_eq!(status(&b, &base, t), None);
+    }
+    b.results[0].point = Some(Point::Vm {
+        id: stamp.clone(),
+        finished: t,
+    });
+    let saved = b.document(t).unwrap();
+    assert_eq!(saved["results"][0]["point"]["id"], stamp);
+    let mut restored: Batch = serde_json::from_value(saved).unwrap();
+    assert_eq!(
+        status(&restored, &base, t),
+        Some(ExportStatus::AwaitingListing)
+    );
+    let mut after = base.clone();
+    after.listed_at = Some(t + 1);
+    assert_eq!(status(&restored, &after, t + 2), None);
+    restored.results[0].begin(t + 3, Some(&worker));
+    assert!(restored.results[0].point.is_none());
+    assert_eq!(status(&restored, &base, t + 4), None);
+}
+
 #[test]
 fn changed_schedule_or_membership_invalidates_an_open_editor() {
     let mut j = Job {

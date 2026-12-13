@@ -479,8 +479,12 @@ async function main() {
       expect(b.includes(want), "the Backblaze page lacks " + JSON.stringify(want));
     await evaluate(`go("points")`);
     const p = await evaluate(`document.getElementById("v-points").textContent`);
-    for (const want of ["script default", "in effect", "size unknown", "31 versions", "2 retained", "Repository mirrors: unknown (a mirror's size could not be read)"])
+    for (const want of ["script default", "in effect", "size unknown", "31 versions", "Repository mirrors: unknown (a mirror's size could not be read)"])
       expect(p.includes(want), "the points page lacks " + JSON.stringify(want));
+    const vm = await evaluate('document.querySelector("#rp-types [data-rptype=vm]").textContent');
+    // This VM has one complete export and one interrupted transfer.
+    expect(vm.includes("Complete points") && vm.includes("1 retained") && !vm.includes("2 retained"),
+      "a partial upload counted as retained: " + vm);
     const titles = await evaluate(`[...document.querySelectorAll("#rp-types [title]")].map((e) => e.title).join("\\n")`);
     for (const want of ["over the whole history", "points pruned since are not seen", "the effective value is not recorded"])
       expect(titles.includes(want), "no hover says " + JSON.stringify(want));
@@ -819,7 +823,14 @@ async function main() {
       await s("Emulation.setEmulatedMedia",{features:[]});
     }
   });
-  await testJobs(controls);
+  const serve=change=>{
+    const previous=overview;
+    const extended=JSON.parse(previous);
+    change(extended);
+    overview=JSON.stringify(extended);
+    return ()=>{ overview=previous; };
+  };
+  await testJobs(controls,serve);
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testRefreshFocus(controls);
@@ -829,13 +840,7 @@ async function main() {
   await testRestoreHa(controls);
   await testStagedVm(controls);
   overview=withArchive(overview);
-  await testArchive(controls,change=>{
-    const previous=overview;
-    const extended=JSON.parse(previous);
-    change(extended);
-    overview=JSON.stringify(extended);
-    return ()=>{ overview=previous; };
-  });
+  await testArchive(controls,serve);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

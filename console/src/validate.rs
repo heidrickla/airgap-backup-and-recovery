@@ -707,6 +707,9 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             .iter()
             .find(|p| p.stamp == point)
             .ok_or(format!("no point {point} for {vm}"))?;
+        if p.export_status.is_some() {
+            return Err(format!("{vm} {point} is awaiting publication in inventory"));
+        }
         if need_complete && p.complete != Some(true) {
             return Err(format!("{vm} {point} is not a complete export"));
         }
@@ -1226,6 +1229,20 @@ mod tests {
                 point: "20261115-110005".into()
             })
             .is_ok()
+        );
+        // Only settled points accept verification. An incomplete image can be
+        // diagnosed, but a transfer in progress must finish first.
+        let mut pending = inv();
+        pending.b2.vms[0].points[1].export_status = Some(crate::model::ExportStatus::Uploading);
+        assert!(
+            validate(
+                &req(Action::VerifyVm {
+                    vm: "CertManager".into(),
+                    point: "20261108-231112".into()
+                }),
+                &pending
+            )
+            .is_err()
         );
         // An incomplete export is never staged or deployed, but may be verified.
         assert!(

@@ -16,6 +16,10 @@ pub(super) enum Receipt {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(super) enum Point {
+    Vm {
+        id: String,
+        finished: i64,
+    },
     Engine {
         id: String,
     },
@@ -128,6 +132,7 @@ impl Entry {
 
     pub fn begin(&mut self, t: i64, worker: Option<&Worker>) {
         self.attempt = t;
+        self.point = None;
         self.update(State::Running, "Backup started");
         self.worker = worker.cloned();
     }

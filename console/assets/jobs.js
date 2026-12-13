@@ -91,8 +91,10 @@ function jobOutcome(entry) {
   if (!entry) return "";
   const marker = entry.point;
   const kind = marker?.kind === "workstation" ? "tree" : marker?.kind;
-  const pointId = kind === "tree" ? entry.member.source + "|" + marker.id : marker?.id;
-  const point = marker && pointsOf(D || JOBS_UI.data,kind).find(p => p.key === pointId);
+  const pointId = kind === "tree" ? entry.member.source + "|" + marker.id :
+    kind === "vm" ? entry.member.name + "|" + marker.id : marker?.id;
+  const point = marker && pointsOf(D || JOBS_UI.data,kind).find(p => p.key === pointId &&
+    (kind !== "vm" || (entry.state === "done" && p.raw.complete === true && !p.raw.export_status)));
   const receipt = /^\d{8}T\d{6}-[a-f0-9]{6}$/.test(entry.retry_action || "") ? entry.retry_action : null;
   return `${point ? `<button type="button" class="g" data-jb-point="${esc(JSON.stringify([kind,point.key]))}">${marker.kind==="tree" ? "Observed recovery point" : "Recovery point"} <span class="jb-sr">${esc(entry.member.name)}</span></button>` : ""}
     ${receipt ? `<button type="button" class="g" data-jb-receipt="${esc(receipt)}" data-jb-member="${esc(entry.member.name)}">Retry receipt <span class="jb-sr">${esc(entry.member.name)}</span></button>` : ""}`;

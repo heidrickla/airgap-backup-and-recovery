@@ -51,7 +51,7 @@ function archiveModel(d, now) {
     const row=groups("VM",vm.name);
     row.complete &&= imagesFresh;
     for (const p of vm.points) row.points.push({kind:"VM image",id:p.stamp,time:p.time,bytes:p.bytes,
-      bucket:imageBucket,files:p.files,complete:p.complete,listed:image.listed_at,current:imagesFresh});
+      bucket:imageBucket,files:p.files,complete:p.complete,export_status:imagesFresh?p.export_status:undefined,listed:image.listed_at,current:imagesFresh});
   }
   for (const p of image.vcenter || []) {
     const row=groups("Appliance","vCenter");
@@ -117,13 +117,15 @@ function archiveModel(d, now) {
     row.imageBytes=null;
     row.remote=0;
     row.incomplete=0;
+    row.pending=0;
     row.complete &&= coverage;
     for (const p of row.points) {
       if (!row.complete) p.where=null;
       if (p.where==="Absent from current store") row.remote++;
       if (p.kind==="VM image") {
         row.imageBytes=(row.imageBytes || 0)+p.bytes;
-        if (p.complete===false) row.incomplete++;
+        if (vmTransferLabel(p)) row.pending++;
+        else if (p.complete===false) row.incomplete++;
         counts.images++;
       }
       if (p.kind==="VM manifest") counts.manifests++;
@@ -162,7 +164,7 @@ function archiveModel(d, now) {
 // are attached to these controls. Open in Restore only navigates to an existing point.
 function arEvidence(p) {
   const evidence=p.current ? [] : ["Last known"];
-  if (p.kind==="VM image") evidence.push(p.complete===true ? "Complete" : p.complete===false ? "Incomplete" : "Completeness unknown");
+  if (p.kind==="VM image") evidence.push(vmTransferLabel(p) || (p.complete===true ? "Complete" : p.complete===false ? "Incomplete" : "Completeness unknown"));
   else if (p.kind==="vCenter archive") evidence.push("Appliance export");
   else {
     if (p.where) evidence.push(p.where);
@@ -198,6 +200,7 @@ function arRow(row, open) {
   const count=n0(row.points.length)+(row.points.length===row.point_count ? "" : " of "+n0(row.point_count));
   if (row.imageBytes!=null) parts.push(arSize(row.imageBytes)+" in images");
   if (row.remote) parts.push(n0(row.remote)+" outside current store");
+  if (row.pending) parts.push(n0(row.pending)+" pending");
   if (row.incomplete) parts.push(n0(row.incomplete)+" incomplete");
   const status=row.match || (row.complete ? "Listed" : "Last known");
   const state=row.unmatched || row.unknown || !row.complete || row.incomplete ? "warn" : "";
@@ -252,7 +255,8 @@ function arScope() {
 function arMatchesEvidence(p, evidence, now) {
   if (evidence==="all") return true;
   if (evidence==="remote") return p.where==="Absent from current store";
-  if (evidence==="incomplete") return p.current && p.kind==="VM image" && p.complete===false;
+  if (evidence==="pending") return p.current && p.kind==="VM image" && !!vmTransferLabel(p);
+  if (evidence==="incomplete") return p.current && p.kind==="VM image" && p.complete===false && !vmTransferLabel(p);
   if (p.kind==="VM image" || p.kind==="vCenter archive") return false;
   if (evidence==="protected") return p.current && (p.legal_hold===true || p.retain_until>now);
   return !p.current || (p.retention_mode!=="none" && p.retain_until==null) || p.legal_hold==null;

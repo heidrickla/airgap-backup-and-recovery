@@ -244,7 +244,7 @@ function pointsOf(d, kind) {
   const inv = d.inventory;
   const tag = (cls, text) => `<span class="tag ${cls}">${esc(text)}</span>`;
   if (kind === "vm")
-    return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: p.complete ? tag("t", "complete") : tag("a", p.complete===false?"incomplete":"unknown"), raw: { vm: v.name, point: p.stamp, complete: p.complete, ratio: p.ratio } })));
+    return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: vmTransferLabel(p) ? tag("pending", vmTransferLabel(p)) : p.complete ? tag("t", "complete") : tag("a", p.complete===false?"incomplete":"unknown"), raw: { vm: v.name, point: p.stamp, complete: p.complete, export_status: p.export_status, ratio: p.ratio } })));
   if (kind==="media") return enginePoints(d).filter(p=>p.media).map(p=>({key:p.snapshot,time:p.time,title:p.vm,sub:p.snapshot,size:gb(p.stored_bytes),tags:"",raw:p}));
   if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
     (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
@@ -461,6 +461,7 @@ function actionsFor(d, kind, p) {
   const btn = (a, label, cls, off) => `<button class="${cls || ""}" data-ra="${a}"${off ? ` disabled title="${esc(off)}"` : ""}>${esc(label)}</button>`;
   let body = "";
   if (kind === "vm") {
+    if (vmTransferLabel(r)) return head + `<p class="calm" role="status">${esc(vmTransferLabel(r))}. Recovery actions become available after inventory confirms the export.</p>`;
     const inc = r.complete ? "" : "Only complete points can be staged or deployed.";
     const copies=stagedImages(d).filter(s=>s.vm===r.vm && s.point===r.point);
     body =

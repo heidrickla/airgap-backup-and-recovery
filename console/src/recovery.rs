@@ -181,8 +181,9 @@ fn span(times: impl Iterator<Item = i64>) -> (Option<i64>, Option<i64>) {
 fn state_of(assets: &[Asset], kind: &str) -> (String, Vec<String>) {
     let mine: Vec<&Asset> = assets.iter().filter(|a| a.kind == kind).collect();
     let rank = |s: &str| match s {
-        "bad" => 3,
-        "warn" => 2,
+        "bad" => 4,
+        "warn" => 3,
+        "pending" => 2,
         "ok" => 1,
         _ => 0,
     };
@@ -193,7 +194,7 @@ fn state_of(assets: &[Asset], kind: &str) -> (String, Vec<String>) {
         .unwrap_or("off");
     let stale = mine
         .iter()
-        .filter(|a| rank(&a.state) >= 2)
+        .filter(|a| matches!(a.state.as_str(), "bad" | "warn"))
         .map(|a| a.name.clone())
         .collect();
     (worst.to_string(), stale)
@@ -223,7 +224,9 @@ pub fn summary(
     let partly = "a part could not be read";
 
     let b2 = read(inv.b2.listed_at, "B2 listing", INVENTORY_EVERY, unlisted);
-    let vm: Vec<_> = inv.b2.vms.iter().flat_map(|v| &v.points).collect();
+    // Partial files consume capacity but cannot contribute a recovery date.
+    let images: Vec<_> = inv.b2.vms.iter().flat_map(|v| &v.points).collect();
+    let vm: Vec<_> = images.iter().filter(|p| p.complete == Some(true)).collect();
     let recent: Vec<_> = vm.iter().filter(|p| p.time >= since).collect();
     let (oldest, newest) = span(vm.iter().map(|p| p.time));
     let (state, stale) = state_of(assets, "VM image");
@@ -231,8 +234,10 @@ pub fn summary(
         id: "vm",
         label: "VM images in B2",
         count: b2.and(Some(vm.len()), ""),
-        bytes: b2.and(Some(vm.iter().map(|p| p.bytes).sum()), ""),
-        bytes_note: "encrypted OVF exports as listed in B2".into(),
+        bytes: b2.and(Some(images.iter().map(|p| p.bytes).sum()), ""),
+        bytes_note:
+            "Size includes all listed OVF files. Dates and counts include only complete images"
+                .into(),
         oldest,
         newest,
         retention: r.vm.short.clone(),
@@ -526,12 +531,14 @@ mod tests {
                     stamp: "a".into(),
                     time: T - 40 * DAY,
                     bytes: 3_000,
+                    complete: Some(true),
                     ..Default::default()
                 },
                 VmPoint {
                     stamp: "b".into(),
                     time: T - DAY,
                     bytes: 1_000,
+                    complete: Some(true),
                     ..Default::default()
                 },
             ],
@@ -648,6 +655,20 @@ mod tests {
             e.growth_note
         );
         assert_eq!(e.retention_basis, "effective");
+    }
+
+    #[test]
+    fn incomplete_images_only_count_toward_capacity() {
+        let (mut inv, ev) = fixture();
+        for complete in [None, Some(false)] {
+            inv.b2.vms[0].points[1].complete = complete;
+            let v = summary(&inv, &ev, &[], T, &fixed());
+            let vm = by(&v, "vm");
+            assert_eq!(vm.bytes.value, Some(4000));
+            assert_eq!(vm.count.value, Some(1));
+            assert_eq!(vm.newest, Some(T - 40 * DAY));
+            assert_eq!(vm.growth_bytes_30d, Some(0));
+        }
     }
 
     #[test]

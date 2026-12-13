@@ -27,7 +27,7 @@ pub const RPO_VCENTER: i64 = 8 * DAY;
 pub const RPO_MIRRORS: i64 = 2 * DAY;
 pub const RPO_HA: i64 = 2 * DAY;
 pub const RPO_CA: i64 = 2 * DAY;
-const INVENTORY_STALE_S: i64 = 40 * 60;
+pub(crate) const INVENTORY_STALE_S: i64 = 40 * 60;
 
 /// Set to a reason to switch the VM deploy off on the page; None when the measured route works.
 pub const DEPLOY_DISABLED: Option<&str> = None;
@@ -258,7 +258,11 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             .filter(|p| p.complete == Some(true))
             .collect();
         let last = complete.iter().map(|p| p.time).max();
-        let newest = vm.points.iter().max_by_key(|p| p.time);
+        let newest = vm
+            .points
+            .iter()
+            .filter(|p| p.export_status.is_none())
+            .max_by_key(|p| p.time);
         let mut state = age_state(last, RPO_VM, t).to_string();
         let mut note = format!("{} complete of {} points", complete.len(), vm.points.len());
         if let Some(n) = newest
@@ -267,6 +271,20 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             note = format!("newest point {} is incomplete; {note}", n.stamp);
             if state == "ok" {
                 state = "warn".into();
+            }
+        }
+        if let Some(status) = vm.points.iter().find_map(|p| p.export_status) {
+            let progress = match status {
+                crate::model::ExportStatus::Uploading => "Image export in progress",
+                crate::model::ExportStatus::AwaitingListing => {
+                    "Export finished, awaiting next inventory"
+                }
+            };
+            if newest.is_none() {
+                state = "pending".into();
+                note = progress.into();
+            } else {
+                note = format!("{progress}. {note}");
             }
         }
         let measured = vm
@@ -1312,6 +1330,50 @@ mod tests {
             bytes: Some(1),
         });
         i
+    }
+
+    #[test]
+    fn in_flight_images_never_erase_an_objective_or_previous_failure() {
+        use crate::model::ExportStatus;
+        let t = 2_000_000_000;
+        let mut i = inv(t);
+        let view = |i: &Inventory| {
+            assets(i, &[], t, &[])
+                .into_iter()
+                .find(|a| a.name == "zabbix")
+                .unwrap()
+        };
+        let warning = |i: &Inventory| {
+            alerts(i, &[], &[view(i)], t)
+                .iter()
+                .any(|a| a.title.starts_with("zabbix"))
+        };
+        i.b2.vms[0].points[1].export_status = Some(ExportStatus::Uploading);
+        assert_eq!(view(&i).state, "bad");
+        assert!(warning(&i));
+        i.b2.vms[0].points[0].time = t - 2 * DAY;
+        assert_eq!(view(&i).state, "ok");
+        assert!(!warning(&i));
+        i.b2.vms[0].points.push(VmPoint {
+            stamp: "failed".into(),
+            time: t - DAY - 100,
+            complete: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(view(&i).state, "warn");
+        assert!(view(&i).note.contains("failed is incomplete"));
+        assert!(warning(&i));
+        i.b2.vms[0].points.pop();
+        i.b2.vms[0].points.remove(0);
+        for status in [ExportStatus::Uploading, ExportStatus::AwaitingListing] {
+            i.b2.vms[0].points[0].export_status = Some(status);
+            assert_eq!(view(&i).state, "pending");
+            assert_eq!(view(&i).last_good, None);
+            assert!(!warning(&i));
+        }
+        i.b2.vms[0].points[0].export_status = None;
+        assert_eq!(view(&i).state, "bad");
+        assert!(warning(&i));
     }
 
     #[test]

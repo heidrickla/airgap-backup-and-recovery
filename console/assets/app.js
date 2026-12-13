@@ -189,8 +189,14 @@ function renderAlerts(d) {
     : "";
 }
 
+function vmTransferLabel(p) {
+  if (p.export_status === "uploading") return "Export in progress";
+  if (p.export_status === "awaiting_listing") return "Awaiting inventory";
+  return "";
+}
+
 function renderAssets(d) {
-  const status={ok:"On target", warn:"Warning", bad:"Overdue", off:"Excluded"};
+  const status={ok:"On target", warn:"Warning", bad:"Overdue", off:"Excluded", pending:"Pending"};
   const table=$("assets");
   const key=b=>b.dataset.asset;
   irRefreshView(table,key,$("nav-home"),()=>{
@@ -198,7 +204,7 @@ function renderAssets(d) {
       const kind=a.kind==="engine snapshot" ? "engine" : a.kind==="VM image" ? "vm" : "";
       const obj=a.objective_s ? a.objective_s/DAY+" d" : "None";
       const mark='<span class="dot d-'+esc(a.state)+'" aria-hidden="true"></span>';
-      const label=esc(status[a.state] || "Unknown");
+      const label=esc(a.state==="pending" && a.note || status[a.state] || "Unknown");
       const points=kind && a.points>0
         ? `<button type="button" class="g asset-link" data-asset="${esc(JSON.stringify([kind,a.name]))}"
             aria-label="View ${esc(a.points)} recovery points for ${esc(a.name)}, ${esc(a.kind)}">${esc(a.points)}</button>`
@@ -253,7 +259,7 @@ function renderTimeline(d) {
   const inv = d.inventory, now = d.now, span = 30 * DAY, t0 = now - span;
   const eng = enginePoints(d);
   const engDot = (p) => ({ t: p.time, cls: "e", tip: `${p.vm} ${p.run} engine snapshot, read ${p.read_bytes != null ? gb(p.read_bytes) : "?"} of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}, ${ratio(p.dedup_ratio)}`, snapshot: p.snapshot });
-  const rows = inv.b2.vms.map((v) => [v.name, v.points.map((p) => ({ t: p.time, cls: p.complete ? "v" : "i", tip: `${v.name} ${p.stamp} ${gb(p.bytes)}${p.complete ? "" : " INCOMPLETE"} ${ratio(p.ratio)}`, vm: v.name, point: p.stamp })).concat(eng.filter((e) => e.vm === v.name).map(engDot))]);
+  const rows = inv.b2.vms.map((v) => [v.name, v.points.map((p) => ({ t: p.time, cls: p.export_status ? "pending" : p.complete ? "v" : "i", tip: `${v.name} ${p.stamp} ${gb(p.bytes)}${p.complete ? "" : " " + (vmTransferLabel(p) || (p.complete===false ? "INCOMPLETE" : "UNKNOWN"))} ${ratio(p.ratio)}`, vm: v.name, point: p.stamp })).concat(eng.filter((e) => e.vm === v.name).map(engDot))]);
   for (const vm of [...new Set(eng.map((e) => e.vm))].filter((n) => !inv.b2.vms.some((v) => v.name === n))) rows.push([vm, eng.filter((e) => e.vm === vm).map(engDot)]);
   rows.push(["vCenter", inv.b2.vcenter.map((a) => ({ t: a.time, cls: "", tip: a.name + " " + gb(a.bytes), archive: a.name }))]);
   rows.push(["HA config", inv.ha.commits.map((c) => ({ t: c.time, cls: "h", tip: c.rev.slice(0, 8) + " " + c.subject, rev: c.rev }))]);
@@ -278,7 +284,7 @@ function keepSelect(id, html) {
 
 function renderOptions(d) {
   const inv = d.inventory;
-  keepSelect("vm-pick", inv.b2.vms.flatMap((v) => v.points.toSorted((a, b) => b.time - a.time).map((p) => option(JSON.stringify({ vm: v.name, point: p.stamp }), `${v.name}  ${p.stamp}  ${gb(p.bytes)}${p.complete ? "" : "  incomplete"}`))).join(""));
+  keepSelect("vm-pick", inv.b2.vms.flatMap((v) => v.points.filter(p=>!p.export_status).toSorted((a, b) => b.time - a.time).map((p) => option(JSON.stringify({ vm: v.name, point: p.stamp }), `${v.name}  ${p.stamp}  ${gb(p.bytes)}${p.complete ? "" : "  incomplete"}`))).join(""));
   $("vm-deploy").disabled = !!d.deploy_disabled;
   $("vm-why").textContent = d.deploy_disabled ? "Deploy is off: " + d.deploy_disabled : "";
   keepSelect("vc-pick", inv.b2.vcenter.toSorted((a, b) => b.time - a.time).map((a) => option(a.name, `${a.name}  ${gb(a.bytes)}`)).join(""));

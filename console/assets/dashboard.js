@@ -56,13 +56,13 @@ function timerSeconds(value) {
 
 function renderKpis(d) {
   const {inventory:inv,now}=d;
-  const vmPts=inv.b2.vms.reduce((sum,v)=>sum+v.points.length,0);
+  const vmPts=inv.b2.vms.reduce((sum,v)=>sum+v.points.filter(p=>p.complete===true).length,0);
   const mirrors=inv.mirrors.groups.reduce((sum,g)=>sum+g.repos.length,0);
   const engine=enginePoints(d).length, workstations=workstationRecoveryPoints(d).length;
   const total=engine+workstations+vmPts+inv.b2.vcenter.length+mirrors+inv.ha.count+inv.ca.length;
   $("k-points").textContent=n0(total);
   $("k-points-l").textContent=n0(engine)+" engine · "+n0(workstations)+" workstation";
-  $("k-points").parentElement.title=[vmPts+" VM images",engine+" engine snapshots",workstations+" workstation points",
+  $("k-points").parentElement.title=[vmPts+" complete VM images",engine+" engine snapshots",workstations+" workstation points",
     inv.b2.vcenter.length+" vCenter archives",mirrors+" repository mirrors",inv.ha.count+" HA config versions",inv.ca.length+" CA backups"].join(" · ");
 
   const vms=inv.b2.vms;
@@ -91,7 +91,7 @@ function renderKpis(d) {
 function renderPosture(d) {
   const count=state=>d.assets.filter(a=>a.state===state).length;
   const good=count("ok"), warn=count("warn"), off=count("off"), total=d.assets.length-off;
-  const bad=total-good-warn;
+  const pending=count("pending"), bad=total-good-warn-pending;
   let offset=0;
   const segment=(n,color)=>{
     if (!total || !n) return "";
@@ -101,15 +101,15 @@ function renderPosture(d) {
     return svg;
   };
   $("ring").innerHTML='<g stroke-width="10" fill="none"><circle cx="75" cy="75" r="62" stroke="var(--line)"/>'+
-    segment(good,"teal")+segment(warn,"amber")+segment(bad,"red")+"</g>";
+    segment(good,"teal")+segment(pending,"blue")+segment(warn,"amber")+segment(bad,"red")+"</g>";
   $("ring-n").textContent=total?good+"/"+total:"—";
-  $("legend").innerHTML=[["ok","On target",good],["warn","Warning",warn],["bad","Overdue",bad],["off","Excluded",off]]
+  $("legend").innerHTML=[["ok","On target",good],...(pending?[["pending","Pending",pending]]:[]),["warn","Warning",warn],["bad","Overdue",bad],["off","Excluded",off]]
     .map(([state,label,n])=>'<div><span class="dot d-'+state+'"></span>'+label+'<strong>'+n0(n)+'</strong></div>').join("");
   const extra=d.assets.filter(a=>a.state!=="ok");
   $("rpo-detail").hidden=!extra.length;
-  $("rpo-label").textContent="Review "+extra.length+(extra.length===1?" exception":" exceptions");
+  $("rpo-label").textContent="Review "+extra.length+(extra.length===1?" asset":" assets");
   $("rpo-list").innerHTML=extra.map(a=>"<p><strong>"+esc(a.name)+"</strong> · "+esc(a.kind)+"<br>"+
-    esc(a.state==="off" ? a.note || "Excluded" : "Last good "+when(a.last_good))+"</p>").join("");
+    esc(a.state==="pending" ? a.note || "Pending" : a.state==="off" ? a.note || "Excluded" : "Last good "+when(a.last_good))+"</p>").join("");
 }
 
 // Bucket runs by site calendar date, even on the 23- and 25-hour days at a DST change.
