@@ -3,7 +3,12 @@
 .archive h2 {margin:0}
 .archive p,.ar-overline,.archive small {font:400 13px/1.5 var(--sans);color:var(--readable,#a6b9cb)}
 .archive p {margin:5px 0}
-.ar-tools {display:grid;grid-template-columns:minmax(0, 2fr) minmax(170px, 1fr) minmax(155px, 1fr);margin:14px 0}
+.ar-tools {display:grid;grid-template-columns:minmax(0, 2fr) minmax(170px, 1fr) minmax(155px, 1fr);margin:14px 0 8px}
+.ar-refine {position:relative;margin-block-end:12px}
+.ar-refine summary {cursor:pointer;color:var(--cyan);font:550 14px/1.5 var(--sans);padding:8px 0;width:fit-content}
+.ar-point-fields {display:grid;grid-template-columns:minmax(0,12rem) minmax(0,20rem);gap:8px 12px;margin-top:4px}
+.ar-point-fields label {display:grid;gap:4px;min-width:0;font:400 13px/1.5 var(--sans);color:var(--readable,#a6b9cb)}
+#ar-clear {position:absolute;inset-block-start:2px;inset-inline-end:0;color:var(--readable,#a6b9cb)}
 .archive :is(input,select) {width:100%;min-width:0;background:#0a151f;border:1px solid var(--line2);color:var(--text);border-radius:7px;padding:9px 12px;font:14px/1.4 var(--sans);min-height:42px}
 .archive input::placeholder {color:var(--readable,#a6b9cb)}
 .ar-overline {margin:8px 0;gap:2px 12px}
@@ -16,11 +21,11 @@
 .ar-system[open] summary::before {transform:rotate(45deg)}
 .ar-system summary {cursor:pointer}
 .ar-system[open] summary,.ar-system summary:hover {background:rgba(63,216,255,.06)}
-.ar-system summary:focus-visible,.ar-more summary:focus-visible {outline:2px solid var(--cyan);outline-offset:-2px}
+.ar-system summary:focus-visible,.ar-system ol:focus-visible,.ar-more summary:focus-visible,.ar-refine summary:focus-visible {outline:2px solid var(--cyan);outline-offset:-2px}
 .archive small {display:block;margin-top:2px}
 .ar-status {color:var(--readable,#a6b9cb)}
 .ar-status.warn {color:var(--amber)}
-.ar-system ol {margin:0;padding:0 0 0 27px;max-height:24rem;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.ar-system ol {position:relative;margin:0;padding:0 0 0 27px;max-height:24rem;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
 .ar-system li {grid-template-columns:1.2fr 1.4fr 1.45fr minmax(126px,auto);border-top:1px solid var(--line);font-size:13px}
 .ar-evidence {color:var(--readable,#a6b9cb)}
 .ar-pages {margin-block:14px;justify-content:center}
@@ -43,7 +48,7 @@
   .archive :is(input,select){font-size:16px}
 }
 @container (max-width:410px){
-  .ar-tools,.ar-system li {grid-template-columns:minmax(0,1fr)}
+  .ar-tools,.ar-point-fields,.ar-system li {grid-template-columns:minmax(0,1fr)}
   .ar-system li {gap:6px}
   .ar-system summary {grid-template-columns:12px minmax(0,1fr)}
   .ar-system summary span {grid-column:2;text-align:start!important}

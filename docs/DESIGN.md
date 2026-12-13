@@ -130,6 +130,7 @@ Rows of the run history, the engine runs table and the action log open a detail 
 | Run a job now | `act` runs `systemctl start <job>.service` for one of the twelve jobs in service | none |
 | Verify a recovery point | for a VM image, completeness against B2 and a read of the disk's VMDK header through the crypt remote; for vCenter, the archive's `Salted__` header; for a mirror, `git fsck` | none |
 | Stage a point | pull and decrypt to `/var/backups/vmimages/restore/<id>/`, checked with `rclone check`, after a check that the backup disk has room | none |
+| Browse a staged VM or download a file | verify the completed stage receipt and the self-contained VMDK referenced by its OVF, open it read-only in a private mount namespace and release the stage lock after the request | none |
 | Discard a staged copy | removes `/var/backups/vmimages/restore/<id>/` | none |
 | Deploy a VM image | the export goes to ESXi as a new, powered-off VM named `<vm>-restored-<stamp>`, never over the original | type the new VM's name |
 | Stage vCenter | the decrypted VAMI archive in `/var/backups/vmimages/restore/<id>/`, with the appliance's restore steps | none |
@@ -140,7 +141,7 @@ Rows of the run history, the engine runs table and the action log open a detail 
 
 A VM deploy does not stage to disk: the export is served from B2 to `govc import.ovf` through `rclone serve http` bound to 127.0.0.1 on a free port, read-only, and stopped when the import ends. The new VM takes the original's datastore, resource pool, folder and host, keeps the original's network names, is thin-provisioned and stays powered off. This route was measured working with a 3.3 GB VM. If it ever fails, staging the point to the backup disk, which has about 276 GB free against a largest image of about 30 GB, and importing from there is the fallback.
 
-Only a complete point (exactly one `.ovf`, every file it names present with a size) can be staged or deployed. Results and logs are kept 60 days; downloads two hours.
+Only complete points can be staged or deployed. Each needs one `.ovf` and all referenced files with reported sizes. Downloads are kept for two hours. Results and logs are normally kept for 60 days. A stage keeps its original result until the stage is discarded so the console can still verify the VM and recovery point.
 
 The forge push-back needs a forge token with write access, `FORGE_TOKEN_RW` in `creds.env`, which the credential delivery may carry (optionally). The inventory records only whether it is there; without it Push to forge stays off with the reason `FORGE_TOKEN_RO` reads only. With it, `act` creates the private repository `<name>-restored-<date>` under the site file's `forge_owner` through the forge API at its `forge_url` (curl, the token as a header read from stdin) and pushes the mirror's branches and tags to it (git, the token as an `http.extraHeader` given in `GIT_CONFIG_*` environment variables), so the token is never an argument or part of a URL; nothing existing on the forge is changed (guard test `push_forge_carries_the_token_only_out_of_band`, against a stand-in curl and a local bare repository). It has not run against the forge itself.
 

@@ -136,30 +136,97 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
     });
     expect(!r[0] && !r[1] && !r[2] && r[3].includes("incomplete"),JSON.stringify(r));
   });
-  await check("B2 review filters and exports matching groups without asking the server to change anything",async()=>{
+  await check("The date cutoff uses Central midnight and skips points with an unknown date",async()=>{
+    const r=await js(()=>{
+      const row={name:"Midnight",points:[
+        {id:"before",time:Date.parse("2026-11-01T04:59:59Z")/1000},
+        {id:"at",time:Date.parse("2026-11-01T05:00:00Z")/1000},
+        {id:"unknown",time:null}
+      ]};
+      const scope={...arScope(),before:"2026-11-01"};
+      return arRows({rows:[row]},scope)[0].points.map(p=>p.id);
+    });
+    expect(r.join()==="before",JSON.stringify(r));
+  });
+  await check("Point evidence filters require a current listing and keep unknown retention visible",async()=>{
+    const r=await js(()=>{
+      const d=structuredClone(D), fresh=archiveModel(d,d.now);
+      const points=(model,point_evidence)=>arRows(model,{...arScope(),point_evidence}).flatMap(row=>row.points);
+      const held=points(fresh,"protected");
+      const unknown=points(fresh,"unknown");
+      d.inventory.b2.listed=false;
+      d.b2meta.buckets[1].usage.value.archive.truncated=true;
+      const partial=archiveModel(d,d.now);
+      const expired=archiveModel(D,D.now+15*DAY);
+      return {protected:held.length,hold:held.some(p=>p.legal_hold===true),
+        retention:held.some(p=>p.retention_mode==="compliance"),
+        unknowns:unknown.every(p=>p.kind!=="VM image" && p.kind!=="vCenter archive"),
+        unknownHeld:unknown.some(p=>p.legal_hold===true && p.retain_until==null),
+        staleUnknown:points(partial,"unknown").some(p=>!p.current && arEvidence(p).startsWith("Last known")),
+        staleClaim:["protected","remote","incomplete"].some(e=>points(partial,e).length || points(expired,e).length)};
+    });
+    expect(r.protected===2 && r.hold && r.retention && r.unknowns && r.unknownHeld && r.staleUnknown && !r.staleClaim,JSON.stringify(r));
+  });
+  await check("B2 review exports exactly the matching points with full system context and clears its filters",async()=>{
     const r=await js(async()=>{
-      const select=v=>{ $("ar-filter").value=v; $("ar-filter").dispatchEvent(new Event("change")); return ArchiveView.rows.map(row=>row.name); };
-      const remote=select("remote"),old=select("old"),incomplete=select("incomplete"),missing=select("unmatched");
-      const search=q=>{ $("ar-search").value=q; $("ar-search").dispatchEvent(new Event("input")); };
-      search("missing-text");
+      const set=(id,value,event="change")=>{ $(id).value=value; $(id).dispatchEvent(new Event(event)); };
+      const names=()=>ArchiveView.rows.map(row=>row.name);
+      const points=()=>ArchiveView.rows.flatMap(row=>row.points.map(p=>p.id));
+      const panel=$("ar-point-filters").parentElement;
+      const collapsed=!panel.open && $("ar-clear").hidden;
+      $("ar-point-filters").click();
+      set("ar-evidence","remote");
+      const remote=names(), remotePoints=points();
+      set("ar-evidence","all");
+      set("ar-filter","old");
+      const old=names();
+      set("ar-filter","unmatched");
+      const missing=names();
+      set("ar-search","missing-text","input");
       const none=$("ar-export").disabled;
-      search("20260908");
+      set("ar-search","20260908","input");
+      const runSearch=points();
+      set("ar-search","Lab gateway","input");
+      const lab=ArchiveView.rows[0];
+      const before=ArchiveView.day.format(new Date((lab.newest+DAY)*1000));
+      const find=()=>$("ar-groups").firstElementChild;
+      find().open=true;
+      set("ar-before",before,"input");
+      set("ar-evidence","incomplete");
+      const details=find().querySelector("ol").innerText;
+      const summary=find().querySelector("summary").innerText;
+      const preview=points();
       const save=URL.createObjectURL, click=HTMLAnchorElement.prototype.click;
       let file, filename;
       try {
         URL.createObjectURL=b=>{ file=b; return save.call(URL,b); };
         HTMLAnchorElement.prototype.click=function(){filename=this.download;};
         $("ar-export").click();
-      } finally { URL.createObjectURL=save;HTMLAnchorElement.prototype.click=click;search("");select("all"); }
+      } finally {
+        URL.createObjectURL=save;
+        HTMLAnchorElement.prototype.click=click;
+        $("ar-clear").click();
+        panel.open=false;
+      }
       const data=JSON.parse(await file.text());
       const system=data.systems[0];
-      return {old,missing,remote,incomplete,none,filename,scope:data.scope,systems:data.systems.length,name:system.name,
-        newest:system.points[0].id,stamp:data.vmware_at,issues:data.issues,older:data.buckets[1].older};
+      const reset=$("ar-clear").hidden && !$("ar-before").value && !$("ar-search").value &&
+        $("ar-filter").value==="all" && $("ar-evidence").value==="all" && document.activeElement===$("ar-search");
+      const opened=[...$("ar-groups").children].find(row=>row.dataset.system===lab.key);
+      const open=opened.open && opened.querySelectorAll("li").length===lab.points.length;
+      opened.open=false;
+      return {collapsed,reset,open,old,missing,remote,remotePoints,runSearch,none,filename,scope:data.scope,before,details,summary,preview,
+        systems:data.systems.length,name:system.name,pointCount:system.point_count,ids:system.points.map(p=>p.id),
+        stamp:data.vmware_at,older:data.buckets[1].older,shared:data.buckets.flatMap(b=>b.shared).filter(g=>g.name==="Shared packs").length};
     });
-    expect(r.old.join()==="Lab gateway" && r.missing.join()===r.old.join() && r.incomplete.includes("Lab gateway") &&
-      r.remote.sort().join()==="CertManager,Netbox" && r.none && r.filename.endsWith(".json") &&
-      r.scope.filter==="unmatched" && r.systems===1 && r.name==="Lab gateway" && r.newest==="20261009-060000" &&
-      r.stamp && r.older===10000 && before===posted.length,JSON.stringify(r));
+    expect(r.collapsed && r.reset && r.open && r.old.join()==="Lab gateway" && r.missing.join()===r.old.join() &&
+      r.runSearch.join()==="20260908-060000" && r.remote.sort().join()==="CertManager,Netbox" &&
+      r.remotePoints.sort().join()==="20260830-010000,20261107-110000" && r.none && r.filename.endsWith(".json") &&
+      r.scope.filter==="unmatched" && r.scope.before===r.before && r.scope.time_zone==="America/Chicago" &&
+      r.scope.point_evidence==="incomplete" && r.systems===1 && r.name==="Lab gateway" && r.pointCount===2 &&
+      r.ids.join()===r.preview.join() && r.ids.join()==="20261009-060000" && r.summary.includes("1 of 2 points") &&
+      r.details.includes("20261009-060000") && !r.details.includes("20260908-060000") &&
+      r.stamp && r.older===10000 && r.shared===1 && before===posted.length,JSON.stringify(r));
   });
   await check("B2 profiles open their own cached sets in Storage without issuing a refresh",async()=>{
     const r=await js(()=>{
@@ -180,7 +247,8 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
   await check("archive handles long names and pagination across refresh at desktop and phone widths",async()=>{
     // Keep the mock endpoint and the UI on the same fixture during automatic polling.
     const restore=serve(d=>{
-      for (let i=0;i<18;i++) d.inventory.b2.vms.push({...d.inventory.b2.vms[0],name:"<b>test</b>"+"very-long-".repeat(12)+i});
+      const points=Array.from({length:24},(_,i)=>({stamp:"run-"+i,time:d.now-86400*(i+1),bytes:1024,complete:true,files:2}));
+      for (let i=0;i<18;i++) d.inventory.b2.vms.push({name:"<b>test</b>"+"very-long-".repeat(12)+i,points});
     });
     try {
       await evaluate("load()");
@@ -188,20 +256,32 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
         await s("Emulation.setDeviceMetricsOverride",{width:w,height:850,deviceScaleFactor:1,mobile:w<600});
         const r=await js(async()=>{
           const groups=$("ar-groups");
-          groups.firstElementChild.open=true;
+          $("ar-sort").dispatchEvent(new Event("change"));
+          const long=()=>[...groups.children].find(e=>e.querySelector("strong").textContent.startsWith("<b>test</b>"));
+          const list=()=>long().querySelector("ol");
+          long().open=true;
           $("ar-capacity").open=true;
+          $("ar-point-filters").parentElement.open=true;
           await load();
-          const result={bad:!!groups.querySelector("b"),expanded:!!groups.firstElementChild.querySelector("li"),count:groups.childElementCount,
+          list().focus({preventScroll:true});
+          list().scrollTop=520;
+          const top=list().scrollTop;
+          await load();
+          const result={bad:!!groups.querySelector("b"),expanded:!!list().querySelector("li"),count:groups.childElementCount,
             overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,
-            clipped:$("archive").scrollWidth-$("archive").clientWidth,info:$("ar-buckets").innerText};
+            clipped:$("archive").scrollWidth-$("archive").clientWidth,info:$("ar-buckets").innerText,
+            scroll:top>0 && Math.abs(list().scrollTop-top)<=1 && document.activeElement===list()};
           $("ar-next").click();
+          await load();
           result.next=ArchiveView.page===1 && $("ar-next").disabled && groups.childElementCount>0;
           $("ar-prev").click();
+          result.returned=long().open && Math.abs(list().scrollTop-top)<=1;
           $("ar-capacity").open=false;
-          groups.firstElementChild.open=false;
+          $("ar-point-filters").parentElement.open=false;
+          long().open=false;
           return result;
         });
-        expect(!r.bad && r.expanded && r.count===16 && r.overflow<=0 && r.clipped<=1 && r.next &&
+        expect(!r.bad && r.expanded && r.count===16 && r.overflow<=0 && r.clipped<=1 && r.scroll && r.next && r.returned &&
           r.info.includes("previous versions") && r.info.includes("Shared packs") && r.info.includes("Device settings"),w+" px "+JSON.stringify(r));
         await sleep(20);
       }

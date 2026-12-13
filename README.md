@@ -11,7 +11,7 @@ Airgap backs up vSphere VMs, Linux workstations, Ceph RBD and CephFS, thin LVM v
 
 Start with [Inventory, Jobs and Storage](docs/INVENTORY.md). Additional vCenter, standalone ESXi, Docker, Proxmox VE, Hyper-V and individual server connections support discovery and backup through mapped services. Local disks and mounted NFS or SMB shares can hold the working repository. Backblaze B2 can serve as primary with a working copy, or as a separate archive. Azure Blob Archive uses independent archive jobs.
 
-See [feature coverage and limits](docs/COMPARISON.md), [engine design](docs/ENGINE.md) and [Console design](docs/DESIGN.md).
+Learn how to [download files from a VM](docs/INVENTORY.md#download-a-file-from-a-vm) or [review older backups in B2](docs/INVENTORY.md#review-old-backups-in-b2). See [feature coverage and limits](docs/COMPARISON.md), [engine design](docs/ENGINE.md) and [Console design](docs/DESIGN.md).
 
 ## Workstation backups
 
@@ -87,6 +87,8 @@ Install the systemd units and polkit rule from `etc/`. Create the `airgap` syste
 | All gates | `gates.toml` lists them; `.github/workflows/ci.yml` runs the same steps |
 
 `ui-test` loads the console page in headless Chromium or Google Chrome against a fixture the console writes, and fails without a browser. `engine-test-gpu` needs a Vulkan device (or Mesa's llvmpipe).
+
+Run `AIRGAP_UI_DOCS="$PWD/docs/images" bash tools/gate.sh ui-test` to refresh the documentation screenshots. The browser uses synthetic systems, fixed dates and sample status data. It has no connection to a live console.
 
 ## License
 

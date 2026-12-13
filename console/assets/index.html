@@ -571,12 +571,13 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </div>
 
   <div class="card s12" data-card="guest-files">
-    <h2><i></i>Guest files<span class="r">a snapshot mounted read-only, its guest file system opened with libguestfs</span></h2>
-    <div class="row2"><select id="gb-snap" aria-label="Guest snapshot"></select><select id="gb-disk" aria-label="Guest disk" style="min-width:90px;flex:0"></select><button id="gb-open">Mount and browse</button></div>
+    <h2><i></i>Guest files<span class="r" id="gb-note">Read-only access</span></h2>
+    <div class="row2"><select id="gb-snap" aria-label="Guest recovery point"></select><select id="gb-disk" aria-label="Guest disk"></select><button id="gb-open">Mount and browse</button></div>
     <div id="gb-mounts"></div>
-    <div class="crumb" id="gb-crumb"></div>
-    <div class="calm" id="gb-status"></div>
-    <div class="tw"><table id="gb-list"></table></div>
+    <nav class="crumb" id="gb-crumb" aria-label="Guest folder"></nav>
+    <div class="calm" id="gb-status" role="status"></div>
+    <div class="row2" id="gb-filter" hidden><input id="gb-search" type="search" aria-label="Filter this directory" placeholder="Filter this directory" autocomplete="off"><span id="gb-count" class="calm" role="status"></span></div>
+    <div class="tw"><table id="gb-list" aria-label="Guest directory"></table></div>
   </div>
 
   <div class="card s7" data-card="options">
@@ -751,11 +752,9 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     </div>
     <div class="ar-tools">
       <input type="search" id="ar-search" aria-label="Find a system, bucket or run" placeholder="Search systems, buckets or runs" autocomplete="off">
-      <select id="ar-filter" aria-label="Filter stored backups">
+      <select id="ar-filter" aria-label="Filter systems">
         <option value="all">All systems</option>
         <option value="unmatched">Missing from inventory</option>
-        <option value="remote">Absent from current store</option>
-        <option value="incomplete">Incomplete images</option>
         <option value="unknown">Inventory uncertain</option>
         <option value="old">No backup for 30 days</option>
       </select>
@@ -767,6 +766,22 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
         <option value="count">Most points first</option>
         <option value="size">Largest images first</option>
       </select>
+    </div>
+    <div class="ar-refine">
+      <details>
+        <summary id="ar-point-filters">Point filters</summary>
+        <div class="ar-point-fields">
+          <label>Backed up before (CT)<input type="date" id="ar-before" max="9999-12-31"></label>
+          <label>Point evidence<select id="ar-evidence">
+            <option value="all">Any evidence</option>
+            <option value="remote">Absent from current store</option>
+            <option value="incomplete">Incomplete images</option>
+            <option value="protected">Active retention or legal hold</option>
+            <option value="unknown">Retention or hold unknown</option>
+          </select></label>
+        </div>
+      </details>
+      <button type="button" class="g" id="ar-clear" hidden>Clear filters</button>
     </div>
     <div class="ar-notices" id="ar-notices"></div>
     <div class="ar-overline"><span id="ar-count" role="status"></span><span id="ar-checked"></span></div>
@@ -783,7 +798,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       <p>Check the system identity and job history. A VM may have been renamed, moved or temporarily hidden. Name matches can also be reused.</p>
       <p>Check the required recovery window and whether another copy is usable. An offsite manifest records a point. Confirming that it can be restored requires its data packs and keys.</p>
       <p>Object Lock and legal holds can apply to individual objects or versions. The dates here cover the listed manifest or marker only. Several systems can share packs, so no size here estimates how much space deletion would free.</p>
-      <p>Export review saves the filtered list and its source times. This view never removes files or changes retention.</p>
+      <p>Export review saves the matching backup points from every page, with full system totals and source times. This view never removes files or changes retention.</p>
     </details>
   </section>
   <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>

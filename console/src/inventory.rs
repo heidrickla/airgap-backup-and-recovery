@@ -679,6 +679,7 @@ fn disk(errors: &mut Vec<String>) -> Disk {
                 let p = format!("{RESTORE}/{id}");
                 stages.push(Stage {
                     archive: crate::destinations::recovery::receipt(&id).ok(),
+                    vm_image: crate::staged_vm::inspect(&id),
                     bytes: sys::du(&p, false).unwrap_or(0),
                     time: mtime(&p).unwrap_or(0),
                     id,

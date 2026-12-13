@@ -156,7 +156,7 @@ pub fn copy_out(root: &Path, guest: &str, dest: &Path, max: u64) -> Result<u64, 
     let src = resolve(root, guest)?;
     let mut f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&src)
         .map_err(|e| format!("{guest}: {e}"))?;
     let md = f.metadata().map_err(|e| e.to_string())?;
@@ -175,13 +175,18 @@ pub fn copy_out(root: &Path, guest: &str, dest: &Path, max: u64) -> Result<u64, 
         .mode(0o640)
         .open(dest)
         .map_err(|e| format!("{}: {e}", dest.display()))?;
-    let n = std::io::copy(&mut (&mut f).take(max + 1), &mut out).map_err(|e| e.to_string())?;
-    if n > max {
+    let result = (|| {
+        let n = std::io::copy(&mut (&mut f).take(max + 1), &mut out).map_err(|e| e.to_string())?;
+        if n > max {
+            return Err(format!("{guest} grew past {max} bytes while copying"));
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        Ok(n)
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(dest);
-        return Err(format!("{guest} grew past {max} bytes while copying"));
     }
-    out.sync_all().map_err(|e| e.to_string())?;
-    Ok(n)
+    result
 }
 
 /// The file name a download is offered under.

@@ -240,8 +240,12 @@ function renderTargets(d) {
   }
   out.push(`<div class="tgt">${icon("#2ef0c0", gitI)}<div><b>Git mirrors, /srv/git-mirrors</b><span title="Sum of uncompressed object sizes against pack and loose object sizes (git count-objects).">${gb(inv.mirrors.raw_bytes)} of objects in ${gb(inv.mirrors.pack_bytes)}, ${ratio(inv.mirrors.ratio)}</span></div><div class="u">${inv.mirrors.groups.reduce((n, g) => n + g.repos.length, 0)}<small>mirrors</small></div></div>`);
   out.push(`<div class="tgt">${icon("#ffb547", gitI)}<div><b>Home Assistant configuration</b><span title="Working tree size against the .git size holding every version.">tree ${gb(inv.ha.tree_bytes || 0)} against .git ${gb(inv.ha.git_bytes || 0)}, ${ratio(inv.ha.ratio)}</span></div><div class="u">${inv.ha.count}<small>commits</small></div></div>`);
-  for (const s of inv.disk.stages)
-    out.push(`<div class="tgt">${icon("#ffb547", diskI)}<div><b>Staged copy ${esc(s.id)}</b><span>${esc(gb(s.bytes))}, ${esc(when(s.time))}</span></div><div class="u"><button class="g" data-discard="${esc(s.id)}">Discard</button></div></div>`);
+  const images=stagedImages(d);
+  for (const s of inv.disk.stages) {
+    const image=images.find(p=>p.stage===s.id);
+    const label=image ? esc(image.vm)+" · "+esc(image.point) : "Staged copy";
+    out.push(`<div class="tgt">${icon("#ffb547", diskI)}<div><b>${label}</b><span>${esc(s.id)} · ${esc(gb(s.bytes))} · ${esc(when(s.time))}</span></div><div class="u stage-actions">${image?stageButton(image):""}<button class="g" data-discard="${esc(s.id)}">Discard</button></div></div>`);
+  }
   $("targets").innerHTML = out.join("");
 }
 
@@ -938,61 +942,11 @@ function renderVcenter(d) {
     : "";
 }
 
-// The file browser: each directory is a read-only action run as root; the page waits for it.
-const GB = { snapshot: null, disk: "disk0", path: "/", busy: false, listing: null };
 
-function renderBrowser(d) {
-  const pts = enginePoints(d).filter(p=>!p.media);
-  keepSelect("gb-snap", pts.length ? pts.map((p) => option(p.snapshot, `${p.vm}  ${p.run}${p.mounted ? "  mounted" : ""}`)).join("") : option("", "no engine snapshot"));
-  const sel = pts.find((p) => p.snapshot === $("gb-snap").value);
-  keepSelect("gb-disk", ((sel && sel.disks.length ? sel.disks : ["disk0"])).map((x) => option(x, x)).join(""));
-  $("gb-open").disabled = !sel || GB.busy;
-  if (GB.listing && (GB.snapshot!==sel?.snapshot || GB.disk!==$("gb-disk").value)) {
-    GB.listing=null;
-    for (const id of ["gb-crumb","gb-list","gb-status"]) $(id).replaceChildren();
-  }
-  const M = (d.engine && d.engine.mounts) || [];
-  $("gb-mounts").innerHTML = M.length
-    ? M.map((m) => `<div class="notice" style="display:flex;gap:10px;align-items:center"><span style="flex:1">${esc(m.snapshot)} mounted at ${esc(m.path)}${m.guest.length ? "; guest file system open: " + esc(m.guest.join(", ")) : ""}. A mounted snapshot holds off garbage collection; unmount when done.</span><button class="g" data-eng="unmount" data-snap="${esc(m.snapshot)}">Unmount</button></div>`).join("")
-    : "";
-}
-
-function joinPath(dir, name) {
-  return (dir === "/" ? "" : dir) + "/" + name;
-}
-
-function linkTarget(dir, target) {
-  const parts = (target.startsWith("/") ? [] : dir.split("/").filter(Boolean));
-  for (const c of target.split("/")) {
-    if (!c || c === ".") continue;
-    if (c === "..") parts.pop();
-    else parts.push(c);
-  }
-  return "/" + parts.join("/");
-}
-
-function renderListing() {
-  const L = GB.listing;
-  if (!L) return;
-  const segs = L.path.split("/").filter(Boolean);
-  let acc = "";
-  $("gb-crumb").innerHTML = `${esc(L.snapshot)} ${esc(L.disk)}: <a data-gb="/">/</a>` + segs.map((s) => { acc += "/" + s; return `<a data-gb="${esc(acc)}">${esc(s)}</a>`; }).join(" / ");
-  $("gb-list").innerHTML = `<tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr>` +
-    (L.path !== "/" ? `<tr><td><a class="nav" data-gb="${esc("/" + segs.slice(0, -1).join("/"))}">..</a></td><td></td><td></td><td></td></tr>` : "") +
-    L.entries.map((e) => {
-      const p = joinPath(L.path, e.name);
-      const name = e.lossy ? `<span class="calm" title="not UTF-8; cannot be opened here">${esc(e.name)}</span>`
-        : e.kind === "d" ? `<a class="nav" data-gb="${esc(p)}">${esc(e.name)}/</a>`
-        : e.kind === "l" ? `${esc(e.name)} &rarr; <a class="nav" data-gb="${esc(linkTarget(L.path, e.target || ""))}" title="links are not followed; this opens the target in the guest">${esc(e.target || "?")}</a>`
-        : esc(e.name);
-      return `<tr><td>${name}</td><td class="m">${e.kind === "f" ? esc(sz(e.size)) : ""}</td><td class="m">${e.mtime ? esc(when(e.mtime)) : ""}</td><td>${e.kind === "f" && !e.lossy ? `<button class="g" data-gbget="${esc(p)}">Download</button>` : ""}</td></tr>`;
-    }).join("") +
-    (L.truncated ? '<tr><td class="calm" colspan="4">Listing cut at 5000 entries.</td></tr>' : "");
-}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function runAndWait(action, {active, onStart} = {}) {
+async function runAndWait(action, {active, onStart, location="Archive activity"} = {}) {
   const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
   onStart?.(r.id);
   for (let i = 0; i < 300; i++) {
@@ -1001,64 +955,16 @@ async function runAndWait(action, {active, onStart} = {}) {
     const res = await api(`/api/actions/${encodeURIComponent(r.id)}`);
     if (res.state === "ok" || res.state === "failed") return res;
   }
-  throw new Error(onStart ? `Still running. Follow request ${r.id} in Archive activity.` : "Still running. See the action log.");
-}
-
-async function browse(snapshot, disk, path) {
-  if (GB.busy) return;
-  GB.busy = true;
-  $("gb-open").disabled = true;
-  $("gb-status").textContent = `Opening ${disk}:${path} of ${snapshot}... the first open mounts the snapshot and starts libguestfs, about half a minute.`;
-  try {
-    const res = await runAndWait({ kind: "engine-browse", snapshot, disk, path });
-    if (res.state !== "ok" || !res.listing) throw new Error(res.message || "failed");
-    if ($("gb-snap").value!==snapshot || $("gb-disk").value!==disk) {
-      $("gb-status").textContent="Selection changed. Open the selected disk to view files.";
-      return;
-    }
-    GB.snapshot = snapshot; GB.disk = disk; GB.path = path; GB.listing = res.listing;
-    $("gb-status").textContent = res.message;
-    renderListing();
-  } catch (e) {
-    $("gb-status").textContent = "";
-    toast(e.message, true);
-  } finally {
-    GB.busy = false;
-    $("gb-open").disabled = false;
-    load();
-  }
-}
-
-async function fetchFile(path) {
-  if (GB.busy || !GB.listing) return;
-  const {snapshot,disk}=GB.listing;
-  GB.busy = true;
-  $("gb-status").textContent = `Copying ${path} out of the snapshot...`;
-  try {
-    const res = await runAndWait({ kind: "engine-fetch", snapshot, disk, path });
-    if (res.state !== "ok") throw new Error(res.message || "failed");
-    if (GB.listing?.snapshot!==snapshot || GB.listing?.disk!==disk) {
-      toast("Selection changed. The requested file is available in Operations.");
-      return;
-    }
-    $("gb-status").innerHTML = `${esc(res.message)} <a class="dl" href="/api/download/${esc(res.id)}">download ${esc(res.download_name || "")}</a>`;
-    location.href = `/api/download/${encodeURIComponent(res.id)}`;
-  } catch (e) {
-    $("gb-status").textContent = "";
-    toast(e.message, true);
-  } finally {
-    GB.busy = false;
-  }
+  throw new Error(onStart ? `Still running. Follow request ${r.id} in ${location}.` : "Still running. See the action log.");
 }
 
 function engineClick(t) {
   const s = t.dataset.snap, vm = t.dataset.vm;
   if (t.dataset.eng === "verify") act({ kind: "engine-verify", snapshot: s }, "Verify engine snapshot", `Restore every file of ${s} to a hash and compare it with the hash recorded when it was read; every chunk is authenticated and re-hashed. About a minute per 40 GB.`);
   else if (t.dataset.eng === "browse") {
-    $("gb-snap").value = s;
-    renderBrowser(D);
-    $("gb-snap").scrollIntoView({ behavior: "smooth", block: "center" });
-    browse(s, $("gb-disk").value || "disk0", "/");
+    if (!currentSource(D,s)) return toast("This snapshot is no longer available.",true);
+    openGuestFiles(s);
+    return readGuest("/");
   } else if (t.dataset.eng==="boot" && s) {
     if (!enginePoints(D).some(p=>p.snapshot===s && p.vm===vm && !p.media)) return toast("This point is no longer available. Select another snapshot.",true);
     act({kind:"engine-bootcheck-point",snapshot:s},"Boot check for "+vm,
@@ -1067,23 +973,7 @@ function engineClick(t) {
   else if (t.dataset.eng === "unmount") act({ kind: "engine-unmount", snapshot: s }, "Unmount snapshot", `Close the guest file systems of ${s} and unmount it.`);
 }
 
-document.addEventListener("click", (ev) => {
-  const a = ev.target.closest("[data-gb],[data-gbget]");
-  if (!a || !GB.listing) return;
-  ev.preventDefault();
-  if (a.dataset.gbget) fetchFile(a.dataset.gbget);
-  else browse(GB.listing.snapshot, GB.listing.disk, a.dataset.gb);
-});
 
-$("gb-snap").onchange = () => {
-  if (W.view==="restore" && W.kind==="files") {
-    const p=enginePoints(D).find(p=>p.snapshot===$("gb-snap").value && !p.media);
-    if (p) { pick("files",p.snapshot,p.vm); renderRestore(D); }
-  }
-  renderBrowser(D);
-};
-$("gb-disk").onchange=()=>renderBrowser(D);
-$("gb-open").onclick = () => { if ($("gb-snap").value) browse($("gb-snap").value, $("gb-disk").value || "disk0", "/"); };
 $("eng-backup").onclick = () => {
   const vm=$("eng-vm").value;
   if (vm) manualVmBackup(vm,{kind:"engine-backup", vm});

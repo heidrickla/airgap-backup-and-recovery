@@ -1,9 +1,10 @@
 // The B2 inventory already comes with the authenticated overview. No calls to
 // storage here. A listing establishes object presence, never restore validity.
 const ArchiveView = {
-  data: null, page: 0, limit: 16, rows: [], expires: null,
+  data: null, page: 0, limit: 16, rows: [], expires: null, anchor: null, expanded: new Map(),
   clock: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, hour:"2-digit", minute:"2-digit", second:"2-digit"}),
   date: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, day:"2-digit", month:"short", year:"numeric"}),
+  day: new Intl.DateTimeFormat("en-CA", {timeZone:TZ, year:"numeric", month:"2-digit", day:"2-digit"}),
 };
 const arDate = t => Number.isFinite(t) ? ArchiveView.date.format(new Date(t * 1000)) : "Unknown";
 const arSize = bytes => bytes == null ? "Unknown" : bytes < 1000 ? bytes + " B" : tb(bytes);
@@ -50,12 +51,12 @@ function archiveModel(d, now) {
     const row=groups("VM",vm.name);
     row.complete &&= imagesFresh;
     for (const p of vm.points) row.points.push({kind:"VM image",id:p.stamp,time:p.time,bytes:p.bytes,
-      bucket:imageBucket,files:p.files,complete:p.complete,listed:image.listed_at});
+      bucket:imageBucket,files:p.files,complete:p.complete,listed:image.listed_at,current:imagesFresh});
   }
   for (const p of image.vcenter || []) {
     const row=groups("Appliance","vCenter");
     row.complete &&= imagesFresh;
-    row.points.push({kind:"vCenter archive",id:p.name,time:p.time,bytes:p.bytes,bucket:imageBucket,listed:image.listed_at});
+    row.points.push({kind:"vCenter archive",id:p.name,time:p.time,bytes:p.bytes,bucket:imageBucket,listed:image.listed_at,current:imagesFresh});
   }
   const localOK=current && inv.engine?.listed && arFresh(inv.generated,now,2400) &&
     !(inv.errors || []).some(msg => /^engine repository/i.test(msg));
@@ -98,7 +99,8 @@ function archiveModel(d, now) {
           (local.has(p.id+"_"+g.name) ? "Also in current store" : "Absent from current store") : null;
         const type=g.kind==="workstation" ? "Workstation commit" : g.kind==="archive" ? "Archive commit" :
           g.kind==="media" || !production ? "Engine manifest" : "VM manifest";
-        row.points.push({...p,kind:type,bucket:b.name,repository:g.prefix,listed:usage?.at,where});
+        row.points.push({...p,kind:type,bucket:b.name,repository:g.prefix,listed:usage?.at,current:ok,where});
+        if (ok && p.retain_until>now) deadlines.push(p.retain_until);
       }
     }
   }
@@ -159,17 +161,22 @@ function archiveModel(d, now) {
 // Use the same rows for the on-screen list and the JSON review. No storage operations
 // are attached to these controls. Open in Restore only navigates to an existing point.
 function arEvidence(p) {
-  if (p.kind==="VM image") return p.complete===true ? "Complete" : p.complete===false ? "Incomplete" : "Completeness unknown";
-  if (p.kind==="vCenter archive") return "Appliance export";
-  const evidence=[];
-  if (p.where) evidence.push(p.where);
-  if (p.retain_until) {
-    const mode=p.retention_mode==="compliance" ? "Compliance" : p.retention_mode==="governance" ? "Governance" : "Retention";
-    evidence.push(mode+" until "+arDate(p.retain_until)+" "+ArchiveView.clock.format(new Date(p.retain_until*1000))+" CT");
-  } else evidence.push(p.retention_mode==="none" ? "No retention set" : "Retention unknown");
-  evidence.push(p.legal_hold===true ? "Legal hold" : p.legal_hold===false ? "Hold off" : "Hold unknown");
+  const evidence=p.current ? [] : ["Last known"];
+  if (p.kind==="VM image") evidence.push(p.complete===true ? "Complete" : p.complete===false ? "Incomplete" : "Completeness unknown");
+  else if (p.kind==="vCenter archive") evidence.push("Appliance export");
+  else {
+    if (p.where) evidence.push(p.where);
+    else if (p.kind==="VM manifest") evidence.push("Current store comparison unavailable");
+    if (p.retain_until) {
+      const mode=p.retention_mode==="compliance" ? "Compliance" : p.retention_mode==="governance" ? "Governance" : "Retention";
+      evidence.push(mode+" until "+arDate(p.retain_until)+" "+ArchiveView.clock.format(new Date(p.retain_until*1000))+" CT");
+    } else evidence.push(p.retention_mode==="none" ? "No retention set" : "Retention unknown");
+    evidence.push(p.legal_hold===true ? "Legal hold" : p.legal_hold===false ? "Hold off" : "Hold unknown");
+  }
   return evidence.join(" · ");
 }
+
+const arPointKey = p => JSON.stringify([p.kind,p.bucket,p.repository,p.id]);
 
 function arDetail(row,p) {
   let target=null;
@@ -181,13 +188,14 @@ function arDetail(row,p) {
   }
   const size=p.kind==="VM image" || p.kind==="vCenter archive" ? arSize(p.bytes) : arSize(p.bytes)+" metadata";
   const locate=target ? '<button type="button" class="g" data-pt="'+esc(JSON.stringify(target))+'">Open in Restore</button>' : "";
-  return `<li><div><strong>${esc(arDate(p.time))}</strong> · ${esc(p.kind)}
+  return `<li data-ar-point="${esc(arPointKey(p))}"><div><strong>${esc(arDate(p.time))}</strong> · ${esc(p.kind)}
     <small>${esc(p.id)}</small></div><div>${esc(p.bucket)}<small>${esc(p.repository||"Encrypted export")} · ${esc(size)}</small></div>
     <div class="ar-evidence">${esc(arEvidence(p))}</div>${locate}</li>`;
 }
 
 function arRow(row, open) {
   const parts=[row.kind];
+  const count=n0(row.points.length)+(row.points.length===row.point_count ? "" : " of "+n0(row.point_count));
   if (row.imageBytes!=null) parts.push(arSize(row.imageBytes)+" in images");
   if (row.remote) parts.push(n0(row.remote)+" outside current store");
   if (row.incomplete) parts.push(n0(row.incomplete)+" incomplete");
@@ -195,9 +203,9 @@ function arRow(row, open) {
   const state=row.unmatched || row.unknown || !row.complete || row.incomplete ? "warn" : "";
   return `<details class="ar-system" data-system="${esc(row.key)}"${open?" open":""}>
     <summary><span><strong>${esc(row.name)}</strong><small>${esc(parts.join(" · "))}</small></span>
-      <span class="ar-status ${state}">${esc(status)}</span><span>${n0(row.points.length)} ${row.points.length===1?"point":"points"}</span>
+      <span class="ar-status ${state}">${esc(status)}</span><span>${count} ${row.point_count===1?"point":"points"}</span>
       <span>Latest ${esc(arDate(row.newest))}<small>First ${esc(arDate(row.oldest))}</small></span>
-    </summary><ol aria-label="${esc(row.name)} backups">${open?row.points.map(p=>arDetail(row,p)).join(""):""}</ol></details>`;
+    </summary><ol tabindex="0" aria-label="${esc(row.name)} backups">${open?row.points.map(p=>arDetail(row,p)).join(""):""}</ol></details>`;
 }
 
 function arCapacity(m) {
@@ -236,57 +244,107 @@ $("ar-profile-list").addEventListener("click",ev=>{
   }
 });
 
-function arRows(m) {
-  const term=$("ar-search").value.trim().toLowerCase(), filter=$("ar-filter").value;
-  const rows=m.rows.filter(row=>{
-    if (filter!=="all" && !row[filter]) return false;
-    if (!term || row.name.toLowerCase().includes(term)) return true;
-    return row.points.some(p=>[p.id,p.bucket,p.repository,p.kind].some(v=>v?.toLowerCase().includes(term)));
-  });
-  const sort=$("ar-sort").value;
+function arScope() {
+  return {query:$("ar-search").value,filter:$("ar-filter").value,sort:$("ar-sort").value,
+    before:$("ar-before").value || null,time_zone:TZ,point_evidence:$("ar-evidence").value};
+}
+
+function arMatchesEvidence(p, evidence, now) {
+  if (evidence==="all") return true;
+  if (evidence==="remote") return p.where==="Absent from current store";
+  if (evidence==="incomplete") return p.current && p.kind==="VM image" && p.complete===false;
+  if (p.kind==="VM image" || p.kind==="vCenter archive") return false;
+  if (evidence==="protected") return p.current && (p.legal_hold===true || p.retain_until>now);
+  return !p.current || (p.retention_mode!=="none" && p.retain_until==null) || p.legal_hold==null;
+}
+
+function arRows(m, {query, filter, sort, before, point_evidence}) {
+  const term=query.trim().toLowerCase();
+  const rows=[];
+  for (const row of m.rows) {
+    if (filter!=="all" && !row[filter]) continue;
+    const systemMatches=!term || row.name.toLowerCase().includes(term);
+    const points=row.points.filter(p=>
+      (!before || (p.time>0 && ArchiveView.day.format(new Date(p.time*1000))<before)) &&
+      arMatchesEvidence(p,point_evidence,m.now) &&
+      (systemMatches || [p.id,p.bucket,p.repository,p.kind].some(v=>v?.toLowerCase().includes(term))));
+    if (points.length) rows.push({...row,point_count:row.points.length,points});
+  }
   const rank=r=>r.unmatched ? 0 : r.incomplete ? 1 : r.unknown ? 2 : r.old ? 3 : 4;
   return rows.sort((a,b)=>{
     let cmp=0;
     if (sort==="review") cmp=rank(a)-rank(b);
     if (sort==="old") cmp=(a.oldest??Infinity)-(b.oldest??Infinity);
     if (sort==="new") cmp=(b.newest??0)-(a.newest??0);
-    if (sort==="count") cmp=b.points.length-a.points.length;
+    if (sort==="count") cmp=b.point_count-a.point_count;
     if (sort==="size") cmp=(b.imageBytes??-1)-(a.imageBytes??-1);
     return cmp || a.name.localeCompare(b.name,undefined,{numeric:true});
   });
 }
 
-function arList() {
+function arList(keepPage=true) {
   const a=ArchiveView, m=a.data;
   if (!m) return;
   const el=$("ar-groups"), active=document.activeElement;
   const key=active?.closest("[data-system]")?.dataset.system;
   const point=active?.dataset.pt;
-  const open=new Set([...el.querySelectorAll("details[open]")].map(d=>d.dataset.system));
-  const rows=a.rows=arRows(m);
+  const visible=[...el.querySelectorAll("details")];
+  for (const detail of visible) {
+    const id=detail.dataset.system;
+    if (!detail.open) {
+      a.expanded.delete(id);
+      continue;
+    }
+    const list=detail.querySelector("ol"), top=list.scrollTop;
+    const first=top>0 ? [...list.children].find(p=>p.offsetTop+p.offsetHeight>top) : null;
+    a.expanded.set(id,{top,key:first?.dataset.arPoint,offset:first ? top-first.offsetTop : 0});
+  }
+  const scope=a.scope=arScope(), rows=a.rows=arRows(m,scope);
   const pages=Math.max(1,Math.ceil(rows.length/a.limit));
+  if (keepPage) {
+    for (const id of [key,...visible.map(e=>e.dataset.system),a.anchor]) {
+      const index=rows.findIndex(row=>row.key===id);
+      if (index>=0) {
+        a.page=Math.floor(index/a.limit);
+        break;
+      }
+    }
+  }
   a.page=Math.min(a.page,pages-1);
   $("ar-prev").disabled=a.page===0;
   $("ar-next").disabled=a.page===pages-1;
   $("ar-pages").hidden=pages===1;
   $("ar-page").textContent=(a.page+1)+" of "+pages;
-  $("ar-count").textContent=n0(rows.length)+" of "+n0(m.rows.length)+" groups · "+
+  const pointFilters=Number(!!scope.before)+Number(scope.point_evidence!=="all");
+  const filtered=pointFilters || scope.query.trim() || scope.filter!=="all";
+  $("ar-clear").hidden=!filtered;
+  $("ar-point-filters").textContent=pointFilters ? "Point filters ("+pointFilters+")" : "Point filters";
+  const count=rows.reduce((sum,row)=>sum+row.points.length,0);
+  const points=n0(count)+(count===m.counts.points ? "" : " of "+n0(m.counts.points));
+  $("ar-count").textContent=n0(rows.length)+" of "+n0(m.rows.length)+" groups · "+points+" points · "+
     (m.comparable ? n0(m.counts.unmatched)+" missing from inventory" : "Matching incomplete");
   $("ar-export").disabled=!rows.length;
   const slice=rows.slice(a.page*a.limit,(a.page+1)*a.limit);
-  el.innerHTML=slice.map(r=>arRow(r,open.has(r.key))).join("") ||
-    '<p class="ar-empty">'+(!m.rows.length?"No systems are listed yet. Check storage coverage below.":"No matching systems. Try another name or clear the filter.")+'</p>';
-  for (const [i,detail] of [...el.children].entries()) {
-    if (!detail.matches("details")) continue;
+  if (slice.length) a.anchor=slice[0].key;
+  el.innerHTML=slice.map(r=>arRow(r,a.expanded.has(r.key))).join("") ||
+    '<p class="ar-empty">'+(!m.rows.length?"No systems are listed yet. Check storage coverage below.":"No matching backup points. Clear a filter to see more.")+'</p>';
+  for (const [i,row] of slice.entries()) {
+    const detail=el.children[i], list=detail.querySelector("ol"), state=a.expanded.get(row.key);
+    if (state) {
+      const first=state.key && [...list.children].find(p=>p.dataset.arPoint===state.key);
+      list.scrollTop=first ? first.offsetTop+state.offset : state.top;
+    }
     detail.ontoggle=()=>{
-      const list=detail.querySelector("ol");
-      if (detail.open && !list.childElementCount) list.innerHTML=slice[i].points.map(p=>arDetail(slice[i],p)).join("");
+      if (detail.open && !list.childElementCount) list.innerHTML=row.points.map(p=>arDetail(row,p)).join("");
     };
   }
   if (key) {
     const matching=[...el.children].find(e=>e.dataset.system===key);
-    const replacement=point && matching && [...matching.querySelectorAll("[data-pt]")].find(e=>e.dataset.pt===point);
+    const replacement=active.matches("ol") ? matching?.querySelector("ol") :
+      point && matching && [...matching.querySelectorAll("[data-pt]")].find(e=>e.dataset.pt===point);
     (replacement || matching?.querySelector("summary") || $("ar-search")).focus({preventScroll:true});
+  } else if ((active===$("ar-clear") && !filtered) || (active===$("ar-export") && !rows.length)) {
+    $("ar-search").focus({preventScroll:true});
   }
 }
 
@@ -307,13 +365,23 @@ function renderArchive(d) {
   arList();
 }
 
-for (const id of ["ar-search","ar-filter","ar-sort"]) {
-  $(id).addEventListener(id==="ar-search"?"input":"change",()=>{ ArchiveView.page=0; arList(); });
+for (const id of ["ar-search","ar-filter","ar-before","ar-evidence"]) {
+  $(id).addEventListener(id==="ar-search" || id==="ar-before" ? "input" : "change",()=>arList());
 }
+$("ar-sort").addEventListener("change",()=>{
+  ArchiveView.page=0;
+  arList(false);
+});
+$("ar-clear").addEventListener("click",()=>{
+  $("ar-search").value=$("ar-before").value="";
+  $("ar-filter").value=$("ar-evidence").value="all";
+  $("ar-search").focus({preventScroll:true});
+  arList();
+});
 for (const [id,step] of [["ar-prev",-1],["ar-next",1]]) {
   $(id).addEventListener("click",()=>{
     ArchiveView.page+=step;
-    arList();
+    arList(false);
     const row=$("ar-groups").querySelector("summary");
     row?.focus({preventScroll:true});
     row?.scrollIntoView({block:"nearest"});
@@ -327,7 +395,7 @@ $("ar-export").addEventListener("click",()=>{
   const report={generated:new Date().toISOString(), vmware_at:m.sourceTime, local_at:m.localTime,
     images_at:m.imageTime, issues:m.messages, systems:ArchiveView.rows, buckets:m.storage, folders:m.folders,
     independent_profiles:m.profiles,
-    scope:{query:$("ar-search").value,filter:$("ar-filter").value},
+    scope:ArchiveView.scope,
     comparison:"Only the indexed buckets are compared with the current engine store and VMware inventory by name. Independent profiles may overlap. Check for moves, renames, reused names, retention and shared data before cleanup.",
     sizes:"Image bytes are before encryption. Manifests and commit markers exclude shared packs. No sizes estimate reclaimable space."};
   const link=document.createElement("a");

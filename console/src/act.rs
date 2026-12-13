@@ -874,6 +874,34 @@ fn execute(
             })
         }
         Action::HaRollback { rev, path, .. } => ha_rollback(id, rev, path, log),
+        Action::StagedVmBrowse {
+            stage,
+            vm,
+            point,
+            disk,
+            path,
+        }
+        | Action::StagedVmFetch {
+            stage,
+            vm,
+            point,
+            disk,
+            path,
+        } => {
+            let target = crate::staged_vm::Target {
+                stage,
+                vm,
+                point,
+                disk,
+                path,
+            };
+            crate::staged_vm::execute(
+                id,
+                target,
+                matches!(req.action, Action::StagedVmFetch { .. }),
+                res,
+            )
+        }
         Action::EngineBackup { .. }
         | Action::EngineMount { .. }
         | Action::EngineVerify { .. }
@@ -1343,7 +1371,10 @@ mod tests {
             refs(&target).contains("refs/tags/v1") && refs(&target).contains("refs/heads/side")
         );
         let before = read("git-args");
-        std::fs::write(&curl, "#!/bin/sh\ncat >/dev/null\necho '{\"id\":2,\"name\":\"other\",\"full_name\":\"bot/other\",\"owner\":{\"login\":\"bot\"},\"empty\":true,\"private\":true}'\necho 201\n").unwrap();
+        crate::testdir::stub(
+            &curl,
+            "#!/bin/sh\ncat >/dev/null\necho '{\"id\":2,\"name\":\"other\",\"full_name\":\"bot/other\",\"owner\":{\"login\":\"bot\"},\"empty\":true,\"private\":true}'\necho 201\n",
+        );
         let err = push_forge(&src, "other", Some(token), &forge, &mut log).unwrap_err();
         assert!(err.contains("not a new empty private repository"), "{err}");
         assert_eq!(

@@ -12,6 +12,16 @@ Start with a [Console overview](../README.md) or compare [coverage with Veeam Ba
 - For an engine snapshot, Boot check tests the selected point on the isolated network. It cannot substitute the newest snapshot. The separate VM-level check tests the latest backup. A historical check leaves the scheduled alert state unchanged.
 - For a Home Assistant file, search the current page or use Older and Newer. The first page lists up to 400 versions. Earlier pages contain up to 100. Latest starts again from the newest inventory. Review the diff before confirming a rollback by file path.
 
+![Restore workspace showing the selected point and available actions](images/restore.png)
+
+### Download a file from a VM
+
+1. In Restore, open Single files and choose the system and recovery point. For a VM export still in B2, first open VM image, select a complete point and choose Stage. Wait for the download and verification to finish. Select Browse files on the staged copy. The copy also appears in Single files after the inventory refresh.
+2. Check the VM, timestamp and disk. Select the disk that contains the guest OS. Choose Browse staged disk for an export, or Mount and browse for a local engine snapshot. A staged disk opens read-only for each request and closes automatically. A local engine mount stays open for faster browsing. Use Unmount when finished so storage cleanup can run.
+3. Navigate folders with the directory links and breadcrumb. The search box filters only the current listing, which shows up to 5,000 entries. Download one regular file at a time. The upper limit is 16 GiB, with at least 1 GiB left free on the console volume. Download links expire after two hours.
+
+A verified stage and its original receipt remain usable after the source export rotates out of B2. A missing receipt, a failed stage or an unsupported disk layout cannot be used for this browser. Guest inspection requires a filesystem that libguestfs recognizes on a single disk. For encrypted or multi-disk volumes, plan a full recovery. Discarding a stage removes the local copy. It leaves the backup in B2 intact.
+
 ## VM snapshot consistency
 
 In Back up and Inventory, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Protect or Engine, or select a recovery point in Restore, to see the explanation.
@@ -232,10 +242,12 @@ Storage displays the primary commit separately from the outcome of any follow-up
 Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storage. Search the indexed buckets by system, bucket or run. Expand a row to see the newest backups first. `Open in Restore` selects a point without starting a restore. The archive browser uses the console's existing inventory and version listings and needs no delete permission.
 
 1. Filter by `Missing from inventory` to find VM names absent from the latest successful VMware inventory. Check `Inventory uncertain` for duplicate names, case changes, templates and unavailable sources. Confirm the identity and any moves or renames in Inventory before deciding to retire a backup.
-2. Use `Absent from current store` to find production VM manifests without matching filenames in the current engine store. A name match does not verify the contents. A separate store or profile can hold another copy. Incomplete or stale evidence pauses the affected comparisons.
+2. Open `Point filters` to narrow the list to backups made before midnight on the selected Central date. Undated points are left out of a date search. Combine this with a system filter and choose individual points with incomplete images, active retention or a legal hold, unknown retention or hold status, or no match in the current store. Use `Clear filters` to return to all points. For the store comparison, a matching manifest name alone cannot verify the contents. Airgap pauses comparisons when their inputs are incomplete or stale.
 3. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
-5. `Export review` saves all groups matching the current filter, including groups on other pages, plus source times and bucket context as JSON. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
+5. `Export review` saves the matching points across all pages, active filters, source timestamps and bucket context as JSON. Each system retains its overall totals and date range. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
+
+![B2 archive with systems grouped by backup source and a review of individual points](images/b2-archive.png)
 
 ### Recover from an archive
 

@@ -199,6 +199,37 @@ td.m,.m {font:13px/1.45 var(--sans);font-variant-numeric:tabular-nums}
 #rs-act h3 {font-size:14px;margin-block:18px 8px}
 #rs-act :is(input,select) {width:100%;max-width:100%}
 #rs-files:not([hidden]) {scroll-margin-top:12px}
+[data-card=guest-files] {container-type:inline-size}
+.tgt:has(.stage-actions) {grid-template-columns:40px minmax(0,1fr) auto;overflow-wrap:anywhere}
+.tgt .stage-actions {display:flex;flex-wrap:wrap;gap:6px;justify-content:end;white-space:normal}
+#gb-snap {flex:2 1 16rem;min-width:0}
+#gb-disk {flex:1 1 11rem;min-width:0}
+#gb-status,#gb-crumb {font:450 13px/1.5 var(--sans);overflow-wrap:anywhere;word-break:normal}
+#gb-filter {margin-top:12px}
+#gb-search {flex:1 1 15rem;min-width:0;max-width:25rem;padding-inline:10px;border:1px solid var(--line2);border-radius:6px}
+#gb-list td:first-child {width:100%;overflow-wrap:anywhere;white-space:normal}
+#gb-list td:last-child:not(:first-child) {text-align:end}
+#gb-list [data-gb],#gb-crumb button {
+  min-height:32px;padding:4px 1px;text-align:start;background:none;box-shadow:none;
+  color:var(--cyan);border:0;white-space:normal;text-transform:none;letter-spacing:0;
+  font:550 13px/1.35 var(--sans);overflow-wrap:anywhere
+}
+#gb-list [data-gb]:hover,#gb-crumb button:hover {text-decoration:underline}
+@container (width < 630px) {
+  #gb-list,#gb-list tbody {display:block}
+  #gb-list thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #gb-list tr {display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;border-bottom:1px solid var(--line);padding:8px 2px}
+  #gb-list td {padding:0;border:0;max-width:100%;white-space:normal}
+  #gb-list td:last-child:not(:first-child) {margin-inline-start:auto}
+  #gb-disk,#gb-snap {flex-basis:100%}
+  #gb-open {width:100%}
+  #gb-list button,#gb-open,#gb-disk,#gb-snap,#gb-search {min-height:42px}
+  #gb-list td:empty {display:none}
+}
+@media (width < 700px) {
+  .tgt:has(.stage-actions) {grid-template-columns:40px minmax(0,1fr)}
+  .tgt .stage-actions {grid-column:1 / -1;justify-content:start}
+}
 #eng-restore {margin-top:8px;font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 #eng-restore:empty {display:none}
 #eng-restore .inst-live {display:flex;gap:10px;align-items:center;flex-wrap:wrap}

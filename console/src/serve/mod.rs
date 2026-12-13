@@ -21,6 +21,8 @@ pub const PAGE: &str = include_str!("../../assets/index.html");
 pub const SCRIPT: &str = concat!(
     include_str!("../../assets/app.js"),
     "\n",
+    include_str!("../../assets/guest-files.js"),
+    "\n",
     include_str!("../../assets/layout.js"),
     "\n",
     include_str!("../../assets/inventory.js"),

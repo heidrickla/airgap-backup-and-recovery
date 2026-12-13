@@ -287,6 +287,8 @@ The backups VM's own host shares no local datastore with the other hosts, so the
 
 ## Single files from a VM image
 
+In the console, [Restore and Single files](INVENTORY.md#download-a-file-from-a-vm) open local engine snapshots and completed VM exports. The staged-image browser accepts only self-contained streamOptimized VMDKs referenced by the verified export. It uses a private read-only mount for each request.
+
 `ls` and `cp` mount the snapshot if needed and open `disk0.raw` (or `--disk diskN`) with `guestmount --ro -i --format=raw` at `/run/airgap-engine/guest/<vm>/<run>/<part>`. They list a directory or copy one regular file out, then unmount what they mounted unless `--keep` is given. A guest path must be absolute, without `.` or `..`. `ls-image` and `cp-image` do the same on any image file, including a streamOptimized `.vmdk` from an OVF export.
 
 Measured on CertStore:

@@ -220,6 +220,8 @@ pub struct Stage {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<crate::destinations::recovery::Archive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_image: Option<crate::staged_vm::VmImage>,
     pub bytes: u64,
     pub time: i64,
 }

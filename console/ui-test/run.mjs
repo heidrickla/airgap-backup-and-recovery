@@ -20,6 +20,8 @@ import { withArchive, testArchive } from "./archive.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
 import { testRestoreHa } from "./restore-ha.mjs";
+import { captureDocs } from "./docs.mjs";
+import { testStagedVm } from "./staged-vm.mjs";
 import { testDashboard } from "./dashboard.mjs";
 import fs from "node:fs";
 import http from "node:http";
@@ -38,7 +40,7 @@ const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("workspace.js")].join("\n");
+const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -825,6 +827,7 @@ async function main() {
   await testPoints(controls);
   await testRestoreUx(controls);
   await testRestoreHa(controls);
+  await testStagedVm(controls);
   overview=withArchive(overview);
   await testArchive(controls,change=>{
     const previous=overview;
@@ -871,6 +874,10 @@ async function main() {
     await s("Emulation.clearDeviceMetricsOverride");
   }
 
+  if (process.env.AIRGAP_UI_DOCS) await captureDocs(controls, {
+    fixture:fs.readFileSync(fixture,"utf8"), output:process.env.AIRGAP_UI_DOCS,
+    serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
+  });
   ws.close();
 }
 

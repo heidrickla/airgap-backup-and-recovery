@@ -196,6 +196,20 @@ pub enum Action {
         disk: String,
         path: String,
     },
+    StagedVmBrowse {
+        stage: String,
+        vm: String,
+        point: String,
+        disk: String,
+        path: String,
+    },
+    StagedVmFetch {
+        stage: String,
+        vm: String,
+        point: String,
+        disk: String,
+        path: String,
+    },
     EngineMount {
         snapshot: String,
     },
@@ -300,7 +314,9 @@ impl Action {
         let point = match self {
             Self::VerifyVm { vm, point }
             | Self::StageVm { vm, point }
-            | Self::DeployVm { vm, point, .. } => RecoveryPoint::Vm(format!("{vm}|{point}")),
+            | Self::DeployVm { vm, point, .. }
+            | Self::StagedVmBrowse { vm, point, .. }
+            | Self::StagedVmFetch { vm, point, .. } => RecoveryPoint::Vm(format!("{vm}|{point}")),
             Self::VerifyVcenter { archive } | Self::StageVcenter { archive } => {
                 RecoveryPoint::Vcenter(archive.clone())
             }
@@ -377,6 +393,8 @@ impl Action {
             Action::EngineVerify { .. } => "engine-verify",
             Action::EngineBrowse { .. } => "engine-browse",
             Action::EngineFetch { .. } => "engine-fetch",
+            Action::StagedVmBrowse { .. } => "staged-vm-browse",
+            Action::StagedVmFetch { .. } => "staged-vm-fetch",
             Action::EngineMount { .. } => "engine-mount",
             Action::EngineUnmount { .. } => "engine-unmount",
             Action::EngineBootcheck { .. } => "engine-bootcheck",
@@ -465,6 +483,24 @@ impl Action {
                 disk,
                 path,
             } => format!("copy out {snapshot} {disk}:{path}"),
+            Action::StagedVmBrowse {
+                vm,
+                point,
+                disk,
+                path,
+                ..
+            } => {
+                format!("browse staged {vm} {point} {disk}:{path}")
+            }
+            Action::StagedVmFetch {
+                vm,
+                point,
+                disk,
+                path,
+                ..
+            } => {
+                format!("copy out from staged {vm} {point} {disk}:{path}")
+            }
             Action::EngineMount { snapshot } => format!("mount {snapshot} read-only"),
             Action::EngineUnmount { snapshot } => format!("unmount {snapshot}"),
             Action::EngineBootcheck { vm } => format!("boot check of {vm}"),
@@ -802,6 +838,29 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
                 return Err("name a file to copy out".into());
             }
             Ok(())
+        }
+        Action::StagedVmBrowse {
+            stage,
+            vm,
+            point,
+            disk,
+            path,
+        }
+        | Action::StagedVmFetch {
+            stage,
+            vm,
+            point,
+            disk,
+            path,
+        } => {
+            let target = crate::staged_vm::Target {
+                stage,
+                vm,
+                point,
+                disk,
+                path,
+            };
+            target.validate(inv, matches!(r.action, Action::StagedVmFetch { .. }))
         }
         Action::EngineUnmount { snapshot } => {
             if !snapshot_ok(snapshot) {

@@ -15,7 +15,7 @@ const W = {
 const KINDS = [
   { id: "vm", ic: "OVF", name: "VM image", sub: "full export in B2, encrypted" },
   { id: "engine", ic: "ENG", name: "Engine snapshot", sub: "changed-block snapshot in the engine store" },
-  { id: "files", ic: "FIL", name: "Single files", sub: "files from inside an engine snapshot" },
+  { id: "files", ic: "FIL", name: "Single files", sub: "Engine snapshots and staged VM exports" },
   { id:"media", ic:"IMG", name:"Disk and file snapshots", sub:"QEMU, LVM, ZFS, Ceph RBD and CephFS" },
   { id:"tree", ic:"PC", name:"Workstation files", sub:"committed offsite recovery points" },
   { id: "vcenter", ic: "VC", name: "vCenter appliance", sub: "VAMI archive in B2" },
@@ -37,6 +37,7 @@ function lendGuestFiles(on) {
     gbCard.hidden = false;
     $("rs-files").appendChild(gbCard);
   } else if (!on && gbHome) {
+    clearGuestFiles();
     gbHome.replaceWith(gbCard);
     gbHome = null;
   }
@@ -247,14 +248,20 @@ function pointsOf(d, kind) {
   if (kind==="media") return enginePoints(d).filter(p=>p.media).map(p=>({key:p.snapshot,time:p.time,title:p.vm,sub:p.snapshot,size:gb(p.stored_bytes),tags:"",raw:p}));
   if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
     (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
-  if (kind === "engine" || kind === "files")
-    return enginePoints(d).filter((p) => !p.media).map((p) => {
+  if (kind === "engine" || kind === "files") {
+    const local=enginePoints(d).filter((p) => !p.media).map((p) => {
       const consistency = pointConsistency(p);
       const bootcheck = p.bootcheck ? tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : "";
       const mounted = p.mounted ? tag("a", "mounted") : "";
       return { key: p.snapshot, vm: p.vm, time: p.time, run: p.run, title: p.vm, sub: when(p.time) + "  " + p.run,
         size: gb(p.logical_bytes || 0), tags: [consistencyBadge(consistency), bootcheck, mounted].join(" "), consistency, raw: p };
     });
+    if (kind==="engine") return local;
+    return local.concat(stagedImages(d).map(s=>({
+      key:s.key, vm:s.vm, time:s.time, title:s.vm, sub:s.point+" · "+s.stage,
+      size:gb(s.bytes), tags:tag("t","Staged VM export"), raw:s
+    })));
+  }
   if (kind === "vcenter") return inv.b2.vcenter.map((a) => ({ key: a.name, time: a.time, title: "vCenter " + (a.version || ""), sub: when(a.time) + "  " + a.name, size: gb(a.bytes), tags: "", raw: a }));
   if (kind === "repo")
     return inv.mirrors.groups.flatMap((g) => g.repos.map((m) => ({ key: m.path, time: m.fetched || m.last_change || 0, group: g.key, title: m.name, sub: `${g.key} (${g.source}); fetched ${when(m.fetched)}`, size: gb(m.stored_bytes), tags: "", raw: m })));
@@ -342,6 +349,7 @@ function paintHistory(d) {
 function restoreFocus(control) {
   if (control.id) return control.id;
   const item=control.dataset;
+  if (item.filesStage) return JSON.stringify(["stage",item.filesStage,item.filesVm,item.filesPoint]);
   if (item.rk!=null) return "kind:"+item.rk;
   if (item.rp!=null) return "point:"+item.rp;
   const action=item.ra || item.inst || item.media;
@@ -407,10 +415,7 @@ function paintRestore(d) {
   if (W.kind==="ha" && !historyPending && sel && !W.haFiles[sel.key] && !haFailures.has(sel.key)) loadHaList(sel.key);
   if (W.kind==="files") {
     $("rs-files").hidden=!sel;
-    if (sel && $("gb-snap").value!==sel.key) {
-      $("gb-snap").value=sel.key;
-      renderBrowser(d);
-    }
+    renderBrowser(d,sel?.key ?? "");
   }
 }
 
@@ -456,10 +461,12 @@ function actionsFor(d, kind, p) {
   const btn = (a, label, cls, off) => `<button class="${cls || ""}" data-ra="${a}"${off ? ` disabled title="${esc(off)}"` : ""}>${esc(label)}</button>`;
   let body = "";
   if (kind === "vm") {
-    const inc = r.complete ? "" : "This point is incomplete; only a complete point can be staged or deployed.";
+    const inc = r.complete ? "" : "Only complete points can be staged or deployed.";
+    const copies=stagedImages(d).filter(s=>s.vm===r.vm && s.point===r.point);
     body =
       actx("Verify", "Check every file the .ovf names is in B2 with a size, and that each disk decrypts to a VMDK header. Changes nothing.", btn("verify", "Verify point", "g")) +
-      actx("Stage to the backup disk", "Pull and decrypt the export to /var/backups/vmimages/restore on this VM, checked with rclone check.", btn("stage", "Stage", "", inc || null), inc) +
+      actx("Stage to the backup disk", "Download and verify the encrypted VM export from B2. Browse individual files from the staged copy without deploying the VM.", btn("stage", "Stage", "", inc || null), inc) +
+      copies.map(s=>actx("Browse staged copy",s.stage+" · "+s.disks.length+" "+(s.disks.length===1?"disk":"disks")+" · Read-only",stageButton(s))).join("") +
       actx("Deploy to ESXi", `Import as a new, powered-off VM named ${r.vm}-restored-${r.point} beside the original, on its host and datastore. The original is not touched. You type the new name to confirm.`, btn("deploy", "Deploy to ESXi", "d", d.deploy_disabled || inc || null), d.deploy_disabled ? "Deploy is off: " + d.deploy_disabled : inc);
   } else if (kind==="media") {
     body=snapshotTools(r);
@@ -480,7 +487,10 @@ function actionsFor(d, kind, p) {
       instBody + snapshotTools(r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
   } else if (kind === "files") {
-    body = actx("Browse", "Mount the snapshot read-only and open its guest file system; the first open takes about half a minute. Files download one at a time. Unmount when done, since a mounted snapshot holds off garbage collection.", `<button data-ra="browse"${GB.busy ? " disabled" : ""}>Open file browser</button>`) + '<div class="calm" style="font-size:11px">The browser opens below.</div>';
+    const note=r.stage
+      ? "Choose a disk below. Each request opens the staged copy read-only and releases it automatically."
+      : "Choose a disk below. Mounting can take 30 seconds. Unmount when finished so cleanup can run.";
+    body=actx("Guest file system",note,'<button data-ra="browse" class="g">Choose disk</button>');
   } else if (kind === "vcenter") {
     body =
       actx("Verify", "Check the archive is in B2 and decrypts. Changes nothing.", btn("vverify", "Verify", "g")) +
@@ -503,8 +513,9 @@ function actionsFor(d, kind, p) {
   } else if (kind === "ca") {
     body = actx("Download", "Prepare the certificate manager backup for download; the link appears when it is ready.", btn("ca", "Download", ""));
   }
-  const type=kind==="files"?"engine":kind;
-  const mine=d.actions.filter(a=>a.recovery_point?.kind===type && a.recovery_point.key===p.key).slice(0,4);
+  const type=kind==="files"?(r.stage?"vm":"engine"):kind;
+  const key=kind==="files" && r.stage ? r.vm+"|"+r.point : p.key;
+  const mine=d.actions.filter(a=>a.recovery_point?.kind===type && a.recovery_point.key===key).slice(0,4);
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
   const recent = mine.length
     ? `<h3>Recent requests for this point</h3>` + mine.map((a) => `<div style="font-size:12px;margin-bottom:6px"><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span> ${esc(a.summary)} <span class="calm" style="font-size:11px">${esc(when(a.requested_at))}</span>${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}<div class="calm" style="font-size:11px">${esc(a.message || "")}</div></div>`).join("")
@@ -553,11 +564,9 @@ function restoreAction(a) {
     return;
   }
   if (a === "browse") {
-    $("gb-snap").value = r.snapshot;
-    renderBrowser(D);
-    $("rs-files").scrollIntoView({block:"start"});
-    browse(r.snapshot, $("gb-disk").value || "disk0", "/");
-    gbCard && gbCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    renderBrowser(D,p.key);
+    $("gb-disk").focus({preventScroll:true});
+    gbCard.scrollIntoView({block:"center"});
     return;
   }
   if (a === "vverify") return act({ kind: "verify-vcenter", archive: r.name }, "Verify vCenter archive", `Check ${r.name} is in B2 and decrypts.`);

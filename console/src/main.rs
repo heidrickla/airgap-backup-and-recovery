@@ -39,6 +39,7 @@ mod repository;
 mod serve;
 mod site;
 mod sources;
+mod staged_vm;
 mod sys;
 #[cfg(test)]
 mod testdir;
