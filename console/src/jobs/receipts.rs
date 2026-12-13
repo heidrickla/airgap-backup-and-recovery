@@ -41,26 +41,45 @@ fn field<'a>(value: &'a str, key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-pub(super) fn before(route: &Route, t: i64) -> Res<Option<Receipt>> {
-    Ok(match route {
-        Route::Workstation(_, host) => {
-            let doc = crate::progress::host_status(host, t);
-            if doc["fresh"] != true || doc["busy"] != false {
-                return Err("Waiting for a current idle workstation report".into());
-            }
-            let previous = doc["points"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|point| point["run"].as_str().map(str::to_string))
-                .collect();
-            Some(Receipt::Workstation {
-                host: host.clone(),
-                previous,
-            })
+/// Probe immediately before submission. A recent progress heartbeat can outlive
+/// an SSH outage. A failed check is always safe to retry, even after a timeout.
+pub(super) fn dispatch(alias: &str, host: &str, row: &mut Entry) {
+    use crate::workstation_ops::{self, DispatchError, Task};
+    let doc = crate::progress::host_status(host, now());
+    if doc["fresh"] != true || doc["busy"] != false {
+        return row.update(
+            State::Missing,
+            "Waiting for a current idle workstation report",
+        );
+    }
+    let id = crate::serve::api::new_id(now());
+    if let Err(message) = workstation_ops::send(alias, &id, &Task::Check {}) {
+        return row.update(
+            State::Missing,
+            format!("Workstation access check failed. {message}"),
+        );
+    }
+    let ack = Receipt::Workstation {
+        host: host.into(),
+        previous: doc["points"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|point| point["run"].as_str().map(str::to_string))
+            .collect(),
+    };
+    let id = crate::serve::api::new_id(now());
+    match workstation_ops::dispatch(alias, &id, &Task::Backup {}) {
+        Ok(_) => {
+            row.queued(ack);
+            reconcile(row, now());
         }
-        _ => None,
-    })
+        Err(DispatchError::NotQueued(message)) => row.update(State::Missing, message),
+        Err(DispatchError::Unknown) => {
+            row.queued(ack);
+            row.message = "No acknowledgement. Checking the workstation for a commit before any further action.".into();
+        }
+    }
 }
 
 fn workstation(doc: &Value, t: i64, previous: &[String]) -> Option<Res<String>> {

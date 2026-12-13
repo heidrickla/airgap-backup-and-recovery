@@ -91,7 +91,7 @@ pub async fn page(State(state): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 fn load_inventory() -> Option<Inventory> {
-    serde_json::from_str(&std::fs::read_to_string(INVENTORY).ok()?).ok()
+    crate::inventory::current()
 }
 
 #[derive(Serialize, Default, Clone, Debug)]
@@ -615,17 +615,31 @@ pub const ACTION_ALERT_S: i64 = DAY;
 /// Requests made by tests on the live console; their failures are never alerts.
 pub const TEST_REQUESTER: &str = "automated-test";
 
-/// A failed action that can alert: not refused at validation, not a test's, and not followed by
-/// a successful action of the same kind and target (the same summary).
+// A successful inspection can also report missing drivers. Only the exact
+// ready verdict for this same VM verifies a previously failed repair.
+fn verified_ready(failed: &ActResult, check: &ActResult) -> bool {
+    failed.kind == "engine-ready-fix"
+        && check.kind == "engine-readiness"
+        && check.requested_by != TEST_REQUESTER
+        && check.requested_at > failed.finished.unwrap_or(failed.started)
+        && failed
+            .summary
+            .strip_prefix("live readiness fix of ")
+            .is_some_and(|vm| {
+                check.summary == format!("readiness of {vm}")
+                    && check.message == format!("{vm}: ready")
+            })
+}
+
+/// A failed action that can alert: still unresolved and not a refusal or test.
 fn failure_open(a: &ActResult, actions: &[ActResult]) -> bool {
     a.state == "failed"
         && !a.refused
         && a.requested_by != TEST_REQUESTER
         && !actions.iter().any(|b| {
             b.state == "ok"
-                && b.kind == a.kind
-                && b.summary == a.summary
                 && (b.requested_at, &b.id) > (a.requested_at, &a.id)
+                && ((b.kind == a.kind && b.summary == a.summary) || verified_ready(a, b))
         })
 }
 
@@ -1254,6 +1268,37 @@ mod tests {
             keys,
             ["inventory-source:B2", "inventory-source:/var/backups/ucm"]
         );
+    }
+
+    #[test]
+    fn only_a_later_ready_verdict_for_the_same_guest_clears_a_failed_fix() {
+        let failure = ActResult {
+            id: "before".into(),
+            state: "failed".into(),
+            kind: "engine-ready-fix".into(),
+            summary: "live readiness fix of dev".into(),
+            finished: Some(12),
+            ..Default::default()
+        };
+        let mut check = ActResult {
+            id: "after".into(),
+            state: "ok".into(),
+            kind: "engine-readiness".into(),
+            summary: "readiness of dev".into(),
+            message: "dev: ready".into(),
+            requested_at: 13,
+            ..Default::default()
+        };
+        let open = |a: &ActResult| failure_open(&failure, std::slice::from_ref(a));
+        assert!(!open(&check));
+        check.requested_at = 11;
+        assert!(open(&check));
+        check.requested_at = 13;
+        check.message = "dev: not ready, 2 to fix before a move".into();
+        assert!(open(&check));
+        check.summary = "readiness of dev2".into();
+        check.message = "dev2: ready".into();
+        assert!(open(&check));
     }
 
     #[test]

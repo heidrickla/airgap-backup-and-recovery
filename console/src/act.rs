@@ -158,10 +158,7 @@ pub fn main(id: Option<&String>) -> ExitCode {
         timefmt::iso(req.requested_at)
     ));
 
-    let inv: Inventory = match std::fs::read_to_string(INVENTORY)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-    {
+    let inv: Inventory = match crate::inventory::current() {
         Some(i) => i,
         None => {
             res.state = "failed".into();

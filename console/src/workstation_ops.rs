@@ -157,30 +157,62 @@ fn ssh_command(alias: &str) -> Result<Command, String> {
     Ok(command)
 }
 
-pub fn send(alias: &str, id: &str, task: &Task) -> Result<String, String> {
-    if !validate::id_ok(id) {
-        return Err("Invalid workstation request ID".into());
+#[derive(Debug, PartialEq)]
+pub(crate) enum DispatchError {
+    NotQueued(String),
+    Unknown,
+}
+
+impl DispatchError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::NotQueued(message) => message,
+            Self::Unknown => Refusal::Unconfirmed.message().into(),
+        }
     }
-    task.validate()?;
+}
+
+pub fn send(alias: &str, id: &str, task: &Task) -> Result<String, String> {
+    dispatch(alias, id, task).map_err(DispatchError::message)
+}
+
+pub(crate) fn dispatch(alias: &str, id: &str, task: &Task) -> Result<String, DispatchError> {
+    use DispatchError::{NotQueued, Unknown};
+    if !validate::id_ok(id) {
+        return Err(NotQueued("Invalid workstation request ID".into()));
+    }
+    task.validate().map_err(NotQueued)?;
     let bytes = serde_json::to_vec(&Request {
         id: id.into(),
         task: task.clone(),
     })
-    .map_err(|_| "Could not encode workstation request")?;
+    .map_err(|_| NotQueued("Could not encode workstation request".into()))?;
     if bytes.len() as u64 > MAX_REQUEST {
-        return Err("Workstation request is too large".into());
+        return Err(NotQueued("Workstation request is too large".into()));
     }
-    let (status, reply) = run(&mut ssh_command(alias)?, Some(&bytes), MAX_REPLY)
-        .map_err(|_| "Could not confirm workstation queueing")?;
-    match serde_json::from_slice(&reply) {
-        Ok(Receipt::Available { id: saved }) if status.success() && saved == id && matches!(task,Task::Check {}) => {
+    let mut command = ssh_command(alias).map_err(NotQueued)?;
+    let (status, reply) = run(&mut command, Some(&bytes), MAX_REPLY).map_err(|_| Unknown)?;
+    interpret(id, task, status.code(), &reply)
+}
+
+fn interpret(
+    id: &str,
+    task: &Task,
+    code: Option<i32>,
+    reply: &[u8],
+) -> Result<String, DispatchError> {
+    match (code, serde_json::from_slice(reply)) {
+        (Some(0), Ok(Receipt::Available { id: saved })) if saved == id && matches!(task, Task::Check {}) => {
             Ok("The restricted command accepted the access check. The backup service and sealed credential files are present.".into())
         }
-        Ok(Receipt::Queued { id: saved }) if status.success() && saved == id && !matches!(task, Task::Check {}) => {
+        (Some(0), Ok(Receipt::Queued { id: saved })) if saved == id && !matches!(task, Task::Check {}) => {
             Ok("Workstation queued the request. Completion is pending.".into())
         }
-        Ok(Receipt::Refused { reason }) if status.code() == Some(1) => Err(reason.message().into()),
-        _ => Err("Could not confirm workstation queueing".into()),
+        // A duplicate ID or a lost systemd acknowledgement may mean the request already ran.
+        (Some(1), Ok(Receipt::Refused { reason })) if !matches!(reason, Refusal::Unconfirmed | Refusal::Duplicate) => {
+            Err(DispatchError::NotQueued(reason.message().into()))
+        }
+        _ => Err(DispatchError::Unknown),
     }
 }
 
@@ -468,6 +500,35 @@ mod tests {
 
     const ID: &str = "20261213T050000-a1b2c3";
     const RUN: &str = "20261213-050000-a1b2c3d4";
+
+    #[test]
+    fn retry_only_definite_refusals_of_a_backup() {
+        let task = Task::Backup {};
+        let busy = br#"{"status":"refused","reason":"busy"}"#;
+        assert!(matches!(
+            interpret(ID, &task, Some(1), busy),
+            Err(DispatchError::NotQueued(_))
+        ));
+        for response in ["duplicate", "unconfirmed"] {
+            let bytes = format!(r#"{{"status":"refused","reason":"{response}"}}"#);
+            assert_eq!(
+                interpret(ID, &task, Some(1), bytes.as_bytes()),
+                Err(DispatchError::Unknown)
+            );
+        }
+        let reply = serde_json::to_vec(&Receipt::Queued { id: ID.into() }).unwrap();
+        assert!(interpret(ID, &task, Some(0), &reply).is_ok());
+        for (id, status, data) in [
+            (ID, Some(255), busy.as_slice()),
+            (ID, None, &[]),
+            ("wrong", Some(0), &reply),
+        ] {
+            assert_eq!(
+                interpret(id, &task, status, data),
+                Err(DispatchError::Unknown)
+            );
+        }
+    }
 
     #[test]
     fn request_round_trips_and_rejects_extra_fields() {

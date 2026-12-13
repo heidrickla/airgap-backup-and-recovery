@@ -413,10 +413,11 @@ impl Source {
         self.attempted = now();
         let result = result.and_then(|mut scan| {
             if self.instance.is_some() && self.instance != scan.instance {
-                return Err(
+                return Err(if self.storage.is_some() {
+                    "Volume identity changed. Open Inventory and choose Replace source to inspect the replacement."
+                } else {
                     "Endpoint identity changed. Check the connection before adding it again."
-                        .into(),
-                );
+                }.into());
             }
             if self.storage.is_some()
                 && let Some(row) = scan.objects.first_mut()

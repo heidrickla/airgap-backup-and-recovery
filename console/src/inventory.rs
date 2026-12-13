@@ -730,22 +730,53 @@ fn failed_tails(logs: &BTreeMap<String, crate::model::RunLog>) -> BTreeMap<Strin
         .collect()
 }
 
+/// A scheduled backup may commit and prune points between full inventory runs.
+/// Both the web and privileged action workers must validate the same current names.
+/// Re-list only the pinned engine store, leaving other sources and their ages intact.
+pub(crate) fn current() -> Option<Inventory> {
+    let mut inv: Inventory = serde_json::from_slice(&std::fs::read(INVENTORY).ok()?).ok()?;
+    if mtime(&format!("{ENGINE_STATE}/backups.json")).is_some_and(|time| time >= inv.generated) {
+        refresh_points(&mut inv, snapshot_dir());
+    }
+    Some(inv)
+}
+
+fn refresh_points(inv: &mut Inventory, entries: std::io::Result<std::fs::ReadDir>) {
+    match entries.and_then(snapshot_names) {
+        Ok(names) => {
+            inv.engine.snapshots = names;
+            inv.engine.listed = true;
+        }
+        Err(e) => inv.errors.push(format!("engine repository refresh: {e}")),
+    }
+}
+
+fn snapshot_names(rd: std::fs::ReadDir) -> std::io::Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in rd {
+        let entry = entry?;
+        if let Some(name) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_suffix(".snap"))
+            && crate::validate::snapshot_ok(name)
+            && entry.file_type()?.is_file()
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// The engine's snapshots as the store holds them (the file names are plain; the contents are
 /// sealed), with each snapshot's disks, the remote workers and the mounts from its state files.
 fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
     let mut e = EngineInv::default();
-    match snapshot_dir() {
-        Ok(rd) => {
+    match snapshot_dir().and_then(snapshot_names) {
+        Ok(names) => {
             e.listed = true;
-            for d in rd.flatten() {
-                let n = d.file_name().to_string_lossy().to_string();
-                if let Some(s) = n.strip_suffix(".snap")
-                    && crate::validate::snapshot_ok(s)
-                {
-                    e.snapshots.push(s.to_string());
-                }
-            }
-            e.snapshots.sort();
+            e.snapshots = names;
         }
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
@@ -785,6 +816,30 @@ fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_backup_refreshes_points_between_full_inventory_runs() {
+        let tmp = crate::testdir::TempDir::new("current-points");
+        let good = "20261213-070000_androiddev";
+        std::fs::write(tmp.join(format!("{good}.snap")), b"fixture").unwrap();
+        std::fs::create_dir(tmp.join("20261213-070000_directory.snap")).unwrap();
+        std::os::unix::fs::symlink("missing", tmp.join("20261213-070000_link.snap")).unwrap();
+        std::fs::write(tmp.join("bad.snap"), b"fixture").unwrap();
+        let mut inv = Inventory {
+            generated: 101,
+            ..Default::default()
+        };
+        inv.engine
+            .snapshots
+            .push("20261213-035109_androiddev".into());
+        refresh_points(&mut inv, std::fs::read_dir(&tmp));
+        assert!(inv.engine.listed);
+        assert_eq!(inv.engine.snapshots, [good]);
+        assert_eq!(inv.generated, 101);
+        refresh_points(&mut inv, std::fs::read_dir(tmp.join("absent")));
+        assert_eq!(inv.engine.snapshots, [good]);
+        assert_eq!(inv.errors.len(), 1);
+    }
 
     /// The detail box gets each job's newest invocation, failed or not; the alert's tail keeps
     /// the last three messages of a failed one, without the time, host and unit prefix.

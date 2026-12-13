@@ -73,6 +73,25 @@ fn a_proxmox_guest_without_a_uid_remains_visible_but_cannot_be_targeted() {
 }
 
 #[test]
+fn replacement_advice_keeps_the_existing_schedule_and_history() {
+    let (mut c, _) = fixture();
+    let s = &mut c.sources[0];
+    s.storage = Some(storage::Target {
+        driver: "lvm".into(),
+        name: "data".into(),
+        target: "vg/data".into(),
+    });
+    let error = s
+        .scan(Ok(Scan {
+            instance: Some("replacement".into()),
+            objects: vec![],
+        }))
+        .unwrap_err();
+    assert!(error.contains("Replace source"));
+    assert_eq!(s.instance.as_deref(), Some("a"));
+}
+
+#[test]
 fn refreshed_inventory_replaces_rows_but_a_failure_keeps_the_last_good_scan() {
     let (mut c, p) = fixture();
     assert!(document(&c, &p, now())["sources"][0]["current"] == true);

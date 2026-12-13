@@ -221,29 +221,13 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
 }
 
 fn perform(row: &mut Entry, route: &Route, job: &Job, log: &mut Log) {
-    if let Route::Service(unit) = route {
-        return receipts::service(unit, row);
-    }
-    let receipt = match receipts::before(route, row.attempt) {
-        Ok(r) => r,
-        Err(e) => return row.update(State::Missing, e),
-    };
-    let request = crate::serve::api::new_id(now());
-    let result = route.start(&request, &row.member.name, &job.options, log);
-    match (result, receipt) {
-        (Ok(msg), Some(_)) if msg.ends_with(" is already running.") => {
-            row.update(State::Missing, "The assigned backup is busy")
+    match route {
+        Route::Service(unit) => receipts::service(unit, row),
+        Route::Workstation(alias, host) => receipts::dispatch(alias, host, row),
+        _ => {
+            let request = crate::serve::api::new_id(now());
+            row.complete(route.start(&request, &row.member.name, &job.options, log));
         }
-        (Ok(_), Some(ack)) => {
-            row.queued(ack);
-            receipts::reconcile(row, now());
-        }
-        (Err(msg), Some(ack @ batch::Receipt::Workstation { .. })) if !msg.contains("refused") => {
-            // The remote may have accepted a request before the connection dropped.
-            row.queued(ack);
-            row.message="No acknowledgement. Checking the workstation for a commit before any further action.".into()
-        }
-        (result, _) => row.complete(result),
     }
 }
 
