@@ -369,10 +369,7 @@ impl Archive {
         commit.validate(&id, now)?;
         self.publish_commit(&commit, &master, minimum)?;
         // A failed optional cache write cannot revoke a verified remote commit.
-        if let Err(error) = serde_json::to_value(&receipts)
-            .map_err(|e| e.to_string())
-            .and_then(|state| util::write_json_atomic(&self.cache, &state))
-        {
+        if let Err(error) = save_receipts_locked(&self.cache, &receipts) {
             util::log(&format!("B2 archive receipt cache: {error}"));
         }
         commit.result("online")
@@ -449,12 +446,7 @@ impl Archive {
                     .put_fd_once(key, file, &digest.md5, &digest.sha256, &headers)
                 {
                     Ok(reply) if reply.status == 200 => (remote_version(&reply)?.to_string(), true),
-                    _ => {
-                        // An interrupted response can mean the immutable version was committed.
-                        let head = self.client.head(key)?;
-                        require_status(&head, 200, "find immutable object after incomplete PUT")?;
-                        (remote_version(&head)?.to_string(), false)
-                    }
+                    incomplete => (recover_version(incomplete, self.client.head(key))?, false),
                 }
             }
             _ => return Err(format!("look up B2 archive object: HTTP {}", head.status)),
@@ -752,6 +744,21 @@ fn valid_version(version: &str) -> bool {
         && version.bytes().all(|b| b.is_ascii_graphic())
 }
 
+// A lost response can still mean the immutable object was committed. If the
+// lookup fails too, retain the original status without logging a response body.
+fn recover_version(put: Res<Response>, lookup: Res<Response>) -> Res<String> {
+    let failure = match put {
+        Ok(r) => format!("B2 archive PUT returned HTTP {}", r.status),
+        Err(_) => "B2 archive PUT did not complete".to_string(),
+    };
+    lookup
+        .and_then(|head| {
+            require_status(&head, 200, "find immutable object after incomplete PUT")?;
+            remote_version(&head).map(str::to_owned)
+        })
+        .map_err(|e| format!("{failure}. {e}"))
+}
+
 fn remote_version(response: &Response) -> Res<&str> {
     response
         .header("x-amz-version-id")
@@ -897,6 +904,13 @@ fn local_matches(file: File, entry: &Entry) -> Res<bool> {
     Ok(digest.size == entry.size && digest.sha256 == entry.sha256)
 }
 
+// The copy holds state_lock from before reading the cache until publication
+// completes. Opening the same lock again would wait forever on our own copy.
+fn save_receipts_locked(path: &Path, receipts: &BTreeMap<String, Receipt>) -> Res<()> {
+    let state = serde_json::to_value(receipts).map_err(|e| e.to_string())?;
+    util::write_json_locked(path, &state)
+}
+
 fn load_receipts(path: &Path) -> Res<BTreeMap<String, Receipt>> {
     let Some(value) = util::read_json(path)? else {
         return Ok(BTreeMap::new());
@@ -994,6 +1008,56 @@ mod tests {
             sha256: sha256_hex(b"abc"),
             version: "fixture-version".into(),
         }
+    }
+
+    #[test]
+    fn lost_put_ack_checks_the_version_and_retains_the_original_error() {
+        let reply = |status| {
+            Ok(Response {
+                status,
+                headers: vec![("x-amz-version-id".into(), "existing-version".into())],
+                body: b"private".to_vec(),
+            })
+        };
+        let error = recover_version(reply(403), reply(404)).unwrap_err();
+        assert!(
+            error.contains("HTTP 403") && error.contains("HTTP 404") && !error.contains("private")
+        );
+        assert_eq!(
+            recover_version(Err("unavailable".into()), reply(200)).unwrap(),
+            "existing-version"
+        );
+    }
+
+    #[test]
+    fn publication_finishes_while_holding_the_copy_lock() {
+        let tmp = TempDir::new("b2-publish-cache");
+        let cache = tmp.join("receipts.json");
+        let lock = util::state_lock(&cache).unwrap();
+        let path = cache.clone();
+        let source = tmp.join("input");
+        std::fs::write(&source, b"abc").unwrap();
+        let data = Receipt {
+            local: fingerprint(&File::open(source).unwrap()).unwrap(),
+            remote: entry("config.json"),
+            retain_until: 100,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let receipts = BTreeMap::from([("config.json".into(), data)]);
+            tx.send(save_receipts_locked(&path, &receipts)).unwrap();
+        });
+        // Release on timeout so a regression fails this test without hanging CI.
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lock);
+        writer.join().unwrap();
+        result
+            .expect("cache writer tried to acquire the copy lock twice")
+            .unwrap();
+        assert_eq!(
+            load_receipts(&cache).unwrap()["config.json"].remote,
+            entry("config.json")
+        );
     }
 
     #[test]
