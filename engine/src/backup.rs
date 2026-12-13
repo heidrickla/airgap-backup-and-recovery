@@ -15,7 +15,7 @@ use crate::govc::{Govc, Hardware, VmPlace};
 use crate::hash::HashBackend;
 use crate::hashsel::{self, Plan};
 use crate::journal::{self, Journal, Resource};
-use crate::paths::{CLONE_PREFIX, STATE_DIR, STORE_ROOT, valid_vm_name};
+use crate::paths::{CLONE_PREFIX, STATE_DIR, valid_vm_name};
 use crate::store::crypto::to_hex;
 use crate::store::retention::{POLICY, keep};
 use crate::store::snapshot::{FileEntry, Snapshot, split_name};
@@ -143,7 +143,7 @@ pub fn run(vms: &[String], opts: &Options) -> Res<bool> {
             };
             let row = json!({
                 "run": run, "started": rfc3339(started), "finished": rfc3339(finished),
-                "seconds": finished - started, "ok": false, "error": e, "requested": vms_asked, "vms": vms,
+                "seconds": finished - started, "ok": false, "error": e, "requested": vms_asked, "vms": vms, "job_request":crate::destinations::job_request(),
                 "cleanup": {"errors": journal::take_cleanup_errors(),
                             "leftovers": journal::leftovers_json(&Journal::default_path())},
             });
@@ -165,13 +165,13 @@ fn run_locked(
     started: u64,
 ) -> Res<bool> {
     // Packs being written live in the store's tmp/ until they are renamed into place.
+    let mut repo = crate::store::open_default()?;
     let tmp = Resource::StoreTmp {
-        dir: Path::new(STORE_ROOT).join("tmp").display().to_string(),
+        dir: repo.logical_root().join("tmp").display().to_string(),
         since: started,
     };
     journal::acquire(tmp.clone())?;
     let g = Govc::from_creds()?;
-    let mut repo = crate::store::open_default()?;
     // The inventory always covers the default list, so a run of a few VMs keeps the others' rows.
     let mut listed = crate::paths::default_vms()?;
     listed.extend(
@@ -314,6 +314,7 @@ fn run_locked(
         "seconds": finished - started,
         "ok": ok,
         "requested": vms,
+        "job_request":crate::destinations::job_request(),
         "logical_bytes": logical,
         "stored_bytes": stored,
         "dedup_ratio": ratio(logical, stored),
@@ -556,7 +557,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
 /// observation, whatever wrote the file (a backup run, GC or a listing).
 fn store_state(repo: &Repo, now: u64) -> Value {
     json!({
-        "path": crate::paths::STORE_ROOT,
+        "path": repo.logical_root(),
         "bytes": repo.bytes(),
         "bytes_at": rfc3339(now),
         "packs": repo.packs.len(),

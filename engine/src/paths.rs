@@ -25,9 +25,12 @@ pub const SCRATCH_DIR: &str = "/srv/airgap-scratch";
 pub const MNT_DIR: &str = "/run/airgap-engine/mnt";
 pub const GUEST_DIR: &str = "/run/airgap-engine/guest";
 pub const STAGE_DIR: &str = "/var/backups/vmimages/airgap-engine";
-pub const STORE_ROOT: &str = "/var/backups/vmimages/airgap-store";
 pub const STORE_KEY: &str = "/etc/airgap-engine/store.key";
 pub const WORKERS_CONF: &str = "/etc/airgap-engine/workers.json";
+
+pub fn store_root() -> crate::util::Res<std::path::PathBuf> {
+    crate::repository::root()
+}
 
 /// The worker list; `AIRGAP_WORKERS_CONF` names another for a trial run.
 pub fn workers_conf() -> String {

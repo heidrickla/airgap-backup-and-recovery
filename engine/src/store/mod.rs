@@ -74,6 +74,7 @@ pub struct PackInfo {
 
 pub struct Repo {
     pub root: PathBuf,
+    pinned_root: Option<crate::repository::Pinned>,
     pub cfg: Config,
     keys: Keys,
     pub index: HashMap<Id, Loc>,
@@ -193,6 +194,7 @@ impl Repo {
         }
         let mut repo = Repo {
             root: root.to_path_buf(),
+            pinned_root: None,
             cfg,
             keys,
             index: HashMap::new(),
@@ -205,15 +207,30 @@ impl Repo {
         Ok(repo)
     }
 
+    pub fn logical_root(&self) -> &Path {
+        self.pinned_root
+            .as_ref()
+            .map_or(self.root.as_path(), |root| root.path.as_path())
+    }
+
     fn pack_paths(&self) -> Res<Vec<PathBuf>> {
         let mut paths = Vec::new();
         let base = self.root.join("packs");
         for d in fs::read_dir(&base).map_err(|e| format!("{}: {e}", base.display()))? {
-            let d = d.map_err(|e| e.to_string())?.path();
-            if d.is_dir() {
+            let entry = d.map_err(|e| e.to_string())?;
+            let typ = entry.file_type().map_err(|e| e.to_string())?;
+            let d = entry.path();
+            if typ.is_symlink() {
+                return Err("the repository contains a symlink in its packs directory".into());
+            }
+            if typ.is_dir() {
                 for f in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
-                    let p = f.map_err(|e| e.to_string())?.path();
+                    let f = f.map_err(|e| e.to_string())?;
+                    let p = f.path();
                     if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        if !f.file_type().map_err(|e| e.to_string())?.is_file() {
+                            return Err("the repository contains a non-file pack".into());
+                        }
                         paths.push(p);
                     }
                 }
@@ -1181,8 +1198,14 @@ impl Writer<'_> {
 /// The production repository with the key from `/etc/airgap-engine/store.key`.
 pub fn open_default() -> Res<Repo> {
     let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
-    let mut r = Repo::open(Path::new(crate::paths::STORE_ROOT), &key)?;
-    r.space.label = crate::space::STORE.label.to_string();
+    let root = crate::repository::pin_active()?;
+    let mut r = Repo::open(&root.io_path(), &key)?;
+    r.space.label = if root.path == Path::new(crate::repository::DEFAULT_ROOT) {
+        crate::space::STORE.label.to_string()
+    } else {
+        format!("store disk {}", root.path.display())
+    };
+    r.pinned_root = Some(root);
     r.space.ingest_floor = crate::space::STORE.floor;
     Ok(r)
 }

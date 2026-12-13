@@ -163,7 +163,7 @@ pub fn allowed(r: &Resource) -> Res<()> {
             crate::proxy::is_proxy_name(proxy)
         }
         Resource::StoreTmp { dir, .. } => {
-            Path::new(dir) == Path::new(crate::paths::STORE_ROOT).join("tmp")
+            Path::new(dir) == crate::repository::configured_path()?.join("tmp")
         }
         Resource::LocalPath { path } => path
             .strip_prefix(SEED_DIR_PREFIX)
@@ -867,7 +867,7 @@ pub fn reconcile_locked(j: &Journal, by: &str) -> Res<Report> {
 }
 
 /// The engine lock without waiting: None when a job holds it.
-fn try_engine_lock() -> Res<Option<fs::File>> {
+pub(crate) fn try_engine_lock() -> Res<Option<fs::File>> {
     let dir = Path::new("/run/airgap-engine");
     fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let f = fs::OpenOptions::new()
@@ -1165,7 +1165,18 @@ impl Remover for GovcRemover {
                         "{n} disk(s) detached, powered off"
                     )))
                 }
-                Resource::StoreTmp { dir, since } => Ok(remove_tmp_files(Path::new(dir), *since)),
+                Resource::StoreTmp { dir, since } => {
+                    let root = crate::repository::pin_active()?;
+                    if root.path.join("tmp") != Path::new(dir) {
+                        return Err("the journaled store is no longer selected".into());
+                    }
+                    if root.mount_id.is_some() {
+                        let tmp = root.directory("tmp")?;
+                        Ok(remove_tmp_files(&tmp.io_path(), *since))
+                    } else {
+                        Ok(remove_tmp_files(Path::new(dir), *since))
+                    }
+                }
                 Resource::LocalPath { path } => {
                     let p = Path::new(path);
                     let r = if p.is_dir() {

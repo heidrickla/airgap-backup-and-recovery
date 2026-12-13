@@ -1,7 +1,9 @@
 //! Frozen disk sources share one store format. A missing delta means full read.
 //! An empty, valid delta means no reads. Never confuse these cases.
 pub(super) mod cephfs;
+pub mod local;
 mod lvm;
+pub mod native;
 pub(crate) use lvm::online;
 mod qemu;
 mod rbd;
@@ -102,17 +104,7 @@ fn backup_locked(
     let _gc = util::gc_lock(true)?;
     let mut repo = store::open_default()?;
     let base = previous.and_then(|n| optional(prior(&repo, n, &vm, kind)));
-    let now = util::unix_now();
-    let mut s = Snapshot {
-        vm,
-        run: util::stamp(now),
-        time: util::rfc3339(now),
-        meta: json!({"source_kind":kind,"read_via":kind,"transport":kind}),
-        files: vec![],
-    };
-    if repo.list_snapshots()?.contains(&s.name()) {
-        return Err("snapshot already exists".into());
-    }
+    let mut s = disk_manifest(&repo, vm, kind)?;
     if kind == "qemu" {
         let path = path.canonicalize().map_err(|e| e.to_string())?;
         s.meta["identity"] = json!(path.to_str().ok_or("invalid image path")?);
@@ -164,6 +156,50 @@ fn backup_locked(
             delta,
         )
     }
+}
+
+fn disk_manifest(repo: &Repo, vm: String, kind: &str) -> Res<Snapshot> {
+    let now = util::unix_now();
+    let s = Snapshot {
+        vm,
+        run: util::stamp(now),
+        time: util::rfc3339(now),
+        meta: json!({"source_kind":kind,"read_via":kind,"transport":kind}),
+        files: vec![],
+    };
+    if repo.list_snapshots()?.contains(&s.name()) {
+        return Err("snapshot already exists".into());
+    }
+    Ok(s)
+}
+
+/// The provisioner pins a specific device. Never resolve /dev/rbdN a second time.
+pub(super) fn backup_native_rbd(name: &str, mut file: File, expected: Value) -> Res<()> {
+    let vm = format!("rbd-{name}");
+    if !valid_vm_name(name) || !valid_vm_name(&vm) {
+        return Err("invalid RBD backup name".into());
+    }
+    let _engine = util::engine_lock()?;
+    let _gc = util::gc_lock(true)?;
+    let mut repo = store::open_default()?;
+    let mut s = disk_manifest(&repo, vm, "rbd")?;
+    if rbd::identity(&file)? != expected {
+        return Err("RBD snapshot mapping changed".into());
+    }
+    let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    s.meta["consistency"] = json!("crash-consistent");
+    s.meta["identity"] = expected.clone();
+    ingest(
+        &mut repo,
+        s,
+        Device {
+            file,
+            identity: expected,
+            inspect: rbd::identity,
+        },
+        size,
+        None,
+    )
 }
 
 type Delta = (Snapshot, Vec<(u64, u64)>);
@@ -237,6 +273,16 @@ fn ingest(
     writer.commit(&s)?;
     if repo.load_snapshot(&s.name())? != s {
         return Err("manifest readback mismatch".into());
+    }
+    if s.meta["consistency"] == "crash-consistent" {
+        for file in &s.files {
+            repo.restore_file(file, &mut std::io::sink()).map_err(|e| {
+                format!(
+                    "Snapshot {} committed but verification failed: {e}",
+                    s.name()
+                )
+            })?;
+        }
     }
     let mut report = json!({"snapshot":s.name(),"read_bytes":bytes,"reused_bytes":size-bytes});
     if s.meta["source_kind"] == "qemu" {

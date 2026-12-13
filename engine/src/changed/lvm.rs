@@ -104,23 +104,28 @@ fn uuid(row: &Value, key: &str) -> Res<String> {
     Ok(id)
 }
 
-fn report(target: &str) -> Res<Value> {
-    let data = command(
-        "lvs",
-        &[
-            "--reportformat",
-            "json",
-            "--units",
-            "b",
-            "--nosuffix",
-            "-o",
-            "lv_name,lv_uuid,lv_attr,lv_tags,lv_size,origin_uuid,pool_lv,data_percent,metadata_percent",
-            target,
-        ],
-    )?;
+fn report_rows(filter: &[&str]) -> Res<Vec<Value>> {
+    let mut args = vec![
+        "--reportformat",
+        "json",
+        "--units",
+        "b",
+        "--nosuffix",
+        "-o",
+        "lv_name,lv_uuid,lv_attr,lv_tags,lv_size,origin_uuid,pool_lv,data_percent,metadata_percent",
+    ];
+    args.extend_from_slice(filter);
+    let data = command("lvs", &args)?;
     let json: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-    match json["report"][0]["lv"].as_array().map(Vec::as_slice) {
-        Some([row]) => Ok(row.clone()),
+    json["report"][0]["lv"]
+        .as_array()
+        .cloned()
+        .ok_or(BAD.into())
+}
+
+fn report(target: &str) -> Res<Value> {
+    match report_rows(&[target])?.as_slice() {
+        [row] => Ok(row.clone()),
         _ => Err(format!("expected exactly one logical volume for {target}")),
     }
 }
@@ -153,12 +158,19 @@ fn owned(row: &Value, origin: &str, tag: &str) -> bool {
 // A transient snapshot supplies one crash-consistent volume. Retained
 // snapshots for incremental pairs still belong to image-backup's caller.
 pub(crate) fn online(name: &str, target: &str) -> Res<()> {
+    online_checked(name, target, None)
+}
+
+pub(super) fn probe_online(target: &str) -> Res<String> {
+    uuid(&online_origin(target)?.1, "lv_uuid")
+}
+
+fn online_origin(target: &str) -> Res<(&str, Value)> {
     let valid = crate::paths::valid_vm_name;
     let (vg, lv) = target.split_once('/').ok_or("expected VG/LV")?;
-    if !valid(vg) || !valid(lv) || !valid(name) || !valid(&format!("lvm-{name}")) {
-        return Err("invalid source or backup name".into());
+    if !valid(vg) || !valid(lv) {
+        return Err("invalid LVM source name".into());
     }
-    let _engine = crate::util::engine_lock()?;
     let origin = report(target)?;
     let attr = origin["lv_attr"].as_str().unwrap_or_default();
     let pool = origin["pool_lv"]
@@ -168,18 +180,47 @@ pub(crate) fn online(name: &str, target: &str) -> Res<()> {
     if !attr.starts_with("Vw") || attr.as_bytes().get(4) != Some(&b'a') || origin["lv_name"] != lv {
         return Err("expected an active writable thin volume".into());
     }
-    let id = origin["lv_uuid"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .ok_or(BAD)?;
     check_space(&origin, &report(&format!("{vg}/{pool}"))?)?;
+    Ok((vg, origin))
+}
+
+pub(super) fn online_checked(name: &str, target: &str, selected: Option<&str>) -> Res<()> {
+    let valid = crate::paths::valid_vm_name;
+    if !valid(name) || !valid(&format!("lvm-{name}")) {
+        return Err("invalid LVM backup name".into());
+    }
+    let _engine = crate::util::engine_lock()?;
+    let (vg, origin) = online_origin(target)?;
+    let identity = uuid(&origin, "lv_uuid")?;
+    if selected.is_some_and(|expected| expected != identity) {
+        return Err("LVM origin identity differs from the selected source".into());
+    }
+    let id = origin["lv_uuid"].as_str().ok_or(BAD)?;
     let tag = format!(
         "airgap_{}",
         crate::store::crypto::to_hex(&crate::store::crypto::random::<12>())
     );
     let snapshot = format!("{vg}/{tag}");
+    let filter = format!("vg_name={vg} && lv_name={tag}");
+    let verify = || -> Res<Option<String>> {
+        let rows = report_rows(&["--select", &filter])?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [r] if owned(r, id, &tag) => {
+                uuid(r, "lv_uuid")?;
+                Ok(Some(r["lv_uuid"].as_str().ok_or(BAD)?.to_owned()))
+            }
+            _ => Err(format!("refusing unrecognized snapshot {snapshot}")),
+        }
+    };
+    if verify()?.is_some() {
+        return Err("temporary LVM snapshot name already exists".into());
+    }
+    if uuid(&report(target)?, "lv_uuid")? != identity {
+        return Err("LVM origin changed before snapshot creation".into());
+    }
     eprintln!("creating temporary read-only snapshot {snapshot}");
-    command(
+    let created = command(
         "lvcreate",
         &[
             "--snapshot",
@@ -192,40 +233,39 @@ pub(crate) fn online(name: &str, target: &str) -> Res<()> {
             &tag,
             target,
         ],
-    )
-    .map_err(|e| format!("{e}; check for {snapshot} before retrying"))?;
-    let verify = || {
-        report(&snapshot).and_then(|r| {
-            if owned(&r, id, &tag) {
-                uuid(&r, "lv_uuid")?;
-                Ok(r["lv_uuid"].as_str().ok_or(BAD)?.to_owned())
-            } else {
-                Err(format!("refusing unrecognized snapshot {snapshot}"))
-            }
-        })
-    };
-    let expected = verify()?;
-    let path = format!("/dev/{snapshot}");
-    let result = super::backup_locked(
-        "lvm",
-        name,
-        Path::new(&path),
-        None,
-        Some(&expected.replace('-', "")),
     );
-    let cleanup: Res<()> = verify().and_then(|actual| {
-        if actual != expected {
+    let mut expected = None;
+    let result = (|| {
+        created?;
+        expected = verify()?;
+        let raw = expected
+            .as_deref()
+            .ok_or("temporary LVM snapshot was not found")?;
+        let path = format!("/dev/{snapshot}");
+        super::backup_locked(
+            "lvm",
+            name,
+            Path::new(&path),
+            None,
+            Some(&raw.replace('-', "")),
+        )
+    })();
+    let cleanup: Res<()> = (|| {
+        let Some(actual) = verify()? else {
+            return Ok(());
+        };
+        if expected.as_ref().is_some_and(|id| *id != actual) {
             return Err("snapshot identity changed".into());
         }
-        // Let LVM check the UUID under its lock too, in case the name was reused.
-        let selector = format!("vg_name={vg} && lv_name={tag} && lv_uuid={expected}");
+        // Match the UUID under LVM's lock in case the name was reassigned.
+        let selector = format!("{filter} && lv_uuid={actual}");
         command("lvremove", &["-y", "--select", &selector])?;
         let remaining = command("lvs", &["--noheadings", "-o", "lv_uuid", vg])?;
-        if remaining.lines().any(|id| id.trim() == expected) {
+        if remaining.lines().any(|id| id.trim() == actual) {
             return Err("temporary snapshot still exists".into());
         }
         Ok(())
-    });
+    })();
     if let Err(e) = cleanup {
         return Err(format!(
             "backup result {result:?}; check temporary snapshot {snapshot}: {e}"

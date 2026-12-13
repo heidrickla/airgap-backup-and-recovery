@@ -162,7 +162,27 @@ pub fn report() -> Value {
     let mut out = serde_json::Map::new();
     for d in DISKS {
         let p = Path::new(d.path);
-        let r = if is_mounted(p) {
+        let r = if d.key == STORE.key {
+            match crate::repository::selection() {
+                Ok(None) if is_mounted(p) => disk_report(&d, usage(p)),
+                Ok(None) => unmounted_report(&d),
+                Ok(Some(selection)) => {
+                    let path = selection.location.join(selection.generation);
+                    let mut row = match crate::repository::pin_active() {
+                        Ok(root) => disk_report(&d, usage(&root.io_path())),
+                        Err(error) => {
+                            let mut row = unmounted_report(&d);
+                            row["error"] = json!(error);
+                            row
+                        }
+                    };
+                    row["path"] = json!(path);
+                    row["label"] = json!(format!("store disk {}", path.display()));
+                    row
+                }
+                Err(error) => disk_report(&d, Err(error)),
+            }
+        } else if is_mounted(p) {
             disk_report(&d, usage(p))
         } else {
             unmounted_report(&d)

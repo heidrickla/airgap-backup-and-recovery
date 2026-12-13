@@ -1,0 +1,1279 @@
+//! Independent, version-pinned B2 archives of the encrypted repository.
+
+use crate::offsite::{
+    self, digest,
+    s3::{self, Body, Client, Response, xml_tag, xml_unescape},
+    sigv4::sha256_hex,
+};
+use crate::store::{
+    Repo,
+    crypto::{Keys, load_key, random, to_hex},
+    snapshot,
+};
+use crate::util::{self, Res};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{Read, Seek, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
+use std::path::{Component, Path, PathBuf};
+
+const DAY: u64 = 86_400;
+const COMMIT_DAYS: u64 = 14;
+const OBJECT_DAYS: u64 = 30;
+const MAX_COMMIT: u64 = 16 << 20;
+const MAX_OBJECT: u64 = 5_000_000_000;
+const CHUNK: u64 = 8 << 20;
+const MAX_ENTRIES: usize = 100_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    credential: String,
+    prefix: String,
+}
+
+impl Profile {
+    fn read(value: &Value) -> Res<Self> {
+        let profile: Self =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid B2 archive profile")?;
+        if !profile.credential.starts_with("B2_")
+            || profile.credential.len() > 64
+            || !profile
+                .credential
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || profile.prefix.len() > 180
+            || !offsite::valid_prefix(&profile.prefix)
+            || profile.prefix.starts_with(offsite::DEFAULT_PREFIX)
+        {
+            return Err(
+                "B2 archive needs a credential family and a separate safe prefix ending in /"
+                    .into(),
+            );
+        }
+        Ok(profile)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    path: String,
+    size: u64,
+    sha256: String,
+    version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Commit {
+    schema: u32,
+    id: String,
+    created: u64,
+    repo_id: String,
+    objects: Vec<Entry>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Fingerprint {
+    size: u64,
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+
+impl Fingerprint {
+    fn read(meta: &Metadata) -> Res<Self> {
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_OBJECT {
+            return Err("archive input is not a supported regular repository file".into());
+        }
+        Ok(Self {
+            size: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    local: Fingerprint,
+    remote: Entry,
+    retain_until: u64,
+}
+
+struct Archive {
+    client: Client,
+    prefix: String,
+    cache: PathBuf,
+}
+
+struct Marker {
+    created: u64,
+    key: String,
+    sha256: String,
+    bytes: u64,
+}
+
+pub fn run(
+    operation: &str,
+    profile: &Value,
+    set: Option<&str>,
+    destination: Option<&Path>,
+) -> Res<Value> {
+    let profile = Profile::read(profile)?;
+    if !matches!(operation, "test" | "copy" | "list" | "status" | "stage")
+        || set.is_some_and(|id| !valid_set(id))
+        || (matches!(operation, "status" | "stage") && set.is_none())
+        || (operation == "stage") != destination.is_some()
+        || (matches!(operation, "test" | "list") && set.is_some())
+    {
+        return Err("invalid B2 archive operation, set or destination".into());
+    }
+    let archive = Archive::open(&profile, operation == "copy")?;
+    match operation {
+        "test" => {
+            archive.require_lock()?;
+            archive.markers(None)?;
+            Ok(json!({"status":"available"}))
+        }
+        "copy" => archive.copy(set),
+        "list" => {
+            let mut sets: Vec<_> = archive.markers(None)?.into_iter().collect();
+            sets.sort_by(|a, b| b.1.created.cmp(&a.1.created).then_with(|| a.0.cmp(&b.0)));
+            let sets: Vec<_> = sets
+                .into_iter()
+                .map(|(id, marker)| json!({"id":id,"created":marker.created}))
+                .collect();
+            Ok(json!({"sets":sets,"truncated":false}))
+        }
+        "status" | "stage" => {
+            let id = set.ok_or("archive set required")?;
+            let marker = archive
+                .markers(Some(id))?
+                .remove(id)
+                .ok_or("B2 archive set not found")?;
+            let master = master()?;
+            let commit = archive.read_commit(id, &marker, &master)?;
+            if let Some(destination) = destination {
+                archive.stage(&commit, destination)
+            } else {
+                archive.status(&commit)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+impl Archive {
+    fn open(profile: &Profile, write: bool) -> Res<Self> {
+        let vars = util::read_env_file(crate::paths::CREDS_ENV)?;
+        let get = |suffix| {
+            let name = format!("{}_{suffix}", profile.credential);
+            vars.get(&name)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{name} is not provisioned"))
+        };
+        let (key_id, secret, bucket) = (get("KEY_ID")?, get("APP_KEY")?, get("BUCKET")?);
+        let endpoint = s3::b2_s3_endpoint(key_id, secret)?;
+        let host = endpoint.strip_prefix("https://").filter(|host| {
+            host.starts_with("s3.")
+                && host.ends_with(".backblazeb2.com")
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        });
+        if host.is_none() {
+            return Err("B2 returned an unsupported S3 endpoint".into());
+        }
+        let client = Client::new(&endpoint, bucket, key_id, secret)?;
+        let prefix = format!("{}archive-v1/", profile.prefix);
+        let account = client.authorize_account()?;
+        check_authority(&account, bucket, &prefix, write)?;
+        let identity = sha256_hex(format!("{endpoint}\0{bucket}\0{prefix}").as_bytes());
+        Ok(Self {
+            client: client.with_pooled_reads(),
+            prefix,
+            cache: Path::new(crate::paths::STATE_DIR).join(format!("cloud-b2-{identity}.json")),
+        })
+    }
+
+    fn require_lock(&self) -> Res<()> {
+        if self.client.lock_state() == offsite::Lock::Enabled {
+            Ok(())
+        } else {
+            Err("B2 archive requires an Object Lock bucket with readable lock configuration".into())
+        }
+    }
+
+    fn key(&self, sha256: &str) -> String {
+        format!("{}objects/{sha256}", self.prefix)
+    }
+
+    fn markers(&self, id: Option<&str>) -> Res<BTreeMap<String, Marker>> {
+        let root = format!("{}commits/", self.prefix);
+        let prefix = match id {
+            Some(id) => format!("{root}{id}/"),
+            None => root.clone(),
+        };
+        let mut out = BTreeMap::new();
+        let mut cursors = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..200 {
+            let mut query = vec![
+                ("list-type", "2"),
+                ("prefix", prefix.as_str()),
+                ("max-keys", "1000"),
+            ];
+            if let Some(cursor) = &cursor {
+                query.push(("continuation-token", cursor));
+            }
+            let response = self.client.send("GET", "", &query, &[], Body::Empty)?;
+            require_status(&response, 200, "list archive commits")?;
+            let xml = response.text();
+            for (key, bytes) in s3::parse_list(&xml)? {
+                if !key.starts_with(&prefix) {
+                    return Err("B2 archive listing returned an object outside its prefix".into());
+                }
+                let (id, created, sha256) = marker_parts(&root, &key)?;
+                let marker = Marker {
+                    created,
+                    key: key.clone(),
+                    sha256: sha256.into(),
+                    bytes,
+                };
+                if bytes == 0 || bytes > MAX_COMMIT || out.insert(id.to_string(), marker).is_some()
+                {
+                    return Err("B2 archive has an invalid or conflicting commit".into());
+                }
+            }
+            match xml_tag(&xml, "IsTruncated") {
+                Some("false") => return Ok(out),
+                Some("true") => {
+                    let next = xml_unescape(
+                        xml_tag(&xml, "NextContinuationToken")
+                            .ok_or("B2 archive list lacks a cursor")?,
+                    );
+                    if next.is_empty() || !cursors.insert(next.clone()) {
+                        return Err("B2 archive list repeated its cursor".into());
+                    }
+                    cursor = Some(next);
+                }
+                _ => return Err("B2 archive listing has no completion flag".into()),
+            }
+        }
+        Err("B2 archive listing exceeds the page limit".into())
+    }
+
+    fn read_commit(&self, id: &str, marker: &Marker, master: &[u8; 32]) -> Res<Commit> {
+        let head = self.client.head(&marker.key)?;
+        require_status(&head, 200, "read archive commit metadata")?;
+        let version = remote_version(&head)?;
+        let response = self.client.send(
+            "GET",
+            &marker.key,
+            &[("versionId", version)],
+            &[],
+            Body::Empty,
+        )?;
+        require_status(&response, 200, "read archive commit")?;
+        if response.body.len() as u64 != marker.bytes || sha256_hex(&response.body) != marker.sha256
+        {
+            return Err("B2 archive commit checksum differs from its immutable name".into());
+        }
+        let commit: Commit =
+            serde_json::from_slice(&Keys::new(master).open(&response.body, &commit_aad(id))?)
+                .map_err(|_| "invalid B2 archive commit encoding")?;
+        commit.validate(id, marker.created)?;
+        Ok(commit)
+    }
+
+    fn copy(&self, set: Option<&str>) -> Res<Value> {
+        self.require_lock()?;
+        let master = master()?;
+        let now = util::unix_now();
+        let id = set
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}-{}", util::stamp(now), to_hex(&random::<6>())));
+        let _cache = util::state_lock(&self.cache)?;
+        let cached = load_receipts(&self.cache)?;
+        let prior = self.markers(Some(&id))?.remove(&id);
+
+        let engine = util::engine_lock()?;
+        let _gc = util::gc_lock(true)?;
+        let root = crate::paths::store_root()?;
+        let repo = Repo::open(&root, &master)?;
+        let paths = closure(&repo)?;
+        let repo_id = repo.cfg.repo_id.clone();
+        drop(repo);
+        drop(engine);
+
+        if let Some(marker) = prior {
+            let commit = self.read_commit(&id, &marker, &master)?;
+            if commit.repo_id != repo_id
+                || commit
+                    .objects
+                    .iter()
+                    .map(|entry| &entry.path)
+                    .ne(paths.iter())
+            {
+                return Err("the B2 set already names a different repository state".into());
+            }
+            for entry in &commit.objects {
+                let file = open_local(&root, &entry.path)?;
+                let fingerprint = fingerprint(&file)?;
+                if !cached
+                    .get(&entry.path)
+                    .is_some_and(|r| r.local == fingerprint && r.remote == *entry)
+                    && !local_matches(file, entry)?
+                {
+                    return Err("the B2 set already names different repository bytes".into());
+                }
+            }
+            let status = self.status(&commit)?;
+            if status["status"] != "online" {
+                return Err("the existing B2 archive set is unavailable".into());
+            }
+            return commit.result("online");
+        }
+
+        let minimum = now + COMMIT_DAYS * DAY;
+        let target = now + OBJECT_DAYS * DAY;
+        let mut receipts = BTreeMap::new();
+        offsite::pool(
+            &paths,
+            4,
+            |path| self.upload_local(&root, path, cached.get(path), minimum, target),
+            |path, receipt| {
+                receipts.insert(path.clone(), receipt?);
+                Ok(())
+            },
+        )?;
+        let commit = Commit {
+            schema: 1,
+            id: id.clone(),
+            created: now,
+            repo_id,
+            objects: receipts.values().map(|r| r.remote.clone()).collect(),
+        };
+        commit.validate(&id, now)?;
+        self.publish_commit(&commit, &master, minimum)?;
+        // A failed optional cache write cannot revoke a verified remote commit.
+        if let Err(error) = serde_json::to_value(&receipts)
+            .map_err(|e| e.to_string())
+            .and_then(|state| util::write_json_atomic(&self.cache, &state))
+        {
+            util::log(&format!("B2 archive receipt cache: {error}"));
+        }
+        commit.result("online")
+    }
+
+    fn upload_local(
+        &self,
+        root: &Path,
+        path: &str,
+        cached: Option<&Receipt>,
+        minimum: u64,
+        target: u64,
+    ) -> Res<Receipt> {
+        let file = open_local(root, path)?;
+        let local = fingerprint(&file)?;
+        if let Some(receipt) = cached.filter(|r| {
+            r.local == local
+                && r.remote.path == path
+                && r.remote.size == local.size
+                && valid_entry(&r.remote)
+                && r.retain_until > util::unix_now()
+        }) {
+            let remote = receipt.remote.clone();
+            let retain_until = if receipt.retain_until >= minimum {
+                receipt.retain_until
+            } else {
+                self.ensure_retention(&self.key(&remote.sha256), &remote.version, target)?
+            };
+            return Ok(Receipt {
+                local,
+                remote,
+                retain_until,
+            });
+        }
+        let mut reader = &file;
+        let digest = digest::reader(&mut reader)?;
+        if digest.size != local.size || fingerprint(&file)? != local {
+            return Err("repository object changed while hashing for B2".into());
+        }
+        reader
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        let key = self.key(&digest.sha256);
+        let (version, retain_until) = self.put_or_verify(&key, &file, &digest, target)?;
+        if fingerprint(&file)? != local {
+            return Err("repository object changed while being copied to B2".into());
+        }
+        Ok(Receipt {
+            remote: Entry {
+                path: path.into(),
+                size: digest.size,
+                sha256: digest.sha256,
+                version,
+            },
+            local,
+            retain_until,
+        })
+    }
+
+    fn put_or_verify(
+        &self,
+        key: &str,
+        file: &File,
+        digest: &digest::FileDigest,
+        until: u64,
+    ) -> Res<(String, u64)> {
+        let head = self.client.head(key)?;
+        let (version, uploaded) = match head.status {
+            200 => (remote_version(&head)?.to_string(), false),
+            404 => {
+                let headers = compliance(until);
+                match self
+                    .client
+                    .put_fd_once(key, file, &digest.md5, &digest.sha256, &headers)
+                {
+                    Ok(reply) if reply.status == 200 => (remote_version(&reply)?.to_string(), true),
+                    _ => {
+                        // An interrupted response can mean the immutable version was committed.
+                        let head = self.client.head(key)?;
+                        require_status(&head, 200, "find immutable object after incomplete PUT")?;
+                        (remote_version(&head)?.to_string(), false)
+                    }
+                }
+            }
+            _ => return Err(format!("look up B2 archive object: HTTP {}", head.status)),
+        };
+        let head = self.head_version(key, &version)?;
+        if !matches_size(&head, digest.size) {
+            return Err("B2 archive version has the wrong size".into());
+        }
+        match offsite::etag_matches(head.header("etag").unwrap_or(""), &digest.md5) {
+            Some(true) if uploaded => {}
+            Some(false) => return Err("B2 archive version has the wrong ETag".into()),
+            _ => self.download(
+                key,
+                &version,
+                digest.size,
+                &digest.sha256,
+                &mut std::io::sink(),
+            )?,
+        }
+        let retain_until = self.ensure_retention(key, &version, until)?;
+        Ok((version, retain_until))
+    }
+
+    fn ensure_retention(&self, key: &str, version: &str, target: u64) -> Res<u64> {
+        let query = [("retention", ""), ("versionId", version)];
+        let read = || -> Res<u64> {
+            let reply = self.client.send("GET", key, &query, &[], Body::Empty)?;
+            require_status(&reply, 200, "read B2 archive version retention")?;
+            let xml = reply.text();
+            if xml_tag(&xml, "Mode") != Some("COMPLIANCE") {
+                return Err("B2 archive version lacks compliance retention".into());
+            }
+            xml_tag(&xml, "RetainUntilDate")
+                .and_then(offsite::parse_rfc3339)
+                .ok_or_else(|| "B2 archive version lacks a retention date".into())
+        };
+        let existing = read()?;
+        if existing >= target {
+            return Ok(existing);
+        }
+        let xml = s3::retention_xml(&util::rfc3339(target));
+        let headers = [(
+            "content-md5".into(),
+            digest::base64(&digest::md5(xml.as_bytes())),
+        )];
+        let reply = self
+            .client
+            .send("PUT", key, &query, &headers, Body::Bytes(xml.as_bytes()))?;
+        let checked = read()?;
+        if checked < target {
+            require_status(&reply, 200, "extend B2 archive version retention")?;
+            return Err("B2 archive version retention readback is too short".into());
+        }
+        Ok(checked)
+    }
+
+    fn publish_commit(&self, commit: &Commit, master: &[u8; 32], until: u64) -> Res<()> {
+        let plain = serde_json::to_vec(commit).map_err(|_| "cannot encode B2 archive commit")?;
+        let sealed = Keys::new(master).seal(&plain, &commit_aad(&commit.id));
+        if sealed.len() as u64 > MAX_COMMIT {
+            return Err("B2 archive commit is too large".into());
+        }
+        let sha256 = sha256_hex(&sealed);
+        let key = format!(
+            "{}commits/{}/{:020}-{sha256}.commit",
+            self.prefix, commit.id, commit.created
+        );
+        let file = commit_file(&sealed)?;
+        let digest = digest::FileDigest {
+            size: sealed.len() as u64,
+            md5: digest::md5(&sealed),
+            sha256,
+        };
+        let (version, _) = self.put_or_verify(&key, &file, &digest, until)?;
+        let reply = self
+            .client
+            .send("GET", &key, &[("versionId", &version)], &[], Body::Empty)?;
+        require_status(&reply, 200, "read back committed B2 archive")?;
+        if reply.body != sealed {
+            return Err("B2 archive commit readback differs".into());
+        }
+        let marker = self
+            .markers(Some(&commit.id))?
+            .remove(&commit.id)
+            .ok_or("committed B2 archive did not appear in the listing")?;
+        if marker.key != key {
+            return Err("B2 archive commit was superseded by a concurrent writer".into());
+        }
+        Ok(())
+    }
+
+    fn head_version(&self, key: &str, version: &str) -> Res<Response> {
+        let reply = self
+            .client
+            .send("HEAD", key, &[("versionId", version)], &[], Body::Empty)?;
+        if reply.status == 200 && remote_version(&reply)? != version {
+            return Err("B2 returned a different archive object version".into());
+        }
+        Ok(reply)
+    }
+
+    fn status(&self, commit: &Commit) -> Res<Value> {
+        let mut online = 0;
+        offsite::pool(
+            &commit.objects,
+            4,
+            |entry| self.head_version(&self.key(&entry.sha256), &entry.version),
+            |entry, reply| {
+                let reply = reply?;
+                if matches_size(&reply, entry.size) {
+                    online += 1;
+                }
+                Ok(())
+            },
+        )?;
+        let mut result = commit.result(if online == commit.objects.len() {
+            "online"
+        } else {
+            "unavailable"
+        })?;
+        result["online"] = json!(online);
+        result["offline"] = json!(0);
+        result["rehydrating"] = json!(0);
+        result["unavailable"] = json!(commit.objects.len() - online);
+        Ok(result)
+    }
+
+    fn download(
+        &self,
+        key: &str,
+        version: &str,
+        size: u64,
+        sha256: &str,
+        output: &mut dyn Write,
+    ) -> Res<()> {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut offset = 0;
+        while offset < size {
+            let end = (offset + CHUNK).min(size) - 1;
+            let reply = self.client.send(
+                "GET",
+                key,
+                &[("versionId", version)],
+                &[("range".into(), format!("bytes={offset}-{end}"))],
+                Body::Empty,
+            )?;
+            require_status(&reply, 206, "read exact B2 archive range")?;
+            let span = format!("bytes {offset}-{end}/{size}");
+            if reply.header("content-range") != Some(span.as_str())
+                || reply.body.len() as u64 != end - offset + 1
+                || remote_version(&reply)? != version
+            {
+                return Err(
+                    "B2 archive range differs from the requested version and length".into(),
+                );
+            }
+            hash.update(&reply.body);
+            output.write_all(&reply.body).map_err(|e| e.to_string())?;
+            offset = end + 1;
+        }
+        if to_hex(hash.finish().as_ref()) != sha256 {
+            return Err("B2 archive object SHA-256 differs".into());
+        }
+        Ok(())
+    }
+
+    fn stage(&self, commit: &Commit, destination: &Path) -> Res<Value> {
+        let mut result = commit.result("staged")?;
+        stage_files(destination, commit.bytes()?, |work| {
+            for folder in ["packs", "snapshots", "tmp"] {
+                fs::create_dir(work.join(folder)).map_err(|e| e.to_string())?;
+            }
+            offsite::pool(
+                &commit.objects,
+                4,
+                |entry| {
+                    let path = work.join(&entry.path);
+                    fs::create_dir_all(path.parent().ok_or("archive file lacks a parent")?)
+                        .map_err(|e| e.to_string())?;
+                    let mut output = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .map_err(|e| e.to_string())?;
+                    self.download(
+                        &self.key(&entry.sha256),
+                        &entry.version,
+                        entry.size,
+                        &entry.sha256,
+                        &mut output,
+                    )?;
+                    output.sync_all().map_err(|e| e.to_string())
+                },
+                |_, result| result,
+            )
+        })?;
+        result["destination"] = json!(destination);
+        Ok(result)
+    }
+}
+
+fn master() -> Res<[u8; 32]> {
+    load_key(Path::new(crate::paths::STORE_KEY))
+}
+
+fn commit_aad(id: &str) -> Vec<u8> {
+    format!("airgap-b2-archive-commit-v1:{id}").into_bytes()
+}
+
+fn compliance(until: u64) -> [(String, String); 2] {
+    [
+        ("x-amz-object-lock-mode".into(), "COMPLIANCE".into()),
+        (
+            "x-amz-object-lock-retain-until-date".into(),
+            util::rfc3339(until),
+        ),
+    ]
+}
+
+fn check_authority(account: &Value, bucket: &str, prefix: &str, write: bool) -> Res<()> {
+    let allowed = account
+        .pointer("/apiInfo/storageApi/allowed")
+        .filter(|v| v.is_object())
+        .unwrap_or(&account["allowed"]);
+    let buckets = allowed["buckets"]
+        .as_array()
+        .ok_or("B2 archive credential has no restricted bucket list")?;
+    let caps = allowed["capabilities"]
+        .as_array()
+        .ok_or("B2 archive credential has no capabilities")?;
+    let has = |cap| caps.iter().any(|v| v.as_str() == Some(cap));
+    if buckets.len() != 1
+        || buckets[0]["name"].as_str() != Some(bucket)
+        || allowed["namePrefix"]
+            .as_str()
+            .is_some_and(|bound| !prefix.starts_with(bound))
+        || ["deleteFiles", "bypassGovernance", "writeBucketRetentions"]
+            .into_iter()
+            .any(has)
+        || !["readFiles", "listFiles", "readFileRetentions"]
+            .into_iter()
+            .all(has)
+        || (write && !["writeFiles", "writeFileRetentions"].into_iter().all(has))
+    {
+        return Err(
+            "B2 archive credential has an incorrect bucket, prefix or capability scope".into(),
+        );
+    }
+    Ok(())
+}
+
+fn valid_set(id: &str) -> bool {
+    id.len() <= 96
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn marker_parts<'a>(root: &str, key: &'a str) -> Res<(&'a str, u64, &'a str)> {
+    let (id, leaf) = key
+        .strip_prefix(root)
+        .and_then(|tail| tail.split_once('/'))
+        .ok_or("invalid B2 archive commit key")?;
+    let (time, hash) = leaf
+        .strip_suffix(".commit")
+        .and_then(|leaf| leaf.split_once('-'))
+        .ok_or("invalid B2 archive commit key")?;
+    if !valid_set(id)
+        || !valid_hash(hash)
+        || time.len() != 20
+        || !time.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid B2 archive commit key".into());
+    }
+    Ok((
+        id,
+        time.parse().map_err(|_| "invalid B2 archive timestamp")?,
+        hash,
+    ))
+}
+
+fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version != "null"
+        && version.len() <= 256
+        && version.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn remote_version(response: &Response) -> Res<&str> {
+    response
+        .header("x-amz-version-id")
+        .filter(|v| valid_version(v))
+        .ok_or_else(|| "B2 archive response has no immutable version ID".into())
+}
+
+fn matches_size(response: &Response, size: u64) -> bool {
+    response.status == 200
+        && response
+            .header("content-length")
+            .and_then(|n| n.parse().ok())
+            == Some(size)
+}
+
+fn require_status(response: &Response, wanted: u16, what: &str) -> Res<()> {
+    if response.status != wanted {
+        return Err(format!("{what}: B2 returned HTTP {}", response.status));
+    }
+    Ok(())
+}
+
+fn valid_repo_path(path: &str) -> bool {
+    path == "config.json"
+        || path
+            .strip_prefix("snapshots/")
+            .and_then(|s| s.strip_suffix(".snap"))
+            .is_some_and(|n| snapshot::split_name(n).is_some())
+        || path
+            .strip_prefix("packs/")
+            .and_then(|last| last.split_once('/'))
+            .is_some_and(|(dir, file)| {
+                let name = file.strip_suffix(".pack").unwrap_or("");
+                dir.len() == 2
+                    && name.len() >= 2
+                    && name.starts_with(dir)
+                    && name.len() <= 128
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+}
+
+fn valid_entry(entry: &Entry) -> bool {
+    valid_repo_path(&entry.path)
+        && entry.size > 0
+        && entry.size <= MAX_OBJECT
+        && valid_hash(&entry.sha256)
+        && valid_version(&entry.version)
+}
+
+impl Commit {
+    fn validate(&self, id: &str, created: u64) -> Res<()> {
+        if self.schema != 1
+            || self.id != id
+            || self.created != created
+            || !valid_set(&self.repo_id)
+            || self.objects.len() > MAX_ENTRIES
+            || self.objects.first().map(|entry| entry.path.as_str()) != Some("config.json")
+            || !self
+                .objects
+                .iter()
+                .any(|entry| entry.path.starts_with("snapshots/"))
+            || !self.objects.iter().all(valid_entry)
+            || self
+                .objects
+                .windows(2)
+                .any(|two| two[0].path >= two[1].path)
+        {
+            return Err(
+                "B2 archive commit is invalid, incomplete or uses an unsupported format".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Res<u64> {
+        self.objects.iter().try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.size)
+                .ok_or_else(|| "B2 archive size overflow".into())
+        })
+    }
+
+    fn result(&self, status: &str) -> Res<Value> {
+        Ok(json!({"id":self.id,"status":status,"objects":self.objects.len(),"bytes":self.bytes()?}))
+    }
+}
+
+fn closure(repo: &Repo) -> Res<Vec<String>> {
+    let mut paths = BTreeSet::from(["config.json".to_string()]);
+    let mut packs = BTreeSet::new();
+    for name in repo.list_snapshots()? {
+        let manifest = repo.load_snapshot(&name)?;
+        paths.insert(format!("snapshots/{name}.snap"));
+        for entry in manifest.files {
+            for (id, length) in entry.chunks {
+                let loc = repo
+                    .index
+                    .get(&id)
+                    .filter(|loc| loc.plain_len == length)
+                    .ok_or("local repository snapshot references an unavailable archive chunk")?;
+                packs.insert(loc.pack);
+            }
+        }
+    }
+    for index in packs {
+        let pack = &repo.packs[index].name;
+        let shard = pack.get(..2).ok_or("invalid archive pack name")?;
+        paths.insert(format!("packs/{shard}/{pack}.pack"));
+    }
+    if paths.len() < 2 || paths.len() > MAX_ENTRIES || !paths.iter().all(|p| valid_repo_path(p)) {
+        return Err(
+            "local repository has no complete archivable set or exceeds archive limits".into(),
+        );
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn open_local(root: &Path, path: &str) -> Res<File> {
+    if !valid_repo_path(path) {
+        return Err("invalid local archive path".into());
+    }
+    let full = root.join(path);
+    let parent = full.parent().ok_or("local archive object has no parent")?;
+    let actual = parent.canonicalize().map_err(|e| e.to_string())?;
+    if !actual.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+        return Err("local archive path escapes the repository".into());
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(full)
+        .map_err(|e| format!("open local archive object: {e}"))
+}
+
+fn fingerprint(file: &File) -> Res<Fingerprint> {
+    Fingerprint::read(&file.metadata().map_err(|e| e.to_string())?)
+}
+
+fn local_matches(file: File, entry: &Entry) -> Res<bool> {
+    let digest = digest::reader(file.take(entry.size + 1))?;
+    Ok(digest.size == entry.size && digest.sha256 == entry.sha256)
+}
+
+fn load_receipts(path: &Path) -> Res<BTreeMap<String, Receipt>> {
+    let Some(value) = util::read_json(path)? else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_value(value).map_err(|_| "invalid B2 archive receipt cache".into())
+}
+
+fn commit_file(bytes: &[u8]) -> Res<File> {
+    // The kernel returns a new anonymous descriptor or -1. File takes ownership once.
+    let fd = unsafe { libc::memfd_create(c"airgap-b2-commit".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "create anonymous B2 commit: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+fn stage_files(destination: &Path, bytes: u64, write: impl FnOnce(&Path) -> Res<()>) -> Res<()> {
+    if !destination.is_absolute()
+        || destination
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("archive staging destination must be a new plain absolute directory".into());
+    }
+    let parent = destination
+        .parent()
+        .ok_or("archive staging destination has no parent")?;
+    if parent.canonicalize().map_err(|e| e.to_string())? != parent
+        || !matches!(fs::symlink_metadata(destination),Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("archive staging destination already exists or crosses a symbolic link".into());
+    }
+    let parent_meta = fs::metadata(parent).map_err(|e| e.to_string())?;
+    // geteuid has no side effects and identifies the process creating the private archive.
+    if !parent_meta.is_dir()
+        || parent_meta.uid() != unsafe { libc::geteuid() }
+        || parent_meta.mode() & 0o022 != 0
+    {
+        return Err("archive staging parent must be owned by the engine user and protected from other writers".into());
+    }
+    let free = crate::space::free_bytes(parent)?;
+    crate::space::require("archive staging filesystem", free, bytes, 1 << 30)?;
+    let work = parent.join(format!(".airgap-b2-{}.partial", to_hex(&random::<8>())));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .map_err(|e| e.to_string())?;
+    let result = write(&work).and_then(|()| rename_new(&work, destination));
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&work);
+    }
+    result
+}
+
+fn rename_new(source: &Path, target: &Path) -> Res<()> {
+    let source =
+        CString::new(source.as_os_str().as_bytes()).map_err(|_| "invalid archive work path")?;
+    let target =
+        CString::new(target.as_os_str().as_bytes()).map_err(|_| "invalid archive stage path")?;
+    // Both path pointers are NUL-terminated and remain valid for the call.
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "publish private archive stage: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TempDir;
+
+    fn entry(path: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            size: 3,
+            sha256: sha256_hex(b"abc"),
+            version: "fixture-version".into(),
+        }
+    }
+
+    #[test]
+    fn checks_scope_and_keeps_the_existing_offsite_prefix_separate() {
+        assert!(Profile::read(&json!({"credential":"B2_TEST", "prefix":"new-archive/"})).is_ok());
+        for prefix in [
+            "airgap-store/",
+            "airgap-store/nested/",
+            "../archive/",
+            "archive",
+        ] {
+            assert!(Profile::read(&json!({"credential":"B2_TEST", "prefix":prefix})).is_err());
+        }
+        let mut reply = json!({"apiInfo":{"storageApi":{"allowed":{
+            "buckets":[{"name":"fixture"}],"namePrefix":"archive/",
+            "capabilities":["readFiles","listFiles","readFileRetentions","writeFiles","writeFileRetentions"]
+        }}}});
+        assert!(check_authority(&reply, "fixture", "archive/archive-v1/", true).is_ok());
+        assert!(check_authority(&reply, "elsewhere", "archive/archive-v1/", true).is_err());
+        assert!(check_authority(&reply, "fixture", "outside/archive-v1/", true).is_err());
+        reply["apiInfo"]["storageApi"]["allowed"]["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("deleteFiles"));
+        assert!(check_authority(&reply, "fixture", "archive/archive-v1/", false).is_err());
+    }
+
+    #[test]
+    fn archive_commit_binds_identity_version_and_path() {
+        let mut commit = Commit {
+            schema: 1,
+            id: "set1".into(),
+            created: 42,
+            repo_id: "fixture-repository".into(),
+            objects: vec![
+                entry("config.json"),
+                entry("snapshots/20261212-010100_vm.snap"),
+            ],
+        };
+        assert!(commit.validate("set1", 42).is_ok());
+        assert!(commit.validate("other", 42).is_err());
+        let key = Keys::new(&[7; 32]);
+        let sealed = key.seal(&serde_json::to_vec(&commit).unwrap(), &commit_aad("set1"));
+        assert!(key.open(&sealed, &commit_aad("other")).is_err());
+        assert!(key.open(&sealed, &commit_aad("set1")).is_ok());
+        commit.objects[1].path = "snapshots/../../passwd.snap".into();
+        assert!(commit.validate("set1", 42).is_err());
+        commit.objects[1] = entry("snapshots/20261212-010100_vm.snap");
+        commit.objects[1].version = "null".into();
+        assert!(commit.validate("set1", 42).is_err());
+        let root = "archive/commits/";
+        let marker = format!("{root}set1/{:020}-{}.commit", 42, sha256_hex(&sealed));
+        assert_eq!(marker_parts(root, &marker).unwrap().0, "set1");
+        assert!(marker_parts("elsewhere/", &marker).is_err());
+    }
+
+    #[test]
+    fn local_closure_requires_referenced_chunks_and_ignores_unreferenced_packs() {
+        use crate::store::{IngestStats, snapshot::Snapshot};
+        let tmp = TempDir::new("b2-closure");
+        let master = [9; 32];
+        Repo::init(&tmp, &master, 16 * 1024, 256 * 1024).unwrap();
+        let mut repo = Repo::open(&tmp, &master).unwrap();
+        assert!(closure(&repo).is_err());
+        let mut writer = repo.writer();
+        let data = crate::hash::pseudo_random(1, 64 * 1024);
+        let file = writer
+            .ingest(
+                "disk.raw",
+                &data[..],
+                &crate::hash::Cpu,
+                &mut IngestStats::default(),
+            )
+            .unwrap();
+        let referenced = file.chunks[0].0;
+        let snap = Snapshot {
+            vm: "fixture".into(),
+            run: "20261212-010100".into(),
+            time: "2026-12-12T01:01:00Z".into(),
+            meta: json!({}),
+            files: vec![file],
+        };
+        writer.commit(&snap).unwrap();
+        let paths = closure(&repo).unwrap();
+        assert_eq!(paths.first().unwrap(), "config.json");
+        assert!(paths.iter().any(|p| p.starts_with("packs/")));
+        assert_eq!(
+            paths.last().unwrap(),
+            "snapshots/20261212-010100_fixture.snap"
+        );
+        repo.index.remove(&referenced);
+        assert!(closure(&repo).is_err());
+    }
+
+    #[test]
+    fn stage_rename_never_replaces_an_existing_directory() {
+        let tmp = TempDir::new("b2-stage");
+        let work = tmp.join("work");
+        let dest = tmp.join("dest");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(work.join("config.json"), b"fixture").unwrap();
+        assert!(rename_new(&work, &dest).is_err());
+        assert!(work.join("config.json").exists());
+        fs::remove_dir(&dest).unwrap();
+        rename_new(&work, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("config.json")).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn publishing_reads_back_the_locked_commit_version_and_listing() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            let mut key = String::new();
+            let mut sealed = Vec::new();
+            for step in 0..6 {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut headers = BTreeMap::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+                }
+                let body = match step {
+                    0 => {
+                        assert!(request.starts_with("HEAD "));
+                        write!(conn,"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    1 => {
+                        assert!(request.starts_with("PUT "));
+                        assert_eq!(
+                            headers.get("x-amz-object-lock-mode").map(String::as_str),
+                            Some("COMPLIANCE")
+                        );
+                        key = request
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .strip_prefix("/fixture-bucket/")
+                            .unwrap()
+                            .to_string();
+                        if headers.get("expect").is_some_and(|v| v == "100-continue") {
+                            conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                        }
+                        sealed.resize(headers["content-length"].parse().unwrap(), 0);
+                        reader.read_exact(&mut sealed).unwrap();
+                        assert!(key.ends_with(&format!("{}.commit", sha256_hex(&sealed))));
+                        Vec::new()
+                    }
+                    2 => {
+                        assert!(
+                            request.starts_with("HEAD ")
+                                && request.contains("versionId=fixture-version")
+                        );
+                        write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-version-id: fixture-version\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
+                            sealed.len(),to_hex(&digest::md5(&sealed))).unwrap();
+                        continue;
+                    }
+                    3 => {
+                        assert!(
+                            request.contains("retention=")
+                                && request.contains("versionId=fixture-version")
+                        );
+                        s3::retention_xml("2099-01-01T00:00:00Z").into_bytes()
+                    }
+                    4 => {
+                        assert!(request.contains("versionId=fixture-version"));
+                        sealed.clone()
+                    }
+                    _ => {
+                        assert!(request.contains("list-type=2"));
+                        format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{key}</Key><Size>{}</Size></Contents></ListBucketResult>",sealed.len()).into_bytes()
+                    }
+                };
+                write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-version-id: fixture-version\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                conn.write_all(&body).unwrap();
+            }
+        });
+        let archive = Archive {
+            client: Client::new(&endpoint, "fixture-bucket", "fixture-key", "fixture-secret")
+                .unwrap(),
+            prefix: "fixture/archive-v1/".into(),
+            cache: PathBuf::new(),
+        };
+        let commit = Commit {
+            schema: 1,
+            id: "set1".into(),
+            created: 42,
+            repo_id: "fixture-repository".into(),
+            objects: vec![
+                entry("config.json"),
+                entry("snapshots/20261212-010100_vm.snap"),
+            ],
+        };
+        archive.publish_commit(&commit, &[8; 32], 43).unwrap();
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn staged_reads_require_the_exact_b2_version_range_and_digest() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            time::Duration,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            for version in ["fixture-version", "different-version", "fixture-version"] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.contains("versionId=fixture-version"), "{request}");
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/3\r\nx-amz-version-id: {version}\r\nConnection: close\r\n\r\nabc").unwrap();
+            }
+        });
+        let archive = Archive {
+            client: Client::new(&endpoint, "fixture-bucket", "fixture-key", "fixture-secret")
+                .unwrap(),
+            prefix: "fixture/archive-v1/".into(),
+            cache: PathBuf::new(),
+        };
+        let mut output = Vec::new();
+        archive
+            .download(
+                "object",
+                "fixture-version",
+                3,
+                &sha256_hex(b"abc"),
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(output, b"abc");
+        assert!(
+            archive
+                .download(
+                    "object",
+                    "fixture-version",
+                    3,
+                    &sha256_hex(b"abc"),
+                    &mut std::io::sink()
+                )
+                .is_err()
+        );
+        assert!(
+            archive
+                .download(
+                    "object",
+                    "fixture-version",
+                    3,
+                    &sha256_hex(b"bad"),
+                    &mut std::io::sink()
+                )
+                .is_err()
+        );
+        fixture.join().unwrap();
+    }
+}

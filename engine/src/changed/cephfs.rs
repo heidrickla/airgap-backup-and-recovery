@@ -14,10 +14,10 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const CHANGED: &str = "CephFS source changed during backup";
+const CHANGED: &str = "file snapshot source changed during backup";
 
 fn error(e: io::Error) -> String {
-    format!("CephFS source: {e}")
+    format!("file snapshot source: {e}")
 }
 
 fn component(name: &str) -> bool {
@@ -42,14 +42,31 @@ fn split(path: &Path) -> Res<(&str, &str)> {
 
 // Open only a metadata handle until the file type is known. Refuse links at
 // every level and further mount crossings once inside the CephFS mount.
-fn pin(parent: Option<&File>, path: &str) -> Res<File> {
+pub(super) fn pin(parent: Option<&File>, path: &str) -> Res<File> {
+    open_snapshot_path(parent, path, libc::O_PATH, false)
+}
+
+// The caller validates the one automount transition before handing its root to the walker.
+pub(super) fn automount_snapshot(parent: &File, path: &str) -> Res<File> {
+    open_snapshot_path(Some(parent), path, libc::O_RDONLY | libc::O_DIRECTORY, true)
+}
+
+fn open_snapshot_path(
+    parent: Option<&File>,
+    path: &str,
+    flags: i32,
+    mount_edge: bool,
+) -> Res<File> {
     let path = CString::new(path).map_err(|e| e.to_string())?;
     // Linux openat2 requires zeroes for unused fields.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_NO_SYMLINKS;
     if parent.is_some() {
-        how.resolve |= libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;
+        how.resolve |= libc::RESOLVE_BENEATH;
+        if !mount_edge {
+            how.resolve |= libc::RESOLVE_NO_XDEV;
+        }
     }
     // Both buffers and the optional parent descriptor live through the syscall.
     let fd = unsafe {
@@ -132,7 +149,7 @@ fn inventory(root: &File) -> Res<BTreeMap<String, Identity>> {
             let name = name
                 .to_str()
                 .filter(|n| component(n))
-                .ok_or("unsafe CephFS filename")?;
+                .ok_or("unsafe file snapshot name")?;
             let path = if prefix.is_empty() {
                 name.to_string()
             } else {
@@ -151,7 +168,7 @@ fn inventory(root: &File) -> Res<BTreeMap<String, Identity>> {
     Ok(entries)
 }
 
-fn capture(
+pub(super) fn capture(
     repo: &mut Repo,
     mut snapshot: Snapshot,
     reopen: impl Fn() -> Res<File>,
@@ -179,19 +196,19 @@ fn capture(
         snapshot.files.push(entry);
     }
     if snapshot.files.is_empty() {
-        return Err("empty CephFS source".into());
+        return Err("empty file snapshot source".into());
     }
     if inventory(&reopen()?)? != entries {
         return Err(CHANGED.into());
     }
     snapshot.meta["read_bytes"] = json!(snapshot.logical_bytes());
     if snapshot.encode()?.len() > 1 << 30 {
-        return Err("CephFS manifest exceeds the decoder limit".into());
+        return Err("file snapshot manifest exceeds the decoder limit".into());
     }
     writer.commit(&snapshot)?;
     let saved = repo.load_snapshot(&snapshot.name())?;
     if saved != snapshot {
-        return Err("CephFS manifest readback mismatch".into());
+        return Err("file snapshot manifest readback mismatch".into());
     }
     for file in &saved.files {
         repo.restore_file(file, &mut io::sink())?;

@@ -1,0 +1,357 @@
+//! Primary repository selection and Linux mount identity shared by the engine and Console.
+
+use ring::digest;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) const DEFAULT_ROOT: &str = "/var/backups/vmimages/airgap-store";
+pub(crate) const LOCAL_MOUNT: &str = "/var/backups/vmimages";
+pub(crate) const LOCAL_ID: &str = "local";
+pub(crate) const SELECTION_PATH: &str = "/var/lib/airgap-console/primary.json";
+const DIRECTORY: i32 = 0o200000;
+const NOFOLLOW: i32 = 0o400000;
+const NONBLOCK: i32 = 0o4000;
+const MAX_RECORD: u64 = 16 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    pub version: u8,
+    pub id: String,
+    pub generation: String,
+    pub config_digest: String,
+    pub location: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Target {
+    pub id: String,
+    pub mount: PathBuf,
+    pub base: PathBuf,
+    kind: String,
+    mount_id: String,
+    writable: bool,
+}
+
+pub(crate) struct Pinned {
+    file: Option<File>,
+    pub path: PathBuf,
+    pub mount_id: Option<String>,
+}
+
+impl Pinned {
+    pub fn io_path(&self) -> PathBuf {
+        self.file.as_ref().map_or_else(
+            || self.path.clone(),
+            |f| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd())),
+        )
+    }
+
+    pub fn directory(&self, child: &str) -> Result<Self, String> {
+        if child.is_empty() || child.contains('/') || matches!(child, "." | "..") {
+            return Err("invalid primary repository directory".into());
+        }
+        let path = self.path.join(child);
+        let file = open_directory(&self.io_path().join(child), &path, self.mount_id.as_deref())?;
+        Ok(Self {
+            file: Some(file),
+            path,
+            mount_id: self.mount_id.clone(),
+        })
+    }
+}
+
+type Result<T, E = String> = std::result::Result<T, E>;
+
+pub(crate) fn checksum(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(64);
+    for b in digest::digest(&digest::SHA256, bytes).as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut result, "{b:02x}");
+    }
+    result
+}
+
+fn safe_hex(s: &str, length: usize) -> bool {
+    s.len() == length
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path.as_os_str().len() <= 768
+        && path
+            .components()
+            .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
+}
+
+fn read_small(file: File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("expected a regular repository record".into());
+    }
+    file.take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err("repository record exceeds its size limit".into());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn config_digest(root: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW | NONBLOCK)
+        .open(root.join("config.json"))
+        .map_err(|e| format!("read primary repository identity: {e}"))?;
+    Ok(checksum(&read_small(file)?))
+}
+
+pub(crate) fn selection() -> Result<Option<Selection>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW | NONBLOCK)
+        .open(SELECTION_PATH)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open primary repository selection: {e}")),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.uid() != 0 || meta.mode() & 0o777 != 0o640 {
+        return Err("primary repository selection requires root ownership and mode 0640".into());
+    }
+    let entry: Selection = serde_json::from_slice(&read_small(file)?)
+        .map_err(|_| "primary repository selection is malformed")?;
+    if entry.version != 1
+        || (entry.id != LOCAL_ID && !safe_hex(&entry.id, 64))
+        || !absolute(&entry.location)
+        || !safe_hex(&entry.generation, 32)
+        || !safe_hex(&entry.config_digest, 64)
+    {
+        return Err("primary repository selection is invalid".into());
+    }
+    Ok(Some(entry))
+}
+
+fn unescape(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut parts = s.split('\\');
+    out.push_str(parts.next()?);
+    for rest in parts {
+        let (code, tail) = rest.split_at_checked(3)?;
+        out.push(match code {
+            "040" => ' ',
+            "134" => '\\',
+            _ => return None,
+        });
+        out.push_str(tail);
+    }
+    (!out.chars().any(char::is_control)).then_some(out)
+}
+
+fn parse_targets(text: &str) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for line in text.lines() {
+        let Some((info, fs)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fields: Vec<_> = info.split_whitespace().collect();
+        let mut fs = fs.split_whitespace();
+        let (Some(kind), Some(source)) = (fs.next(), fs.next()) else {
+            continue;
+        };
+        if kind == "nfs"
+            && fs
+                .next()
+                .is_some_and(|opts| opts.split(',').any(|opt| opt == "vers=2"))
+        {
+            continue;
+        }
+        let Some(target) = fields.get(4).and_then(|s| unescape(s)).map(PathBuf::from) else {
+            continue;
+        };
+        if !absolute(&target) || fields.len() < 6 {
+            continue;
+        }
+        let writable = fields[5].split(',').any(|option| option == "rw");
+        let (id, base) = if target == Path::new(LOCAL_MOUNT)
+            && !matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
+        {
+            (LOCAL_ID.into(), target.join("airgap-store.primary"))
+        } else if matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
+            && target != Path::new(LOCAL_MOUNT)
+        {
+            let id = checksum(format!("{kind}\0{source}\0{}", target.display()).as_bytes());
+            (id, target.join("airgap-store"))
+        } else {
+            continue;
+        };
+        targets.push(Target {
+            id,
+            mount: target,
+            base,
+            kind: kind.into(),
+            mount_id: fields[0].into(),
+            writable,
+        });
+    }
+    targets
+}
+
+fn mounts() -> Result<Vec<Target>> {
+    let content =
+        fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("read mount table: {e}"))?;
+    Ok(parse_targets(&content))
+}
+
+fn mount_id(fd: i32) -> Result<String> {
+    fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .map_err(|e| e.to_string())?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
+        .map(str::to_owned)
+        .ok_or_else(|| "repository directory has no kernel mount ID".into())
+}
+
+fn open_directory(path: &Path, logical: &Path, expected_mount: Option<&str>) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY | NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("open repository directory {}: {e}", logical.display()))?;
+    let descriptor = file.as_raw_fd();
+    let resolved =
+        fs::read_link(format!("/proc/self/fd/{descriptor}")).map_err(|e| e.to_string())?;
+    if resolved != logical
+        || expected_mount.is_some_and(|id| mount_id(descriptor).as_deref() != Ok(id))
+    {
+        return Err("repository directory resolved to a different path or mount".into());
+    }
+    Ok(file)
+}
+
+impl Target {
+    pub fn pin_mount(&self) -> Result<Pinned> {
+        if !self.writable {
+            return Err("the primary target is mounted read-only".into());
+        }
+        let file = open_directory(&self.mount, &self.mount, Some(&self.mount_id))?;
+        Ok(Pinned {
+            file: Some(file),
+            path: self.mount.clone(),
+            mount_id: Some(self.mount_id.clone()),
+        })
+    }
+}
+
+pub(crate) fn find(id: &str) -> Result<Target> {
+    let found = mounts()?;
+    let mut matching = found.into_iter().filter(|item| item.id == id);
+    let target = matching
+        .next()
+        .ok_or("the selected primary target is not mounted")?;
+    if matching.next().is_some() {
+        return Err("the selected primary target has overlapping mounts".into());
+    }
+    Ok(target)
+}
+
+pub(crate) fn pin_active() -> Result<Pinned> {
+    let Some(entry) = selection()? else {
+        return Ok(Pinned {
+            file: None,
+            path: PathBuf::from(DEFAULT_ROOT),
+            mount_id: None,
+        });
+    };
+    let target = find(&entry.id)?;
+    if target.base != entry.location {
+        return Err("the selected primary target mount identity changed".into());
+    }
+    let mount = target.pin_mount()?;
+    let base = mount.directory(
+        target
+            .base
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("invalid primary target path")?,
+    )?;
+    let root = base.directory(&entry.generation)?;
+    if config_digest(&root.io_path())? != entry.config_digest {
+        return Err("the selected primary repository identity changed".into());
+    }
+    for name in ["packs", "snapshots", "tmp"] {
+        root.directory(name)?;
+    }
+    Ok(root)
+}
+
+pub(crate) fn configured_path() -> Result<PathBuf> {
+    Ok(selection()?.map_or_else(
+        || PathBuf::from(DEFAULT_ROOT),
+        |s| s.location.join(s.generation),
+    ))
+}
+
+pub fn root() -> Result<PathBuf> {
+    Ok(pin_active()?.path)
+}
+
+pub fn choices() -> Result<Value> {
+    let selection = selection()?;
+    let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
+    let candidates = mounts()?;
+    let active = pin_active();
+    let mut targets = vec![];
+    for target in &candidates {
+        let local = target.id == LOCAL_ID;
+        let live = target.id == current;
+        targets.push(json!({
+            "id": target.id,
+            "label": if local { "Local backup disk".into() } else { format!("{} at {}", target.kind.to_uppercase(), target.mount.display()) },
+            "path": if live { active.as_ref().map_or(target.base.as_path(), |r| r.path.as_path()) } else { target.base.as_path() },
+            "kind": if local { "local" } else { target.kind.as_str() },
+            "available": if live { active.is_ok() } else { target.writable },
+        }));
+    }
+    if !targets.iter().any(|t| t["id"] == LOCAL_ID) {
+        targets.insert(0, json!({"id": LOCAL_ID, "label": "Local backup disk", "path": DEFAULT_ROOT, "kind": "local", "available": false}));
+    }
+    if !targets.iter().any(|t| t["id"] == current)
+        && let Some(s) = &selection
+    {
+        targets.push(json!({"id": s.id, "label": "Selected network storage", "path": configured_path()?, "kind": "network", "available": false}));
+    }
+    Ok(json!({"current": current, "targets": targets, "error": active.err()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovered_mounts_have_stable_ids_without_exposing_source() {
+        let nfs = "31 12 0:45 / /mnt/My\\040Backup rw - nfs4 vault.example:/export rw,vers=4.2";
+        let smb = "40 12 0:47 / /mnt/smb rw - cifs //remote/data rw,username=very-secret";
+        let other = "50 12 8:7 / /mnt/usb rw - ext4 /dev/sdd rw";
+        let first = parse_targets(&format!("{nfs}\n{smb}\n{other}"));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].base, Path::new("/mnt/My Backup/airgap-store"));
+        assert_eq!(
+            first[0].id,
+            parse_targets(&nfs.replace("31 12", "99 12"))[0].id
+        );
+        assert_ne!(
+            first[0].id,
+            parse_targets(&nfs.replace("vault.example", "another.example"))[0].id
+        );
+    }
+}

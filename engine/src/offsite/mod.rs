@@ -22,7 +22,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::paths::{CREDS_ENV, STORE_ROOT};
+use crate::paths::CREDS_ENV;
 use crate::store::crypto::to_hex;
 use crate::util::{
     Res, append_jsonl, gb, log, read_env_file, rfc3339, stamp, unix_now, write_json_atomic,
@@ -386,7 +386,7 @@ pub fn pool<T: Sync, R: Send>(
 }
 
 /// Packs holding any chunk a snapshot in the store names, and those snapshots' manifests.
-fn referenced(root: &Path) -> Res<BTreeSet<String>> {
+fn referenced() -> Res<BTreeSet<String>> {
     let repo = crate::store::open_default()?;
     let mut live = HashSet::new();
     let mut out = BTreeSet::new();
@@ -400,7 +400,7 @@ fn referenced(root: &Path) -> Res<BTreeSet<String>> {
     }
     for p in &repo.packs {
         if p.entries.iter().any(|e| live.contains(&e.id)) {
-            out.insert(rel_of(root, &p.path)?);
+            out.insert(rel_of(&repo.root, &p.path)?);
         }
     }
     Ok(out)
@@ -471,7 +471,9 @@ pub fn run(o: &Options) -> Res<bool> {
     let lock = c.lock_state();
     log(&format!("{}: {}", c.endpoint(), lock.detail()));
 
-    let root = Path::new(STORE_ROOT);
+    let pinned_root = crate::repository::pin_active()?;
+    let root_path = pinned_root.io_path();
+    let root = root_path.as_path();
     let all = scan(root)?;
     let local = if o.test_subset {
         test_subset(&all)
@@ -606,7 +608,7 @@ pub fn run(o: &Options) -> Res<bool> {
 
     let mut extended = 0usize;
     if lock == Lock::Enabled && !o.test_subset {
-        match referenced(root) {
+        match referenced() {
             Ok(refs) => {
                 let now = unix_now();
                 let keys: Vec<String> = st.objects.keys().cloned().collect();

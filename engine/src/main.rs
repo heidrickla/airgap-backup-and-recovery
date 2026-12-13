@@ -5,9 +5,14 @@
 #[path = "../../shared/workstation_progress.rs"]
 mod workstation_progress;
 
+mod azure;
 mod backup;
 mod bootcheck;
 mod changed;
+#[path = "../../shared/cloud.rs"]
+mod cloud;
+mod cloud_b2;
+mod destinations;
 mod exec;
 mod fusefs;
 mod govc;
@@ -26,11 +31,14 @@ mod mount;
 mod nfc;
 mod offsite;
 mod paths;
+mod primary;
 mod proxy;
 mod proxyproto;
 mod readiness;
 mod readyfix;
 mod remote;
+#[path = "../../shared/repository.rs"]
+mod repository;
 mod restore;
 mod site;
 mod space;
@@ -53,6 +61,10 @@ const USAGE: &str = "\
 airgap-engine init                        create the store key (if absent) and the repository
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
+airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
+airgap-engine archive <test|copy|list|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
+airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
+airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
 airgap-engine cephfs-backup <name> <snapshot-subtree>
 airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
@@ -117,7 +129,7 @@ fn main() -> ExitCode {
                     .map_err(|_| "non-UTF-8 option for this command".to_string())
             })
             .collect::<Res<Vec<_>>>()
-            .and_then(|args| dispatch(&args))
+            .and_then(|args| destinations::run(&args, dispatch))
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -270,6 +282,45 @@ fn dispatch(args: &[String]) -> Res<bool> {
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
     match (cmd.as_str(), a.pos.as_slice()) {
+        ("archive", [op, id, rest @ ..]) if rest.len() <= 2 => {
+            let result =
+                destinations::command(op, id, rest.first().copied(), rest.get(1).map(Path::new))?;
+            println!("{result}");
+            Ok(true)
+        }
+        ("primary", ["targets"]) => {
+            println!("{}", repository::choices()?);
+            Ok(true)
+        }
+        ("primary", [op, target, current]) => {
+            println!("{}", primary::run(op, target, current)?);
+            Ok(true)
+        }
+        ("storage-probe", [kind @ ("rbd" | "cephfs" | "lvm" | "zfs"), target]) => {
+            let identity = if matches!(*kind, "lvm" | "zfs") {
+                changed::local::probe(kind, target)?
+            } else {
+                changed::native::probe(kind, target)?
+            };
+            println!("{}", serde_json::json!({"identity":identity}));
+            Ok(true)
+        }
+        (
+            "storage-backup",
+            [
+                kind @ ("rbd" | "cephfs" | "lvm" | "zfs"),
+                name,
+                target,
+                expected,
+            ],
+        ) => {
+            if matches!(*kind, "lvm" | "zfs") {
+                changed::local::capture(kind, name, target, expected)?
+            } else {
+                changed::native::capture(kind, name, target, expected)?
+            };
+            Ok(true)
+        }
         ("cephfs-backup", [name, path]) => {
             changed::cephfs::backup(name, Path::new(path)).map(|_| true)
         }
@@ -631,7 +682,7 @@ fn init() -> Res<()> {
         ));
     }
     let key = store::crypto::load_key(key_path)?;
-    let root = Path::new(paths::STORE_ROOT);
+    let root = &paths::store_root()?;
     if root.join("config.json").exists() {
         store::Repo::open(root, &key)?;
         log("repository exists and opens with the key");
