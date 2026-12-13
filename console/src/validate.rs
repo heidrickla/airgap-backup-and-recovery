@@ -544,9 +544,20 @@ pub fn disk_ok(d: &str) -> bool {
         .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Match the engine writer's slot grammar without relaxing unrelated input fields.
+/// Native media and VM names can contain a leading underscore.
+pub(crate) fn snapshot_slot_ok(vm: &str) -> bool {
+    !vm.is_empty()
+        && vm.len() <= 64
+        && !vm.starts_with(['.', '-'])
+        && vm
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
 /// `<run>_<vm>`: a stamp, then a VM name of the safe shape.
 pub fn snapshot_ok(s: &str) -> bool {
-    crate::engine::split_snapshot(s).is_some_and(|(_, vm)| name_ok(vm, 64))
+    crate::engine::split_snapshot(s).is_some_and(|(_, vm)| snapshot_slot_ok(vm))
 }
 
 /// Checks the request's shape and that what it names exists in the inventory.
@@ -1346,6 +1357,9 @@ mod tests {
         assert!(disk_ok("disk0") && disk_ok("disk12"));
         assert!(!disk_ok("disk") && !disk_ok("disk123") && !disk_ok("disk-1"));
         assert!(snapshot_ok("20261116-005413_zz-airgap.x_y"));
+        assert!(snapshot_ok("20261116-005413__archived"));
+        assert!(!snapshot_ok("20261116-005413_-option"));
+        assert!(!snapshot_ok("20261116-005413_.hidden"));
         assert!(!snapshot_ok("20261116-005413_.."));
         assert!(!snapshot_ok("20261116-005413_a/b"));
     }

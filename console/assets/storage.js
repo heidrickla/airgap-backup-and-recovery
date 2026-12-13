@@ -290,7 +290,8 @@ function renderStorage(d) {
   const help = root.querySelector(".st-help")?.open;
   root.classList.add("st-root");
   root.innerHTML = `<div class="infra-top"><div><h1>Storage</h1><p>Choose a primary backup destination and schedule independent archive copies.</p></div>
-    ${storageButton("add","Add archive","",{primary:true,disabled:!view.revision || !view.connections?.length})}</div>
+    <div class="infra-tools"><a class="st-archive-link" data-st-focus="b2-browser" href="#/backblaze">Browse B2 archive</a>
+    ${storageButton("add","Add archive","",{primary:true,disabled:!view.revision || !view.connections?.length})}</div></div>
     ${view.error ? `<p class="ir-warn st-note" role="status">${esc(view.error)}</p>` : ""}
     ${!view.revision && !view.error ? '<p class="st-note">Storage configuration is unavailable.</p>' : ""}
     ${storageActivity(d?.archive_actions,d?.now)}

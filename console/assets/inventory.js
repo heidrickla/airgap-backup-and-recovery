@@ -303,12 +303,15 @@ function ivTableRow(r) {
   const good=["Powered on","Running","Idle","Connected","Backing up"].includes(r.state);
   const recent=r.history[0];
   const location=r.up?.name || r.src.label;
-  return `<button class="${current?"current":""}" data-row="${esc(r.key)}" aria-pressed="${current}">
+  const {buttons}=ivActions(r);
+  const menu=rowActionMenu("Actions for "+r.name, buttons+ivRecoveryButtons(r,recent,true));
+  return `<div data-menu-row="${esc(r.key)}" data-menu-point="${esc(recent?.key)}" data-menu-point-kind="${esc(recent?.kind)}">
+    <button class="${current?"current":""}" data-row="${esc(r.key)}" aria-pressed="${current}">
     <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.name)}</b><small>${esc(OBJECTS[r.kind])}</small></span></span>
     <span>${esc(location)}</span><span class="ir-state ${good?"ir-good":""}">${esc(r.state)}</span>
     <span>${recent?`${esc(when(recent.time))}<small>${r.history.length} point${r.history.length===1?"":"s"}</small>`
       : !r.workload ? `${r.count} workloads` : '<small class="ir-amber">No known point</small>'}</span>
-    </button>`;
+    </button>${menu}</div>`;
 }
 
 function ivFacts(pairs) {
@@ -346,7 +349,7 @@ function ivActions(r) {
   if (D.maintenance?.some(m=>m.task.vm===o.engine_vm && o.engine_vm)) buttons+=btn("guard","Check restore guard");
   const host=r.obj.name;
   if (s.primary && o.kind==="host" && D.maintenance?.some(m=>m.task.host===host)) buttons+=btn("proxy","Manage proxy");
-  return `<div class="infra-tools">${buttons}</div>${note?`<p>${esc(note)}</p>`:""}`;
+  return {buttons,note};
 }
 
 function ivDetails(r) {
@@ -361,11 +364,23 @@ function ivDetails(r) {
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
   const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot"})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
+  const {buttons,note}=ivActions(r);
   return `<div class="iv-id">${irIcon(r.kind)}<div><div class="ir-cap">${esc(OBJECTS[r.kind])}</div><h2>${esc(o.name)}</h2></div></div>
-    ${ivActions(r)}<div class="ir-cut">${recovery}</div>${protection}<div class="ir-cut">${data}</div>
+    <div class="infra-tools">${buttons}</div>${note?`<p>${esc(note)}</p>`:""}<div class="ir-cut">${recovery}</div>${protection}<div class="ir-cut">${data}</div>
     <details><summary>Identity and connection</summary>${ivFacts([["Connection",s.connection],["Endpoint",s.address],["Object",o.id],["Identity",o.identity],["Last scan",when(s.scanned)]])}
     <button class="g" data-iv="source">Open source</button></details>
     <button class="g ir-back" data-iv="back">Back to list</button>`;
+}
+
+function ivRecoveryButtons(r,p,latest=false) {
+  if (!p) return "";
+  if (p.kind==="tree") {
+    const ready=r.src.control && r.src.status?.fresh && !r.src.status.busy;
+    return `<button data-iv="tree-restore"${ready?"":" disabled"}>${latest?"Restore files from latest point":"Restore files"}</button>`;
+  }
+  return `<button data-iv="recover">${latest?"Latest recovery options":"Recovery options"}</button>`+
+    (p.kind==="engine"?`<button class="g" data-iv="verify">${latest?"Verify latest point":"Verify"}</button>
+      <button class="g" data-iv="files">${latest?"Browse latest point":"Browse files"}</button>`:"");
 }
 
 function ivRecovery() {
@@ -373,13 +388,12 @@ function ivRecovery() {
   const p=r?.history.find(p=>p.key===IV.point);
   if (!p || !$("iv-recover")) return;
   $("iv-point").value=IV.point;
-  $("iv-recover").innerHTML=p.kind==="tree"
-    ? `<button data-iv="tree-restore"${r.src.control && r.src.status?.fresh && !r.src.status.busy?"":" disabled"}>Restore files</button><small>${esc(p.key)}</small>`
-    : '<button data-iv="recover">Recovery options</button>' +
-    (p.kind==="engine"?'<button class="g" data-iv="verify">Verify</button><button class="g" data-iv="files">Browse files</button>':"");
+  $("iv-recover").innerHTML=ivRecoveryButtons(r,p)+(p.kind==="tree"?`<small>${esc(p.key)}</small>`:"");
 }
 
 function ivRefreshTable(focus) {
+  const list=$("iv-list");
+  dismissRowActionMenu(list);
   const rows=ivSearchRows();
   IV.page=Math.min(Math.max(0,IV.page),Math.max(0,Math.ceil(rows.length/PAGE_SIZE)-1));
   const start=IV.page*PAGE_SIZE, page=rows.slice(start,start+PAGE_SIZE);
@@ -390,7 +404,8 @@ function ivRefreshTable(focus) {
   const details=selected || (scope?.obj && !rows.length ? scope : null);
   const active=document.activeElement;
   const focused=active?.matches("[data-row]")?active.dataset.row:null;
-  $("iv-list").innerHTML=rows.length
+  const trigger=active?.matches("[data-menu-trigger]")?active.closest("[data-menu-row]").dataset.menuRow:null;
+  list.innerHTML=rows.length
     ? `<div class="iv-table"><div class="iv-col"><span>Object</span><span>Location</span><span>State</span><span>Latest point</span></div>${page.map(ivTableRow).join("")}</div>`
     : `<div class="ir-empty"><h3>${IV.tree.size?"No matching workloads":"Import your first server"}</h3>
       ${IV.tree.size?'<p>Try another source or filter. New addresses need a site connection before workloads appear.</p><button data-iv="clear">Show all workloads</button>'
@@ -403,12 +418,17 @@ function ivRefreshTable(focus) {
   if (expanded && $("iv-detail").querySelector("details")) $("iv-detail").querySelector("details").open=true;
   if (details && !selected) IV.selected=details.key;
   ivRecovery();
-  if (focus || focused) $("iv-list").querySelector("button.current")?.focus({preventScroll:true});
+  if (focus || focused) list.querySelector("button.current")?.focus({preventScroll:true});
+  else if (trigger != null) {
+    const restored=list.querySelector(`[data-menu-row="${CSS.escape(trigger)}"] [data-menu-trigger]`);
+    (restored || $("iv-search")).focus({preventScroll:true});
+  }
 }
 
 function ivFocusKey(control) {
   const {row,scope,fold,iv,jobId}=control.dataset;
   if (row != null) return JSON.stringify(["row",row]);
+  if (control.matches("[data-menu-trigger]")) return JSON.stringify(["menu",control.closest("[data-menu-row]").dataset.menuRow]);
   if (scope != null) return JSON.stringify(["scope",scope]);
   if (fold != null) return JSON.stringify(["fold",fold]);
   const detail=control.closest("#iv-detail");
@@ -419,7 +439,9 @@ function ivFocusKey(control) {
 }
 
 function renderInventory(d) {
-  irRefreshView($("v-inventory"),ivFocusKey,$("iv-search"),()=>paintInventory(d));
+  const view=$("v-inventory");
+  dismissRowActionMenu(view);
+  irRefreshView(view,ivFocusKey,$("iv-search"),()=>paintInventory(d));
 }
 
 function paintInventory(d) {
@@ -571,10 +593,13 @@ $("v-inventory").addEventListener("click",ev=>{
     if(!s || IV.busy) return;
     return inventoryChange(iv==="scan" ? {kind:"inventory-rescan",source:s.id}:{kind:"inventory-remove",source:s.id,confirm:s.label});
   }
-  const r=IV.tree.get(IV.selected);
+  const context=b.closest("[data-menu-row]")?.dataset;
+  const r=IV.tree.get(context?.menuRow ?? IV.selected);
   if(!r) return;
   const o=r.obj,s=r.src,vm=o.engine_vm;
-  const point=r.history.find(p=>p.key===IV.point);
+  const point=context
+    ? r.history.find(p=>p.key===context.menuPoint && p.kind===context.menuPointKind)
+    : r.history.find(p=>p.key===IV.point);
   if(iv==="membership") return jobMembership(s,o);
   if(iv==="access") return jobPermissions(s,o);
   if(iv==="replace") return storageDialog(s,o);

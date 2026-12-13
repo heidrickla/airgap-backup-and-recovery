@@ -65,12 +65,27 @@ pub struct B2 {
     pub vms: Vec<VmAsset>,
     pub vcenter: Vec<VcArchive>,
     pub other: Vec<String>,
+    /// Decrypted sizes of files outside the dated VM and vCenter exports.
+    #[serde(default)]
+    pub folders: Vec<ArchiveFolder>,
+    /// Record the bucket alongside the listing so a target change cannot relabel it.
+    #[serde(default)]
+    pub bucket: Option<String>,
     pub total_bytes: u64,
     pub points: usize,
     /// Summed over points with a measured pair only.
     pub ratio_raw_bytes: u64,
     pub ratio_stored_bytes: u64,
     pub ratio: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+pub struct ArchiveFolder {
+    pub name: String,
+    pub files: usize,
+    pub bytes: Option<u64>,
+    pub oldest: Option<i64>,
+    pub newest: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]

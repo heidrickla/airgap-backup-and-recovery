@@ -24,6 +24,8 @@ pub const MEASURE_WINDOW_S: i64 = 86_400;
 pub struct PointState {
     pub first_seen: i64,
     pub complete: Option<bool>,
+    #[serde(default)]
+    pub listing_sha256: Option<[u8; 32]>,
     pub used_bytes: Option<u64>,
     pub provisioned_bytes: Option<u64>,
     pub measured_at: Option<i64>,
@@ -196,18 +198,83 @@ fn lsjson(env: &[(String, String)], args: &[&str]) -> Result<Vec<parse::LsEntry>
     parse::lsjson(&out)
 }
 
+// Use the listing we already paid for. Keep unknown files out of point totals and
+// never publish the paths or filenames inside a device or recovery folder.
+fn additional_files<'a>(b: &mut B2, name: &str, entries: impl Iterator<Item = &'a parse::LsEntry>) {
+    let mut f = ArchiveFolder {
+        name: name.into(),
+        bytes: Some(0),
+        ..Default::default()
+    };
+    let mut dated = 0;
+    for entry in entries.filter(|e| !e.is_dir) {
+        f.files += 1;
+        f.bytes = f
+            .bytes
+            .and_then(|sum| sum.checked_add(entry.size.try_into().ok()?));
+        if let Some(at) = entry
+            .modified
+            .as_deref()
+            .filter(|s| s.is_ascii() && s.ends_with('Z'))
+            .and_then(timefmt::parse_iso)
+        {
+            dated += 1;
+            f.oldest = Some(f.oldest.map_or(at, |old| old.min(at)));
+            f.newest = Some(f.newest.map_or(at, |old| old.max(at)));
+        }
+    }
+    if f.files > 0 {
+        if dated != f.files {
+            f.oldest = None;
+            f.newest = None;
+        }
+        b.folders.push(f);
+    }
+}
+
+fn inventory_folder<'a>(
+    b: &mut B2,
+    name: &str,
+    entries: &'a [parse::LsEntry],
+) -> BTreeMap<String, Vec<&'a parse::LsEntry>> {
+    let pts = parse::vm_points(entries);
+    additional_files(
+        b,
+        name,
+        entries.iter().filter(|e| {
+            !e.path
+                .split_once('/')
+                .is_some_and(|(stamp, _)| pts.contains_key(stamp))
+        }),
+    );
+    if pts.is_empty() {
+        b.other.push(name.into());
+    }
+    pts
+}
+
 fn b2(state: &mut PointsState) -> Result<B2, String> {
     let env = sys::rclone_env()?;
     let mut b = B2 {
         listed: true,
+        bucket: std::env::var("B2_VMIMAGES_BUCKET").ok(),
         ..Default::default()
     };
     let top = lsjson(&env, &["vmcrypt:"])?;
+    additional_files(&mut b, "Bucket root", top.iter());
     let mut new_vms = Vec::new();
     for dir in top.iter().filter(|e| e.is_dir) {
         let name = dir.path.clone();
         if name == "vcenter-dr" {
-            for f in lsjson(&env, &["vmcrypt:vcenter-dr"])? {
+            let archives = lsjson(&env, &["vmcrypt:vcenter-dr"])?;
+            additional_files(
+                &mut b,
+                &name,
+                archives
+                    .iter()
+                    .filter(|e| parse::vcsa_archive(&e.path).is_none()),
+            );
+            for f in archives {
                 if f.is_dir {
                     continue;
                 }
@@ -225,9 +292,8 @@ fn b2(state: &mut PointsState) -> Result<B2, String> {
             continue;
         }
         let entries = lsjson(&env, &["-R", &format!("vmcrypt:{name}")])?;
-        let pts = parse::vm_points(&entries);
+        let pts = inventory_folder(&mut b, &name, &entries);
         if pts.is_empty() {
-            b.other.push(name);
             continue;
         }
         let mut asset = VmAsset {
@@ -240,10 +306,17 @@ fn b2(state: &mut PointsState) -> Result<B2, String> {
                 first_seen: now(),
                 ..Default::default()
             });
-            if st.complete != Some(true) {
-                st.complete = completeness(&env, &name, &stamp, &files);
-            }
-            let bytes: u64 = files.iter().map(|f| f.1).sum();
+            check_export(st, b.bucket.as_deref(), &files, |ovf| {
+                output(
+                    cmd("rclone")
+                        .ok()?
+                        .envs(env.iter().map(|(a, b)| (a, b)))
+                        .arg("cat")
+                        .arg(format!("vmcrypt:{name}/{stamp}/{ovf}")),
+                )
+                .ok()
+            });
+            let bytes: u64 = files.iter().map(|f| f.size.max(0) as u64).sum();
             b.total_bytes += bytes;
             let time = timefmt::parse_stamp(&stamp).unwrap_or(0);
             if st.measured_at.is_none()
@@ -321,24 +394,44 @@ pub fn pair(p: &mut VmPoint, st: &PointState) {
     }
 }
 
-fn completeness(
-    env: &[(String, String)],
-    vm: &str,
-    stamp: &str,
-    files: &[(String, u64)],
-) -> Option<bool> {
-    let Some(ovf) = parse::single_ovf(files) else {
-        return Some(false);
+/// Hash the source and sorted file metadata. A size alone cannot identify a replacement.
+fn listing_signature(bucket: Option<&str>, entries: &[&parse::LsEntry]) -> Option<[u8; 32]> {
+    let bucket = bucket.filter(|s| !s.trim().is_empty())?;
+    let mut files = Vec::with_capacity(entries.len());
+    for e in entries {
+        let modified = e
+            .modified
+            .as_deref()
+            .filter(|s| s.is_ascii() && timefmt::parse_iso(s).is_some_and(|t| t > 0));
+        let id = e.id.as_deref().filter(|s| !s.trim().is_empty());
+        let original = e.original_id.as_deref().filter(|s| !s.trim().is_empty());
+        modified.or(id).or(original)?;
+        files.push((&e.path, u64::try_from(e.size).ok()?, modified, id, original));
+    }
+    files.sort_unstable();
+    let data = serde_json::to_vec(&(bucket, files)).ok()?;
+    ring::digest::digest(&ring::digest::SHA256, &data)
+        .as_ref()
+        .try_into()
+        .ok()
+}
+
+fn check_export(
+    state: &mut PointState,
+    bucket: Option<&str>,
+    entries: &[&parse::LsEntry],
+    read_ovf: impl FnOnce(&str) -> Option<String>,
+) {
+    let signature = listing_signature(bucket, entries);
+    if state.complete == Some(true) && signature.is_some() && state.listing_sha256 == signature {
+        return;
+    }
+    let files = parse::point_files(entries);
+    state.complete = match parse::single_ovf(&files) {
+        Some(ovf) => read_ovf(ovf).map(|text| parse::export_complete(&files, &text)),
+        None => Some(false),
     };
-    let text = output(
-        cmd("rclone")
-            .ok()?
-            .envs(env.iter().map(|(a, b)| (a, b)))
-            .arg("cat")
-            .arg(format!("vmcrypt:{vm}/{stamp}/{ovf}")),
-    )
-    .ok()?;
-    Some(parse::export_complete(files, &text))
+    state.listing_sha256 = signature;
 }
 
 /// Reads committed and provisioned bytes for VMs with a point not yet measured.
@@ -948,6 +1041,122 @@ fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dated_archives_stay_visible_outside_vm_points() {
+        let entries = parse::lsjson(
+            r#"[
+            {"Path":"20261201-000000","IsDir":true,"Size":-1},
+            {"Path":"20261202-000000/private.tgz","IsDir":false,"Size":9},
+            {"Path":"20261203-000000/disk.vmdk","IsDir":false,"Size":33}
+        ]"#,
+        )
+        .unwrap();
+        let mut b = B2::default();
+        assert!(inventory_folder(&mut b, "archives", &entries[..2]).is_empty());
+        let points = inventory_folder(&mut b, "mixed", &entries);
+        assert_eq!(b.other, ["archives"]);
+        assert_eq!(b.folders.len(), 2);
+        for folder in &b.folders {
+            assert_eq!((folder.files, folder.bytes), (1, Some(9)));
+        }
+        assert!(!serde_json::to_string(&b).unwrap().contains("private.tgz"));
+        let mut st = PointState::default();
+        check_export(
+            &mut st,
+            Some("one"),
+            &points["20261203-000000"],
+            |_| panic!(),
+        );
+        assert_eq!(st.complete, Some(false));
+    }
+
+    #[test]
+    fn cached_export_needs_the_same_source_and_listing() {
+        let entries = parse::lsjson(r#"[
+            {"Path":"20261201-000000/vm.ovf","Size":20,"IsDir":false,"ModTime":"2026-12-01T00:00:00.123Z"},
+            {"Path":"20261201-000000/disk.vmdk","Size":40,"IsDir":false,"ID":"object-id"}
+        ]"#).unwrap();
+        let (ovf, disk) = (&entries[0], &entries[1]);
+        let mut st: PointState = serde_json::from_str(
+            r#"{
+            "first_seen":7,"complete":true,"used_bytes":100,"measured_at":6,"provisioned_bytes":500
+        }"#,
+        )
+        .unwrap();
+        let source = Some("one");
+        let read = |name: &str| {
+            assert_eq!(name, "vm.ovf");
+            Some(r#"<File ovf:href="disk.vmdk"/>"#.to_string())
+        };
+        check_export(&mut st, source, &[ovf, disk], |_| None);
+        assert_eq!(st.complete, None, "legacy true requires a fresh descriptor");
+        check_export(&mut st, source, &[ovf, disk], read);
+        assert_eq!(st.complete, Some(true));
+        assert_eq!((st.first_seen, st.measured_at), (7, Some(6)));
+        assert_eq!(
+            (st.used_bytes, st.provisioned_bytes),
+            (Some(100), Some(500))
+        );
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("disk.vmdk") && !json.contains("object-id"));
+        let mut st: PointState = serde_json::from_str(&json).unwrap();
+        check_export(&mut st, source, &[disk, ovf], |_| panic!("unchanged"));
+
+        let mut replaced = ovf.clone();
+        replaced.modified = Some("2026-12-01T00:00:00.124Z".into());
+        let mut resized = disk.clone();
+        resized.size = 10;
+        let mut renamed = disk.clone();
+        renamed.path = "20261201-000000/other.vmdk".into();
+        let mut new_id = disk.clone();
+        new_id.id = Some("replacement".into());
+        for (bucket, descriptor, file) in [
+            (Some("two"), ovf, disk),
+            (None, ovf, disk),
+            (source, &replaced, disk),
+            (source, ovf, &resized),
+            (source, ovf, &renamed),
+            (source, ovf, &new_id),
+        ] {
+            let mut changed = st.clone();
+            check_export(&mut changed, bucket, &[descriptor, file], |_| None);
+            assert_eq!(changed.complete, None);
+        }
+        let mut unknown = disk.clone();
+        unknown.id = None;
+        let mut uncached = st.clone();
+        check_export(&mut uncached, source, &[ovf, &unknown], read);
+        assert_eq!(uncached.complete, Some(true));
+        check_export(&mut uncached, source, &[ovf, &unknown], |_| None);
+        assert_eq!(uncached.complete, None);
+        check_export(&mut st, source, &[ovf], read);
+        assert_eq!(st.complete, Some(false));
+    }
+
+    #[test]
+    fn extra_files_are_aggregated_without_names_or_invented_sizes() {
+        let mut b = B2::default();
+        let files = parse::lsjson(
+            r#"[
+            {"Path":"subfolder","IsDir":true,"Size":-1},
+            {"Path":"hidden-file","IsDir":false,"Size":1024,"ModTime":"2026-11-01T01:02:03Z"},
+            {"Path":"later","IsDir":false,"Size":32,"ModTime":"2026-11-04T01:02:03.000Z"},
+            {"Path":"unmeasured","IsDir":false,"Size":-1}
+        ]"#,
+        )
+        .unwrap();
+        additional_files(&mut b, "settings", files[..3].iter());
+        additional_files(&mut b, "unknown", files.iter());
+        assert_eq!(b.folders.len(), 2);
+        let f = &b.folders[0];
+        assert_eq!((f.files, f.bytes), (2, Some(1056)));
+        assert_eq!(f.oldest, timefmt::parse_stamp("20261101-010203"));
+        assert_eq!(f.newest, timefmt::parse_stamp("20261104-010203"));
+        assert_eq!((b.folders[1].newest, b.folders[1].bytes), (None, None));
+        assert!(!serde_json::to_string(&b).unwrap().contains("hidden-file"));
+        assert_eq!((b.points, b.total_bytes), (0, 0));
+    }
 
     #[test]
     fn only_reserved_work_names_are_eligible_and_nested_mounts_are_excluded() {

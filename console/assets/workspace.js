@@ -49,6 +49,7 @@ function viewFromHash() {
 }
 
 function setView(v) {
+  dismissRowActionMenu();
   W.view = v;
   document.body.dataset.view = v;
   const home = v === "home";

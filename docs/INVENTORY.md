@@ -219,6 +219,18 @@ Storage displays the primary commit separately from the outcome of any follow-up
 
 ![Storage with the active destination, network shares and independent archive profiles](images/storage.png)
 
+### Review old backups in B2
+
+Choose `Browse B2 archive` in Storage. Search the indexed buckets by system, bucket or run. Expand a row to see the newest backups first. `Open in Restore` selects a point without starting a restore. The archive browser uses the console's existing inventory and version listings and needs no delete permission.
+
+1. Filter by `Missing from inventory` to find VM names absent from the latest successful VMware inventory. Check `Inventory uncertain` for duplicate names, case changes, templates and unavailable sources. Confirm the identity and any moves or renames in Inventory before deciding to retire a backup.
+2. Use `Absent from current store` to find production VM manifests without matching filenames in the current engine store. A name match does not verify the contents. A separate store or profile can hold another copy. Incomplete or stale evidence pauses the affected comparisons.
+3. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
+4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
+5. `Export review` saves all groups matching the current filter, including groups on other pages, plus source times and bucket context as JSON. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
+
+Inventory and Engine recovery points offer a row menu. Right-click a row, use its menu button, or focus it and press Shift+F10. The same confirmation checks apply as when using the normal controls.
+
 ### Recover from an archive
 
 On `Storage`, select the archive profile, choose `Refresh archive sets`, and pick a recovery point. The picker shows up to 100 recent sets. For an older one choose `Find set by ID` and enter the complete ID from the copy receipt. Use `Check status` to confirm availability. For an offline Azure set, choose `Request rehydration` and check its status until it becomes online. `Stage restore` downloads and verifies the entire selected set in a private directory on the backup disk. Keep an off-server copy of the repository key. The key is required to open the staged archive.

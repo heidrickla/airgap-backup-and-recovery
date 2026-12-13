@@ -31,9 +31,13 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/storage.js"),
     "\n",
-    include_str!("../../assets/workspace.js"),
+    include_str!("../../assets/menus.js"),
     "\n",
-    include_str!("../../assets/metrics.js")
+    include_str!("../../assets/metrics.js"),
+    "\n",
+    include_str!("../../assets/archive.js"),
+    "\n",
+    include_str!("../../assets/workspace.js")
 );
 
 pub struct Config {
@@ -187,7 +191,13 @@ async fn serve(cfg: Config) -> Result<(), String> {
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../../assets/storage.css"),
+                    concat!(
+                        include_str!("../../assets/storage.css"),
+                        "\n",
+                        include_str!("../../assets/menus.css"),
+                        "\n",
+                        include_str!("../../assets/archive.css")
+                    ),
                 )
             }),
         )

@@ -14,6 +14,12 @@ pub struct LsEntry {
     pub size: i64,
     #[serde(rename = "IsDir")]
     pub is_dir: bool,
+    #[serde(rename = "ModTime", default)]
+    pub modified: Option<String>,
+    #[serde(rename = "ID", default)]
+    pub id: Option<String>,
+    #[serde(rename = "OrigID", default)]
+    pub original_id: Option<String>,
 }
 
 pub fn lsjson(text: &str) -> Result<Vec<LsEntry>, String> {
@@ -29,25 +35,34 @@ pub fn is_stamp(s: &str) -> bool {
         && b[9..].iter().all(u8::is_ascii_digit)
 }
 
-/// Files of one VM folder grouped by export stamp: stamp -> [(path inside the point, size)].
-pub fn vm_points(entries: &[LsEntry]) -> BTreeMap<String, Vec<(String, u64)>> {
-    let mut out: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
-    for e in entries {
-        let (first, rest) = match e.path.split_once('/') {
-            Some((f, r)) => (f, Some(r)),
-            None => (e.path.as_str(), None),
-        };
-        if !is_stamp(first) {
-            continue;
-        }
-        let files = out.entry(first.to_string()).or_default();
-        if let Some(rest) = rest
-            && !e.is_dir
+/// A partial export may have only the descriptor or only a disk.
+pub fn vm_points(entries: &[LsEntry]) -> BTreeMap<String, Vec<&LsEntry>> {
+    let mut out = BTreeMap::<String, Vec<&LsEntry>>::new();
+    for entry in entries.iter().filter(|e| !e.is_dir) {
+        if let Some((stamp, _)) = entry.path.split_once('/')
+            && is_stamp(stamp)
+            && timefmt::parse_stamp(stamp).is_some()
         {
-            files.push((rest.to_string(), e.size.max(0) as u64));
+            out.entry(stamp.to_string()).or_default().push(entry);
         }
     }
+    out.retain(|_, files| {
+        files
+            .iter()
+            .any(|e| e.path.ends_with(".ovf") || e.path.ends_with(".vmdk"))
+    });
     out
+}
+
+/// OVF references use paths relative to the export folder.
+pub fn point_files(entries: &[&LsEntry]) -> Vec<(String, u64)> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let (_, name) = e.path.split_once('/')?;
+            Some((name.to_string(), e.size.max(0) as u64))
+        })
+        .collect()
 }
 
 /// The files an OVF descriptor references (`<File ovf:href="...-disk-0.vmdk" .../>`).
@@ -455,16 +470,17 @@ mod tests {
 
     #[test]
     fn certmanager_points_are_complete() {
-        let pts = vm_points(&lsjson(CERTMANAGER).unwrap());
+        let entries = lsjson(CERTMANAGER).unwrap();
+        let pts = vm_points(&entries);
         assert_eq!(
             pts.keys().cloned().collect::<Vec<_>>(),
             ["20261108-231112", "20261115-110005"]
         );
         for files in pts.values() {
             assert_eq!(files.len(), 2);
-            assert!(export_complete(files, OVF));
+            assert!(export_complete(&point_files(files), OVF));
         }
-        let size: u64 = pts["20261115-110005"].iter().map(|f| f.1).sum();
+        let size: i64 = pts["20261115-110005"].iter().map(|f| f.size).sum();
         assert_eq!(size, 3_254_297_088 + 10_716);
     }
 
@@ -498,6 +514,29 @@ mod tests {
     fn noise_is_not_a_point() {
         let e = lsjson(r#"[{"Path":"2026/07/24 03:45:30 NOTICE","Size":-1,"IsDir":true},{"Path":"nkp","Size":-1,"IsDir":true}]"#).unwrap();
         assert!(vm_points(&e).is_empty());
+    }
+
+    #[test]
+    fn dated_folders_need_evidence_of_a_vm_export() {
+        let mut entries = lsjson(
+            r#"[
+            {"Path":"20261201-000000","Size":-1,"IsDir":true},
+            {"Path":"20261202-000000","Size":44,"IsDir":false},
+            {"Path":"20261203-000000/photo.jpg","Size":44,"IsDir":false},
+            {"Path":"20261204-000000/some.ovf","Size":-1,"IsDir":true},
+            {"Path":"20261205-000000/guest/disk.vmdk","Size":0,"IsDir":false},
+            {"Path":"20261206-000000/guest.ovf","Size":9,"IsDir":false}
+        ]"#,
+        )
+        .unwrap();
+        for _ in 0..entries.len() {
+            let pts = vm_points(&entries);
+            assert_eq!(
+                pts.keys().collect::<Vec<_>>(),
+                ["20261205-000000", "20261206-000000"]
+            );
+            entries.rotate_left(1);
+        }
     }
 
     #[test]

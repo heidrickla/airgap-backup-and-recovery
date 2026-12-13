@@ -21,6 +21,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+pub mod archive;
+
 const AUTHORIZE_URL: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
 /// Where `b2-metrics` writes and the web process reads (root:airgap, 640).
 pub const B2_METRICS: &str = "/var/lib/airgap-console/b2-metrics.json";
@@ -162,6 +164,9 @@ pub struct Usage {
     pub hidden: u64,
     /// Large files started and not finished; their parts are stored but not counted here.
     pub unfinished: u64,
+    /// Current objects grouped for the archive browser, available from new complete listings.
+    #[serde(default)]
+    pub archive: Option<archive::Archive>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -679,7 +684,12 @@ fn add(a: u64, b: u64) -> Result<u64, String> {
 /// Counts one listing page into `u`. Versions of a name come newest first, so the first seen
 /// of each name (`last` carries it across pages) is its current state. A row without a name,
 /// an action the console does not know, or an upload without a size fails the listing.
-fn count_page(u: &mut Usage, files: &Value, last: &mut Option<String>) -> Result<(), String> {
+fn count_page(
+    u: &mut Usage,
+    archive: &mut archive::Rollup,
+    files: &Value,
+    last: &mut Option<String>,
+) -> Result<(), String> {
     let files = files
         .as_array()
         .ok_or("b2_list_file_versions: the reply has no list of files")?;
@@ -701,6 +711,7 @@ fn count_page(u: &mut Usage, files: &Value, last: &mut Option<String>) -> Result
                 if first {
                     u.files = add(u.files, 1)?;
                     u.current_bytes = add(u.current_bytes, size)?;
+                    archive.record(name, size, f);
                 }
             }
             "hide" => {
@@ -779,6 +790,7 @@ impl<T: Transport> Collector<'_, T> {
     /// The whole bucket, published only once a page reaches the listing's explicit end.
     fn usage(&mut self, s: &Session, bucket_id: &str) -> Result<Usage, String> {
         let mut u = Usage::default();
+        let mut archive = archive::Rollup::default();
         let mut last = None;
         let mut start: Option<(String, String)> = None;
         loop {
@@ -807,9 +819,12 @@ impl<T: Transport> Collector<'_, T> {
                     max_time: 0,
                 },
             )?;
-            count_page(&mut u, &v["files"], &mut last)?;
+            count_page(&mut u, &mut archive, &v["files"], &mut last)?;
             match cursor(&v, &start)? {
-                Cursor::End => return Ok(u),
+                Cursor::End => {
+                    u.archive = Some(archive.finish());
+                    return Ok(u);
+                }
                 Cursor::Next(n, id) => start = Some((n, id)),
             }
         }
@@ -1607,6 +1622,16 @@ mod tests {
                 (Some(T), Some(5_500)),
                 "{what}"
             );
+            assert_eq!(
+                u.value.as_ref().unwrap().archive,
+                bucket(&before, "lh-vmimages")
+                    .usage
+                    .value
+                    .as_ref()
+                    .unwrap()
+                    .archive,
+                "{what}"
+            );
             assert!(!u.why.is_empty(), "{what}");
             assert!(!u.fresh(T + DAY), "{what}");
             assert!(
@@ -1800,6 +1825,61 @@ mod tests {
         );
         assert!(f.seen.iter().any(|s| s.0.ends_with("b2_list_buckets")
             && s.2.contains("\"bucketId\":\"bucket-vmimages\"")));
+    }
+
+    #[test]
+    fn archive_uses_current_uploads_across_listing_pages() {
+        use serde_json::json;
+
+        let hidden = "airgap-store/snapshots/20261212-050000_Hidden.snap";
+        let visible = "airgap-store/snapshots/20261213-050000_Visible.snap";
+        let pages = [
+            page(
+                json!([{"fileName": hidden, "action": "hide"}]),
+                json!({"nextFileName": hidden, "nextFileId": "hidden-old"}),
+            ),
+            page(
+                json!([
+                    {"fileName": hidden, "action": "upload", "contentLength": 10},
+                    {"fileName": visible, "action": "start"},
+                    {"fileName": visible, "action": "upload", "contentLength": 40,
+                     "legalHold": {"isClientAuthorizedToRead": true, "value": "off"}},
+                ]),
+                json!({"nextFileName": visible, "nextFileId": "visible-old"}),
+            ),
+            page(
+                json!([
+                    {"fileName": visible, "action": "upload", "contentLength": 30,
+                     "legalHold": {"isClientAuthorizedToRead": true, "value": "on"}},
+                    {"fileName": "unknown.gpg", "action": "upload", "contentLength": 35},
+                ]),
+                end(),
+            ),
+        ];
+        let pages = std::cell::RefCell::new(pages.into_iter());
+        let mut fixture = with(move |r| {
+            (call_of(r) == "b2_list_file_versions" && !is_vmimages(r))
+                .then(|| (200, pages.borrow_mut().next().unwrap()))
+        });
+        let m = collect(&keys(), &mut fixture, &B2Meta::default(), T);
+        let u = bucket(&m, "lh-airgap-store").usage.value.as_ref().unwrap();
+        assert_eq!((u.bytes, u.current_bytes, u.files), (115, 75, 2));
+        assert_eq!((u.versions, u.hidden, u.unfinished), (4, 1, 1));
+        let archive = u.archive.as_ref().unwrap();
+        assert!(!archive.truncated);
+        let [visible, other] = archive.groups.as_slice() else {
+            panic!("expected visible VM and unclassified objects");
+        };
+        assert_eq!((visible.name.as_str(), visible.bytes), ("Visible", 40));
+        assert_eq!(visible.points[0].legal_hold, Some(false));
+        assert_eq!((other.kind.as_str(), other.bytes), ("other", 35));
+    }
+
+    #[test]
+    fn usage_from_before_the_archive_scan_has_no_rollup() {
+        let old: Usage = serde_json::from_str(r#"{"bytes":40,"files":1}"#).unwrap();
+        assert_eq!((old.bytes, old.files), (40, 1));
+        assert!(old.archive.is_none());
     }
 
     #[test]

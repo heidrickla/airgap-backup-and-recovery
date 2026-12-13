@@ -60,7 +60,7 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
       const main=all.find(r=>r.name==="Studio");
       const pickHost=document.querySelector('[data-scope$="|host-10"]');
       pickHost.click();
-      const count=document.querySelectorAll("#iv-list button").length;
+      const count=document.querySelectorAll("#iv-list button[data-row]").length;
       const active=IV.scope;
       $("iv-search").value="cert";
       $("iv-search").dispatchEvent(new Event("input"));

@@ -1,0 +1,333 @@
+// The B2 inventory already comes with the authenticated overview. No calls to
+// storage here. A listing establishes object presence, never restore validity.
+const ArchiveView = {
+  data: null, page: 0, limit: 16, rows: [], expires: null,
+  clock: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, hour:"2-digit", minute:"2-digit", second:"2-digit"}),
+  date: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, day:"2-digit", month:"short", year:"numeric"}),
+};
+const arDate = t => Number.isFinite(t) ? ArchiveView.date.format(new Date(t * 1000)) : "Unknown";
+const arSize = bytes => bytes == null ? "Unknown" : bytes < 1000 ? bytes + " B" : tb(bytes);
+const arFresh = (time, now, age) => Number.isFinite(time) && time > 0 && time <= now && now-time <= age;
+
+function archiveModel(d, now) {
+  const inv = d.inventory || {}, image = inv.b2 || {}, meta = d.b2meta || {};
+  const messages = new Set(), systems = new Map(), names = new Map(), deadlines = [];
+  const buckets = meta.buckets || [];
+  const sources = (d.infrastructure?.sources || []).filter(s => s.platform==="vcenter" || s.platform==="esxi");
+  const primary = sources.filter(s => s.primary);
+  const current = d.valid_until==null || d.valid_until>=now;
+  if (d.valid_until!=null && current) deadlines.push(d.valid_until);
+  let comparable = current && !d.infrastructure?.error && primary.length === 1 && primary[0].platform === "vcenter";
+  for (const s of sources) {
+    const vms = (s.objects || []).filter(o => o.kind==="vm" || o.kind==="template");
+    if (!s.current || !s.available || s.error || !arFresh(s.scanned, now, 3600) || !vms.length) comparable=false;
+    else deadlines.push(s.scanned+3600);
+    for (const vm of vms) {
+      const key = vm.name.toLowerCase();
+      if (!names.has(key)) names.set(key, []);
+      names.get(key).push({name:vm.name,kind:vm.kind,primary:s.primary});
+    }
+  }
+  if (!comparable) messages.add("VM matching paused. Refresh the primary vCenter and any other VMware sources in Inventory.");
+  const sourceTime = comparable ? Math.min(...sources.map(s=>s.scanned)) : null;
+  const groups = (kind, name) => {
+    const key = JSON.stringify([kind,name]);
+    if (!systems.has(key)) systems.set(key, {key,kind,name,points:[], complete:true});
+    return systems.get(key);
+  };
+  const imageKey=meta.keys?.find(k=>k.label==="B2_VMIMAGES");
+  const imageBucket = image.bucket || "VM image storage";
+  const sameBucket=image.bucket && image.bucket===imageKey?.bucket && buckets.some(b=>b.name===image.bucket);
+  const imagesFresh = current && sameBucket && image.listed===true && arFresh(image.listed_at,now,2400);
+  if (!imagesFresh) messages.add("VM images could not be matched to a current bucket listing. Cached images are for reference only.");
+  else deadlines.push(image.listed_at+2400);
+  for (const vm of image.vms || []) {
+    const row=groups("VM",vm.name);
+    row.complete &&= imagesFresh;
+    for (const p of vm.points) row.points.push({kind:"VM image",id:p.stamp,time:p.time,bytes:p.bytes,
+      bucket:imageBucket,files:p.files,complete:p.complete,listed:image.listed_at});
+  }
+  for (const p of image.vcenter || []) {
+    const row=groups("Appliance","vCenter");
+    row.complete &&= imagesFresh;
+    row.points.push({kind:"vCenter archive",id:p.name,time:p.time,bytes:p.bytes,bucket:imageBucket,listed:image.listed_at});
+  }
+  const localOK=current && inv.engine?.listed && arFresh(inv.generated,now,2400) &&
+    !(inv.errors || []).some(msg => /^engine repository/i.test(msg));
+  const local = new Set(inv.engine?.snapshots || []);
+  if (localOK) deadlines.push(inv.generated+2400);
+  const off = d.engine?.offsite_production;
+  const storage = [];
+  const bucketNames=new Set(buckets.map(b=>b.name));
+  let coverage = current && !!buckets.length && !!meta.keys?.length && !meta.why &&
+    arFresh(meta.at,now,meta.every) && meta.keys.every(k=>k.ok && !k.discovery && (!k.bucket || bucketNames.has(k.bucket)));
+  if (coverage) deadlines.push(meta.at+meta.every);
+  for (const b of buckets) {
+    const usage=b.usage, u=usage?.value, archive=u?.archive;
+    const ok=current && !!archive && !archive.truncated && !usage.why && !b.error &&
+      usage.at===meta.at && arFresh(usage.at,now,usage.every);
+    coverage &&= ok;
+    if (ok) deadlines.push(usage.at+usage.every);
+    else if (archive?.truncated) messages.add(b.name+" reached its display limit. Some groups or points are omitted. The byte totals include them.");
+    else messages.add(b.name+" has no current complete object index. The hourly B2 listing updates this view.");
+    const capacity={name:b.name,listed:usage?.at,current:ok,bytes:u?.current_bytes,files:u?.files,
+      older:u ? u.bytes-u.current_bytes : null, versions:u ? u.versions-u.files : null,
+      hidden:u?.hidden,unfinished:u?.unfinished,shared:[]};
+    storage.push(capacity);
+    for (const g of archive?.groups || []) {
+      if (g.kind==="packs" || g.kind==="other" || !g.points.length) {
+        const caption=b.name===imageBucket && g.name==="Other objects" ? "Includes encrypted exports" : g.name;
+        capacity.shared.push({name:caption,prefix:g.prefix,files:g.files,bytes:g.bytes,oldest:g.oldest,newest:g.newest});
+        continue;
+      }
+      const production=(g.kind==="engine" || g.kind==="media") && off?.scope==="production" && b.name===off.bucket &&
+        !!off.repository && g.prefix===off.repository;
+      const kind=g.kind==="workstation" ? "Workstation" : g.kind==="archive" ? "Archive set" :
+        g.kind==="media" ? "Media or VM" : production ? "VM" : "Other repository";
+      const name=g.kind==="archive" || g.name==="Workstation backup" ? g.prefix :
+        kind==="Other repository" ? g.name+" ("+g.prefix+")" : g.name;
+      const row=groups(kind,name);
+      row.complete &&= ok;
+      for (const p of g.points) {
+        const where=production && g.kind==="engine" && ok && localOK ?
+          (local.has(p.id+"_"+g.name) ? "Also in current store" : "Absent from current store") : null;
+        const type=g.kind==="workstation" ? "Workstation commit" : g.kind==="archive" ? "Archive commit" :
+          g.kind==="media" || !production ? "Engine manifest" : "VM manifest";
+        row.points.push({...p,kind:type,bucket:b.name,repository:g.prefix,listed:usage?.at,where});
+      }
+    }
+  }
+  if (!coverage) messages.add("The bucket index is incomplete. Inventory and local store comparisons are paused.");
+  if (!localOK) messages.add("Local engine listing unavailable. Local copies cannot be compared.");
+  const canLocate=!!(coverage && localOK && off?.scope==="production" && off.repository && bucketNames.has(off.bucket));
+  if (coverage && localOK && !canLocate) messages.add("No production mirror identified. Local copies cannot be compared.");
+  const rows=[...systems.values()];
+  const counts={unmatched:0,unknown:0,remote:0,images:0,manifests:0,points:0};
+  for (const row of rows) {
+    row.points.sort((a,b)=>(b.time||0)-(a.time||0) || a.id.localeCompare(b.id));
+    row.newest=row.points[0]?.time;
+    row.oldest=row.points.at(-1)?.time;
+    row.imageBytes=null;
+    row.remote=0;
+    row.incomplete=0;
+    row.complete &&= coverage;
+    for (const p of row.points) {
+      if (!row.complete) p.where=null;
+      if (p.where==="Absent from current store") row.remote++;
+      if (p.kind==="VM image") {
+        row.imageBytes=(row.imageBytes || 0)+p.bytes;
+        if (p.complete===false) row.incomplete++;
+        counts.images++;
+      }
+      if (p.kind==="VM manifest") counts.manifests++;
+    }
+    counts.remote+=row.remote;
+    counts.points+=row.points.length;
+    if (row.kind==="VM") {
+      const candidates=names.get(row.name.toLowerCase()) || [], found=candidates[0];
+      if (!comparable || !row.complete || !imagesFresh || !row.points.length) row.match="Unknown";
+      else if (!found) row.match="Missing from inventory";
+      else if (candidates.length!==1 || found.name!==row.name || !found.primary || found.kind!=="vm") row.match="Check identity";
+      else row.match="Name matches";
+      row.unmatched=row.match==="Missing from inventory";
+      row.unknown=row.match==="Unknown" || row.match==="Check identity";
+      counts.unmatched+=Number(row.unmatched);
+      counts.unknown+=Number(row.unknown);
+    }
+    row.old=row.complete && row.newest>0 && now-row.newest>=30*DAY;
+    if (row.complete && row.newest>0 && !row.old) deadlines.push(row.newest+30*DAY);
+  }
+  // Profile credentials may be prefix-scoped or refer to another account.
+  // Never add profile counts to the bucket index or infer a VM from a set ID.
+  const profiles=(d.destinations?.profiles||[]).filter(p=>p.provider==="b2").map(p=>({
+    id:p.id,name:p.name,partial:!!p.truncated,failed:p.last?.ok===false,
+    sets:(p.sets||[]).map(s=>({id:s.id,created:s.created,status:s.status})).sort((a,b)=>b.created-a.created)
+  }));
+  const folders=[...(image.folders||[])];
+  for (const name of image.other || []) if (!folders.some(f=>f.name===name)) folders.push({name});
+  return {now,sourceTime,canLocate,localTime:localOK ? inv.generated : null, imageTime:image.listed_at,
+    imageBucket,folders,storage,profiles,rows,counts,messages:[...messages],
+    comparable:comparable && coverage && imagesFresh,
+    expires:deadlines.length ? Math.min(...deadlines) : null};
+}
+
+// Use the same rows for the on-screen list and the JSON review. No storage operations
+// are attached to these controls. Open in Restore only navigates to an existing point.
+function arEvidence(p) {
+  if (p.kind==="VM image") return p.complete===true ? "Complete" : p.complete===false ? "Incomplete" : "Completeness unknown";
+  if (p.kind==="vCenter archive") return "Appliance export";
+  const evidence=[];
+  if (p.where) evidence.push(p.where);
+  if (p.retain_until) {
+    const mode=p.retention_mode==="compliance" ? "Compliance" : p.retention_mode==="governance" ? "Governance" : "Retention";
+    evidence.push(mode+" until "+arDate(p.retain_until)+" "+ArchiveView.clock.format(new Date(p.retain_until*1000))+" CT");
+  } else evidence.push(p.retention_mode==="none" ? "No retention set" : "Retention unknown");
+  evidence.push(p.legal_hold===true ? "Legal hold" : p.legal_hold===false ? "Hold off" : "Hold unknown");
+  return evidence.join(" · ");
+}
+
+function arDetail(row,p) {
+  let target=null;
+  if (row.complete) {
+    if (p.kind==="VM image" && p.complete===true) target={vm:row.name,point:p.id};
+    if (p.kind==="vCenter archive") target={archive:p.id};
+    if (p.where==="Also in current store" && D && enginePoints(D).some(e=>e.snapshot===p.id+"_"+row.name))
+      target={snapshot:p.id+"_"+row.name};
+  }
+  const size=p.kind==="VM image" || p.kind==="vCenter archive" ? arSize(p.bytes) : arSize(p.bytes)+" metadata";
+  const locate=target ? '<button type="button" class="g" data-pt="'+esc(JSON.stringify(target))+'">Open in Restore</button>' : "";
+  return `<li><div><strong>${esc(arDate(p.time))}</strong> · ${esc(p.kind)}
+    <small>${esc(p.id)}</small></div><div>${esc(p.bucket)}<small>${esc(p.repository||"Encrypted export")} · ${esc(size)}</small></div>
+    <div class="ar-evidence">${esc(arEvidence(p))}</div>${locate}</li>`;
+}
+
+function arRow(row, open) {
+  const parts=[row.kind];
+  if (row.imageBytes!=null) parts.push(arSize(row.imageBytes)+" in images");
+  if (row.remote) parts.push(n0(row.remote)+" outside current store");
+  if (row.incomplete) parts.push(n0(row.incomplete)+" incomplete");
+  const status=row.match || (row.complete ? "Listed" : "Last known");
+  const state=row.unmatched || row.unknown || !row.complete || row.incomplete ? "warn" : "";
+  return `<details class="ar-system" data-system="${esc(row.key)}"${open?" open":""}>
+    <summary><span><strong>${esc(row.name)}</strong><small>${esc(parts.join(" · "))}</small></span>
+      <span class="ar-status ${state}">${esc(status)}</span><span>${n0(row.points.length)} ${row.points.length===1?"point":"points"}</span>
+      <span>Latest ${esc(arDate(row.newest))}<small>First ${esc(arDate(row.oldest))}</small></span>
+    </summary><ol aria-label="${esc(row.name)} backups">${open?row.points.map(p=>arDetail(row,p)).join(""):""}</ol></details>`;
+}
+
+function arCapacity(m) {
+  const lines=m.storage.map(b=>{
+    const old=b.older==null ? "Listing unavailable" :
+      arSize(b.older)+" in "+n0(b.versions)+" previous versions · "+n0(b.hidden)+" hidden names · "+n0(b.unfinished)+" unfinished uploads";
+    return `<div><strong>${esc(b.name)}</strong><p>${esc(arSize(b.bytes))} current · ${esc(n0(b.files))} objects · ${esc(old)}</p>
+      <p>${b.current?"Listed":"Last reading"} ${esc(when(b.listed))} CT</p>
+      ${b.shared.map(g=>`<p>${esc([g.prefix,g.name].filter(Boolean).join(" / "))} · ${esc(arSize(g.bytes))} · ${n0(g.files)} objects</p>`).join("")}</div>`;
+  });
+  if (m.folders.length) lines.push(`<div><strong>Other encrypted folders</strong><p>${esc(m.imageBucket)} · sizes before encryption</p>
+    ${m.folders.map(f=>`<p>${esc(f.name)} · ${esc(arSize(f.bytes))}${f.files!=null?" · "+n0(f.files)+" files":""}${f.newest?" · Last modified "+arDate(f.newest):""}</p>`).join("")}</div>`);
+  return lines.join("") || "<p>Waiting for the first bucket listing.</p>";
+}
+
+function arProfiles({profiles}) {
+  const panel=$("ar-profiles"), list=$("ar-profile-list");
+  const focus=list.contains(document.activeElement) ? document.activeElement.dataset.arProfile : null;
+  panel.hidden=!profiles.length;
+  $("ar-profile-count").textContent="Independent B2 profiles ("+n0(profiles.length)+")";
+  list.innerHTML=profiles.map(p=>`<div><strong>${esc(p.name)}</strong>
+    <p>${p.sets.length ? n0(p.sets.length)+" cached sets · Latest "+arDate(p.sets[0].created) : "No sets in cache"}${p.partial?" · Partial list":""}${p.failed?" · Last operation failed":""}</p>
+    <button type="button" class="g" data-ar-profile="${esc(p.id)}">View in Storage</button></div>`).join("");
+  if (focus) ([...list.querySelectorAll("button")].find(b=>b.dataset.arProfile===focus) || $("ar-profile-count")).focus({preventScroll:true});
+}
+$("ar-profile-list").addEventListener("click",ev=>{
+  const id=ev.target.closest("[data-ar-profile]")?.dataset.arProfile;
+  if (!id) return;
+  go("storage");
+  const root=$("storage-root");
+  const field=[...root.querySelectorAll("[data-st-select]")].find(x=>x.dataset.stSelect===id)
+    || [...root.querySelectorAll("[data-st-op=list]")].find(x=>x.dataset.stId===id);
+  if (field) {
+    field.focus({preventScroll:true});
+    field.scrollIntoView({block:"center"});
+  }
+});
+
+function arRows(m) {
+  const term=$("ar-search").value.trim().toLowerCase(), filter=$("ar-filter").value;
+  const rows=m.rows.filter(row=>{
+    if (filter!=="all" && !row[filter]) return false;
+    if (!term || row.name.toLowerCase().includes(term)) return true;
+    return row.points.some(p=>[p.id,p.bucket,p.repository,p.kind].some(v=>v?.toLowerCase().includes(term)));
+  });
+  const sort=$("ar-sort").value;
+  const rank=r=>r.unmatched ? 0 : r.incomplete ? 1 : r.unknown ? 2 : r.old ? 3 : 4;
+  return rows.sort((a,b)=>{
+    let cmp=0;
+    if (sort==="review") cmp=rank(a)-rank(b);
+    if (sort==="old") cmp=(a.oldest??Infinity)-(b.oldest??Infinity);
+    if (sort==="new") cmp=(b.newest??0)-(a.newest??0);
+    if (sort==="count") cmp=b.points.length-a.points.length;
+    if (sort==="size") cmp=(b.imageBytes??-1)-(a.imageBytes??-1);
+    return cmp || a.name.localeCompare(b.name,undefined,{numeric:true});
+  });
+}
+
+function arList() {
+  const a=ArchiveView, m=a.data;
+  if (!m) return;
+  const el=$("ar-groups"), active=document.activeElement;
+  const key=active?.closest("[data-system]")?.dataset.system;
+  const point=active?.dataset.pt;
+  const open=new Set([...el.querySelectorAll("details[open]")].map(d=>d.dataset.system));
+  const rows=a.rows=arRows(m);
+  const pages=Math.max(1,Math.ceil(rows.length/a.limit));
+  a.page=Math.min(a.page,pages-1);
+  $("ar-prev").disabled=a.page===0;
+  $("ar-next").disabled=a.page===pages-1;
+  $("ar-pages").hidden=pages===1;
+  $("ar-page").textContent=(a.page+1)+" of "+pages;
+  $("ar-count").textContent=n0(rows.length)+" of "+n0(m.rows.length)+" groups · "+
+    (m.comparable ? n0(m.counts.unmatched)+" missing from inventory" : "Matching incomplete");
+  $("ar-export").disabled=!rows.length;
+  const slice=rows.slice(a.page*a.limit,(a.page+1)*a.limit);
+  el.innerHTML=slice.map(r=>arRow(r,open.has(r.key))).join("") ||
+    '<p class="ar-empty">'+(!m.rows.length?"No systems are listed yet. Check storage coverage below.":"No matching systems. Try another name or clear the filter.")+'</p>';
+  for (const [i,detail] of [...el.children].entries()) {
+    if (!detail.matches("details")) continue;
+    detail.ontoggle=()=>{
+      const list=detail.querySelector("ol");
+      if (detail.open && !list.childElementCount) list.innerHTML=slice[i].points.map(p=>arDetail(slice[i],p)).join("");
+    };
+  }
+  if (key) {
+    const matching=[...el.children].find(e=>e.dataset.system===key);
+    const replacement=point && matching && [...matching.querySelectorAll("[data-pt]")].find(e=>e.dataset.pt===point);
+    (replacement || matching?.querySelector("summary") || $("ar-search")).focus({preventScroll:true});
+  }
+}
+
+function renderArchive(d) {
+  const now=d.now+(Number.isFinite(d.sent)?Math.max(0,(performance.now()-d.sent)/1000):0);
+  const m=ArchiveView.data=archiveModel(d,now);
+  ArchiveView.expires=m.expires;
+  const c=m.counts;
+  $("ar-total").textContent=n0(c.images)+" VM images · "+n0(c.manifests)+" VM manifests · "+
+    (m.canLocate ? n0(c.remote)+" VM manifests absent from current store" : "Store comparison unavailable");
+  $("ar-checked").textContent=(m.sourceTime ? "VMware "+when(m.sourceTime)+" CT · " : "")+
+    (m.imageTime ? "Images "+when(m.imageTime)+" CT" : "Awaiting image listing");
+  const notes=[...m.messages];
+  if(c.unmatched) notes.unshift("Check the missing names for moves or renames before retiring a backup.");
+  $("ar-notices").innerHTML=notes.map(msg=>"<p>"+esc(msg)+"</p>").join("");
+  $("ar-buckets").innerHTML=arCapacity(m);
+  arProfiles(m);
+  arList();
+}
+
+for (const id of ["ar-search","ar-filter","ar-sort"]) {
+  $(id).addEventListener(id==="ar-search"?"input":"change",()=>{ ArchiveView.page=0; arList(); });
+}
+for (const [id,step] of [["ar-prev",-1],["ar-next",1]]) {
+  $(id).addEventListener("click",()=>{
+    ArchiveView.page+=step;
+    arList();
+    const row=$("ar-groups").querySelector("summary");
+    row?.focus({preventScroll:true});
+    row?.scrollIntoView({block:"nearest"});
+  });
+}
+$("ar-export").addEventListener("click",()=>{
+  if (!ArchiveView.data || !ArchiveView.rows.length) return;
+  if (D) renderArchive(D);
+  if (!ArchiveView.rows.length) return;
+  const m=ArchiveView.data;
+  const report={generated:new Date().toISOString(), vmware_at:m.sourceTime, local_at:m.localTime,
+    images_at:m.imageTime, issues:m.messages, systems:ArchiveView.rows, buckets:m.storage, folders:m.folders,
+    independent_profiles:m.profiles,
+    scope:{query:$("ar-search").value,filter:$("ar-filter").value},
+    comparison:"Only the indexed buckets are compared with the current engine store and VMware inventory by name. Independent profiles may overlap. Check for moves, renames, reused names, retention and shared data before cleanup.",
+    sizes:"Image bytes are before encryption. Manifests and commit markers exclude shared packs. No sizes estimate reclaimable space."};
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:"application/json"}));
+  link.download="airgap-b2-review-"+new Date().toISOString().slice(0,10)+".json";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+});

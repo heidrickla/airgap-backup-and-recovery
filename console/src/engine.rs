@@ -789,6 +789,8 @@ pub struct OffsiteRunView {
     pub ok: Option<bool>,
     pub bucket: String,
     pub prefix: String,
+    /// Compare only the matching B2 repository with this engine store.
+    pub repository: Option<String>,
     pub test_subset: bool,
     /// `offsite_scope`: production, test, other or unknown.
     pub scope: &'static str,
@@ -831,6 +833,9 @@ fn offsite_row(l: &Value) -> OffsiteRunView {
         ok: b(l, "ok"),
         bucket: s(l, "bucket").unwrap_or_default(),
         prefix: s(l, "prefix").unwrap_or_default(),
+        repository: l["prefix"]
+            .as_str()
+            .and_then(crate::b2meta::archive::repository_name),
         test_subset: b(l, "test_subset").unwrap_or(false),
         scope: offsite_scope(l),
         uploaded: u(l, "uploaded"),

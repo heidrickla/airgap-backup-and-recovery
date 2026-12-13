@@ -697,7 +697,48 @@ header{column-gap:14px}
   <div class="card s3 kpi"><h2><i></i>Storage estimate</h2><div class="v" id="b2-k-cost">-</div><div class="l" id="b2-k-cost-l"></div></div>
   <div class="card s3 kpi"><h2><i></i>Application keys</h2><div class="v" id="b2-k-keys">-</div><div class="l" id="b2-k-keys-l"></div></div>
   <div class="card s3 kpi"><h2><i></i>Last offsite copy</h2><div class="v" id="b2-k-off">-</div><div class="l" id="b2-k-off-l"></div></div>
-  <div class="card"><h2><i></i>Buckets<span class="r">b2_list_buckets and one bounded b2_list_file_versions listing per bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
+  <section class="card archive" id="archive" aria-labelledby="archive-title">
+    <div class="ar-top">
+      <div><h2 id="archive-title">Stored backups</h2><p id="ar-total"></p></div>
+      <button type="button" class="g" id="ar-export" title="Download the filtered review as JSON">Export review</button>
+    </div>
+    <div class="ar-tools">
+      <input type="search" id="ar-search" aria-label="Find a system, bucket or run" placeholder="Search systems, buckets or runs" autocomplete="off">
+      <select id="ar-filter" aria-label="Filter stored backups">
+        <option value="all">All systems</option>
+        <option value="unmatched">Missing from inventory</option>
+        <option value="remote">Absent from current store</option>
+        <option value="incomplete">Incomplete images</option>
+        <option value="unknown">Inventory uncertain</option>
+        <option value="old">No backup for 30 days</option>
+      </select>
+      <select id="ar-sort" aria-label="Order stored backups">
+        <option value="review">Review first</option>
+        <option value="name">System name</option>
+        <option value="old">Oldest backup first</option>
+        <option value="new">Newest backup first</option>
+        <option value="count">Most points first</option>
+        <option value="size">Largest images first</option>
+      </select>
+    </div>
+    <div class="ar-notices" id="ar-notices"></div>
+    <div class="ar-overline"><span id="ar-count" role="status"></span><span id="ar-checked"></span></div>
+    <div id="ar-groups"></div>
+    <div class="ar-pages" id="ar-pages" hidden><button type="button" class="g" id="ar-prev">Previous</button><span id="ar-page"></span><button type="button" class="g" id="ar-next">Next</button></div>
+    <details class="ar-more" id="ar-profiles" hidden><summary id="ar-profile-count">Independent B2 profiles</summary>
+      <p>Profiles may cover the same objects as the indexed buckets or use other accounts. Review cached sets separately and refresh them in Storage.</p>
+      <div id="ar-profile-list"></div>
+    </details>
+    <details class="ar-more" id="ar-capacity"><summary>Storage by bucket, shared packs and older versions</summary><div id="ar-buckets"></div></details>
+    <details class="ar-more"><summary>How to review old backups</summary>
+      <p>The system list covers the indexed buckets above. Only the current engine store is checked for matching manifest names. Previous stores, media, independent sets and unrecognized repositories are outside this comparison.</p>
+      <p>Check the system identity and job history. A VM may have been renamed, moved or temporarily hidden. Name matches can also be reused.</p>
+      <p>Check the required recovery window and whether another copy is usable. An offsite manifest records a point. Confirming that it can be restored requires its data packs and keys.</p>
+      <p>Object Lock and legal holds can apply to individual objects or versions. The dates here cover the listed manifest or marker only. Several systems can share packs, so no size here estimates how much space deletion would free.</p>
+      <p>Export review saves the filtered list and its source times. This view never removes files or changes retention.</p>
+    </details>
+  </section>
+  <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
   <div class="card s7"><h2><i></i>Storage over time<span class="r" id="b2-chart-r"></span></h2><div id="b2-chart"></div></div>
   <div class="card s5"><h2><i></i>Caps, alerts and reports</h2><div id="b2-caps"></div></div>
   <div class="card s7"><h2><i></i>Uploads to B2<span class="r">the engine's offsite runs, from runs.jsonl</span></h2><div class="tw"><table id="b2-uploads"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>

@@ -100,6 +100,7 @@ function storageChart(d) {
 }
 
 function renderBackblaze(d) {
+  renderArchive(d);
   const meta = d.b2meta || {};
   meta.keys = meta.keys || [];
   meta.buckets = meta.buckets || [];

@@ -1,0 +1,147 @@
+.row-menu-trigger {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  inline-size: 40px;
+  min-block-size: 40px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--readable, var(--dim));
+}
+
+.row-menu-trigger:hover,
+.row-menu-trigger[aria-expanded="true"] {
+  border-color: var(--line2);
+  background: rgba(63, 216, 255, .09);
+  color: var(--cyan);
+}
+
+.row-menu-trigger:focus-visible,
+.row-menu button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.row-menu {
+  position: fixed;
+  inset: auto;
+  z-index: 25;
+  inline-size: min(13rem, var(--row-menu-max-width, calc(100vw - 16px)));
+  margin: 0;
+  padding: 5px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: #101b28;
+  color: var(--text);
+  box-shadow: 0 12px 36px #0009, 0 2px 6px #0008;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.row-menu[hidden] {
+  display: none;
+}
+
+.row-menu > button,
+.iv-table .row-menu > button {
+  display: block;
+  inline-size: 100%;
+  min-block-size: 36px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: 500 13px/1.35 var(--sans);
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.row-menu > button:is(:hover, :focus-visible),
+.iv-table .row-menu > button:is(:hover, :focus-visible) {
+  background: rgba(63, 216, 255, .1);
+  color: var(--cyan);
+}
+
+.row-menu-cell {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.iv-table [data-menu-row] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 47px;
+  align-items: center;
+  border-top: 1px solid var(--edge);
+}
+
+.iv-table [data-menu-row] > [data-row] {
+  border-top: 0;
+  user-select: text;
+}
+
+.iv-table [data-menu-row]:has(> [data-row].current) {
+  background: rgba(63, 216, 255, .105);
+}
+
+.iv-table [data-menu-row] > [data-row].current {
+  background: transparent;
+}
+
+.iv-table [data-menu-row] > .row-menu-trigger {
+  display: inline-grid;
+  grid-template-columns: none;
+  place-items: center;
+  inline-size: 40px;
+  min-block-size: 40px;
+  margin-inline-end: 7px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--readable, var(--dim));
+}
+
+.iv-table [data-menu-row] > .row-menu-trigger:is(:hover, [aria-expanded="true"]) {
+  border-color: var(--line2);
+  background: rgba(63, 216, 255, .09);
+  color: var(--cyan);
+}
+
+.iv-table .iv-col {
+  padding-inline-end: 62px;
+}
+
+@media (pointer: coarse) {
+  .row-menu-trigger,
+  .iv-table [data-menu-row] > .row-menu-trigger {
+    inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  .row-menu > button,
+  .iv-table .row-menu > button {
+    min-block-size: 44px;
+  }
+
+  .iv-table [data-menu-row] {
+    grid-template-columns: minmax(0, 1fr) 51px;
+  }
+
+  .iv-table .iv-col {
+    padding-inline-end: 66px;
+  }
+}
+
+@supports not selector(:popover-open) {
+  .card:has(.row-menu:not([hidden])) {
+    z-index: 1;
+    backdrop-filter: none;
+  }
+}

@@ -13,6 +13,8 @@ import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
 import { withDestinations, testDestinations } from "./destinations.mjs";
 import { testRefreshFocus } from "./refresh-focus.mjs";
+import { testMenus } from "./menus.mjs";
+import { withArchive, testArchive } from "./archive.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -30,7 +32,7 @@ const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("workspace.js"), read("metrics.js")].join("\n");
+const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -43,7 +45,7 @@ const server = http.createServer((req, res) => {
   };
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
   if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
-  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
@@ -590,22 +592,22 @@ async function main() {
       try {
         renderEngine(d);
         const collapsed = visible();
-        const button = table.querySelector('button[aria-expanded]');
+        const button = table.querySelector('[data-point-system]');
         if (!button) return { collapsed };
         const before = button.getAttribute('aria-expanded');
         button.focus();
         button.click();
         const expanded = visible();
-        const previous = table.querySelector('.ptacts[data-snap-acts="previous"]');
+        const previous = table.querySelector('.ptmain[data-snap="previous"] template[data-row-menu-items]').content;
         const action = JSON.parse(previous.querySelector('[data-pt]').dataset.pt).snapshot;
         renderEngine(d);
-        const reopened = table.querySelector('button[aria-expanded]');
+        const reopened = table.querySelector('[data-point-system]');
         const after = reopened.getAttribute('aria-expanded');
         const focus = document.activeElement === reopened;
         const refreshed = visible();
         reopened.click();
         return { collapsed, expanded, refreshed, action, focus, before, after,
-          closedAgain: visible(), controls: table.querySelectorAll('button[aria-expanded]').length };
+          closedAgain: visible(), controls: table.querySelectorAll('[data-point-system]').length };
       } finally {
         renderEngine(D);
       }
@@ -764,7 +766,7 @@ async function main() {
         return {host: latest?.textContent.includes("Example workstation"),
           committed: latest?.textContent.includes("Offsite committed"),
           hidden, shown: Boolean(older?.getClientRects().length),
-          actions: document.querySelectorAll('[data-snap-acts$="-6000e755"]').length};
+          actions: document.querySelectorAll('[data-snap$="-6000e755"] [data-menu-trigger]').length};
       } finally {
         renderEngine(D);
       }
@@ -772,20 +774,20 @@ async function main() {
     expect(result.host && result.committed && result.hidden && result.shown && result.actions === 0, JSON.stringify(result));
   });
 
-  await check("every visible action button of the engine recovery points card lies inside the card at 1280, 900 and 375 px, with no page scroll", async () => {
+  await check("recovery point menu triggers fit the engine card at 1280, 900 and 375 px without page scroll", async () => {
     for (const w of [1280, 900, 375]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
       await sleep(250);
       const r = await evaluate(`(() => {
         const card = document.querySelector('[data-card="engine-points"]');
         const c = card.getBoundingClientRect();
-        const btns = [...card.querySelectorAll('#eng-points button[data-eng], #eng-points button[data-pt]')]
-          .filter(b => b.getClientRects().length);
-        const out = btns.filter((b) => { const r = b.getBoundingClientRect(); return r.width === 0 || r.left < c.left - 0.5 || r.right > c.right + 0.5; }).map((b) => (b.textContent || "").trim());
-        return { n: btns.length, labels: [...new Set(btns.map((b) => b.textContent.trim()))], out, page: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+        const triggers = [...card.querySelectorAll('#eng-points [data-menu-trigger]')].filter(b => b.getClientRects().length);
+        const out = triggers.filter(b => { const r = b.getBoundingClientRect(); return r.left < c.left - 0.5 || r.right > c.right + 0.5; }).map(b => b.getAttribute("aria-label"));
+        const hasRestore = triggers.some(b => b.closest("tr").querySelector("template").content.querySelector("[data-pt]"));
+        return { count: triggers.length, hasRestore, out, page: document.documentElement.scrollWidth - document.documentElement.clientWidth };
       })()`);
-      expect(r.n >= 4 && r.labels.includes("Restore"), `no engine recovery point with all its actions at ${w} px: ${JSON.stringify(r)}`);
-      expect(r.out.length === 0, `at ${w} px these actions lie outside the card: ${r.out.join(", ")}`);
+      expect(r.count > 0 && r.hasRestore, `no engine recovery point with Restore at ${w} px: ${JSON.stringify(r)}`);
+      expect(r.out.length === 0, `at ${w} px these menu triggers lie outside the card: ${r.out.join(", ")}`);
       expect(r.page <= 0, `at ${w} px the page scrolls sideways by ${r.page} px`);
     }
     await s("Emulation.clearDeviceMetricsOverride");
@@ -808,6 +810,9 @@ async function main() {
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testRefreshFocus(controls);
+  await testMenus(controls);
+  overview=withArchive(overview);
+  await testArchive(controls);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

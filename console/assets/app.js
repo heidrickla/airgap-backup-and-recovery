@@ -480,6 +480,8 @@ async function load() {
 // reply that took long to arrive is no fresher for it.
 function staleCheck() {
   const s = D && D.valid_until != null && D.now + (performance.now() - D.sent) / 1000 > D.valid_until;
+  if (D && document.body.dataset.view==="backblaze" && ArchiveView.expires!=null &&
+      D.now+(performance.now()-D.sent)/1000>ArchiveView.expires) renderArchive(D);
   const progressStale = D && performance.now() - D.sent > 90000;
   $("backup-progress-stale").hidden = !progressStale;
   $("backup-progress-data").hidden = !!progressStale;
@@ -631,25 +633,40 @@ function readBar(read, disk) {
   return `<div class="rb" title="${esc(gb(read))} read of a ${esc(gb(disk))} disk (${((100 * read) / disk).toFixed(2)}%)"><div class="meter"><b style="width:${pct}%"></b></div><span>${esc(gb(read))} / ${esc(gb(disk))}</span></div>`;
 }
 
-function enginePointRows(p, name = "") {
+function enginePointRows(p, name = "", latestVmPoint = false) {
   if (p.workstation) {
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span></td></tr>`;
   }
   if (p.media) {
     const mount=p.mounted?"unmount":"mount";
-    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>
-      <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns">
-      ${[["verify","Verify"],[mount,p.mounted?"Unmount":"Mount read-only"],["restore","Stage file"]].map(([op,label])=>`<button data-media="${op}" data-snapshot="${esc(p.snapshot)}">${label}</button>`).join("")}
-      </div></td></tr>`;
+    const actions=[["verify","Verify"],[mount,p.mounted?"Unmount":"Mount read-only"],["restore","Stage file"]]
+      .map(([op,label])=>`<button data-media="${op}" data-snapshot="${esc(p.snapshot)}">${label}</button>`).join("");
+    const menu=rowActionMenu(`Actions for ${p.vm} recovery point ${p.snapshot}`,actions);
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}" data-menu-row="${esc(p.snapshot)}"><td><div class="row-menu-cell">${menu}${name}</div></td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>`;
   }
+  const boot=latestVmPoint?`<button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button>`:"";
+  const actions=`<button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button>
+    <button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse files</button>${boot}
+    <button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button>`;
+  const menu=rowActionMenu(`Actions for ${p.vm} recovery point ${p.snapshot}`,actions);
   const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
-  return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td>${consistencyBadge(pointConsistency(p), true)}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
-    <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`;
+  return `<tr class="ptmain" data-snap="${esc(p.snapshot)}" data-menu-row="${esc(p.snapshot)}"><td><div class="row-menu-cell">${menu}${name}</div></td><td>${consistencyBadge(pointConsistency(p), true)}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>`;
+}
+
+function enginePointFocusKey(control) {
+  if (control.matches("[data-menu-trigger]")) return JSON.stringify(["menu",control.closest("[data-menu-row]").dataset.menuRow]);
+  if (control.dataset.pointSystem != null) return JSON.stringify(["history",control.dataset.pointSystem]);
+  return null;
 }
 
 function renderEnginePoints(d) {
   const table = $("eng-points");
-  const focused = document.activeElement.closest("#eng-points [data-point-system]")?.dataset.pointSystem;
+  table.tabIndex = -1;
+  dismissRowActionMenu(table);
+  irRefreshView(table, enginePointFocusKey, table, () => paintEnginePoints(table,d));
+}
+
+function paintEnginePoints(table,d) {
   const groups = new Map();
   const workstation = (d.backup_progress?.workstation_points || []).flatMap(({host, points}) =>
     points.map(({run, time}) => ({vm: host, snapshot: run, run, time, workstation: true})));
@@ -669,16 +686,13 @@ function renderEnginePoints(d) {
           ? `<button type="button" class="point-disclosure" data-point-system="${esc(key)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
           : esc(vm);
         const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : "engine"}</span></span>`;
+        const latestVmPoint = [latest, ...history].find(p => !p.workstation && !p.media);
         const rows = history.length
-          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map((p) => enginePointRows(p)).join("")}</tbody>`
+          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p, "", p === latestVmPoint)).join("")}</tbody>`
           : "";
-        return `<tbody>${enginePointRows(latest, label)}</tbody>${rows}`;
+        return `<tbody>${enginePointRows(latest, label, latest === latestVmPoint)}</tbody>${rows}`;
       }).join("")
     : `<tbody><tr><td class="calm">${d.engine?.present ? "No engine snapshot in the store yet." : "The engine has written no state on this VM."}</td></tr></tbody>`;
-  if (focused !== undefined) {
-    const button = [...table.querySelectorAll("[data-point-system]")].find((b) => b.dataset.pointSystem === focused);
-    button?.focus({ preventScroll: true });
-  }
 }
 
 $("eng-points").addEventListener("click", (ev) => {
@@ -688,7 +702,11 @@ $("eng-points").addEventListener("click", (ev) => {
   const history = $(button.getAttribute("aria-controls"));
   const expanded = history.hidden;
   if (expanded) OPEN.add(key);
-  else OPEN.delete(key);
+  else {
+    OPEN.delete(key);
+    dismissRowActionMenu(history);
+    if (history.contains(document.activeElement)) button.focus({preventScroll: true});
+  }
   history.hidden = !expanded;
   button.setAttribute("aria-expanded", expanded);
 });
