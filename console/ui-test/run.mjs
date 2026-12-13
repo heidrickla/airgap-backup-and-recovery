@@ -283,16 +283,33 @@ async function main() {
 
   await check("a press held on the scrollbar of a detail box's log never picks the card up", async () => {
     const row = 'tr[data-open="job:vm-image-backup"]';
-    const p = await centre(row);
-    expect(p, "no row for vm-image-backup");
-    await click(p.x, p.y);
+    const point = async () => {
+      const p = await centre(row);
+      expect(p, "no row for vm-image-backup");
+      const hit = await evaluate(`(() => {
+        const cell = document.elementFromPoint(${p.x},${p.y});
+        return {row:cell?.closest("tr[data-open]")?.dataset.open,tag:cell?.tagName,control:!!cell?.closest("button,a,input,select,label")};
+      })()`);
+      expect(hit?.row === "job:vm-image-backup" && !hit.control, "run row click missed: " + JSON.stringify({p,hit}));
+      return p;
+    };
+    const p = await point();
+    await click(p.x,p.y);
     const g = await evaluate(`(() => { const e = document.querySelector('${row}').nextElementSibling?.querySelector("pre.log"); if (!e) return null; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, cl: e.clientLeft, ct: e.clientTop, cw: e.clientWidth, ch: e.clientHeight, sb: e.offsetWidth - e.clientWidth - 2 * e.clientLeft, tall: e.scrollHeight > e.clientHeight }; })()`);
-    expect(g, "the vm-image-backup box has no log");
+    const logState = await evaluate(`({
+      expanded:OPEN.has("job:vm-image-backup"),
+      lines:D.inventory.run_logs?.["vm-image-backup"]?.lines?.length || 0,
+      detail:document.querySelector('${row}').nextElementSibling?.className
+    })`);
+    expect(g, "the vm-image-backup box has no log: " + JSON.stringify(logState));
     expect(g.tall, "the log does not scroll, so there is no scrollbar to press");
     expect(g.sb > 0, "headless Chromium drew no classic scrollbar on the log (width 0): this check cannot run");
     const x = g.left + g.cl + g.cw + g.sb / 2;
     const lifted = await hold(x, g.top + g.ct + 30);
-    await click(p.x, p.y); // close the box again
+    // Scrolling the log into view changes the viewport position of the original row.
+    const close = await point();
+    await click(close.x, close.y);
+    expect(!(await evaluate('OPEN.has("job:vm-image-backup")')), "the real row click did not close the log");
     expect(!lifted, "the card was lifted while its log's scrollbar was held");
   });
 

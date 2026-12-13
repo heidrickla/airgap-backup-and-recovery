@@ -7,6 +7,7 @@ publish = false
 description = "Administrator dashboard for the backup and recovery jobs on the backups VM"
 
 [dependencies]
+libc = "0.2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }

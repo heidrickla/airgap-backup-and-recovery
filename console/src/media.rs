@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::{CString, c_char, c_int, c_uint};
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -711,27 +711,17 @@ fn write_download(
 }
 
 fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
-    const AT_FDCWD: c_int = -100;
-    const RENAME_NOREPLACE: c_uint = 1;
-    unsafe extern "C" {
-        fn renameat2(
-            old_dir: c_int,
-            old_path: *const c_char,
-            new_dir: c_int,
-            new_path: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
     let source = CString::new(source.as_os_str().as_bytes())?;
     let target = CString::new(target.as_os_str().as_bytes())?;
-    // Both path pointers are NUL-terminated and remain valid for the syscall.
+    // Both paths are valid for the call. musl has no renameat2 wrapper.
     let status = unsafe {
-        renameat2(
-            AT_FDCWD,
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
             source.as_ptr(),
-            AT_FDCWD,
+            libc::AT_FDCWD,
             target.as_ptr(),
-            RENAME_NOREPLACE,
+            libc::RENAME_NOREPLACE,
         )
     };
     if status == 0 {

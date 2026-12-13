@@ -233,7 +233,7 @@ function renderAssets(d) {
       pts = ep.length ? `<div class="pts">${ep.map((p, i) => `<b class="e${i ? " o" : ""}" title="${esc(p.snapshot)} (engine)"></b>`).join("")}</div>` : '<span class="calm">none</span>';
     } else if (a.kind === "VM image") {
       const vm = d.inventory.b2.vms.find((v) => v.name === a.name);
-      pts = `<div class="pts">${vm.points.slice().sort((x, y) => y.time - x.time).map((p, i) => `<b class="${p.complete ? (i ? "o" : "") : "i"}" title="${esc(p.stamp)}${p.complete ? "" : " incomplete"}"></b>`).join("")}</div>`;
+      pts = `<div class="pts">${vm.points.toSorted((x, y) => y.time - x.time).map((p, i) => `<b class="${p.complete ? (i ? "o" : "") : "i"}" title="${esc(p.stamp)}${p.complete ? "" : " incomplete"}"></b>`).join("")}</div>`;
     }
     const obj = a.objective_s ? `${a.objective_s / DAY} d` : "none";
     return `<tr><td>${esc(a.name)}</td><td><span class="tag ${tag[a.kind] ?? ""}">${esc(a.kind)}</span></td><td class="m">${esc(when(a.last_good))}</td><td class="m">${obj}</td><td>${pts}</td><td class="m">${esc(a.target)}</td><td class="m hint" title="${esc(a.compression_note)}">${esc(a.compression)}</td><td><span class="dot d-${esc(a.state)}" title="${esc(a.note)}"></span></td></tr>`;
@@ -292,16 +292,16 @@ function keepSelect(id, html) {
 
 function renderOptions(d) {
   const inv = d.inventory;
-  keepSelect("vm-pick", inv.b2.vms.flatMap((v) => v.points.slice().sort((a, b) => b.time - a.time).map((p) => option(JSON.stringify({ vm: v.name, point: p.stamp }), `${v.name}  ${p.stamp}  ${gb(p.bytes)}${p.complete ? "" : "  incomplete"}`))).join(""));
+  keepSelect("vm-pick", inv.b2.vms.flatMap((v) => v.points.toSorted((a, b) => b.time - a.time).map((p) => option(JSON.stringify({ vm: v.name, point: p.stamp }), `${v.name}  ${p.stamp}  ${gb(p.bytes)}${p.complete ? "" : "  incomplete"}`))).join(""));
   $("vm-deploy").disabled = !!d.deploy_disabled;
   $("vm-why").textContent = d.deploy_disabled ? "Deploy is off: " + d.deploy_disabled : "";
-  keepSelect("vc-pick", inv.b2.vcenter.slice().sort((a, b) => b.time - a.time).map((a) => option(a.name, `${a.name}  ${gb(a.bytes)}`)).join(""));
+  keepSelect("vc-pick", inv.b2.vcenter.toSorted((a, b) => b.time - a.time).map((a) => option(a.name, `${a.name}  ${gb(a.bytes)}`)).join(""));
   keepSelect("repo-pick", inv.mirrors.groups.map((g) => `<optgroup label="${esc(g.key)} (${esc(g.source)})">` + g.repos.map((m) => option(m.path, `${m.name}  ${gb(m.stored_bytes)}  ${ratio(m.ratio)}`)).join("") + "</optgroup>").join(""));
   $("repo-push").disabled = !!d.forge_push_disabled;
   $("repo-why").textContent = d.forge_push_disabled ? "Push to forge is off: " + d.forge_push_disabled : "";
   $("repo-push").title = d.forge_push_disabled || "";
   keepSelect("ha-rev", inv.ha.commits.map((c) => option(c.rev, `${c.rev.slice(0, 8)}  ${when(c.time)}  ${c.subject}`)).join(""));
-  keepSelect("ca-pick", inv.ca.slice().reverse().map((c) => option(c.file, `${c.file}  ${gb(c.bytes)}`)).join(""));
+  keepSelect("ca-pick", inv.ca.toReversed().map((c) => option(c.file, `${c.file}  ${gb(c.bytes)}`)).join(""));
   keepSelect("job-pick", d.jobs.map((j) => option(j, j)).join(""));
   if ($("ha-rev").value && $("ha-file").dataset.rev !== $("ha-rev").value) loadHaFiles();
 }
@@ -319,7 +319,7 @@ async function loadHaFiles() {
 
 function renderSchedule(d) {
   const svg = $("clock24"), cx = 105, cy = 105, NS = "http://www.w3.org/2000/svg";
-  svg.innerHTML = "";
+  svg.replaceChildren();
   const el = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); svg.appendChild(e); return e; };
   el("circle", { cx, cy, r: 92, fill: "none", stroke: "rgba(90,200,255,.14)" });
   el("circle", { cx, cy, r: 70, fill: "none", stroke: "rgba(90,200,255,.08)", "stroke-dasharray": "2 5" });

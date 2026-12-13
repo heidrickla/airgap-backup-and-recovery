@@ -138,9 +138,14 @@ table.sub{width:100%;font-size:12px}
 pre.log{font:11px/1.5 var(--mono);color:#9fd8ee;background:rgba(0,0,0,.4);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:360px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:8px 0 0}
 .note{font:11px var(--mono);color:var(--faint);margin-top:16px;text-align:center;letter-spacing:.08em}
 .scan{position:fixed;left:0;right:0;height:120px;top:-120px;background:linear-gradient(transparent,rgba(63,216,255,.04),transparent);animation:scan 9s linear infinite;pointer-events:none}
-@keyframes scan{to{top:100%}}
+@keyframes scan{to{transform:translateY(calc(100vh + 120px))}}
 @keyframes pulse{50%{opacity:.35}}
 .live{animation:pulse 2s infinite}
+@media(prefers-reduced-motion:reduce){.scan,.live{animation:none}}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+html:has(dialog:modal){overflow:hidden;scrollbar-gutter:stable}
+#ir-error:empty{margin:0;padding:0;border:none}
+#ir-form :user-invalid{border-color:var(--red);outline:2px dashed currentColor;outline-offset:2px}
 dialog{background:#0b131d;color:var(--text);border:1px solid var(--line2);border-radius:14px;padding:18px;max-width:min(560px,92vw);box-shadow:0 0 40px rgba(63,216,255,.15)}
 dialog::backdrop{background:rgba(2,5,9,.7)}
 dialog h3{margin:0 0 8px;font:600 13px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--cyan)}
@@ -651,11 +656,11 @@ header{column-gap:14px}
   </section>
 </section>
 <dialog id="ir-dialog" class="infra" aria-labelledby="ir-title">
-  <form id="ir-form" autocomplete="off">
+  <form id="ir-form" autocomplete="off" aria-labelledby="ir-title">
     <h2 id="ir-title"></h2>
     <div id="ir-fields"></div>
-    <p id="ir-error" class="ir-warn" role="alert" hidden></p>
-    <div class="infra-tools"><button type="button" class="g" id="ir-cancel">Cancel</button><button type="submit" class="ir-primary" id="ir-ok">Continue</button></div>
+    <p id="ir-error" class="ir-warn" role="alert"></p>
+    <div class="infra-tools"><button type="button" class="g" id="ir-cancel" commandfor="ir-dialog" command="close">Cancel</button><button type="submit" class="ir-primary" id="ir-ok">Continue</button></div>
   </form>
 </dialog>
 <section id="ws" hidden>
@@ -696,13 +701,13 @@ header{column-gap:14px}
 <div class="note" id="foot"></div>
 </div>
 
-<dialog id="dlg">
+<dialog id="dlg" aria-labelledby="dlg-t" aria-describedby="dlg-b">
   <h3 id="dlg-t"></h3>
   <p id="dlg-b"></p>
-  <div id="dlg-x"><p>Type <code id="dlg-w"></code> to confirm.</p><input type="text" id="dlg-in" autocomplete="off" spellcheck="false"></div>
-  <div class="btns" style="margin-top:14px;justify-content:flex-end"><button class="g" id="dlg-no">Cancel</button><button id="dlg-ok">Go</button></div>
+  <div id="dlg-x"><label for="dlg-in">Type <code id="dlg-w"></code> to confirm.</label><input type="text" id="dlg-in" autocomplete="off" spellcheck="false"></div>
+  <div class="btns" style="margin-top:14px;justify-content:flex-end"><button class="g" id="dlg-no" autofocus>Cancel</button><button id="dlg-ok">Go</button></div>
 </dialog>
-<div id="toast"></div>
+<div id="toast" role="status"></div>
 <script src="/app.js"></script>
 </body>
 </html>

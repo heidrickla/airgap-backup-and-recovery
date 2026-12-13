@@ -24,12 +24,14 @@ function irDialog(title, fields, label, submit) {
   const dlg = $("ir-dialog");
   $("ir-title").textContent = title;
   $("ir-fields").innerHTML = fields;
-  $("ir-error").hidden = true;
+  $("ir-error").replaceChildren();
   $("ir-ok").textContent = label;
   $("ir-ok").disabled = false;
   $("ir-ok").hidden = !submit;
   $("ir-cancel").textContent = submit ? "Cancel" : "Close";
-  $("ir-cancel").onclick = () => dlg.close();
+  if (!("commandForElement" in HTMLButtonElement.prototype)) {
+    $("ir-cancel").onclick = () => dlg.close();
+  }
   $("ir-form").onsubmit = (e) => {
     e.preventDefault();
     if (!submit || $("ir-ok").disabled) return;
@@ -38,7 +40,6 @@ function irDialog(title, fields, label, submit) {
       dlg.close();
       if (next) next();
     } catch(err) {
-      $("ir-error").hidden = false;
       $("ir-error").textContent = err.message;
     }
   };
@@ -159,7 +160,7 @@ function ivIndex(d) {
     }
   }
   for (const group of points.values()) group.sort((a,b)=>b.time-a.time);
-  const sources=[...(d.infrastructure?.sources || [])].sort((a,b)=>a.label.localeCompare(b.label));
+  const sources=(d.infrastructure?.sources || []).toSorted((a,b)=>a.label.localeCompare(b.label));
   for (const src of sources) {
     const parent = {key:src.id, name:src.label,src,children:[],count:0,kind:"source"};
     tree.set(src.id,parent);
