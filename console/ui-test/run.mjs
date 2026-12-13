@@ -812,7 +812,13 @@ async function main() {
   await testRefreshFocus(controls);
   await testMenus(controls);
   overview=withArchive(overview);
-  await testArchive(controls);
+  await testArchive(controls,change=>{
+    const previous=overview;
+    const extended=JSON.parse(previous);
+    change(extended);
+    overview=JSON.stringify(extended);
+    return ()=>{ overview=previous; };
+  });
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

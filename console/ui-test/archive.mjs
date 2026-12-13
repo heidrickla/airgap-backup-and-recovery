@@ -32,7 +32,7 @@ export function withArchive(overview) {
   return JSON.stringify(d);
 }
 
-export async function testArchive({check,evaluate,expect,posted,s,sleep}) {
+export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve) {
   const js=fn=>evaluate("(" + fn + ")()");
   const before=posted.length;
   await evaluate('go("backblaze"); load()');
@@ -165,26 +165,28 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}) {
     expect(r.page==="storage" && r.focus==="b2-archive" && r.detail.includes("Partial list") &&
       !r.detail.includes("Quarterly Azure") && r.rows===9 && posted.length===before,JSON.stringify(r));
   });
-  await check("archive handles long untrusted names, pagination, disclosure and narrow viewports",async()=>{
+  await check("archive handles long names and pagination across refresh at desktop and phone widths",async()=>{
+    // Keep the mock endpoint and the UI on the same fixture during automatic polling.
+    const restore=serve(d=>{
+      for (let i=0;i<18;i++) d.inventory.b2.vms.push({...d.inventory.b2.vms[0],name:"<b>test</b>"+"very-long-".repeat(12)+i});
+    });
     try {
+      await evaluate("load()");
       for (const w of [1280,768,375,320]) {
         await s("Emulation.setDeviceMetricsOverride",{width:w,height:850,deviceScaleFactor:1,mobile:w<600});
         const r=await js(async()=>{
-          const d=structuredClone(D);
-          for (let i=0;i<18;i++) d.inventory.b2.vms.push({...d.inventory.b2.vms[0],name:"<b>test</b>"+"very-long-".repeat(12)+i});
-          renderArchive(d);
-          const groups=$("ar-groups"), first=groups.firstElementChild;
-          first.open=true;
+          const groups=$("ar-groups");
+          groups.firstElementChild.open=true;
           $("ar-capacity").open=true;
-          await new Promise(ok=>setTimeout(ok,30));
-          const result={bad:!!groups.querySelector("b"),expanded:!!first.querySelector("li"),count:groups.childElementCount,
+          await load();
+          const result={bad:!!groups.querySelector("b"),expanded:!!groups.firstElementChild.querySelector("li"),count:groups.childElementCount,
             overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,
             clipped:$("archive").scrollWidth-$("archive").clientWidth,info:$("ar-buckets").innerText};
           $("ar-next").click();
           result.next=ArchiveView.page===1 && $("ar-next").disabled && groups.childElementCount>0;
           $("ar-prev").click();
           $("ar-capacity").open=false;
-          renderArchive(D);
+          groups.firstElementChild.open=false;
           return result;
         });
         expect(!r.bad && r.expanded && r.count===16 && r.overflow<=0 && r.clipped<=1 && r.next &&
@@ -192,8 +194,9 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}) {
         await sleep(20);
       }
     } finally {
+      restore();
       await s("Emulation.clearDeviceMetricsOverride");
-      await evaluate('go("home")');
+      await evaluate('go("home"); load()');
     }
     expect(posted.length===before,"archive review made a write");
   });
