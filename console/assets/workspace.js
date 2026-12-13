@@ -232,7 +232,7 @@ function renderProtect(d) {
       <p class="calm cbt-help">${CBT_HELP}</p>
       <div class="vmgrid">${tiles.join("")}</div>
       <div class="calm" style="font-size:11px;margin-top:10px">An engine backup takes a VADP snapshot, reads the changed blocks only and removes the snapshot. It waits if another engine job holds the lock.${timers ? " Scheduled: " + esc(timers) + "." : ""}</div></div>
-    <div class="card s7"><h2><i></i>Backup jobs<span class="r">run any job now; it also runs on its timer</span></h2><div class="tw"><table class="jobs"><tr><th>Job</th><th>Last run</th><th>Result</th><th>Next</th><th></th></tr>${jobs.join("")}</table></div></div>
+    <div class="card s7"><h2><i></i>Backup jobs<span class="r">run any job now; it also runs on its timer</span></h2><div class="tw"><table class="jobs"><tr><th>Job</th><th>Last run</th><th>Result</th><th>Next</th><th>Action</th></tr>${jobs.join("")}</table></div></div>
     <div class="card s5"><h2><i></i>Recent backup requests</h2><div class="tw"><table>${recent.length ? `<tr><th>Requested</th><th>What</th><th>State</th></tr>` + recent.map((a) => `<tr><td class="m">${esc(when(a.requested_at))}</td><td style="white-space:normal">${esc(a.summary)}<div class="calm" style="font-size:11px">${esc(a.message || "")}</div></td><td><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span></td></tr>`).join("") : '<tr><td class="calm">No backup started from the console yet.</td></tr>'}</table></div></div>
   </div>`;
 }

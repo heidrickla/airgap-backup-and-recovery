@@ -22,7 +22,7 @@ import { testRestoreUx } from "./restore-ux.mjs";
 import { testRestoreHa } from "./restore-ha.mjs";
 import { captureDocs } from "./docs.mjs";
 import { testStagedVm } from "./staged-vm.mjs";
-import { testDashboard } from "./dashboard.mjs";
+import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -841,6 +841,7 @@ async function main() {
   await testStagedVm(controls);
   overview=withArchive(overview);
   await testArchive(controls,serve);
+  await testWorkspaceAccess(controls);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

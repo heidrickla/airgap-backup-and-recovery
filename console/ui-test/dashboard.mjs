@@ -1,3 +1,112 @@
+// Real hit boxes and focus after a refresh, including the narrowest supported phone.
+export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
+  const before=posted.length;
+  const js=fn=>evaluate("("+fn+")()");
+  const resize=async width=>{
+    await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
+    await evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))");
+  };
+  await check("a keyboard can scroll backup progress, alerts and B2 uploads through a refresh",async()=>{
+    const result=await js(()=>{
+      go("home","summary");
+      const rows=Array.from({length:16},(_,i)=>({name:"Backup "+i,host:"Demo",phase:"running",observed_at:D.now}));
+      const state={...D,backup_progress:{jobs:rows,unavailable:[]},alerts:rows.map(job=>({title:job.name,level:"warn",detail:"Review",time:D.now}))};
+      const test=(el,refresh)=>{
+        if(!el || el.tabIndex!==0 || el.scrollHeight<=el.clientHeight) return false;
+        el.focus();
+        el.scrollTop=75;
+        refresh(state);
+        return el===document.activeElement && el.scrollTop===75;
+      };
+      try {
+        renderBackupProgress(state);renderAlerts(state);
+        const backups=test(document.querySelector(".backup-progress-list"),renderBackupProgress);
+        const alerts=test($("alerts"),renderAlerts);
+        go("backblaze");
+        const uploads=$("b2-uploads").parentElement;
+        uploads.focus();
+        return {backups,alerts,uploads:uploads.tabIndex===0 && document.activeElement===uploads};
+      } finally { renderBackupProgress(D);renderAlerts(D);go("home","summary"); }
+    });
+    expect(result.backups && result.alerts && result.uploads,JSON.stringify(result));
+  });
+  await check("B2 storage labels fit the card at every width and a single sample shows only its own date",async()=>{
+    try {
+      await evaluate('go("backblaze")');
+      for(const width of [1440,320,390,970]){
+        await resize(width);
+        const status=await js(()=>{
+          const svg=$("b2-chart").querySelector("svg");
+          const bounds=svg.getBoundingClientRect();
+          const labels=[...svg.querySelectorAll("text")];
+          const fit=labels.length>=6 && labels.every(label=>{
+            const r=label.getBoundingClientRect();
+            const style=getComputedStyle(label);
+            return parseFloat(style.fontSize)*label.getScreenCTM().a>=11 && style.fill!=="rgb(74, 91, 109)" &&
+              r.left>=bounds.left-1 && r.right<=bounds.right+1 && r.top>=bounds.top-1 && r.bottom<=bounds.bottom+1;
+          });
+          const day=D.now;
+          const node=document.createElement("div");
+          node.innerHTML=storageChart({b2meta:{history:[{time:day,bucket:"<test>",bytes:2e12}]}}).svg;
+          const tick=node.querySelectorAll("text");
+          const legend=node.querySelector(".ckey");
+          return {fit,one:tick.length===6 && tick[5].textContent===fmtDay.format(new Date(day*1000)),
+            summary:legend.textContent.includes("<test>") && legend.textContent.includes("2.00 TB") && !legend.querySelector("test")};
+        });
+        expect(Object.values(status).every(Boolean),JSON.stringify({width,status}));
+      }
+      expect(before===posted.length,"chart resize submitted an action");
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await evaluate('go("home","summary")');
+    }
+  });
+  await check("date buttons, tree toggles and B2 links have usable targets and uniquely named panels",async()=>{
+    try {
+      for(const width of [320,390,970,1440]){
+        await resize(width);
+        const status=await js(()=>{
+          const sized=sel=>{
+            const all=[...document.querySelectorAll(sel)].map(el=>el.getBoundingClientRect()).filter(r=>r.width);
+            return all.length>0 && all.every(r=>r.width>=24 && r.height>=24 && r.left>=0 && r.right<=innerWidth+1);
+          };
+          go("home","summary");
+          const chart=$("activity-days");
+          const days=sized("#activity-days button") && chart.children.length===14 &&
+            chart.querySelectorAll("button[tabindex='0'][aria-pressed='true']").length===1;
+          const rows=[...chart.children].filter((b,i)=>i===0 || b.offsetTop!==chart.children[i-1].offsetTop);
+          const labelsVisible=rows.every(b=>getComputedStyle(b.querySelector("small")).visibility==="visible");
+          go("backblaze");
+          const links=sized("#b2-caps .links a");
+          const buckets=[...document.querySelectorAll("#b2-buckets, .bkt, .bkt .use div, .ckey")]
+            .every(el=>el.clientWidth && el.scrollWidth<=el.clientWidth+1);
+          go("inventory");
+          const tree=$("iv-scope-select").clientWidth>0 ?
+            sized("#iv-scope-select") : sized("button.iv-exp");
+          go("protect");
+          const labels=[...document.querySelectorAll(".jobs th")].map(th=>th.textContent.trim());
+          go("jobs");
+          const panels=$("jb-list").getAttribute("role")==="group" && !document.querySelector("main aside:is(#iv-detail,#jb-detail)") &&
+            $("v-jobs").getAttribute("aria-label")!==document.querySelector(".jb-catalog")?.getAttribute("aria-label");
+          return {days,labelsVisible,links,buckets,tree,panels,headers:labels.length>0 && labels.every(Boolean)};
+        });
+        expect(Object.values(status).every(Boolean),JSON.stringify({width,status}));
+        if(width===320) {
+          await evaluate('go("home","summary"); $("activity-days").lastElementChild.focus()');
+          for(const [key,code,index] of [["ArrowUp",38,6],["ArrowDown",40,13],["Home",36,0],["End",35,13]]) {
+            for(const type of ["keyDown","keyUp"]) await s("Input.dispatchKeyEvent",{type,key,code:key,windowsVirtualKeyCode:code});
+            expect(await evaluate('document.activeElement===$("activity-days").children['+index+'] && document.activeElement.tabIndex===0'),key);
+          }
+        }
+      }
+      expect(before===posted.length,"navigation submitted an action");
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await evaluate('go("home","summary");$("main").focus()');
+    }
+  });
+}
+
 // Browser checks for the overview, including the compact navigation at real breakpoints.
 export async function testDashboard({check, expect, evaluate, s, posted, sleep, centre, click}) {
   const js = f => evaluate("("+f.toString()+")()");

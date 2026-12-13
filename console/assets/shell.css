@@ -309,6 +309,7 @@ td.m,.m {font:13px/1.45 var(--sans);font-variant-numeric:tabular-nums}
   padding:0;display:flex;flex-direction:column;justify-content:end;min-height:94px;align-items:center;border:none;
   color:var(--dim);background:none;box-shadow:none;font-variant-numeric:tabular-nums;
 }
+#activity-days button:focus-visible {outline-offset:-2px}
 #activity-days span {display:flex;flex:1;align-items:end;justify-content:center;width:100%;position:relative}
 #activity-days i {width:min(70%,36px);min-height:3px;border-radius:4px 4px 0 0;background:#338ba9;display:block}
 #activity-days .empty i {background:var(--line2)}
@@ -318,12 +319,21 @@ td.m,.m {font:13px/1.45 var(--sans);font-variant-numeric:tabular-nums}
 #activity-days button:is(:hover,[aria-pressed=true]) small {color:var(--text)}
 #day-detail {font:13px/1.4 var(--sans);color:var(--dim)}
 @container(max-width:730px) {
-  #activity-days button:nth-child(even):not(:last-child) small,#activity-days button:nth-child(13) small {visibility:hidden}
+  #activity-days button:where(:nth-child(even):not(:last-child),:nth-child(13)) small {visibility:hidden}
 }
 @container(max-width:420px) {
-  #activity-days button:not(:first-child):not(:last-child):not(:nth-child(7)) small {visibility:hidden}
+  #activity-days button:where(:not(:first-child,:last-child,:nth-child(7))) small {visibility:hidden}
   #activity-days button:first-child small {align-self:flex-start}
   #activity-days button:last-child small {align-self:flex-end}
+}
+/* Below 14 × 24px, lay out one week per row and keep both on the same scale. */
+@container(width < 336px) {
+  #activity-days {grid-template-columns:repeat(7,minmax(0,1fr));row-gap:12px}
+  #activity-days:before {display:none}
+  #activity-days button {min-height:84px}
+  #activity-days span {background:repeating-linear-gradient(to top,var(--line) 0 1px,transparent 1px 33%)}
+  #activity-days button:nth-child(8) small {visibility:visible;align-self:flex-start}
+  #activity-days button:nth-child(7) small {align-self:flex-end}
 }
 [data-card=posture] {container-type:inline-size;display:flex;flex-direction:column}
 .posture {gap:clamp(8px,4cqw,20px);margin:auto 0;align-items:center;flex-direction:row}

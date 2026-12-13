@@ -142,7 +142,11 @@ function renderActivityChart(d) {
   const current=days.find(x=>x.id===selectedDay) || days.at(-1);
   const select=x=>{
     selectedDay=x.id;
-    for (const b of chart.children) b.setAttribute("aria-pressed",String(b.dataset.day===x.id));
+    for (const b of chart.children) {
+      const active=b.dataset.day===x.id;
+      b.tabIndex=active ? 0 : -1;
+      b.setAttribute("aria-pressed",String(active));
+    }
     $("day-detail").textContent=text(x);
   };
   chart.replaceChildren(...days.map(x=>{
@@ -155,10 +159,15 @@ function renderActivityChart(d) {
     b.onclick=()=>select(x);
     b.onfocus=()=>select(x);
     b.onkeydown=e=>{
-      if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+      const i=days.indexOf(x);
+      const target={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:days.length-1};
+      if (chart.children[7].offsetTop!==chart.children[0].offsetTop) {
+        target.ArrowUp=i-7;
+        target.ArrowDown=i+7;
+      }
+      if (!Object.hasOwn(target,e.key)) return;
       e.preventDefault();
-      const n=e.key==="Home"?0:e.key==="End"?days.length-1:days.indexOf(x)+(e.key==="ArrowRight"?1:-1);
-      chart.children[n]?.focus();
+      chart.children[target[e.key]]?.focus();
     };
     return b;
   }));

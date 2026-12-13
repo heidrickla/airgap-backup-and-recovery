@@ -174,21 +174,32 @@ a.dl{color:var(--teal);font:11px var(--mono)}
 .vtitle{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
 .vtitle h1{margin:0;font:600 15px var(--mono);letter-spacing:.22em;text-transform:uppercase;color:var(--cyan);text-shadow:0 0 12px rgba(63,216,255,.45)}
 .vtitle span{font:11px var(--mono);color:var(--faint);letter-spacing:.06em}
-.bkts{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
-.bkt{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(154,123,255,.07),transparent 60%);display:flex;flex-direction:column;gap:10px;min-width:0}
-.bkt h3{margin:0;font:600 14px var(--mono);display:flex;align-items:center;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
-.bkt .use{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.bkt .use div{border:1px solid var(--line);border-radius:8px;padding:6px 8px;min-width:0}
-.bkt .use b{display:block;font:600 15px var(--mono)}
-.bkt .use span{font:10px var(--mono);color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+.bkts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px}
+.bkt{container-type:inline-size;border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--inset);display:flex;flex-direction:column;gap:10px;min-width:0;overflow-wrap:anywhere}
+.bkt h3{margin:0;font:600 15px var(--sans)}
+.bkt .caps{align-items:baseline;font:13px var(--sans);gap:6px}
+.bkt .tag{white-space:normal}
+.bkt .use{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.bkt .use div{border:1px solid var(--line);border-radius:8px;padding:6px 8px}
+.bkt .use b{display:block;font:600 14px var(--sans);font-variant-numeric:tabular-nums}
+.bkt .use span,.bkt .calm{font:12px/1.45 var(--sans);color:var(--dim)}
+@container (max-width:288px){
+  .bkt .use{grid-template-columns:auto;gap:4px}
+  .bkt .use div{display:flex;align-items:baseline;justify-content:space-between;gap:6px}
+  .bkt .use span{order:-1}
+}
 .caps{display:flex;gap:4px;flex-wrap:wrap}
 .stmt{font-size:13px;line-height:1.55;padding:10px 12px;border-left:2px solid var(--violet);background:rgba(154,123,255,.06);border-radius:4px;margin-bottom:10px}
 .links{display:grid;gap:6px;font:12px var(--mono)}
-.links a{color:var(--cyan);text-decoration:none;overflow-wrap:anywhere}
+.links a{display:flex;align-items:center;min-height:34px;color:var(--cyan);text-decoration:none;overflow-wrap:anywhere}
 .links a:hover{text-decoration:underline}
 .chart{width:100%;height:auto;display:block}
-.ckey{display:flex;gap:14px;flex-wrap:wrap;font:11px var(--mono);color:var(--dim);margin-top:6px}
-.ckey i{display:inline-block;width:14px;height:2px;margin-right:6px;vertical-align:3px}
+.ckey{display:grid;gap:6px;padding:0;list-style:none;font:12px var(--sans);color:var(--dim);margin:10px 0 0}
+.ckey li{display:grid;grid-template-columns:14px minmax(0,1fr) auto;align-items:center;gap:2px 8px}
+.ckey span{overflow-wrap:anywhere;color:var(--text)}
+.ckey strong{font-variant-numeric:tabular-nums;color:var(--text)}
+.ckey small{grid-column:2/-1;font-size:12px}
+.ckey i{height:3px}
 .pring{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
 .pring .ring{width:220px;height:220px}
 .pring .ring .c b{font-size:26px}
@@ -333,7 +344,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 .iv-branch.current,.iv-table button.current,.infra button.ir-item.current{background:rgba(63,216,255,.105);color:var(--cyan);box-shadow:inset 2px 0 var(--cyan)}
 .iv-branch button,.iv-table button,.infra button.ir-item{justify-content:flex-start;text-align:left;background:none;border:0;box-shadow:none;color:inherit;min-width:0;font-weight:500}
 .iv-branch button{padding:9px 5px;flex:1}
-.iv-branch button.iv-exp,.iv-exp{flex:0 0 22px;padding:0;color:var(--readable);min-height:34px;justify-content:center}
+.iv-branch button.iv-exp,.iv-exp{flex:0 0 34px;padding:0;color:var(--readable);min-height:34px;justify-content:center}
 .iv-branch button.iv-exp svg{width:13px;transition:transform .1s}
 .iv-branch button[aria-expanded=true] svg{transform:rotate(90deg)}
 .iv-branch small{margin-left:auto;font:11px var(--mono);color:var(--readable)}
@@ -488,7 +499,8 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <h2 id="backup-progress-title">Backups in progress<span class="r" id="backup-progress-count"></span></h2>
     <p class="backup-progress-note warn" id="backup-progress-stale" hidden>Live status is out of date. Waiting for the Console to refresh.</p>
     <div id="backup-progress-data">
-      <p class="backup-progress-note">Checking backup status…</p>
+      <ul class="backup-progress-list" id="active-backups" tabindex="0" aria-label="Running backups" hidden></ul>
+      <div id="progress-notes"><p class="backup-progress-note">Checking backup status…</p></div>
     </div>
   </section>
 
@@ -510,7 +522,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 
   <section class="card s12" data-card="alerts" aria-labelledby="alerts-title">
     <h2 id="alerts-title" tabindex="-1">Alerts<span class="r" id="alert-count"></span></h2>
-    <div id="alerts"></div>
+    <div id="alerts" tabindex="0" role="group" aria-label="Active alerts"></div>
   </section>
 
   <div class="card s7" data-card="assets">
@@ -667,7 +679,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       </div>
       <div id="iv-list"></div><div id="iv-page" class="ir-row"></div>
     </div>
-    <aside class="ir-panel iv-detail" id="iv-detail" aria-label="Selected object" tabindex="-1"></aside>
+    <section class="ir-panel iv-detail" id="iv-detail" aria-label="Selected object" tabindex="-1"></section>
   </div>
 </section>
 <section id="v-storage" class="infra" aria-label="Storage and archives" hidden><div id="storage-root"></div></section>
@@ -808,8 +820,8 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
   <div class="card s7"><h2><i></i>Storage over time<span class="r" id="b2-chart-r"></span></h2><div id="b2-chart"></div></div>
   <div class="card s5"><h2><i></i>Caps, alerts and reports</h2><div id="b2-caps"></div></div>
-  <div class="card s7"><h2><i></i>Uploads to B2<span class="r">the engine's offsite runs, from runs.jsonl</span></h2><p class="calm" id="b2-production"></p><div class="tw"><table id="b2-uploads"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
-  <div class="card s5"><h2><i></i>Keys and allowance<span class="r">b2_authorize_account</span></h2><div id="b2-keys"></div></div>
+  <div class="card s7"><h2><i></i>Uploads to B2<span class="r">Engine offsite history</span></h2><p class="calm" id="b2-production"></p><div class="tw" tabindex="0" role="group" aria-label="Offsite upload history"><table id="b2-uploads" aria-label="Uploads to B2"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
+  <div class="card s5"><h2><i></i>Keys and allowance<span class="r">Last authorization check</span></h2><div id="b2-keys"></div></div>
 </section>
 <section id="v-points" class="mv" hidden>
   <div class="vtitle card"><h1>Recovery points</h1><span id="rp-sub"></span><button type="button" id="rp-older" hidden>Browse older Home Assistant versions</button></div>

@@ -95,7 +95,7 @@ function renderListing() {
   const entries=L.entries.filter(e=>e.name.toLowerCase().includes(term));
   $("gb-count").textContent=(term ? n0(entries.length)+" of " : "")+n0(L.entries.length)+" listed"+(L.truncated?" · First 5,000 only":"");
   const up=L.path==="/"?"":'<tr><td colspan="4">'+goLink("/"+segs.slice(0,-1).join("/"),"Parent directory")+"</td></tr>";
-  $("gb-list").innerHTML='<thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead><tbody>'+up+
+  $("gb-list").innerHTML='<thead><tr><th>Name</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>'+up+
     (entries.map(e=>{
       const path=joinPath(L.path,e.name);
       const name=e.lossy ? '<span class="calm" title="This name cannot be represented exactly">'+esc(e.name)+'</span>'

@@ -49,7 +49,7 @@ function jobStatus(label, color) {
 }
 
 function jobDays(days) {
-  return `<div class="jb-week" aria-label="Scheduled days">${JOB_DAYS.map((day,index) =>
+  return `<div class="jb-week" role="group" aria-label="Scheduled days">${JOB_DAYS.map((day,index) =>
     `<span class="${days.includes(index + 1) ? "on" : ""}"><span aria-hidden="true">${day.slice(0,3)}</span><span class="jb-sr">${day}, ${days.includes(index + 1) ? "scheduled" : "off"}</span></span>`
   ).join("")}</div>`;
 }
@@ -170,11 +170,11 @@ function renderJobs(d) {
     root.classList.add("infra","jb-root");
     root.innerHTML = `<div class="infra-top"><div><h1>Jobs</h1><p id="jb-count"></p></div><button class="ir-primary" id="jb-new" data-jb-action="new">New backup job</button></div>
       <p class="ir-note ir-warn" id="jb-error" role="status" hidden></p>
-      <div class="jb-layout"><section class="ir-panel jb-catalog" aria-label="Backup jobs">
+      <div class="jb-layout"><section class="ir-panel jb-catalog" aria-label="Job list">
         <div class="jb-toolbar"><input type="search" id="jb-search" aria-label="Search jobs" placeholder="Search jobs" autocomplete="off">
         <select id="jb-filter" aria-label="Filter jobs"><option value="all">All jobs</option>${irOptions(Object.entries(JOB_KINDS))}</select></div>
-        <div id="jb-list" class="jb-list" aria-label="Matching jobs"></div>
-      </section><aside class="ir-panel jb-detail" id="jb-detail" aria-label="Selected job" tabindex="-1"></aside></div>`;
+        <div id="jb-list" class="jb-list" role="group" aria-label="Matching jobs"></div>
+      </section><section class="ir-panel jb-detail" id="jb-detail" aria-label="Selected job" tabindex="-1"></section></div>`;
     $("jb-search").oninput = $("jb-filter").onchange = () => renderJobs(JOBS_UI.data);
     root.onclick = event => {
       const button = event.target.closest("button");

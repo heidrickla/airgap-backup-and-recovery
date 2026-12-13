@@ -176,7 +176,10 @@ function renderBackupProgress(d) {
   const missing = unavailable.map(({ host, last_seen }) =>
     `<p class="backup-progress-note warn">${esc(host)} status unavailable${last_seen ? ` (last seen ${esc(when(last_seen))} CT)` : ""}.</p>`).join("");
   const empty = unavailable.length ? "No active backups reported by available hosts." : "No backups are running.";
-  $("backup-progress-data").innerHTML = (rows ? `<ul class="backup-progress-list">${rows}</ul>` : `<p class="backup-progress-note">${empty}</p>`) + missing;
+  // Keep the scroll container mounted while the reader follows a running job.
+  $("active-backups").hidden = !rows;
+  $("active-backups").innerHTML = rows;
+  $("progress-notes").innerHTML = (rows ? "" : `<p class="backup-progress-note">${empty}</p>`) + missing;
 }
 
 function renderAlerts(d) {
@@ -341,7 +344,7 @@ function renderSchedule(d) {
   for (let h = 0; h < 24; h++) {
     const a = ang(h), r1 = h % 6 ? 88 : 83;
     el("line", { x1: cx + r1 * Math.cos(a), y1: cy + r1 * Math.sin(a), x2: cx + 92 * Math.cos(a), y2: cy + 92 * Math.sin(a), stroke: "rgba(127,147,168,.5)" });
-    if (h % 6 === 0) el("text", { x: cx + 74 * Math.cos(a), y: cy + 74 * Math.sin(a) + 3, "text-anchor": "middle", fill: "#4a5b6d", "font-size": "9", "font-family": "monospace" }).textContent = String(h).padStart(2, "0");
+    if (h % 6 === 0) el("text", { x: cx + 74 * Math.cos(a), y: cy + 74 * Math.sin(a) + 3, "text-anchor": "middle", fill: "var(--dim)", "font-size": "11", "font-family": "monospace" }).textContent = String(h).padStart(2, "0");
   }
   const daily = [], rows = [];
   for (const u of d.units) {
@@ -396,7 +399,7 @@ function renderRuns(d) {
     const key = "job:" + u.job;
     return `<tr data-open="${esc(key)}" class="opens${OPEN.has(key) ? " on" : ""}"><td>${detailButton(key,u.job)}</td><td class="m">${esc(last ? when(last.started) : "-")}</td><td>${res}</td><td class="m">${esc(!last ? "-" : last.result === "running" ? "running" : dur(last.duration_s))}</td><td>${spark(jr.runs, last && !ok)}</td><td class="m">${esc(jr.source)}</td><td class="m">${esc(u.next ? when(u.next) : "-")}</td><td><button class="g" data-run="${esc(u.job)}">Run</button></td></tr>` + (OPEN.has(key) ? detailRow(8, jobDetail(d, u.job, jr)) : "");
   });
-  refreshHistory("runs",`<tr><th>Job</th><th>Last run</th><th>Result</th><th>Duration</th><th>Last 20 runs</th><th>Source</th><th>Next</th><th></th></tr>` + rows.join(""));
+  refreshHistory("runs",`<tr><th>Job</th><th>Last run</th><th>Result</th><th>Duration</th><th>Last 20 runs</th><th>Source</th><th>Next</th><th>Action</th></tr>` + rows.join(""));
   const vr = d.inventory.vm_runs;
   $("vmruns").innerHTML = vr.length
     ? `<tr><th>VM, newest image run</th><th>Run</th><th>Outcome</th><th>Detail</th></tr>` + vr.map((r) => `<tr><td>${esc(r.vm)}</td><td class="m">${esc(when(r.run_epoch))}</td><td><span class="tag ${r.outcome === "success" ? "t" : r.outcome === "started" ? "a" : "x"}">${esc(r.outcome)}</span></td><td class="m">${esc(r.detail)}</td></tr>`).join("")
@@ -406,7 +409,7 @@ function renderRuns(d) {
 function renderActions(d) {
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
   refreshHistory("actions",d.actions.length
-    ? `<tr><th>Requested</th><th>Action</th><th>By</th><th>State</th><th>Result</th><th></th></tr>` +
+    ? `<tr><th>Requested</th><th>Action</th><th>By</th><th>State</th><th>Result</th><th>Log</th></tr>` +
       d.actions.map((a) => `<tr data-open="act:${esc(a.id)}" class="opens${OPEN.has("act:" + a.id) ? " on" : ""}"><td class="m">${esc(when(a.requested_at))}</td><td>${esc(a.summary)}</td><td class="m">${esc(a.requested_by)}</td><td><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span></td><td class="m" style="white-space:normal">${esc(a.message)}${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}</td><td><button class="g" data-log="${esc(a.id)}" aria-expanded="${OPEN.has("act:"+a.id)}" aria-label="Action log for ${esc(a.summary)}">${OPEN.has("act:" + a.id) ? "Close" : "Log"}</button></td></tr>` + (OPEN.has("act:" + a.id) ? detailRow(6, `<pre class="log" data-actlog="${esc(a.id)}">${esc(ACTLOG[a.id] ?? "loading...")}</pre>`) : "")).join("")
     : '<tr><td class="calm">No actions yet.</td></tr>');
   for (const a of d.actions) if (OPEN.has("act:" + a.id)) fetchActLog(a.id);

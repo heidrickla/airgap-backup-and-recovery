@@ -42,7 +42,7 @@ const mGap = (label, m) => (m && m.value != null ? `${label}: stale, read ${when
 // One bucket setting: its value with the key family that read it, or unknown (never off).
 function field(m, show, now) {
   if (!m || m.value == null) return tag("g", "unknown", ((m && m.why) || "not read") + ". Unknown is not off.");
-  return `${show(m.value)} <span class="calm" style="font-size:10px">via ${esc(m.by)}_*</span> ${mTag(m, now)}`;
+  return `${show(m.value)} <span class="calm">via ${esc(m.by)}_*</span> ${mTag(m, now)}`;
 }
 
 function bucketCard(b, now) {
@@ -54,9 +54,11 @@ function bucketCard(b, now) {
   const m = b.usage || {}, u = m.value;
   const use = u
     ? `<div class="use"><div><b>${esc(tb(u.bytes))}</b><span>stored</span></div><div><b>${esc(n0(u.files))}</b><span>files</span></div><div><b>${esc(n0(u.versions))}</b><span>versions</span></div></div>
-       <div class="calm" style="font-size:11px">${esc(tb(u.current_bytes))} in current versions, ${esc(tb(Math.max(0, u.bytes - u.current_bytes)))} in older ones; ${esc(n0(u.hidden))} hidden${u.unfinished ? `; large uploads unfinished: ${esc(n0(u.unfinished))} (their parts are not counted)` : ""}. Listed whole by ${esc(m.by)}_* ${esc(when(m.at))} ${mTag(m, now)}${m.why ? ` <span style="color:var(--amber)">${esc(m.why)}</span>` : ""}</div>`
+       <div class="calm">${esc(tb(u.current_bytes))} in current versions, ${esc(tb(Math.max(0, u.bytes - u.current_bytes)))} in older ones; ${esc(n0(u.hidden))} hidden${u.unfinished ? `; large uploads unfinished: ${esc(n0(u.unfinished))} (their parts are not counted)` : ""}. Listed whole by ${esc(m.by)}_* ${esc(when(m.at))} ${mTag(m, now)}${m.why ? ` <span style="color:var(--amber)">${esc(m.why)}</span>` : ""}</div>`
     : `<div class="why" style="font:11px var(--mono);color:var(--amber)">Usage unknown: ${esc(m.why || "no listing yet")}</div>`;
-  return `<div class="bkt"><h3>${esc(b.name)} ${field(b.bucket_type, esc, now)}${b.keys.map((k) => tag("g", k + "_*", "the creds.env key family that sees this bucket")).join("")}</h3>
+  const access = (kind) => kind === "allPrivate" ? "Private" : kind === "allPublic" ? "Public" : esc(kind);
+  const extraKeys = b.keys.filter((k) => b.bucket_type?.value == null || k !== b.bucket_type.by);
+  return `<div class="bkt"><h3>${esc(b.name)}</h3><div class="caps">${field(b.bucket_type, access, now)}${extraKeys.map((k) => tag("g", k + "_*", "Other key family that sees this bucket")).join("")}</div>
     ${use}
     <div class="kv">
       <span>Object Lock</span><b>${lock}</b>
@@ -84,20 +86,47 @@ function storageChart(d) {
   if (store.length) lines.push({ name: "local engine store, after each run", pts: store, color: "#3fd8ff", dash: "4 4" });
   const all = lines.flatMap((l) => l.pts);
   if (!all.length) return { svg: '<div class="calm">No storage reading yet: airgap-b2-metrics records one whole-bucket sample per bucket per day.</div>', note: "" };
-  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]), t0 + 86400);
-  const max = Math.max(...all.map((p) => p[1]), 1);
-  const W = 640, H = 220, L = 58, R = 10, T = 10, B = 26;
-  const x = (t) => L + ((t - t0) / (t1 - t0)) * (W - L - R), y = (v) => T + (1 - v / max) * (H - T - B);
-  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => `<line x1="${L}" x2="${W - R}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="rgba(90,200,255,.1)"/><text x="${L - 6}" y="${y(max * f) + 3}" text-anchor="end" fill="#4a5b6d" font-size="10" font-family="monospace">${esc(tb(max * f))}</text>`).join("");
-  const ticks = [t0, (t0 + t1) / 2, t1].map((t, i) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${["start", "middle", "end"][i]}" fill="#4a5b6d" font-size="10" font-family="monospace">${esc(fmtDay.format(new Date(t * 1000)))}</text>`).join("");
+  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]));
+  const max = Math.max(...all.map((p) => p[1]), 0);
+  const W = $("b2-chart").clientWidth || 640, H = 210, L = 78, R = 9, T = 12, B = 29;
+  const x = (t) => L + (t0 === t1 ? 0.5 : (t - t0) / (t1 - t0)) * (W - L - R);
+  const y = (v) => T + (1 - v / (max || 1)) * (H - T - B);
+  const label = 'fill="var(--dim)" font-size="12" font-family="var(--sans)"';
+  const size = (n) => n < 1000 ? Math.round(n) + " B" : n >= 1e15 ? (n / 1e15).toFixed(1) + " PB" : tb(n);
+  const levels = max >= 4 ? [0, 0.25, 0.5, 0.75, 1] : max ? [0, 1] : [0];
+  const grid = levels.map((f) => `<line x1="${L}" x2="${W - R}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="rgba(90,200,255,.15)"/><text x="${L - 7}" y="${y(max * f) + 4}" text-anchor="end" ${label}>${esc(size(max * f))}</text>`).join("");
+  const day = (t) => fmtDay.format(new Date(t * 1000));
+  const mid = (t0 + t1) / 2;
+  const dates = day(t0) === day(t1) ? [[mid, "middle"]] : [[t0, "start"], [t1, "end"]];
+  if (W >= 440 && t1 - t0 >= 2 * DAY) dates.splice(1, 0, [mid, "middle"]);
+  const ticks = dates.map(([t, anchor]) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${anchor}" ${label}>${esc(day(t))}</text>`).join("");
   const paths = lines.map((l) => {
+    l.pts.sort((a, b) => a[0] - b[0]);
     const pts = l.pts.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
     const dots = l.pts.length < 40 ? l.pts.map((p) => `<circle cx="${x(p[0]).toFixed(1)}" cy="${y(p[1]).toFixed(1)}" r="2.5" fill="${l.color}"><title>${esc(l.name)} ${esc(tb(p[1]))} ${esc(when(p[0]))}</title></circle>`).join("") : "";
     return `<polyline fill="none" stroke="${l.color}" stroke-width="1.6" stroke-dasharray="${l.dash}" points="${pts}" style="filter:drop-shadow(0 0 4px ${l.color})"/>${dots}`;
   }).join("");
-  const key = `<div class="ckey">${lines.map((l) => `<span><i style="background:${l.color}${l.dash ? ";background:repeating-linear-gradient(90deg," + l.color + " 0 4px,transparent 4px 8px)" : ""}"></i>${esc(l.name)}</span>`).join("")}</div>`;
-  return { svg: `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Storage over time">${grid}${ticks}${paths}</svg>${key}`, note: `${series.size} bucket${series.size === 1 ? "" : "s"}, one whole-bucket sample a day for 90 days` };
+  const key = lines.map((l) => {
+    const [time, bytes] = l.pts.at(-1);
+    const swatch = l.dash ? `repeating-linear-gradient(90deg,${l.color} 0 4px,transparent 4px 8px)` : l.color;
+    return `<li><i style="background:${swatch}"></i><span>${esc(l.name)}</span><strong>${esc(size(bytes))}</strong><small>${esc(when(time))} CT</small></li>`;
+  }).join("");
+  const svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Storage, ${day(t0) === day(t1) ? esc(day(t0)) : esc(day(t0)) + " to " + esc(day(t1))}">${grid}${ticks}${paths}</svg>`;
+  return { svg: svg + `<ul class="ckey" aria-label="Latest storage readings">${key}</ul>`, note: `${series.size} bucket${series.size === 1 ? "" : "s"}, one whole-bucket sample a day for 90 days` };
 }
+
+function paintStorageChart(d) {
+  const ch = storageChart(d);
+  $("b2-chart").innerHTML = ch.svg;
+  $("b2-chart-r").textContent = ch.note;
+}
+
+// Reflow the axes instead of scaling text down with the whole chart.
+new ResizeObserver(() => {
+  const box = $("b2-chart");
+  const svg = box.querySelector("svg");
+  if (D && box.clientWidth && svg && box.clientWidth !== svg.viewBox.baseVal.width) paintStorageChart(D);
+}).observe($("b2-chart"));
 
 function renderBackblaze(d) {
   renderArchive(d);
@@ -156,9 +185,7 @@ function renderBackblaze(d) {
 
   $("b2-buckets").innerHTML = meta.buckets.length ? meta.buckets.map((b) => bucketCard(b, now)).join("") : `<div class="calm">${esc(notRead)}</div>`;
 
-  const ch = storageChart(d);
-  $("b2-chart").innerHTML = ch.svg;
-  $("b2-chart-r").textContent = ch.note;
+  paintStorageChart(d);
 
   $("b2-caps").innerHTML = `<div class="stmt">Caps, alerts and usage reports are kept in the Backblaze web console; the B2 API does not expose them. The console shows the closest data it has: storage per bucket over time from its own daily listings, the engine's uploads from its run history, and the API calls the console itself makes.</div>
     <div class="links"><a href="${CAPS_URL}" target="_blank" rel="noopener">Caps &amp; Alerts in the web console</a><a href="https://secure.backblaze.com/" target="_blank" rel="noopener">Web console: Reports, under B2 Cloud Storage</a>${DOCS.map(([t, u]) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`).join("")}</div>`;
