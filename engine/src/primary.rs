@@ -461,10 +461,10 @@ fn publish(path: &Path, body: &[u8], gid: Option<u32>) -> Res<()> {
     let temp = parent.join(format!(".primary-{}", random_name()));
     let result = (|| {
         let mut file = open_new(&temp)?;
-        if let Some(gid) = gid {
-            if unsafe { libc::fchown(file.as_raw_fd(), 0, gid) } != 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
+        if let Some(gid) = gid
+            && unsafe { libc::fchown(file.as_raw_fd(), 0, gid) } != 0
+        {
+            return Err(io::Error::last_os_error().to_string());
         }
         file.set_permissions(fs::Permissions::from_mode(0o640))
             .map_err(io_error)?;
