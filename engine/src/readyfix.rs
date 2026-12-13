@@ -1002,6 +1002,18 @@ foreach ($d in 'vioscsi','viostor') {{
     & reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\$d" /v Start /t REG_DWORD /d 0 /f | Out-Null
     if ($LASTEXITCODE -ne 0) {{ Fail "reg add $d Start failed" }}
     if ((Get-ItemProperty "$svc\$d").Start -ne 0) {{ Fail "$d Start is not 0 after the change" }}
+    # Booting without a VirtIO controller can demote an otherwise boot-start driver.
+    $over = "$svc\$d\StartOverride"
+    if (Test-Path -LiteralPath $over) {{
+      $key = Get-Item -LiteralPath $over
+      if ($key.GetValueNames() -contains '0') {{
+        if ($key.GetValueKind('0') -ne 'DWord') {{ Fail "$d StartOverride 0 is not a DWORD" }}
+        if ($key.GetValue('0') -ne 0) {{
+          Set-ItemProperty -LiteralPath $over -Name '0' -Value 0
+          if ((Get-Item -LiteralPath $over).GetValue('0') -ne 0) {{ Fail "$d boot override verification failed" }}
+        }}
+      }}
+    }}
     "$d Start=0"
     $n++
   }}

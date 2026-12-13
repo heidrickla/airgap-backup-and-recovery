@@ -448,7 +448,8 @@ Route a, the live fix: `airgap-engine ready-fix <vm> [--confirm <vm>]` (`readyfi
   - initramfs: a module listed in the kernel's `modules.builtin` is present already and is named, not added. The rest are added to `/etc/initramfs-tools/modules` (or a dracut `add_drivers` file), the initramfs is rebuilt, and each module is checked to be in the default kernel's image.
 - Windows steps, as PowerShell scripts copied to `C:\Windows\Temp` and run there:
   - the virtio-win drivers from `virtio-win-gt-x64.msi` and the QEMU guest agent from `qemu-ga-x86_64.msi`, each skipped when already installed and checked after `msiexec`. Both MSIs must be placed on the backups VM in `/var/lib/airgap-engine/virtio-win/` from the virtio-win ISO; nothing downloads them, and a fix that needs one refuses to start without it. Only x64 is staged.
-  - `viostor` and `vioscsi` `Start=0`, read back after the change.
+  - On Windows 11 the driver binary may run directly from the Driver Store. If the MSI staged the package without creating a service on VMware, Make ready uses the service section of the matching Red Hat INF after verifying the signed catalog and driver.
+  - Make ready sets `Start=0` for the installed VirtIO storage services and resets a pre-existing DWORD `StartOverride\0` to zero. It reads the settings back. Booting again without a VirtIO controller can restore a manual override, so inspect the final backup after the last VMware boot. If necessary, repeat Make ready before shutting down for the migration backup.
   - On Windows 7, Server 2008 R2 and earlier, the `CriticalDeviceDatabase` entries for both, with `Service` and the SCSI adapter `ClassGUID`; on later versions the step changes nothing.
   - `netkvm` `Start=3` when it was disabled.
 - Legacy VMware Tools are left for a person; the card lists what the fix left.

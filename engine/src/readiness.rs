@@ -724,6 +724,7 @@ const INSTALL_VIRTIO: &str =
 pub struct WinService {
     pub present: bool,
     pub start: Option<u32>,
+    pub start_override: Option<u32>,
     pub image_path: Option<String>,
     /// The guest path of the driver file ImagePath names (or the default one), when on C:.
     pub driver_file: Option<String>,
@@ -811,6 +812,7 @@ pub fn windows_registry(h: &Hive, file_exists: impl Fn(&str) -> bool) -> Res<Win
             None => WinService {
                 present: false,
                 start: None,
+                start_override: None,
                 image_path: None,
                 driver_file: None,
                 driver_file_present: false,
@@ -821,6 +823,13 @@ pub fn windows_registry(h: &Hive, file_exists: impl Fn(&str) -> bool) -> Res<Win
                 WinService {
                     present: true,
                     start: h.value(k, "Start")?.and_then(|d| d.dword()),
+                    start_override: match h.subkey(k, "StartOverride")? {
+                        Some(key) => h
+                            .value(key, "0")?
+                            .map(|v| v.dword().ok_or("StartOverride 0 is not a DWORD"))
+                            .transpose()?,
+                        None => None,
+                    },
                     driver_file_present: driver_file.as_deref().is_some_and(&file_exists),
                     image_path,
                     driver_file,
@@ -861,7 +870,11 @@ pub fn windows_registry(h: &Hive, file_exists: impl Fn(&str) -> bool) -> Res<Win
         .into_iter()
         .filter(|d| {
             let s = &r.services[*d];
-            s.present && s.start == Some(0) && s.driver_file_present && r.bound(d)
+            s.present
+                && s.start == Some(0)
+                && s.start_override.unwrap_or(0) == 0
+                && s.driver_file_present
+                && r.bound(d)
         })
         .map(str::to_string)
         .collect();
@@ -896,6 +909,10 @@ pub fn registry_missing(r: &WinRegistry) -> Vec<Value> {
                 Some(n) => format!("{d} Start={n}"),
                 None => format!("{d} without Start"),
             });
+            if let Some(mode) = s.start_override.filter(|m| *m != 0) {
+                state.push(format!("{d} StartOverride\\0={mode}"));
+                fixes.push(format!("set {SERVICES_KEY}\\{d}\\StartOverride\\0 to DWORD 0 before the migration backup"));
+            }
             if s.present && !s.driver_file_present {
                 state.push(format!(
                     "{d}'s file {} missing",
@@ -1292,6 +1309,30 @@ menuentry 'Rescue' --id rescue {\n linux /vmlinuz-rescue root=UUID=rescue ro\n}\
                 .unwrap_err()
                 .contains("Select")
         );
+    }
+
+    #[test]
+    fn storage_override_can_disable_a_boot_driver_after_a_vmware_reboot() {
+        for (mode, ready) in [(3, false), (0, true)] {
+            let disk = svc(
+                "vioscsi",
+                Some(0),
+                Some(r"System32\DriverStore\FileRepository\vioscsi.inf_amd64_123\vioscsi.sys"),
+            )
+            .sub(K::new("StartOverride").dword("0", mode));
+            let h = system(1, vec![disk, svc("netkvm", Some(3), None)], None);
+            let r = windows_registry(&h, |_| true).unwrap();
+            assert_eq!(!r.boot_storage.is_empty(), ready);
+            assert_eq!(registry_missing(&r).is_empty(), ready);
+            if !ready {
+                assert!(
+                    registry_missing(&r)[0]["fix"]
+                        .as_str()
+                        .unwrap()
+                        .contains("StartOverride")
+                );
+            }
+        }
     }
 
     #[test]
