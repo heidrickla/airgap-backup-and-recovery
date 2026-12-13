@@ -4,6 +4,23 @@ Start with a [Console overview](../README.md) or compare [coverage with Veeam Ba
 
 ![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
 
+## VM snapshot consistency
+
+In Protect, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Protect or Engine, or select a recovery point in Restore, to see the explanation.
+
+| Label | What Airgap observed |
+|---|---|
+| Powered off | The source VM was off. A disk capture does not establish how the guest shut down. |
+| Quiesced | VMware confirmed guest quiescing for the snapshot. |
+| Crash-consistent | The VM was running and vCenter reported VMware Tools absent. |
+| Tools stopped | The VM was running with Tools installed and stopped. |
+| Quiesce failed | The request failed or VMware reported that the snapshot was taken without quiescing. |
+| Suspended | The source VM was suspended. This disk backup excludes memory. |
+| Not quiesced | Airgap could not confirm a more specific state. Legacy `crash` and `crash-consistent` values also use this label. |
+| Not recorded | The point has no recognized consistency record. |
+
+Older points keep their original manifests. An administrator with verified vCenter events may add a read-only `snapshot-power.json` beside `runs.jsonl`. Schema 1 has a `points` object keyed by exact snapshot name. Each entry needs `source` set to `vcenter-events`, the matching `vm` and `run`, and UTC epoch seconds for `powered_off_at` and `checked_through`. Check the complete event interval for a later power change before adding evidence. Only successful legacy VM captures fully covered by that interval can display Powered off. Removing the file restores the original display. Current inventory power never changes a point’s label.
+
 ## Discover a server
 
 Open `Inventory` and select `Add server`. Pick a platform and a configured connection. `Check connection` previews the inventory and counts the systems with a configured backup route. `Import inventory` saves the discovered systems. Use `New address` to save a server before provisioning its connection. Match the saved connection ID, platform, and address in the site file, then select `Rescan`.

@@ -579,6 +579,42 @@ const mb = (x) => (x == null ? "-" : x >= 100 ? x.toFixed(0) : x.toFixed(1));
 const gbps = (x) => (x == null ? "-" : x >= 1 ? x.toFixed(2) : x.toFixed(3));
 const sz = (b) => (b < 1e3 ? b + " B" : gb(b));
 const enginePoints = (d) => ((d.engine && d.engine.points) || []).filter((p) => p.in_store);
+const newestPointFirst = (a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? "");
+
+const LEGACY_UNQUIESCED = ["Not quiesced", "a", "Guest writes were not quiesced. This point does not record the VM power or VMware Tools state."];
+const POINT_CONSISTENCY = new Map([
+  ["powered-off", ["Powered off", "t", "The VM was powered off when this snapshot was taken."]],
+  ["quiesced", ["Quiesced", "t", "The guest flushed and paused disk writes for this snapshot."]],
+  ["running-no-tools", ["Crash-consistent", "a", "The VM was running without VMware Tools. Guest writes were not quiesced."]],
+  ["tools-stopped", ["Tools stopped", "a", "VMware Tools were not running when this snapshot was taken. Guest writes were not quiesced."]],
+  ["quiesce-failed", ["Quiesce failed", "a", "The guest could not quiesce writes before this snapshot."]],
+  ["suspended", ["Suspended", "g", "The VM was suspended when this snapshot was taken."]],
+  ["running-unquiesced", ["Not quiesced", "a", "The VM was running. Guest writes were not quiesced."]],
+  ["not-quiesced", ["Not quiesced", "a", "The available evidence does not confirm guest quiescing or a more specific capture state."]],
+  ["crash", LEGACY_UNQUIESCED],
+  ["crash-consistent", LEGACY_UNQUIESCED],
+]);
+
+function pointConsistency(point) {
+  const [label, color, fallback] = POINT_CONSISTENCY.get(point.consistency)
+    || ["Not recorded", "g", "Snapshot consistency was not recorded for this point."];
+  const note = point.consistency_note?.trim() || fallback;
+  return { label, color, note };
+}
+
+function consistencyBadge({ label, color, note }, interactive = false) {
+  const cls = `tag ${color} point-consistency`;
+  if (!interactive) return `<span class="${cls}" title="${esc(note)}">${label}</span>`;
+  return `<button type="button" class="${cls}" title="${esc(note)}" aria-haspopup="dialog" data-consistency-note="${esc(note)}">${label}</button>`;
+}
+
+document.addEventListener("click", (ev) => {
+  const badge = ev.target.closest("button[data-consistency-note]");
+  if (!badge) return;
+  $("consistency-title").textContent = badge.textContent;
+  $("consistency-note").textContent = badge.dataset.consistencyNote;
+  $("consistency-details").showModal();
+});
 const iso = (s) => (s ? when(s) : "-");
 
 function lineSpark(vals, color, title) {
@@ -597,17 +633,17 @@ function readBar(read, disk) {
 
 function enginePointRows(p, name = "") {
   if (p.workstation) {
-    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="7"><span class="tag t">Offsite committed</span></td></tr>`;
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span></td></tr>`;
   }
   if (p.media) {
     const mount=p.mounted?"unmount":"mount";
-    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td>${esc(iso(p.time))}</td><td colspan="7">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>
       <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns">
       ${[["verify","Verify"],[mount,p.mounted?"Unmount":"Mount read-only"],["restore","Stage file"]].map(([op,label])=>`<button data-media="${op}" data-snapshot="${esc(p.snapshot)}">${label}</button>`).join("")}
       </div></td></tr>`;
   }
   const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
-  return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m${p.consistency ? "" : " hint"}" title="${esc(p.consistency_note)}">${p.consistency ? `<span class="tag ${p.consistency === "quiesced" ? "t" : "a"}">${esc(p.consistency)}</span>` : "not recorded"}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
+  return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td>${consistencyBadge(pointConsistency(p), true)}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
     <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`;
 }
 
@@ -617,14 +653,14 @@ function renderEnginePoints(d) {
   const groups = new Map();
   const workstation = (d.backup_progress?.workstation_points || []).flatMap(({host, points}) =>
     points.map(({run, time}) => ({vm: host, snapshot: run, run, time, workstation: true})));
-  const points = [...enginePoints(d), ...workstation].sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? ""));
+  const points = [...enginePoints(d), ...workstation].sort(newestPointFirst);
   for (const point of points) {
     const key = `${point.workstation ? "workstation" : "vm"}:${point.vm}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(point);
   }
   table.innerHTML = groups.size
-    ? `<thead><tr><th>VM / System</th><th>Snapshot</th><th>Read / disk</th><th>New, stored</th><th title="disk size against what the run added to the store">Dedup and compression</th><th title="new chunk bytes against their stored size">Compression</th><th>Consistency</th><th>Ingest</th><th>Boot check</th></tr></thead>` +
+    ? `<thead><tr><th>VM / System</th><th>Consistency</th><th>Snapshot</th><th>Read / disk</th><th>New, stored</th><th title="disk size against what the run added to the store">Dedup and compression</th><th title="new chunk bytes against their stored size">Compression</th><th>Ingest</th><th>Boot check</th></tr></thead>` +
       [...groups].map(([key, [latest, ...history]], index) => {
         const {vm} = latest;
         const id = `engine-point-history-${index}`;
@@ -842,7 +878,7 @@ function renderVcenter(d) {
   $("vcn").innerHTML = V.notices.length ? V.notices.map((n) => `<div class="notice">${esc(n)}</div>`).join("") : '<div class="calm">No change since the previous read: no VM moved, no datastore or host appeared or went.</div>';
   $("vcds").innerHTML = V.datastores.length
     ? `<tr><th>Datastore</th><th>Type</th><th>Free</th></tr>` + V.datastores.map((s) => `<tr><td class="m">${esc(s.name)}</td><td class="m">${esc(s.kind)}</td><td>${s.capacity ? `<div class="rb"><div class="meter"><b style="width:${(100 * (s.capacity - (s.free || 0))) / s.capacity}%"></b></div><span>${esc(gb(s.free || 0))} free of ${esc(gb(s.capacity))}</span></div>` : "-"}</td></tr>`).join("") +
-      V.vms.map((v) => `<tr><td class="m">${esc(v.vm)}</td><td class="m">${esc(v.host.split("/").pop())}, ${esc(v.datastore || "-")}, ${esc(v.power || "-")}</td><td>${cbtBadge(d, v.vm, v.cbt)}</td></tr>`).join("")
+      V.vms.map((v) => `<tr><td class="m">${esc(v.vm)}</td><td class="m">${esc(v.host.split("/").pop())}, ${esc(v.datastore || "-")}, ${esc(v.power || "-")}</td><td>${cbtControl(d, v.vm, v.cbt)}</td></tr>`).join("")
     : "";
 }
 

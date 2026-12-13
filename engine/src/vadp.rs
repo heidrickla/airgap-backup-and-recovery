@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::exec::{self, FINAL, LOCAL, Spec, UNAVAILABLE, UNKNOWN};
-use crate::govc::{Govc, Hardware, VmPlace, disks};
+use crate::govc::{Capture, Govc, Hardware, Quiesce, SourceState, VmPlace, disks};
 use crate::hash::{HashBackend, Id};
 use crate::journal::{self, Resource};
 use crate::paths::{CLONE_PREFIX, CREDS_ENV};
@@ -674,6 +674,7 @@ pub fn read_disk(
 pub struct VmSnap {
     pub name: String,
     pub moref: String,
+    quiesced: Option<bool>,
 }
 
 /// Every snapshot of a VM, flattened from `vm.info -json`.
@@ -688,6 +689,7 @@ pub fn snapshots(info: &Value) -> Vec<VmSnap> {
             out.push(VmSnap {
                 name: s["name"].as_str().unwrap_or("").to_string(),
                 moref,
+                quiesced: s["quiesced"].as_bool(),
             });
             walk(&s["childSnapshotList"], out);
         }
@@ -962,33 +964,53 @@ pub fn backup_vm(
     let r = (|| {
         crate::backup::step("vadp: CBT check");
         let cbt_changes = ensure_cbt(g, &vc, vm, &moref, &info)?;
-        let info = g.vm_info(vm)?.ok_or("VM vanished")?;
         let devls = g.run(&["device.ls", "-vm", vm], "device.ls")?;
+        let info = g.vm_info(vm)?.ok_or("VM vanished")?;
         let hw = Hardware::of(&info, &devls);
-        let tools = info["guest"]["toolsRunningStatus"].as_str() == Some("guestToolsRunning");
-        let mut consistency = "crash-consistent";
+        let before = SourceState::of(&info);
         crate::backup::step("vadp: snapshot");
         journal::acquire(snap_res.clone())?;
-        if tools {
+        let quiesce = if before.can_quiesce() {
             match g.run(
                 &["snapshot.create", "-vm", vm, "-m=false", "-q=true", &snap],
                 "snapshot",
             ) {
-                Ok(_) => consistency = "quiesced",
-                // A quiesced snapshot that may exist must not get a twin of the same name.
+                Ok(_) => Quiesce::Unconfirmed,
+                // A snapshot that may exist must not get a twin of the same name.
                 Err(e) if exec::has(&e, UNKNOWN) => return Err(e),
-                Err(e) => log(&format!(
-                    "{vm}: quiesced snapshot failed ({e}); taking a crash-consistent one"
-                )),
+                Err(e) => {
+                    log(&format!(
+                        "{vm}: quiesce failed ({e}); retrying without quiesce"
+                    ));
+                    Quiesce::Failed
+                }
             }
-        }
-        if consistency != "quiesced" {
+        } else {
+            Quiesce::NotRequested
+        };
+        if !matches!(quiesce, Quiesce::Unconfirmed) {
             g.run(
                 &["snapshot.create", "-vm", vm, "-m=false", "-q=false", &snap],
                 "snapshot",
             )?;
         }
-        let r = with_snapshot(g, &vc, w, vm, &moref, &snap, &place, &hw, prev, cx);
+        let r = (|| {
+            let now = g.vm_info(vm)?.ok_or("VM vanished")?;
+            let s = snapshots(&now)
+                .into_iter()
+                .find(|s| s.name == snap)
+                .ok_or_else(|| format!("snapshot {snap} not found after creation"))?;
+            let capture = Capture {
+                before,
+                after: SourceState::of(&now),
+                quiesce: quiesce.with_confirmation(s.quiesced),
+            };
+            let vmx_path = now["config"]["files"]["vmPathName"].as_str().unwrap_or("");
+            let mut out =
+                with_snapshot(g, &vc, w, vm, vmx_path, &moref, &s, &place, &hw, prev, cx)?;
+            capture.write_meta(&mut out.meta);
+            Ok(out)
+        })();
         let cleanup = finish(g, vm, &snap, &clone);
         let mut out = match (r, cleanup) {
             (Ok(mut out), Err(c)) => {
@@ -1005,7 +1027,6 @@ pub fn backup_vm(
                 return Err(e);
             }
         };
-        out.meta["consistency"] = json!(consistency);
         out.meta["guest"] = crate::inventory::guest_identity(&info["guest"]);
         out.meta["cbt_enabled_now"] = json!(cbt_changes);
         out.hw = hw;
@@ -1132,18 +1153,15 @@ fn with_snapshot(
     vc: &Vc,
     w: &mut Writer<'_>,
     vm: &str,
+    vmx_path: &str,
     moref: &str,
-    snap: &str,
+    s: &VmSnap,
     place: &VmPlace,
     hw: &Hardware,
     prev: Option<&Snapshot>,
     cx: &mut Ctx<'_>,
 ) -> Res<VadpOut> {
-    let now = g.vm_info(vm)?.ok_or("VM vanished")?;
-    let s = snapshots(&now)
-        .into_iter()
-        .find(|s| s.name == snap)
-        .ok_or_else(|| format!("snapshot {snap} not found after creation"))?;
+    let snap = s.name.as_str();
     let sdisks = snapshot_disks(g, &s.moref)?;
     let mut plans = Vec::new();
     for d in &hw.disks {
@@ -1281,8 +1299,7 @@ fn with_snapshot(
         );
         out_files.push(entry);
     }
-    let vmx_dir =
-        crate::govc::ds_relative(now["config"]["files"]["vmPathName"].as_str().unwrap_or(""));
+    let vmx_dir = crate::govc::ds_relative(vmx_path);
     let vmx_dir = vmx_dir
         .rsplit_once('/')
         .map(|x| x.0)
@@ -1984,13 +2001,16 @@ mod tests {
     fn snapshot_tree_and_slots() {
         let info = json!({
             "snapshot": {"rootSnapshotList": [{"name": "user-snap", "snapshot": {"value": "snapshot-1"},
-                "childSnapshotList": [{"name": "airgap-engine-20261116-070000", "snapshot": {"value": "snapshot-2"}, "childSnapshotList": []}]}]},
+                "childSnapshotList": [{"name": "airgap-engine-20261116-070000", "snapshot": {"value": "snapshot-2"},
+                    "state": "poweredOff", "quiesced": true, "childSnapshotList": []}]}]},
             "config": {"hardware": {"device": [
                 {"key": 1000, "deviceInfo": {"label": "SCSI controller 0"}, "busNumber": 0},
                 {"key": 31000, "deviceInfo": {"label": "NVME controller 1"}, "busNumber": 1}]}}
         });
         let s = snapshots(&info);
         assert_eq!(s.len(), 2);
+        assert_eq!(s[0].quiesced, None);
+        assert_eq!(s[1].quiesced, Some(true));
         assert_eq!(
             s.iter().filter(|s| s.name.starts_with(SNAP_PREFIX)).count(),
             1

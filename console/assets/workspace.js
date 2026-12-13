@@ -158,20 +158,21 @@ function renderWorkspace(d) {
   else if (W.view === "points") renderPoints(d);
 }
 
-// The CBT state of a VM wherever the page shows it; off is a button that offers to turn it on.
-function cbtBadge(d, name, cbt) {
+const CBT_HELP = "Changed block tracking (CBT) tracks disk changes for incremental backups. Quiescing asks the guest to flush writes before a snapshot.";
+
+function cbtControl(d, name, cbt) {
   if (cbt == null) return "";
   if (cbt) return '<span class="tag t" title="changed block tracking">CBT on</span>';
   const enabling = d.actions.some((a) => a.kind === "enable-cbt" && (a.state === "running" || a.state === "queued") && a.summary === `enable CBT on ${name}`);
   if (enabling) return '<span class="tag a" title="changed block tracking is being turned on">CBT enabling</span>';
-  return `<button class="tag a cbt" data-cbt="${esc(name)}" title="Changed block tracking is off. Click to turn it on.">CBT off</button>`;
+  return `<button type="button" class="cbt" data-cbt="${esc(name)}" title="Enable changed block tracking for incremental backups">Enable CBT</button>`;
 }
 
 document.addEventListener("click", (ev) => {
   const t = ev.target.closest("button[data-cbt]");
   if (!t || t.disabled) return;
   const vm = t.dataset.cbt;
-  act({ kind: "enable-cbt", vm }, `Enable CBT on ${vm}`, "Would you like to enable CBT? The guest system may need to be powered on or restarted to complete this action.", null, { ok: "Yes", no: "No" });
+  act({ kind: "enable-cbt", vm }, `Enable CBT on ${vm}`, `${CBT_HELP} The guest system may need to be powered on or restarted to complete this action.`, null, { ok: "Yes", no: "No" });
 });
 
 // ---------- Protect ----------
@@ -179,16 +180,16 @@ document.addEventListener("click", (ev) => {
 function renderProtect(d) {
   const now = d.now, E = d.engine || {};
   const eng = new Set(E.vms || []);
-  const pts = enginePoints(d);
+  const pts = enginePoints(d).filter((p) => !p.media).sort(newestPointFirst);
   const tiles = vmNames(d).map((name) => {
     const info = vmInfo(d, name) || {};
-    const ep = pts.filter((p) => p.vm === name).sort((a, b) => b.time - a.time)[0];
+    const ep = pts.find((p) => p.vm === name);
     const ov = ((d.inventory.b2.vms.find((v) => v.name === name) || {}).points || []).filter((p) => p.complete).sort((a, b) => b.time - a.time)[0];
     const old = (t, days) => (!t || now - t > days * DAY ? ' class="old"' : "");
     const power = info.power ? `<span class="dot ${info.power === "poweredOn" ? "d-ok" : "d-off"}" title="${esc(info.power)}"></span>` : "";
-    return `<div class="vmt"><h3>${power}${esc(name)}${cbtBadge(d, name, info.cbt)}</h3>
+    return `<div class="vmt"><h3>${power}<span>${esc(name)}</span>${cbtControl(d, name, info.cbt)}</h3>
       <div class="kv">
-        <span>Engine</span><b${old(ep && ep.time, 2)}>${ep ? esc(agoText(ep.time, now)) + (ep.consistency ? ", " + esc(ep.consistency) : "") : "no snapshot"}</b>
+        <span>Engine</span><b${old(ep && ep.time, 2)}>${ep ? `${esc(agoText(ep.time, now))} ${consistencyBadge(pointConsistency(ep), true)}` : "no snapshot"}</b>
         <span>OVF image</span><b${old(ov && ov.time, 8)}>${ov ? esc(agoText(ov.time, now)) + ", " + esc(gb(ov.bytes)) : "none complete"}</b>
         <span>Host</span><b>${esc(info.host ? info.host.split("/").pop() + ", " + (info.datastore || "-") : "-")}</b>
       </div>
@@ -210,6 +211,7 @@ function renderProtect(d) {
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
   $("pane-protect").innerHTML = `<div class="wsg">
     <div class="card s12"><h2><i></i>Back up a VM now<span class="r">${esc(st ? `engine store ${gb(st.bytes || 0)}, keeps ${st.policy}` : "engine store not written yet")}</span></h2>
+      <p class="calm cbt-help">${CBT_HELP}</p>
       <div class="vmgrid">${tiles.join("")}</div>
       <div class="calm" style="font-size:11px;margin-top:10px">An engine backup takes a VADP snapshot, reads the changed blocks only and removes the snapshot. It waits if another engine job holds the lock.${timers ? " Scheduled: " + esc(timers) + "." : ""}</div></div>
     <div class="card s7"><h2><i></i>Backup jobs<span class="r">run any job now; it also runs on its timer</span></h2><div class="tw"><table class="jobs"><tr><th>Job</th><th>Last run</th><th>Result</th><th>Next</th><th></th></tr>${jobs.join("")}</table></div></div>
@@ -229,7 +231,13 @@ function pointsOf(d, kind) {
   if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
     (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
   if (kind === "engine" || kind === "files")
-    return enginePoints(d).filter(p=>!p.media).map((p) => ({ key: p.snapshot, vm: p.vm, time: p.time, title: p.vm, sub: when(p.time) + "  " + p.run, size: gb(p.logical_bytes || 0), tags: (p.consistency ? tag(p.consistency === "quiesced" ? "t" : "a", p.consistency) : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : "") + (p.mounted ? " " + tag("a", "mounted") : ""), raw: p }));
+    return enginePoints(d).filter((p) => !p.media).map((p) => {
+      const consistency = pointConsistency(p);
+      const bootcheck = p.bootcheck ? tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : "";
+      const mounted = p.mounted ? tag("a", "mounted") : "";
+      return { key: p.snapshot, vm: p.vm, time: p.time, run: p.run, title: p.vm, sub: when(p.time) + "  " + p.run,
+        size: gb(p.logical_bytes || 0), tags: [consistencyBadge(consistency), bootcheck, mounted].join(" "), consistency, raw: p };
+    });
   if (kind === "vcenter") return inv.b2.vcenter.map((a) => ({ key: a.name, time: a.time, title: "vCenter " + (a.version || ""), sub: when(a.time) + "  " + a.name, size: gb(a.bytes), tags: "", raw: a }));
   if (kind === "repo")
     return inv.mirrors.groups.flatMap((g) => g.repos.map((m) => ({ key: m.path, time: m.fetched || m.last_change || 0, group: g.key, title: m.name, sub: `${g.key} (${g.source}); fetched ${when(m.fetched)}`, size: gb(m.stored_bytes), tags: "", raw: m })));
@@ -242,7 +250,7 @@ function renderRestore(d) {
   const counts = Object.fromEntries(KINDS.map((k) => [k.id, pointsOf(d, k.id).length]));
   $("rs-kinds").innerHTML = KINDS.map((k) => `<button class="kind${W.kind === k.id ? " on" : ""}" data-rk="${k.id}"><span class="ic">${k.ic}</span><span>${esc(k.name)}<small>${esc(k.sub)}</small></span><span class="n">${counts[k.id]}</span></button>`).join("");
 
-  let pts = pointsOf(d, W.kind).sort((a, b) => b.time - a.time);
+  let pts = pointsOf(d, W.kind).sort(newestPointFirst);
   const byVm = W.kind === "vm" || W.kind === "engine" || W.kind === "files";
   let chips = "";
   if (byVm) {
@@ -271,7 +279,8 @@ function actx(title, text, button, why) {
 }
 
 function actionsFor(d, kind, p) {
-  const head = `<div class="selbox"><b>${esc(p.title)}</b><span>${esc(p.sub)}${p.size ? ", " + esc(p.size) : ""}</span></div>`;
+  const note = p.consistency ? `<span class="point-note">${esc(p.consistency.note)}</span>` : "";
+  const head = `<div class="selbox"><b>${esc(p.title)}</b><span>${esc(p.sub)}${p.size ? ", " + esc(p.size) : ""}</span>${note}</div>`;
   const r = p.raw;
   const btn = (a, label, cls, off) => `<button class="${cls || ""}" data-ra="${a}"${off ? ` disabled title="${esc(off)}"` : ""}>${esc(label)}</button>`;
   let body = "";

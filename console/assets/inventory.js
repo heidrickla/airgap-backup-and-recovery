@@ -342,7 +342,7 @@ function ivActions(r) {
   if (o.engine_vm && s.current && r.history.some(p=>p.kind==="engine")) {
     buttons+=btn("boot","Boot check")+btn("ready","KVM readiness");
   }
-  if (info && s.current && (D.engine?.vms || []).includes(o.engine_vm)) buttons+=cbtBadge(D,o.name,info.cbt);
+  if (info && s.current && (D.engine?.vms || []).includes(o.engine_vm)) buttons+=cbtControl(D,o.engine_vm,info.cbt);
   if (D.maintenance?.some(m=>m.task.vm===o.engine_vm && o.engine_vm)) buttons+=btn("guard","Check restore guard");
   const host=r.obj.name;
   if (s.primary && o.kind==="host" && D.maintenance?.some(m=>m.task.host===host)) buttons+=btn("proxy","Manage proxy");

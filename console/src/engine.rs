@@ -126,6 +126,14 @@ pub fn load(dir: &Path) -> Files {
             }
         }
     }
+    // An optional supplement. It never modifies the signed or sealed backup data.
+    if let Ok(data) = std::fs::read(dir.join("snapshot-power.json"))
+        && let Ok(proof) = serde_json::from_slice::<Value>(&data)
+        && proof["schema"] == 1
+        && proof["points"].is_object()
+    {
+        f.json.insert("snapshot-power.json".into(), proof);
+    }
     // A missing file another one proves the engine wrote was removed or lost: what is derived
     // from it is unknown, not clear, so it counts as unreadable.
     let rows = f.rows("runs.jsonl");
@@ -289,7 +297,7 @@ pub struct PointView {
     pub ingest_mb_per_s: Option<f64>,
     pub hash_backend: Option<String>,
     pub transport: Option<String>,
-    /// quiesced or crash-consistent, when a state file carries it.
+    /// Capture-time power or guest consistency, when supported by evidence.
     pub consistency: Option<String>,
     pub consistency_note: String,
     /// Disk size against what the run added to the store: dedup and compression together.
@@ -947,7 +955,55 @@ fn disks_of(row: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const CONSISTENCY_UNRECORDED: &str = "not recorded: the engine keeps quiesced or crash-consistent in the sealed manifest only; backups.json and runs.jsonl do not carry it yet";
+const CONSISTENCY_UNRECORDED: &str = "not recorded for this recovery point";
+
+fn consistency_label(code: Option<&str>) -> &'static str {
+    match code {
+        Some("powered-off") => "Powered off",
+        Some("suspended") => "Suspended",
+        Some("quiesced") => "Quiesced",
+        Some("running-no-tools") => "Crash-consistent",
+        Some("tools-stopped") => "Tools stopped",
+        Some("quiesce-failed") => "Quiesce failed",
+        Some("crash" | "crash-consistent" | "running-unquiesced" | "not-quiesced") => {
+            "Not quiesced"
+        }
+        _ => "consistency not recorded",
+    }
+}
+
+/// Optional, read-only vCenter event evidence for points from older engines. Never
+/// use today's VM state, a clone's power, or a VM name alone to relabel a point.
+fn historical_shutdown(
+    files: &Files,
+    name: &str,
+    run_row: Option<&(Value, Value)>,
+) -> Option<String> {
+    let (run, vm) = split_snapshot(name)?;
+    let (line, row) = run_row?;
+    let proof = &files.get("snapshot-power.json")["points"][name];
+    if proof["vm"] != vm
+        || proof["run"] != run
+        || proof["source"] != "vcenter-events"
+        || line["run"] != run
+        || row["snapshot"] != name
+        || row["vm"] != vm
+        || row["ok"] != true
+    {
+        return None;
+    }
+    let off = proof["powered_off_at"].as_i64()?;
+    let through = proof["checked_through"].as_i64()?;
+    let start = time(line, "started")?;
+    let end = time(line, "finished")?;
+    if !(0 < off && off <= start && start <= end && end <= through) {
+        return None;
+    }
+    Some(format!(
+        "vCenter recorded power off at {}. The VM stayed off through this backup. This label uses event history because the original point recorded only that guest writes were not quiesced.",
+        timefmt::iso(off)
+    ))
+}
 
 fn consistency_of(rows: &[&Value]) -> Option<String> {
     rows.iter().find_map(|r| {
@@ -1025,7 +1081,16 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
         if let Some(r) = brow {
             src.push(r);
         }
-        let consistency = consistency_of(&src);
+        let mut consistency = consistency_of(&src);
+        let mut consistency_note = String::new();
+        if consistency.is_none() {
+            consistency_note = CONSISTENCY_UNRECORDED.into();
+        } else if matches!(consistency.as_deref(), Some("crash" | "crash-consistent"))
+            && let Some(note) = historical_shutdown(files, &name, rrow)
+        {
+            consistency = Some("powered-off".into());
+            consistency_note = note;
+        }
         let transport = src
             .iter()
             .find_map(|r| s(r, "transport").or_else(|| s(&r["meta"], "transport")));
@@ -1050,11 +1115,7 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
             hash_backend: s(vrow, "hash_backend")
                 .or_else(|| brow.and_then(|r| s(r, "hash_backend"))),
             transport,
-            consistency_note: if consistency.is_some() {
-                String::new()
-            } else {
-                CONSISTENCY_UNRECORDED.into()
-            },
+            consistency_note,
             consistency,
             dedup_ratio: ratio::ratio(logical, stored),
             compression_ratio: ratio::ratio(new_bytes, stored),
@@ -1834,9 +1895,7 @@ pub fn point_note(p: &PointView) -> String {
         gbs(p.stored_bytes),
         ratio::label(p.compression_ratio),
         ratio::label(p.dedup_ratio),
-        p.consistency
-            .clone()
-            .unwrap_or_else(|| "consistency not recorded".into())
+        consistency_label(p.consistency.as_deref())
     )
 }
 
@@ -1900,6 +1959,61 @@ mod tests {
             "",
             vec![],
         )
+    }
+
+    #[test]
+    fn legacy_power_needs_exact_evidence_covering_a_successful_point() {
+        let dir = crate::testdir::TempDir::new("snapshot-power");
+        let name = "20261213-070000_example";
+        let start = timefmt::parse_stamp("20261213-070000").unwrap();
+        let line = serde_json::json!({"run":"20261213-070000", "started": start, "finished":start+30,
+          "vms":[{"vm":"example","ok":true,"snapshot":name,"consistency":"crash"}]});
+        std::fs::write(dir.join("runs.jsonl"), line.to_string()).unwrap();
+        let mut inv = Inventory::default();
+        inv.engine.snapshots.push(name.into());
+        let read = || points(&load(&dir), &inv).remove(0);
+        let file = dir.join("snapshot-power.json");
+        let proof = serde_json::json!({"source":"vcenter-events","run":"20261213-070000","vm":"example",
+            "powered_off_at":start-60,"checked_through":start+31});
+        let write = |entry: Value| {
+            std::fs::write(
+                &file,
+                serde_json::json!({"schema":1,"points":{(name):entry}}).to_string(),
+            )
+            .unwrap()
+        };
+        assert_eq!(read().consistency.as_deref(), Some("crash"));
+        write(proof.clone());
+        let point = read();
+        assert_eq!(point.consistency.as_deref(), Some("powered-off"));
+        assert!(point.consistency_note.contains("vCenter"));
+        assert!(point_note(&point).contains("Powered off"));
+        for (key, value) in [
+            ("checked_through", Value::from(start + 29)),
+            ("powered_off_at", Value::from(start + 1)),
+            ("run", Value::from("20261213-065959")),
+            ("vm", Value::from("other")),
+            ("source", Value::Null),
+        ] {
+            let mut bad = proof.clone();
+            bad[key] = value;
+            write(bad);
+            assert_eq!(read().consistency.as_deref(), Some("crash"));
+        }
+        write(proof);
+        let mut newer = line.clone();
+        newer["vms"][0]["consistency"] = "quiesced".into();
+        std::fs::write(dir.join("runs.jsonl"), newer.to_string()).unwrap();
+        assert_eq!(read().consistency.as_deref(), Some("quiesced"));
+        let mut failed = line;
+        failed["vms"][0]["ok"] = false.into();
+        std::fs::write(dir.join("runs.jsonl"), failed.to_string()).unwrap();
+        assert_eq!(read().consistency.as_deref(), Some("crash"));
+        assert_eq!(
+            consistency_label(Some("running-no-tools")),
+            "Crash-consistent"
+        );
+        assert_eq!(consistency_label(Some("crash-consistent")), "Not quiesced");
     }
 
     /// Running, keeping and kept instant VMs show; a removed one does not.

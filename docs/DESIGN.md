@@ -169,7 +169,7 @@ The page carries benchmark metrics and tests for remote GPU workers, and makes a
 
 | View | Source |
 |---|---|
-| Engine recovery points, in the timeline and the assets table beside the OVF points | the store listing, backups.json rows and runs.jsonl rows per snapshot: bytes read against the disk size, new and stored bytes, disk against stored (dedup and compression), new against stored (compression alone), ingest MB/s, hash backend, boot check, and quiesced or crash-consistent when a file carries `consistency` (today only the sealed manifest does, so the page says "not recorded") |
+| Engine recovery points, in the timeline and the assets table beside the OVF points | the store listing, backups.json rows and runs.jsonl rows per snapshot: bytes read against the disk size, new and stored bytes, disk against stored (dedup and compression), new against stored (compression alone), ingest MB/s, hash backend, boot check, and capture-time power or guest consistency when recorded. See [VM snapshot consistency](INVENTORY.md#vm-snapshot-consistency) |
 | Engine runs | runs.jsonl: result per VM, stored bytes, ratio, store size, retention and GC (deferred while a snapshot is mounted) |
 | Hash backends and remote GPU workers | workers.json per backend: availability and why, hash, network and end-to-end GB/s, last run use and chunks, sample checks, last self-test; the end-to-end trend from bench-history.jsonl. No remote entry: "not deployed" |
 | Transports | transports.json: MB/s of the last read per transport, the default first |

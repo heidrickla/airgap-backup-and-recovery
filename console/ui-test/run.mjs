@@ -617,6 +617,138 @@ async function main() {
     expect(r.action === "previous" && r.before === "false" && r.after === "true" && r.focus && r.controls === 1, JSON.stringify(r));
   });
 
+  await check("Engine, Protect and Restore use each snapshot's recorded consistency", async () => {
+    const r = await evaluate(`(() => {
+      const classifications = ["powered-off", "running-no-tools", "quiesced", "tools-stopped",
+        "quiesce-failed", "suspended", "running-unquiesced", "not-quiesced", "crash", "crash-consistent", null];
+      const vm = "Consistency example";
+      const points = classifications.map((consistency, index) => ({
+        vm, snapshot: "snapshot-" + index, time: 100 - index, in_store: true, consistency,
+        consistency_note: index === 1 ? "Running without VMware Tools <example>." : "",
+      })).reverse();
+      const d = { ...D, engine: { ...D.engine, points, vms: [vm],
+        vcenter: { vms: [{ vm, power: "poweredOn", cbt: true }] } },
+        inventory: { ...D.inventory, b2: { ...D.inventory.b2, vms: [] } } };
+      const open = new Set(OPEN);
+      const previous = { kind: W.kind, vm: W.vm, sel: { ...W.sel } };
+      try {
+        OPEN.delete("engine-points:vm:" + vm);
+        renderEngine(d);
+        const table = $("eng-points");
+        const latest = table.querySelector("tbody:not(.point-history) .point-consistency");
+        const tone = latest.classList.contains("t");
+        [...table.querySelectorAll("[data-point-system]")].find(b => b.dataset.pointSystem === "vm:" + vm).click();
+        const history = [...table.querySelectorAll(".ptmain .point-consistency")].map(b => b.textContent);
+
+        renderProtect(d);
+        const tile = $("pane-protect").querySelector(".vmt");
+        const currentPower = tile.querySelector(".dot").title;
+        const protect = tile.querySelector(".point-consistency").textContent;
+
+        pick("engine", null, vm);
+        renderRestore(d);
+        const list = [...$("rs-points").querySelectorAll(".point-consistency")].map(b => b.textContent);
+        const initial = $("rs-points").querySelector(".prow.on").dataset.rp;
+        pick("engine", "snapshot-1", vm);
+        renderRestore(d);
+        const note = $("rs-act").querySelector(".point-note");
+        return { history, protect, currentPower, list, initial, tone, note: note?.textContent,
+          hasMarkup: Boolean(note?.querySelector("example")) };
+      } finally {
+        OPEN.clear();
+        for (const key of open) OPEN.add(key);
+        Object.assign(W, previous);
+        renderEngine(D);
+        renderProtect(D);
+        renderRestore(D);
+      }
+    })()`);
+    const expected = ["Powered off", "Crash-consistent", "Quiesced", "Tools stopped", "Quiesce failed",
+      "Suspended", "Not quiesced", "Not quiesced", "Not quiesced", "Not quiesced", "Not recorded"];
+    expect(r.history.join() === expected.join() && r.list.join() === expected.join() && r.initial === "snapshot-0", JSON.stringify(r));
+    expect(r.currentPower === "poweredOn" && r.protect === "Powered off" && r.tone, JSON.stringify(r));
+    expect(r.note === "Running without VMware Tools <example>." && !r.hasMarkup, JSON.stringify(r));
+  });
+
+  await check("consistency details open by keyboard without submitting an action", async () => {
+    const count = posted.length;
+    const keyPress = async (key, code, text) => {
+      await s("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, windowsVirtualKeyCode: code, text });
+      await s("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode: code });
+    };
+    try {
+      await evaluate(`(() => {
+        const point = { vm: "Snapshot example", snapshot: "example-snapshot", time: 100, in_store: true,
+          consistency: "powered-off", consistency_note: "Powered off at snapshot time." };
+        renderEngine({ ...D, engine: { ...D.engine, points: [point] } });
+        $("eng-points").querySelector(".point-consistency").focus();
+      })()`);
+      await keyPress("Enter", 13, "\r");
+      const detail = await evaluate(`[$("consistency-details").open, $("consistency-note").textContent]`);
+      expect(detail[0] && detail[1] === "Powered off at snapshot time.", JSON.stringify(detail));
+      await keyPress("Escape", 27, "");
+      expect(await evaluate(`!$("consistency-details").open && document.activeElement.matches(".point-consistency")`), "Escape did not close and return focus");
+      expect(posted.length === count, "Reading the snapshot note submitted an action");
+    } finally {
+      await evaluate(`$("consistency-details").close(); renderEngine(D)`);
+    }
+  });
+
+  await check("phone Protect view exposes the CBT action and lets a tap read snapshot details", async () => {
+    const count = posted.length;
+    const tap = async (selector) => {
+      const point = await centre(selector);
+      expect(point && point.x > 0 && point.x < 375, "Control lies outside the phone viewport: " + selector);
+      await s("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await s("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    try {
+      await s("Emulation.setDeviceMetricsOverride", { width: 375, height: 850, deviceScaleFactor: 1, mobile: true });
+      await s("Emulation.setTouchEmulationEnabled", { enabled: true });
+      const state = await evaluate(`(() => {
+        const vms = [
+          { vm: "A Example enabled VM", cbt: true, power: "poweredOff" },
+          { vm: "B Example disabled VM", cbt: false, power: "poweredOn" },
+          { vm: "C Example enabling VM", cbt: false, power: "poweredOn" },
+          { vm: "D Example unknown VM", cbt: null, power: "poweredOn" },
+        ];
+        const points = [{ vm: vms[1].vm, snapshot: "example-live", time: 100, in_store: true,
+          consistency: "running-no-tools", consistency_note: "Running without VMware Tools." }];
+        const actions = [{ kind: "enable-cbt", state: "queued", summary: "enable CBT on " + vms[2].vm }];
+        const d = { ...D, actions, engine: { ...D.engine, vms: vms.map(v => v.vm), vcenter: { vms }, points },
+          inventory: { ...D.inventory, b2: { ...D.inventory.b2, vms: [] } } };
+        setView("protect");
+        renderProtect(d);
+        const body = $("pane-protect");
+        const controls = [...body.querySelectorAll("h3 :is(.tag,[data-cbt])")].map(b => [b.tagName, b.textContent]);
+        const live = body.querySelector(".point-consistency");
+        return { controls, label: live?.textContent, fits: document.documentElement.scrollWidth <= 375,
+          help: body.querySelector(".cbt-help")?.textContent };
+      })()`);
+      expect(JSON.stringify(state.controls) === JSON.stringify([
+        ["SPAN", "CBT on"], ["BUTTON", "Enable CBT"], ["SPAN", "CBT enabling"]
+      ]), JSON.stringify(state));
+      expect(state.fits && state.label === "Crash-consistent" && state.help.includes("incremental backups") && state.help.includes("Quiescing"), JSON.stringify(state));
+
+      await tap("#pane-protect .point-consistency");
+      expect(await evaluate(`$("consistency-details").open && $("consistency-note").textContent === "Running without VMware Tools."`), "Tap did not show snapshot details");
+      await tap("#consistency-details button");
+      await tap("#pane-protect [data-cbt]");
+      const confirm = await evaluate(`[$("dlg").open, $("dlg-t").textContent, $("dlg-ok").textContent, $("dlg-no").textContent]`);
+      expect(confirm.join() === "true,Enable CBT on B Example disabled VM,Yes,No" && posted.length === count, JSON.stringify(confirm));
+      await tap("#dlg-no");
+      expect(!(await evaluate('$("dlg").open')) && posted.length === count, "Cancelling sent a CBT request");
+      await tap("#pane-protect [data-cbt]");
+      await tap("#dlg-ok");
+      for (let attempt = 0; attempt < 20 && posted.length === count; attempt++) await sleep(25);
+      expect(posted.length === count + 1 && posted[count].kind === "enable-cbt" && posted[count].vm === "B Example disabled VM", JSON.stringify(posted.slice(count)));
+    } finally {
+      await evaluate(`$("consistency-details").close(); $("dlg").close(); go("home")`);
+      await s("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
+  });
+
   await check("idle workstations show their committed offsite points without VM actions", async () => {
     const result = await evaluate(`(() => {
       const d = { ...D, backup_progress: { jobs: [], workstation_points: [{

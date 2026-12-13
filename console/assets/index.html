@@ -72,7 +72,6 @@ tr.ptmain td{border-bottom:0}
 tr.ptacts>td{padding-top:0}
 tr.ptacts .btns{position:sticky;left:8px;width:max-content;max-width:calc(100cqw - 16px)}
 td.m{font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap}
-td.hint{cursor:help;text-decoration:underline dotted var(--faint)}
 .tag{font:600 10px var(--mono);letter-spacing:.08em;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);color:var(--cyan);white-space:nowrap}
 .tag.v{color:var(--violet);border-color:rgba(154,123,255,.4)}.tag.a{color:var(--amber);border-color:rgba(255,181,71,.4)}.tag.t{color:var(--teal);border-color:rgba(46,240,192,.35)}.tag.x{color:var(--red);border-color:rgba(255,77,106,.4)}.tag.g{color:var(--dim);border-color:var(--line)}
 .pts{display:flex;gap:4px;flex-wrap:wrap}
@@ -243,10 +242,14 @@ body[data-view]:not([data-view=home]) #layout-reset{display:none}
 .wsg{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
 .vmgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
 .vmt{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(63,216,255,.06),transparent 60%);display:flex;flex-direction:column;gap:10px;min-width:0}
-.vmt h3{margin:0;font:600 14px var(--mono);display:flex;align-items:center;gap:8px}
-.vmt h3 .tag{margin-left:auto}
+.vmt h3{margin:0;font:600 14px var(--mono);display:flex;align-items:center;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+.vmt h3 :is(.cbt,.tag){margin-left:auto}
+.cbt-help{margin:0 0 10px}
 button.tag{font:600 10px var(--mono);letter-spacing:.08em;text-transform:none;padding:2px 7px;border-radius:6px;background:rgba(255,181,71,.08);cursor:pointer}
 button.tag.a:hover{background:rgba(255,181,71,.2);box-shadow:0 0 12px rgba(255,181,71,.35)}
+button.tag.point-consistency{min-height:24px;vertical-align:middle;background:transparent;text-decoration:underline dotted;text-underline-offset:3px}
+button.tag.point-consistency:hover{background:rgba(63,216,255,.08);box-shadow:none}
+@media (pointer:coarse){button.tag.point-consistency{min-height:32px}}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:baseline}
 .kv span{color:var(--faint);font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase}
 .kv b{font:400 12px var(--mono);color:var(--text);min-width:0;overflow-wrap:anywhere}
@@ -273,6 +276,8 @@ button.prow.on .rd{border-color:var(--cyan);background:var(--cyan);box-shadow:0 
 button.prow b{display:block;font:600 12px var(--mono);overflow-wrap:anywhere}
 button.prow span{display:block;font-size:11px;color:var(--dim);overflow-wrap:anywhere}
 button.prow span.tag{display:inline-block;margin-right:4px}
+button.prow .tag.t{color:var(--teal)}
+button.prow .tag.a{color:var(--amber)}
 button.prow .tags{margin-top:5px}
 #pane-protect td button{white-space:nowrap}
 button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-space:nowrap}
@@ -284,6 +289,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 .selbox{border-left:2px solid var(--cyan);padding:4px 0 4px 12px;margin-bottom:12px}
 .selbox b{display:block;font:600 13px var(--mono);overflow-wrap:anywhere}
 .selbox span{font-size:12px;color:var(--dim)}
+.selbox .point-note{display:block;margin-top:4px;line-height:1.4;overflow-wrap:anywhere}
 #rs-files{margin-top:16px}
 @media (max-width:620px){
   table.jobs tr:first-child{display:none}
@@ -712,6 +718,11 @@ header{column-gap:14px}
   <p id="dlg-b"></p>
   <div id="dlg-x"><label for="dlg-in">Type <code id="dlg-w"></code> to confirm.</label><input type="text" id="dlg-in" autocomplete="off" spellcheck="false"></div>
   <div class="btns" style="margin-top:14px;justify-content:flex-end"><button class="g" id="dlg-no" autofocus>Cancel</button><button id="dlg-ok">Go</button></div>
+</dialog>
+<dialog id="consistency-details" aria-labelledby="consistency-title" aria-describedby="consistency-note">
+  <h3 id="consistency-title"></h3>
+  <p id="consistency-note"></p>
+  <form method="dialog" class="btns" style="justify-content:flex-end"><button type="submit" autofocus>Close</button></form>
 </dialog>
 <div id="toast" role="status"></div>
 <script src="/app.js"></script>

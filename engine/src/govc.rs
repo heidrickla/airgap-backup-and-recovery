@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::exec::{self, Spec};
 use crate::paths::{CREDS_ENV, OWN_PREFIX};
-use crate::util::{Res, read_env_file};
+use crate::util::{Res, log, read_env_file};
 
 /// How long a govc call may run and whether it may be repeated, from its verb. Reads are retried
 /// over about two minutes; a change is tried once (again only if it never reached vCenter), with
@@ -138,7 +138,7 @@ impl Govc {
 
     /// Clones a VM powered off onto its own host and config datastore. A stale clone of the same
     /// name, left by an interrupted run, is destroyed first.
-    pub fn clone_off(&self, source: &str, clone: &str) -> Res<VmPlace> {
+    pub fn clone_off(&self, source: &str, clone: &str) -> Res<ClonedVm> {
         require_own(clone)?;
         self.destroy_if_present(clone)?;
         let info = self
@@ -146,6 +146,7 @@ impl Govc {
             .ok_or_else(|| format!("VM {source} not found"))?;
         let place = VmPlace::of(&info)?;
         let host = self.host_path_of_ref(&place.host_ref)?;
+        let before = SourceState::of(&info);
         self.run(
             &[
                 "vm.clone",
@@ -160,9 +161,23 @@ impl Govc {
             ],
             "vm.clone",
         )?;
-        Ok(VmPlace {
-            host_path: host,
-            ..place
+        let after = match self.vm_info(source) {
+            Ok(Some(info)) => SourceState::of(&info),
+            Ok(None) | Err(_) => {
+                log(&format!("{source}: source state unavailable after clone"));
+                SourceState::default()
+            }
+        };
+        Ok(ClonedVm {
+            place: VmPlace {
+                host_path: host,
+                ..place
+            },
+            capture: Capture {
+                before,
+                after,
+                quiesce: Quiesce::NotRequested,
+            },
         })
     }
 
@@ -210,6 +225,114 @@ pub fn require_own(name: &str) -> Res<()> {
         Err(format!(
             "refusing: {name} is not an engine VM (no {OWN_PREFIX} prefix)"
         ))
+    }
+}
+
+pub struct ClonedVm {
+    pub place: VmPlace,
+    pub capture: Capture,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ToolsState {
+    Running,
+    Stopped,
+    NotInstalled,
+    #[default]
+    Unknown,
+}
+
+/// vCenter's report of the source VM's runtime, independent of the clone or snapshot state.
+#[derive(Default)]
+pub struct SourceState {
+    power: Option<String>,
+    tools: ToolsState,
+}
+
+impl SourceState {
+    pub fn of(info: &Value) -> Self {
+        let guest = &info["guest"];
+        let running = guest["toolsRunningStatus"].as_str();
+        let version = guest["toolsVersionStatus2"]
+            .as_str()
+            .or_else(|| guest["toolsVersionStatus"].as_str());
+        let tools = match (running, version) {
+            (Some("guestToolsRunning"), _) => ToolsState::Running,
+            (None | Some("guestToolsNotRunning"), Some("guestToolsNotInstalled")) => {
+                ToolsState::NotInstalled
+            }
+            (
+                Some("guestToolsNotRunning"),
+                Some(
+                    "guestToolsNeedUpgrade"
+                    | "guestToolsCurrent"
+                    | "guestToolsUnmanaged"
+                    | "guestToolsTooOld"
+                    | "guestToolsSupportedOld"
+                    | "guestToolsSupportedNew"
+                    | "guestToolsTooNew"
+                    | "guestToolsBlacklisted",
+                ),
+            ) => ToolsState::Stopped,
+            _ => ToolsState::Unknown,
+        };
+        Self {
+            power: info["runtime"]["powerState"].as_str().map(str::to_string),
+            tools,
+        }
+    }
+
+    pub fn can_quiesce(&self) -> bool {
+        self.power.as_deref() == Some("poweredOn") && self.tools == ToolsState::Running
+    }
+}
+
+pub enum Quiesce {
+    NotRequested,
+    Unconfirmed,
+    Confirmed,
+    Failed,
+}
+
+impl Quiesce {
+    pub fn with_confirmation(self, reported: Option<bool>) -> Self {
+        match (self, reported) {
+            (Self::Unconfirmed, Some(true)) => Self::Confirmed,
+            (Self::Unconfirmed, Some(false)) => Self::Failed,
+            (outcome, _) => outcome,
+        }
+    }
+}
+
+pub struct Capture {
+    pub before: SourceState,
+    pub after: SourceState,
+    pub quiesce: Quiesce,
+}
+
+impl Capture {
+    fn consistency(&self) -> &'static str {
+        match (self.before.power.as_deref(), self.after.power.as_deref()) {
+            (Some("poweredOff"), Some("poweredOff")) => "powered-off",
+            (Some("suspended"), Some("suspended")) => "suspended",
+            (Some("poweredOn"), Some("poweredOn")) => {
+                match (&self.quiesce, &self.before.tools, &self.after.tools) {
+                    (Quiesce::Confirmed, _, _) => "quiesced",
+                    (Quiesce::Failed, _, _) => "quiesce-failed",
+                    (Quiesce::Unconfirmed, _, _) => "not-quiesced",
+                    (_, ToolsState::NotInstalled, ToolsState::NotInstalled) => "running-no-tools",
+                    (_, ToolsState::Stopped, ToolsState::Stopped) => "tools-stopped",
+                    _ => "running-unquiesced",
+                }
+            }
+            _ => "not-quiesced",
+        }
+    }
+
+    pub fn write_meta(&self, meta: &mut Value) {
+        meta["consistency"] = json!(self.consistency());
+        meta["source_power_before"] = json!(self.before.power);
+        meta["source_power_after"] = json!(self.after.power);
     }
 }
 
@@ -465,6 +588,151 @@ mod tests {
             ]}
           }
         })
+    }
+
+    #[test]
+    fn source_capture_consistency_uses_runtime_and_explicit_tools_status() {
+        let off = json!({"runtime": {"powerState": "poweredOff"}});
+        let suspended = json!({"runtime": {"powerState": "suspended"}});
+        let running = json!({
+            "runtime": {"powerState": "poweredOn"},
+            "guest": {"toolsRunningStatus": "guestToolsRunning", "toolsVersionStatus2": "guestToolsCurrent"},
+        });
+        let absent = json!({
+            "runtime": {"powerState": "poweredOn"},
+            "guest": {"toolsRunningStatus": "guestToolsNotRunning", "toolsVersionStatus2": "guestToolsNotInstalled"},
+        });
+        let stopped = json!({
+            "runtime": {"powerState": "poweredOn"},
+            "guest": {"toolsRunningStatus": "guestToolsNotRunning", "toolsVersionStatus": "guestToolsUnmanaged"},
+        });
+        let unknown_tools = json!({
+            "runtime": {"powerState": "poweredOn"},
+            "guest": {"toolsRunningStatus": "guestToolsNotRunning", "toolsStatus": "toolsNotInstalled"},
+        });
+        let unknown_power = json!({"runtime": {"powerState": "unknown"}});
+        let missing = json!({});
+        let cases = [
+            (&off, &off, Quiesce::NotRequested, "powered-off"),
+            (&suspended, &suspended, Quiesce::NotRequested, "suspended"),
+            (
+                &running,
+                &running,
+                Quiesce::Unconfirmed.with_confirmation(Some(true)),
+                "quiesced",
+            ),
+            (
+                &running,
+                &running,
+                Quiesce::Unconfirmed.with_confirmation(Some(false)),
+                "quiesce-failed",
+            ),
+            (
+                &running,
+                &running,
+                Quiesce::Unconfirmed.with_confirmation(None),
+                "not-quiesced",
+            ),
+            (
+                &running,
+                &running,
+                Quiesce::Failed.with_confirmation(Some(true)),
+                "quiesce-failed",
+            ),
+            (
+                &running,
+                &running,
+                Quiesce::NotRequested,
+                "running-unquiesced",
+            ),
+            (&absent, &absent, Quiesce::NotRequested, "running-no-tools"),
+            (&stopped, &stopped, Quiesce::NotRequested, "tools-stopped"),
+            (
+                &unknown_tools,
+                &unknown_tools,
+                Quiesce::NotRequested,
+                "running-unquiesced",
+            ),
+            (
+                &running,
+                &absent,
+                Quiesce::NotRequested,
+                "running-unquiesced",
+            ),
+            (&off, &running, Quiesce::NotRequested, "not-quiesced"),
+            (&running, &off, Quiesce::Confirmed, "not-quiesced"),
+            (&suspended, &off, Quiesce::NotRequested, "not-quiesced"),
+            (&off, &missing, Quiesce::NotRequested, "not-quiesced"),
+            (
+                &unknown_power,
+                &unknown_power,
+                Quiesce::NotRequested,
+                "not-quiesced",
+            ),
+        ];
+        let mut stale = running.clone();
+        stale["runtime"]["powerState"] = json!("poweredOff");
+        assert!(!SourceState::of(&stale).can_quiesce());
+        assert!(SourceState::of(&running).can_quiesce());
+        for (before, after, quiesce, expected) in cases {
+            let capture = Capture {
+                before: SourceState::of(before),
+                after: SourceState::of(after),
+                quiesce,
+            };
+            let mut meta = json!({});
+            capture.write_meta(&mut meta);
+            assert_eq!(meta["consistency"], expected, "{before} to {after}");
+            assert_eq!(meta["source_power_before"], before["runtime"]["powerState"]);
+            assert_eq!(meta["source_power_after"], after["runtime"]["powerState"]);
+        }
+    }
+
+    #[test]
+    fn powered_off_clone_does_not_decide_source_consistency() {
+        use crate::testdir::{TempDir, stub};
+
+        let dir = TempDir::new("clone-capture");
+        let bin = dir.join("govc");
+        stub(
+            &bin,
+            r#"#!/bin/sh
+case "$1:$2:$3" in
+    vm.info:-json:source)
+        if [ -f "$CAPTURE_DIR/cloned" ]; then
+            cat "$CAPTURE_DIR/after"
+        else
+            cat "$CAPTURE_DIR/before"
+        fi ;;
+    vm.info:-json:zz-clone) printf '{"virtualMachines":[]}\n' ;;
+    ls:-L:HostSystem:host-1017) printf '/host\n' ;;
+    vm.clone:-vm:source)
+        [ "$4" = '-on=false' ] && touch "$CAPTURE_DIR/cloned" ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
+        let mut before = sample();
+        before["runtime"]["powerState"] = json!("poweredOn");
+        before["guest"] = json!({"toolsVersionStatus2": "guestToolsNotInstalled"});
+        let mut after = before.clone();
+        after["runtime"]["powerState"] = json!("poweredOff");
+        for (name, info) in [("before", before), ("after", after)] {
+            std::fs::write(
+                dir.join(name),
+                json!({"virtualMachines": [info]}).to_string(),
+            )
+            .unwrap();
+        }
+        let env = BTreeMap::from([("CAPTURE_DIR".into(), dir.display().to_string())]);
+        let g = Govc::fake(&bin.to_string_lossy(), env);
+        let cloned = g.clone_off("source", "zz-clone").unwrap();
+        let mut meta = json!({});
+        cloned.capture.write_meta(&mut meta);
+        assert!(dir.join("cloned").exists());
+        assert_eq!(meta["source_power_before"], "poweredOn");
+        assert_eq!(meta["source_power_after"], "poweredOff");
+        assert_eq!(meta["consistency"], "not-quiesced");
     }
 
     #[test]

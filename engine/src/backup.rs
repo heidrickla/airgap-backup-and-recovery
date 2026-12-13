@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::exec::{self, LOCAL, Spec};
-use crate::govc::{Govc, Hardware, VmPlace};
+use crate::govc::{ClonedVm, Govc, Hardware};
 use crate::hash::HashBackend;
 use crate::hashsel::{self, Plan};
 use crate::journal::{self, Journal, Resource};
@@ -42,7 +42,7 @@ pub struct VmResult {
     /// Bytes per second the disk download delivered.
     pub ingest_bytes_per_s: f64,
     pub hash_backend: String,
-    /// `quiesced` or `crash`; none when the run failed.
+    /// Source consistency at capture. None when the run failed.
     pub consistency: Option<String>,
     /// How the disks were read: `hotadd`, `nbdssl`, `http-range` or `clone-download`.
     pub transport: Option<String>,
@@ -66,8 +66,12 @@ fn current_step() -> String {
 /// A snapshot's consistency and read transport in the dashboard's words.
 pub fn labels(meta: &Value) -> (String, String) {
     let consistency = match meta["consistency"].as_str() {
-        Some("quiesced") => "quiesced",
-        _ => "crash",
+        Some(
+            value @ ("powered-off" | "suspended" | "quiesced" | "running-no-tools"
+            | "tools-stopped" | "quiesce-failed" | "running-unquiesced" | "not-quiesced"),
+        ) => value,
+        Some("crash" | "crash-consistent") => "crash",
+        _ => "not-quiesced",
     };
     let transport = meta["read_via"]
         .as_str()
@@ -811,7 +815,7 @@ fn backup_vm(
     }
     let clone = format!("{CLONE_PREFIX}{vm}");
     log(&format!(
-        "{vm}: cloning to {clone} (powered off, crash consistent)"
+        "{vm}: cloning to {clone} with clone power-on disabled"
     ));
     let clone_res = Resource::Vm {
         name: clone.clone(),
@@ -820,7 +824,7 @@ fn backup_vm(
     step("full clone download");
     let result = g
         .clone_off(vm, &clone)
-        .and_then(|place| snapshot_clone(g, repo, vm, &clone, &place, run, plan));
+        .and_then(|cloned| snapshot_clone(g, repo, vm, &clone, &cloned, run, plan));
     log(&format!("{vm}: destroying {clone}"));
     match g.destroy_if_present(&clone) {
         Ok(_) => journal::release(&clone_res, "destroyed"),
@@ -894,10 +898,11 @@ fn snapshot_clone(
     repo: &mut Repo,
     vm: &str,
     clone: &str,
-    place: &VmPlace,
+    cloned: &ClonedVm,
     run: &str,
     plan: &Plan,
 ) -> Res<(String, IngestStats, f64)> {
+    let place = &cloned.place;
     let info = g
         .vm_info(clone)?
         .ok_or_else(|| format!("clone {clone} vanished"))?;
@@ -987,21 +992,22 @@ fn snapshot_clone(
         } else {
             0.0
         };
+        let mut meta = json!({
+            "hardware": hw,
+            "source_host": place.host_path,
+            "source_datastore": place.datastore,
+            "blake3": whole,
+            "stats": st,
+            "ingest_bytes_per_s": rate,
+            "hash_backend": plan.name(),
+            "read_via": "clone-download",
+        });
+        cloned.capture.write_meta(&mut meta);
         let snap = Snapshot {
             vm: vm.to_string(),
             run: run.to_string(),
             time: rfc3339(unix_now()),
-            meta: json!({
-                "hardware": hw,
-                "source_host": place.host_path,
-                "source_datastore": place.datastore,
-                "blake3": whole,
-                "stats": st,
-                "ingest_bytes_per_s": rate,
-                "hash_backend": plan.name(),
-                "consistency": "crash-consistent",
-                "read_via": "clone-download",
-            }),
+            meta,
             files,
         };
         Ok((snap, rate))
@@ -1370,10 +1376,31 @@ mod tests {
             ),
             ("crash".to_string(), "http-range".to_string())
         );
+        for current in [
+            "powered-off",
+            "suspended",
+            "quiesced",
+            "running-no-tools",
+            "tools-stopped",
+            "quiesce-failed",
+            "running-unquiesced",
+            "not-quiesced",
+        ] {
+            assert_eq!(
+                labels(&json!({"consistency": current, "read_via": "nbdssl"})),
+                (current.to_string(), "nbdssl".to_string())
+            );
+        }
         assert_eq!(
-            labels(&json!({})),
+            labels(&json!({"consistency": "crash"})),
             ("crash".to_string(), "clone-download".to_string())
         );
+        for unknown in [json!({}), json!({"consistency": "unrecognized"})] {
+            assert_eq!(
+                labels(&unknown),
+                ("not-quiesced".to_string(), "clone-download".to_string())
+            );
+        }
     }
 
     #[test]
