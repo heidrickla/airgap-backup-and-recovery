@@ -475,6 +475,12 @@ pub fn restore(
             failed.display()
         ));
     }
+    // The converter needed .work paths. Preserve its source hardware record
+    // with paths that resolve once this directory takes its published name.
+    if converting {
+        fs::write(work.join("domain.xml"), domain_xml(&name, &hw, &done)?)
+            .map_err(|e| format!("publish domain.xml: {e}"))?;
+    }
     let n = notes(vm, &snap.run, &hw, converting, version.as_deref());
     fs::write(
         work.join("kvm.json"),

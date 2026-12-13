@@ -216,6 +216,14 @@ fn a_marked_vm_is_converted_once_and_only_then_takes_its_name() {
     assert_eq!(notes["converted"], true);
     assert_eq!(notes["disk_bus"], BLOCK_DRIVER);
     assert_eq!(notes["virt_v2v"], "virt-v2v-in-place 2.6.0");
+    // The converter ran against the private work paths, but a published XML
+    // must point at the files that still exist after the atomic rename.
+    let xml = fs::read_to_string(done.join("domain.xml")).unwrap();
+    assert!(!xml.contains(&work.to_string_lossy().to_string()));
+    for index in 0..w.images.len() {
+        let path = done.join(format!("disk{index}.raw"));
+        assert!(xml.contains(&format!("source file='{}'", esc(&path.to_string_lossy()))));
+    }
     assert!(
         !done.join("v2v-tmp").exists(),
         "the overlay directory is removed"
