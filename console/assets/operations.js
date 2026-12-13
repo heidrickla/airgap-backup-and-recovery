@@ -138,7 +138,23 @@ async function operationLog(details) {
   } catch(e) { box.textContent=e.message; }
 }
 
+function opFocusKey(control) {
+  if (control.id) return control.id;
+  const {group,operation}=control.dataset;
+  if (group != null) return JSON.stringify(["group",group]);
+  if (operation != null) {
+    const item=OPS.items[Number(operation)];
+    if (item) return JSON.stringify(["operation",item.group,item.label,item.search]);
+  }
+  const id=control.closest("[data-log]")?.dataset.log;
+  return id ? JSON.stringify(["log",id,control.tagName,control.getAttribute("href")]) : null;
+}
+
 function renderOperations(d) {
+  irRefreshView($("v-operations"),opFocusKey,$("op-search"),()=>paintOperations(d));
+}
+
+function paintOperations(d) {
   OPS.items=operationEntries(d);
   renderOperationCards();
   const history=$("op-history");

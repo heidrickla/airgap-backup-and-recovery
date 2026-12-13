@@ -46,6 +46,36 @@ function irDialog(title, fields, label, submit) {
   dlg.showModal();
 }
 
+const IR_REFRESH = new WeakMap();
+
+function irRefreshView(view, keyFor, fallback, paint) {
+  const dialog = document.querySelector("dialog[open]");
+  if (dialog) {
+    // An open dialog's focus return target belongs to the existing view.
+    const pending = IR_REFRESH.get(view);
+    if (pending?.dialog === dialog) {
+      pending.paint = paint;
+      return;
+    }
+    const refresh = {dialog,paint};
+    IR_REFRESH.set(view,refresh);
+    dialog.addEventListener("close", () => {
+      if (IR_REFRESH.get(view) !== refresh) return;
+      IR_REFRESH.delete(view);
+      if (!view.hidden) irRefreshView(view,keyFor,fallback,refresh.paint);
+    }, {once:true});
+    return;
+  }
+  IR_REFRESH.delete(view);
+  const active = document.activeElement;
+  const key = view.contains(active) ? keyFor(active) : null;
+  paint();
+  if (key == null || document.activeElement === active) return;
+  const controls = [...view.querySelectorAll("button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),summary,[tabindex]")];
+  const next = controls.find(control => keyFor(control) === key && control.getClientRects().length);
+  (next || fallback).focus({preventScroll:true});
+}
+
 function manualVmBackup(vm, action, source) {
   const transport = [["auto","Automatic"],["vadp","VMware snapshot (VADP)"],["clone","Clone"]];
   const via = [["auto","Automatic"],["hotadd","HotAdd proxy"],["nbdssl","NBDSSL"],["http","HTTP reader"]];
@@ -337,6 +367,7 @@ function ivRefreshTable(focus) {
   $("iv-page").innerHTML=`<small>${rows.length?start+1:0}–${start+page.length} of ${rows.length} objects</small>`+
     (rows.length>PAGE_SIZE?`<div class="infra-tools"><button data-iv="prev"${start?"":" disabled"}>Previous</button><button data-iv="next"${start+page.length>=rows.length?" disabled":""}>Next</button></div>`:"");
   const expanded=$("iv-detail").querySelector("details")?.open;
+  $("iv-detail").dataset.object=details?.key || "";
   $("iv-detail").innerHTML=ivDetails(details);
   if (expanded && $("iv-detail").querySelector("details")) $("iv-detail").querySelector("details").open=true;
   if (details && !selected) IV.selected=details.key;
@@ -344,15 +375,29 @@ function ivRefreshTable(focus) {
   if (focus || focused) $("iv-list").querySelector("button.current")?.focus({preventScroll:true});
 }
 
+function ivFocusKey(control) {
+  const {row,scope,fold,iv,jobId}=control.dataset;
+  if (row != null) return JSON.stringify(["row",row]);
+  if (scope != null) return JSON.stringify(["scope",scope]);
+  if (fold != null) return JSON.stringify(["fold",fold]);
+  const detail=control.closest("#iv-detail");
+  const detailControl=iv || control.id || (control.tagName === "SUMMARY" ? "identity" : null);
+  if (detail && detailControl) return JSON.stringify(["detail",detail.dataset.object,detailControl,jobId]);
+  if (iv && control.closest("#iv-source")) return JSON.stringify(["source",IV.scope,iv]);
+  return control.id || null;
+}
+
 function renderInventory(d) {
+  irRefreshView($("v-inventory"),ivFocusKey,$("iv-search"),()=>paintInventory(d));
+}
+
+function paintInventory(d) {
   const sources=ivIndex(d), loads=IV.rows.filter(r=>r.workload);
   const points=loads.filter(r=>r.history.length).length;
   if (!IV.tree.has(IV.scope)) IV.scope="";
   $("iv-summary").textContent=`${sources.length} sources · ${loads.length} workloads · ${points} with recovery points · ${loads.length-points} without a known point`;
   if (d.infrastructure?.error) ivNotice(d.infrastructure.error,true);
   const tree=$("iv-tree"),scroll=tree.parentElement.scrollTop;
-  const active=document.activeElement;
-  const navId=tree.contains(active)?active.dataset:null;
   tree.innerHTML=ivBranch({key:"",kind:"all",name:"All sources",count:loads.length,children:[]})+
     Object.entries(PLATFORMS).map(([kind,name])=>{
       const group=sources.filter(s=>s.platform===kind);
@@ -368,7 +413,6 @@ function renderInventory(d) {
   $("iv-scope-select").innerHTML=irOptions(mobile);
   $("iv-scope-select").value=IV.scope;
   tree.parentElement.scrollTop=scroll;
-  if(navId) [...tree.querySelectorAll("button")].find(b=>b.dataset.scope===navId.scope && b.dataset.fold===navId.fold)?.focus({preventScroll:true});
   $("iv-source").innerHTML=ivSource(IV.tree.get(IV.scope),sources);
   $("iv-export").disabled=!IV.rows.length;
   ivRefreshTable(false);

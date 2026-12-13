@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
 import { withDestinations, testDestinations } from "./destinations.mjs";
+import { testRefreshFocus } from "./refresh-focus.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -630,6 +631,7 @@ async function main() {
   await testJobs(controls);
   overview=withDestinations(overview);
   await testDestinations(controls);
+  await testRefreshFocus(controls);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;
