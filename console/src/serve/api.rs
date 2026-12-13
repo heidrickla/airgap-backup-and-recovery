@@ -803,6 +803,9 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     let g = gather().await;
     let mut doc = overview_doc(&g, who);
     doc["backup_progress"] = json!(backup_progress(&g, CONSOLE_CONFIG, BACKUP_PROGRESS));
+    doc["infrastructure"] = crate::sources::view();
+    doc["maintenance"] = crate::maintenance::menu(&g.inv);
+    doc["media"] = crate::media::menu(&g.inv);
     doc
 }
 

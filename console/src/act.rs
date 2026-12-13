@@ -64,6 +64,18 @@ pub fn log_path(id: &str) -> String {
     format!("{RESULTS}/{id}.log")
 }
 
+/// The inventory timer can run during a multi-hour restore. Never offer a
+/// partially written directory for discard, and recheck before removal.
+pub fn stage_finished(id: &str) -> bool {
+    validate::id_ok(id)
+        && std::fs::read(result_path(id))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ActResult>(&b).ok())
+            .is_some_and(|r| {
+                r.id == id && r.finished.is_some() && matches!(r.state.as_str(), "ok" | "failed")
+            })
+}
+
 fn save(r: &ActResult) {
     let gid = sys::gid_of(GROUP);
     let body = serde_json::to_vec_pretty(r).unwrap_or_default();
@@ -186,7 +198,10 @@ pub fn main(id: Option<&String>) -> ExitCode {
             | Action::StageVcenter { .. }
             | Action::Discard { .. }
             | Action::DeployVm { .. }
+            | Action::Media { .. }
+            | Action::InventoryBackup { .. }
             | Action::EngineBackup { .. }
+            | Action::EngineMount { .. }
             | Action::EngineUnmount { .. }
             | Action::WorkerTest { .. }
             | Action::EnableCbt { .. }
@@ -361,7 +376,11 @@ pub fn stream(c: &mut Command, log: &mut Log) -> Result<(), String> {
     stream_redacted(c, log, &[])
 }
 
-fn stream_redacted(c: &mut Command, log: &mut Log, secrets: &[String]) -> Result<(), String> {
+pub(crate) fn stream_redacted(
+    c: &mut Command,
+    log: &mut Log,
+    secrets: &[String],
+) -> Result<(), String> {
     let prog = c.get_program().to_string_lossy().to_string();
     let mut child = c
         .stdin(Stdio::null())
@@ -507,6 +526,16 @@ fn execute(
 ) -> Result<String, String> {
     let id = req.id.as_str();
     match &req.action {
+        Action::Maintenance { task, .. } => task.execute(log),
+        Action::Media { task, .. } => task.execute(id, log, res),
+        Action::Workstation { source, task } => {
+            crate::workstation_ops::send(&crate::sources::workstation(source, task)?, id, task)
+        }
+        Action::InventoryRegister { .. }
+        | Action::InventoryAdd { .. }
+        | Action::InventoryRescan { .. }
+        | Action::InventoryRemove { .. }
+        | Action::InventoryBackup { .. } => crate::sources::execute(id, &req.action, log),
         Action::Run { job } => run_job(job, log),
         Action::VerifyVm { vm, point } => {
             let env = sys::rclone_env()?;
@@ -709,6 +738,9 @@ fn execute(
             Ok(format!("decrypted {archive} into {dir}"))
         }
         Action::Discard { stage } => {
+            if !stage_finished(stage) {
+                return Err("Wait for the staging action to finish".into());
+            }
             let dir = format!("{RESTORE}/{stage}");
             std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {dir}: {e}"))?;
             Ok(format!("removed {dir}"))
@@ -782,6 +814,7 @@ fn execute(
         }
         Action::HaRollback { rev, path, .. } => ha_rollback(id, rev, path, log),
         Action::EngineBackup { .. }
+        | Action::EngineMount { .. }
         | Action::EngineVerify { .. }
         | Action::EngineBrowse { .. }
         | Action::EngineFetch { .. }

@@ -1,0 +1,174 @@
+//! Import the entire property view, including VMs with no backup. Never fetch guest
+//! environment, extraConfig, annotations or other unrelated VM properties.
+use super::{Object, Platform, Res, collect::Scan};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+struct Update {
+    obj: Reference,
+    #[serde(rename = "changeSet")]
+    changes: Vec<Change>,
+    #[serde(rename = "missingSet", default)]
+    missing: Vec<Value>,
+}
+#[derive(Deserialize)]
+struct Reference {
+    #[serde(rename = "type")]
+    kind: String,
+    value: String,
+}
+#[derive(Deserialize)]
+struct Change {
+    name: String,
+    #[serde(default)]
+    val: Value,
+}
+
+fn rows(raw: &str) -> Res<Vec<(Reference, Value)>> {
+    serde_json::Deserializer::from_str(raw)
+        .into_iter::<Update>()
+        .map(|result| {
+            let r = result.map_err(|_| "Invalid VMware property response")?;
+            if !r.missing.is_empty() {
+                return Err("VMware could not read all requested properties".into());
+            }
+            let values = r
+                .changes
+                .into_iter()
+                .map(|c| (c.name, c.val))
+                .collect::<serde_json::Map<_, _>>();
+            Ok((r.obj, Value::Object(values)))
+        })
+        .collect()
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn item(r: Reference, v: &Value, kind: &str, parent: Option<String>) -> Res<Object> {
+    Ok(Object {
+        id: r.value,
+        kind: kind.into(),
+        parent,
+        name: text(&v["name"]).ok_or("Unnamed VMware object")?,
+        ..Object::default()
+    })
+}
+
+fn datacenter(mut p: Option<String>, parents: &BTreeMap<String, String>) -> Res<Option<String>> {
+    for _ in 0..64 {
+        match p.as_ref().and_then(|id| parents.get(id)) {
+            Some(next) => p = Some(next.clone()),
+            None => return Ok(p),
+        }
+    }
+    Err("Invalid VMware folder hierarchy".into())
+}
+
+pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>) -> Res<Scan> {
+    let about: Value = serde_json::from_str(&run(&["about", "-json"])?)
+        .map_err(|_| "Invalid VMware server description")?;
+    let mut instance = match (platform, about["about"]["apiType"].as_str()) {
+        (Platform::Vcenter, Some("VirtualCenter")) => {
+            Some(text(&about["about"]["instanceUuid"]).ok_or("Missing vCenter instance UUID")?)
+        }
+        (Platform::Esxi, Some("HostAgent")) => None,
+        _ => return Err("The endpoint type does not match the selected VMware connection".into()),
+    };
+    let get = |kind: &str, props: &[&str]| {
+        let mut args = vec!["object.collect", "-json", "-type", kind, "/", "name"];
+        args.extend_from_slice(props);
+        rows(&run(&args)?)
+    };
+    let mut objects = Vec::new();
+    let mut parents = BTreeMap::new();
+    if platform == Platform::Vcenter {
+        for (r, v) in get("d", &[])? {
+            objects.push(item(r, &v, "datacenter", None)?);
+        }
+        for (r, v) in get("f", &["parent"])? {
+            if let Some(p) = text(&v["parent"]["value"]) {
+                parents.insert(r.value, p);
+            }
+        }
+        for (r, v) in get("r", &["parent"])? {
+            let p = datacenter(text(&v["parent"]["value"]), &parents)?;
+            if r.kind == "ClusterComputeResource" {
+                objects.push(item(r, &v, "cluster", p)?);
+            } else if let Some(p) = p {
+                parents.insert(r.value, p);
+            }
+        }
+    }
+    let hosts = get(
+        "h",
+        &[
+            "parent",
+            "hardware.systemInfo.uuid",
+            "runtime.connectionState",
+            "hardware.memorySize",
+            "hardware.cpuInfo.numCpuThreads",
+            "summary.config.product.fullName",
+        ],
+    )?;
+    if platform == Platform::Esxi && hosts.len() != 1 {
+        return Err("Expected one standalone ESXi host".into());
+    }
+    for (r, v) in hosts {
+        let p = if platform == Platform::Esxi {
+            None
+        } else {
+            datacenter(text(&v["parent"]["value"]), &parents)?
+        };
+        let mut host = item(r, &v, "host", p)?;
+        host.state = text(&v["runtime.connectionState"]);
+        host.identity = text(&v["hardware.systemInfo.uuid"]);
+        host.os = text(&v["summary.config.product.fullName"]);
+        host.memory_bytes = v["hardware.memorySize"].as_u64();
+        host.cpu = v["hardware.cpuInfo.numCpuThreads"].as_u64();
+        if platform == Platform::Esxi {
+            instance = Some(host.identity.clone().ok_or("Missing ESXi hardware UUID")?);
+        }
+        objects.push(host);
+    }
+    for (r, v) in get(
+        "m",
+        &[
+            "runtime.host",
+            "runtime.powerState",
+            "config.uuid",
+            "config.template",
+            "summary.config.numCpu",
+            "summary.config.memorySizeMB",
+            "summary.config.guestFullName",
+            "summary.guest.ipAddress",
+            "summary.storage.committed",
+        ],
+    )? {
+        let kind = match v["config.template"].as_bool() {
+            Some(false) => "vm",
+            Some(true) => "template",
+            None => "vm",
+        };
+        let mut vm = item(r, &v, kind, text(&v["runtime.host"]["value"]))?;
+        vm.state = text(&v["runtime.powerState"]);
+        if v["config.template"] == false {
+            vm.identity = text(&v["config.uuid"]).map(|s| s.to_ascii_lowercase());
+        }
+        vm.address = text(&v["summary.guest.ipAddress"]);
+        vm.os = text(&v["summary.config.guestFullName"]);
+        vm.cpu = v["summary.config.numCpu"].as_u64();
+        vm.memory_bytes = v["summary.config.memorySizeMB"]
+            .as_u64()
+            .and_then(|n| n.checked_mul(1 << 20));
+        vm.disk_bytes = v["summary.storage.committed"].as_u64();
+        objects.push(vm);
+    }
+    Ok(Scan { instance, objects })
+}

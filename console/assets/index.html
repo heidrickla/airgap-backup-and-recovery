@@ -297,6 +297,140 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 .backup-progress-note.warn{color:var(--amber)}
 @media(max-width:850px){.backup-progress-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}}
 @media(max-width:400px){.backup-progress-row{grid-template-columns:minmax(0,1fr)}}
+/* Infrastructure and operations */
+.views{flex-wrap:wrap}
+header{column-gap:14px}
+.views button.nav{letter-spacing:.09em;padding:8px 11px}
+.infra{font:14px/1.45 var(--sans);--readable:#9bafc2;--edge:rgba(139,192,223,.16);overflow-wrap:anywhere}
+.infra :is(h1,h2,h3,p){margin:0}
+.infra h1{font:600 26px/1.3 var(--sans);letter-spacing:-.025em}
+.infra h2,.infra h3{font:600 16px/1.35 var(--sans);color:var(--text);text-transform:none;letter-spacing:0}
+.infra p,.infra small{font:13px/1.5 var(--sans);color:var(--readable)}
+.infra .ir-warn,.infra .ir-amber{color:var(--amber)}
+.infra .ir-good{color:var(--teal)}
+.infra .ir-alert{color:#ff8496}
+.infra-top,.ir-row,.infra-tools,.iv-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ir-row,.infra-top{justify-content:space-between}
+.infra-top{padding:8px 0 19px}
+.infra-top p{margin-top:4px}
+.infra :is(input[type=search],input[type=text],textarea,select){font:13px/1.45 var(--sans);padding:9px 11px;color:var(--text);background:#0a121b;border:1px solid var(--line2);border-radius:7px;width:100%;min-width:0;max-width:100%;color-scheme:dark}
+.infra input[type=search]{max-width:340px}
+.infra textarea{resize:vertical}
+.infra button{display:inline-flex;gap:7px;align-items:center;justify-content:center;text-transform:none;font:600 13px/1.4 var(--sans);letter-spacing:0;white-space:normal;max-width:100%;padding:8px 12px;border-radius:7px}
+.infra button.g{color:var(--readable);border-color:var(--edge)}
+.infra button.ir-primary{color:#001923;background:var(--cyan);border-color:var(--cyan)}
+.infra button.ir-primary:hover{background:#9cefff}
+.infra :focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.ir-panel{background:var(--panel);border:1px solid var(--edge);border-radius:12px;min-width:0;overflow:hidden}
+.ir-cap,.iv-col{color:var(--readable);font:600 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:.11em}
+.ir-cap{padding:17px 16px 13px}
+.iv-shell{display:grid;grid-template-columns:minmax(215px,20%) minmax(0,1fr) minmax(264px,23%);gap:14px;align-items:start}
+.iv-left{padding-bottom:10px}
+.iv-left,.iv-detail{position:sticky;top:12px;max-height:calc(100vh - 28px);overflow-y:auto}
+.ir-icon{width:17px;height:17px;color:var(--cyan);flex-shrink:0}
+.iv-branch{display:flex;align-items:center;margin:1px 7px;border-radius:7px}
+.iv-branch:hover,.iv-table button:hover,.infra button.ir-item:hover{background:rgba(130,176,204,.07)}
+.iv-branch.current,.iv-table button.current,.infra button.ir-item.current{background:rgba(63,216,255,.105);color:var(--cyan);box-shadow:inset 2px 0 var(--cyan)}
+.iv-branch button,.iv-table button,.infra button.ir-item{justify-content:flex-start;text-align:left;background:none;border:0;box-shadow:none;color:inherit;min-width:0;font-weight:500}
+.iv-branch button{padding:9px 5px;flex:1}
+.iv-branch button.iv-exp,.iv-exp{flex:0 0 22px;padding:0;color:var(--readable);min-height:34px;justify-content:center}
+.iv-branch button.iv-exp svg{width:13px;transition:transform .1s}
+.iv-branch button[aria-expanded=true] svg{transform:rotate(90deg)}
+.iv-branch small{margin-left:auto;font:11px var(--mono);color:var(--readable)}
+.iv-branch button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.iv-group{border-top:1px solid var(--edge);padding-top:9px;margin-top:9px}
+.iv-group .ir-cap{padding:4px 15px 7px;font-size:10px}
+#iv-source,.iv-detail{padding:17px}
+#iv-source .infra-tools{gap:7px}
+#iv-source .infra-tools button,#iv-page button{padding:6px 10px;font-size:12px}
+#iv-source small{display:block;margin-top:6px}
+.iv-toolbar{padding:0 16px 14px}
+.iv-toolbar #iv-search{flex:2 1 180px;max-width:none}
+.iv-toolbar select{flex:1 1 140px}
+.iv-table .iv-col,.iv-table button{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr) minmax(0,.86fr) minmax(0,1.12fr);align-items:center;gap:10px;padding:11px 15px}
+.iv-table button{width:100%;border-radius:0;border-top:1px solid var(--edge);font:13px/1.4 var(--sans);min-height:55px}
+.iv-table button:focus-visible{outline-offset:-3px}
+.iv-table .iv-col{font-size:10px;background:rgba(3,10,17,.45)}
+.iv-table button>span{min-width:0}
+.iv-table small,.iv-detail small{font-size:12px}
+.iv-id{display:flex;align-items:center;gap:9px}
+.iv-id b{font-weight:600}
+.iv-id small,.iv-table button>span:last-child small{display:block}
+#iv-scope-select{display:none}
+.iv-detail .infra-tools:empty{display:none}
+.iv-detail .ir-back{display:none}
+@media(max-width:1460px){.views{order:5;width:100%;border-top:1px solid var(--line);padding-top:10px}}
+.ir-state{font-size:12px}
+.ir-state::before{content:"";display:inline-block;width:6px;height:6px;vertical-align:2px;border-radius:50%;background:currentColor;margin-right:6px}
+.iv-detail h2{font-size:19px;margin:4px 0}
+.iv-detail .ir-cap{padding:0}
+.iv-detail .iv-id{align-items:flex-start}
+.iv-detail .iv-id .ir-icon{width:28px;height:28px;margin-top:4px}
+.iv-detail dl,.op-facts{display:grid;grid-template-columns:minmax(0,.72fr) minmax(0,1.3fr);gap:8px 10px;font-size:13px}
+.iv-detail dt,.op-facts dt{color:var(--readable)}
+.iv-detail dd,.op-facts dd{margin:0;text-align:right}
+.iv-detail .infra-tools{gap:7px;margin:13px 0}
+.iv-detail h3{margin-bottom:9px;font-size:14px}
+.ir-cut{border-top:1px solid var(--edge);padding-top:16px;margin-top:16px}
+.ir-cut p{margin:5px 0}
+#iv-notice,.ir-note{padding:12px 15px;background:rgba(63,216,255,.06);border:1px solid var(--edge);border-radius:8px;margin-bottom:12px}
+#iv-page{padding:12px 16px;border-top:1px solid var(--edge)}
+.ir-empty{text-align:center;padding:42px 20px}
+.ir-empty p{margin:8px auto 15px;max-width:450px}
+#ir-dialog{width:500px;padding:22px;max-height:90dvh}
+#ir-dialog h2{font-size:20px}
+#ir-fields{display:grid;gap:14px;margin:13px 0 21px;min-width:0}
+#ir-fields>*{min-width:0}
+#ir-dialog label{display:block;font-size:13px}
+#ir-dialog label :is(input:not([type=checkbox]),select,textarea){display:block;margin-top:5px}
+#ir-dialog input[type=checkbox]{accent-color:var(--cyan)}
+#ir-dialog .infra-tools{justify-content:flex-end}
+#ir-dialog .ir-warn{margin-bottom:12px}
+.infra pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--mono);color:var(--text);background:#070e16;border-radius:7px;padding:12px;max-height:350px;overflow:auto}
+.infra details summary{cursor:pointer;color:var(--cyan);font-size:13px}
+#op-nav{gap:7px}
+#op-nav button[aria-pressed=true]{background:rgba(63,216,255,.12);color:var(--cyan);border-color:var(--cyan)}
+#op-tools{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));margin:16px 0 22px}
+.op-card{padding:17px;display:flex;flex-direction:column;align-items:start;gap:9px}
+.op-card .ir-cap{padding:0;color:var(--cyan)}
+.op-card p{flex:1}
+#v-operations section .ir-row{padding:14px 17px}
+.op-history-entry{border-top:1px solid var(--edge);padding:13px 17px}
+.op-history-entry summary{display:grid;grid-template-columns:120px minmax(0,1fr) 95px;align-items:center;gap:9px}
+.op-history-entry summary b{font-weight:500}
+.op-history-entry summary span:last-child{text-align:right}
+.op-history-entry p{margin-top:8px}
+@media(max-width:1210px){
+  .iv-shell{grid-template-columns:215px minmax(0,1fr)}
+  .iv-detail{grid-column:2;max-height:none;position:static}
+  .iv-left{grid-row:span 2}
+  .iv-detail .ir-back{display:inline-flex;margin-top:12px}
+}
+@media(max-width:880px){
+  .iv-shell{grid-template-columns:minmax(0,1fr);gap:10px}
+  .iv-left,.iv-detail{grid-column:1;grid-row:auto;position:static}
+  .iv-left{display:flex;align-items:center;padding:10px}
+  .iv-left .ir-cap{padding:0 12px 0 3px}
+  #iv-scope-select{display:block}
+  #iv-tree{display:none}
+  .infra-top{padding-top:0}
+}
+@media(max-width:610px){
+  .views{gap:5px}
+  .views button.nav{padding:8px 6px;font-size:10px;letter-spacing:0;flex:auto}
+  .views button.nav#nav-home::before{content:none}
+  .views{flex-wrap:nowrap;overflow:auto}
+  .iv-detail .infra-tools button{min-height:40px}
+  .iv-table .iv-col{display:none}
+  .iv-table button{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);padding:12px;gap:4px 12px}
+  .iv-table button>span:nth-child(even){text-align:right}
+  .iv-table button>span:nth-child(2){grid-row:2;grid-column:1;text-align:left;font-size:12px;color:var(--readable)}
+  .iv-table button>span:nth-child(3){grid-column:2;grid-row:1;text-align:right}
+  .iv-table button>span:nth-child(4){font-size:12px}
+  .op-history-entry summary{grid-template-columns:1fr 85px}
+  .op-history-entry summary b{grid-column:span 2;grid-row:2}
+  .op-history-entry summary span:last-child{grid-row:1;grid-column:2}
+}
 </style>
 </head>
 <body>
@@ -311,8 +445,10 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <span class="pill ok" id="status"><span class="live">&#9679;</span> Loading</span>
   <nav class="views" aria-label="Pages">
     <button class="nav home" id="nav-home" data-view="home" hidden title="Back to the dashboard">Home</button>
+    <button class="nav" id="nav-inventory" data-view="inventory" title="Servers and workloads">Inventory</button>
     <button class="nav" id="nav-protect" data-view="protect" title="Back up a VM or run a backup job now">Protect</button>
     <button class="nav" id="nav-restore" data-view="restore" title="Verify, stage, deploy or download from a recovery point">Restore</button>
+    <button class="nav" id="nav-operations" data-view="operations" title="Jobs, repository tools and action history">Operations</button>
   </nav>
   <button class="g" id="refresh" title="Run the inventory now">Refresh</button>
   <button class="g" id="layout-reset" hidden title="Put the cards back in their default order. Press and hold a card to move it.">Reset layout</button>
@@ -477,6 +613,51 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <div class="tw"><table id="actions"></table></div>
   </div>
 </div>
+<section id="v-inventory" class="infra" aria-labelledby="infra-heading" hidden>
+  <div class="infra-top">
+    <div><h1 id="infra-heading">Inventory</h1><p id="iv-summary"></p></div>
+    <div class="infra-tools"><button class="g" id="iv-export">Export JSON</button><button class="ir-primary" id="iv-add">Add server</button></div>
+  </div>
+  <p id="iv-notice" role="status" hidden></p>
+  <div class="iv-shell">
+    <nav class="ir-panel iv-left" aria-label="Inventory sources">
+      <div class="ir-cap">Sources</div><div id="iv-tree"></div><select id="iv-scope-select" aria-label="Source or host"></select>
+    </nav>
+    <div class="ir-panel iv-main">
+      <div id="iv-source"></div>
+      <div class="iv-toolbar">
+        <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search names, hosts, or IPs" autocomplete="off">
+        <select id="iv-filter" aria-label="Filter inventory">
+          <option value="all">All workloads</option><option value="vm">Virtual machines</option><option value="server">Servers</option>
+          <option value="container">Containers</option><option value="template">Templates</option><option value="objects">All objects</option>
+          <option value="with">With recovery points</option><option value="without">No known point</option>
+        </select>
+      </div>
+      <div id="iv-list"></div><div id="iv-page" class="ir-row"></div>
+    </div>
+    <aside class="ir-panel iv-detail" id="iv-detail" aria-label="Selected object" tabindex="-1"></aside>
+  </div>
+</section>
+<section id="v-operations" class="infra" aria-labelledby="ops-heading" hidden>
+  <div class="infra-top">
+    <div><h1 id="ops-heading">Operations</h1><p>Run backup jobs, manage the store and recover data.</p></div>
+    <input type="search" aria-label="Find an operation" placeholder="Find an operation" id="op-search" autocomplete="off">
+  </div>
+  <div id="op-nav" class="infra-tools" role="group" aria-label="Operation groups"></div>
+  <div id="op-tools"></div>
+  <section class="ir-panel" aria-labelledby="op-history-title">
+    <div class="ir-row"><h2 id="op-history-title">Action history</h2><button class="g" id="op-refresh">Refresh</button></div>
+    <div id="op-history"></div>
+  </section>
+</section>
+<dialog id="ir-dialog" class="infra" aria-labelledby="ir-title">
+  <form id="ir-form" autocomplete="off">
+    <h2 id="ir-title"></h2>
+    <div id="ir-fields"></div>
+    <p id="ir-error" class="ir-warn" role="alert" hidden></p>
+    <div class="infra-tools"><button type="button" class="g" id="ir-cancel">Cancel</button><button type="submit" class="ir-primary" id="ir-ok">Continue</button></div>
+  </form>
+</dialog>
 <section id="ws" hidden>
   <div class="wstabs" role="tablist" aria-label="Protect and restore">
     <button role="tab" id="tab-protect" data-view="protect" aria-controls="pane-protect">Protect<small>create backups now</small></button>

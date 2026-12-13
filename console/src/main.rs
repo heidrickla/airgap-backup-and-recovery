@@ -19,7 +19,9 @@ mod engine;
 mod engine_act;
 mod health;
 mod inventory;
+mod maintenance;
 mod measure;
+mod media;
 mod model;
 mod parse;
 mod paths;
@@ -29,11 +31,13 @@ mod reconcile;
 mod recovery;
 mod serve;
 mod site;
+mod sources;
 mod sys;
 #[cfg(test)]
 mod testdir;
 mod timefmt;
 mod validate;
+mod workstation_ops;
 
 use std::process::ExitCode;
 
@@ -41,6 +45,17 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("serve") => serve::main(),
+        Some("workstation-request") if args.len() == 2 => workstation_ops::receive(),
+        Some("inventory-probe") if args.len() == 3 => match sources::probe(&args[2]) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("b2-metrics") => b2meta::main(),
         Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
         Some("backup-progress") => progress::command(&args[2..]),
@@ -50,7 +65,7 @@ fn main() -> ExitCode {
         Some("guest-stop") => engine_act::guest_stop(args.get(2)),
         _ => {
             eprintln!(
-                "usage: airgap-console serve | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
+                "usage: airgap-console serve | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
             );
             ExitCode::from(2)
         }

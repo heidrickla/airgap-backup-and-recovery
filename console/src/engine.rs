@@ -271,6 +271,7 @@ pub struct StoreView {
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct PointView {
+    pub media: bool,
     pub vm: String,
     pub snapshot: String,
     pub run: String,
@@ -666,7 +667,12 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
             .map(|r| r.result.clone());
     }
     let mut vms: BTreeSet<String> = inv.b2.vms.iter().map(|v| v.name.clone()).collect();
-    vms.extend(points.iter().filter(|p| p.in_store).map(|p| p.vm.clone()));
+    vms.extend(
+        points
+            .iter()
+            .filter(|p| p.in_store && !p.media)
+            .map(|p| p.vm.clone()),
+    );
     let backends = backends(files);
     EngineView {
         present: !files.json.is_empty() || !files.lines.is_empty(),
@@ -1024,6 +1030,7 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
             .iter()
             .find_map(|r| s(r, "transport").or_else(|| s(&r["meta"], "transport")));
         let p = PointView {
+            media: crate::media::non_vm_snapshot(&name),
             vm: vm.to_string(),
             snapshot: name.clone(),
             run: run.to_string(),
@@ -1395,7 +1402,7 @@ fn derived_missing(r: &Value) -> Vec<Missing> {
 
 fn readiness(v: &Value, fixes: &Value, points: &[PointView]) -> ReadinessView {
     let mut latest = BTreeMap::<&str, &str>::new();
-    for p in points.iter().filter(|p| p.in_store) {
+    for p in points.iter().filter(|p| p.in_store && !p.media) {
         let name = p.snapshot.as_str();
         latest
             .entry(&p.vm)
@@ -1751,7 +1758,7 @@ pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
     let mut vms: BTreeSet<String> = v
         .points
         .iter()
-        .filter(|p| p.in_store)
+        .filter(|p| p.in_store && !p.media)
         .map(|p| p.vm.clone())
         .collect();
     if scheduled {

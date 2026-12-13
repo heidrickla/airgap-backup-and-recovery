@@ -1,0 +1,241 @@
+// Synthetic sites only. The fixture includes overlapping object names, a
+// collecting host with no jobs, an unprotected VM, and a workstation report.
+export function withInfrastructure(overview) {
+  const d=JSON.parse(overview);
+  const server=(n,platform,label,objects,extra={})=>({
+    id:"20261117T011000-00000"+n,connection:platform+"-sample",platform,address:platform+".example.test",label,objects,
+    current:true,available:true,error:null,attempted:d.now-60,scanned:d.now-60,...extra
+  });
+  const host=(id,name,parent=null,kind="host")=>({id,parent,kind,name,state:"connected"});
+  const vm=(n,name,parent,extra={})=>({id:"vm-"+n,kind:"vm",name,parent,state:"poweredOn",cpu:n%2?4:2,
+    memory_bytes:(n%2?16:8)*1024**3,disk_bytes:n*24*1e9,address:"192.0.2."+(n+40),os:"Ubuntu Linux (64-bit)",identity:"sample-"+n,...extra});
+  const primary=(n,name,parent)=>vm(n,name,parent,{engine_vm:name,backup_type:"engine",backup_token:"fixture-"+n});
+  const points=[{run:"20261117-013008-6000e755",time:d.now-1900}];
+  const sources=[
+    server(1,"vcenter","Main site",[
+      host("dc","Datacenter",null,"datacenter"),host("cluster","Compute","dc","cluster"),
+      host("host-10","192.0.2.11","cluster"),host("host-20","192.0.2.12","cluster"),
+      primary(1,"CertManager","host-10"),primary(2,"Netbox","host-10"),primary(3,"zabbix","host-20"),
+      primary(4,"Studio","host-20"),{...primary(5,"Runner","host-20"),state:"poweredOff"}
+    ],{primary:true,connection:"primary"}),
+    server(2,"esxi","Edge server",[host("host-1","192.0.2.21"),vm(1,"Netbox","host-1")]),
+    server(3,"server","Design workstation",[{id:"server",name:"Design workstation",kind:"server",address:"design.example.test"}],
+      {report:"Design workstation",control:true,status:{fresh:true,busy:false,observed_at:d.now-30,points}}),
+    server(4,"docker","Applications",[{id:"c1",name:"web",kind:"container",state:"running",backup_type:"job",backup_token:"fixture-container"}]),
+    server(5,"proxmox","Compute lab",[host("lab1","pve-01",null,"node"),vm(8,"Build agent","lab1",{state:"running"})]),
+    server(6,"hyperv","Windows lab",[vm(9,"Windows lab",null,{os:"Windows Server",state:"Running"})]),
+  ];
+  const choices=sources.map((s,n)=>({id:"extra"+n,label:"Extra "+s.label,address:"extra"+n+".example.test",platform:s.platform}));
+  d.infrastructure={sources,choices};
+  const raw="20261117-013008_rbd-data";
+  d.engine.points.push({vm:"rbd-data",snapshot:raw,run:"20261117-013008",time:d.now-4900,in_store:true,media:true});
+  const snapshots=d.engine.points.filter(p=>p.in_store).map(p=>p.snapshot);
+  d.media={sources:[{id:"logs",label:"Archive",kind:"cephfs",ops:["cephfs-backup"],previous:[]},
+    {id:"data",label:"Shared data",kind:"rbd",ops:["image-backup"],previous:[raw]},
+    {id:"online",label:"Thin volume",kind:"lvm-online",ops:["image-online"],previous:[]},
+    {id:"offline",label:"Staged disk",kind:"offline-image",ops:["ls-image","cp-image"],previous:[]}],
+    restore:snapshots,restore_kvm:snapshots.filter(s=>s!==raw),error:null};
+  d.maintenance=[
+    {task:{op:"run-job",job:"airgap-engine-backup"},group:"Jobs",label:"Back up configured VMs",detail:"Start the backup service. Follow completion in its job history."},
+    {task:{op:"run-job",job:"airgap-engine-offsite"},group:"Jobs",label:"Copy the VM store offsite",detail:"Start the offsite service. Follow completion in its job history."},
+    {task:{op:"run-job",job:"airgap-engine-bootcheck"},group:"Jobs",label:"Boot-check configured VMs",detail:"Start the isolated recovery check for the configured machines."},
+    {task:{op:"store-verify"},group:"Store",label:"Verify whole store",detail:"Re-read every stored chunk."},
+    {task:{op:"store-gc"},group:"Store",label:"Apply retention and collect garbage",confirm:"COLLECT GARBAGE",detail:"Expire snapshots under the retention policy."},
+    {task:{op:"proxy-ensure",host:"192.0.2.11"},group:"Proxies",label:"Update proxy",detail:"Check one proxy."},
+    {task:{op:"restore-guard-check",vm:"Netbox"},group:"Diagnostics",label:"Check restore write guard",detail:"Check the write guard."},
+    {task:{op:"gpu-adapters"},group:"Diagnostics",label:"List GPU adapters",detail:"List adapters.",disabled:"No GPU present."}
+  ];
+  return JSON.stringify(d);
+}
+
+export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,pageErrors}) {
+  const errors=pageErrors().length;
+  const js=(fn)=>evaluate("("+fn.toString()+")()");
+  await evaluate('load().then(()=>go("inventory"))');
+  await check("six separate inventory types include unprotected objects and scope overlapping VM names",async()=>{
+    const result=await js(()=>{
+      const all=IV.rows.filter(r=>r.workload);
+      const overlap=all.filter(r=>r.name==="Netbox");
+      const main=all.find(r=>r.name==="Studio");
+      const pickHost=document.querySelector('[data-scope$="|host-10"]');
+      pickHost.click();
+      const count=document.querySelectorAll("#iv-list button").length;
+      const active=IV.scope;
+      $("iv-search").value="cert";
+      $("iv-search").dispatchEvent(new Event("input"));
+      const filtered=ivSearchRows().length;
+      $("iv-point").value="20261116-005413_CertManager";
+      $("iv-point").dispatchEvent(new Event("change",{bubbles:true}));
+      renderInventory(D);
+      const retained=$("iv-point").value;
+      document.querySelector('[data-iv="recover"]').click();
+      return {groups:new Set(all.map(r=>r.src.platform)).size,count,active,filtered,
+        duplicate:overlap.map(r=>[r.history.length,!!r.obj.backup_token]).sort(),
+        unprotected:main.history.length===0 && !!main.obj.backup_token,retained,selected:W.sel.engine,
+        correct:W.view==="restore" && $("rs-act").textContent.includes("Export to KVM")};
+    });
+    expect(result.groups===6 && result.count===2 && result.filtered===1 && result.duplicate[0][0]===0 &&
+      !result.duplicate[0][1] && result.duplicate[1][0]===1 && result.unprotected &&
+      result.correct && result.retained==="20261116-005413_CertManager" && result.selected===result.retained,JSON.stringify(result));
+  });
+
+  await check("keyboard selection of an older snapshot survives a fresh overview",async()=>{
+    await js(()=>{go("inventory");ivNavigate(D.infrastructure.sources[0].id);$("iv-point").focus();});
+    for(const type of ["keyDown","keyUp"]) await s("Input.dispatchKeyEvent",{type,key:"ArrowDown",code:"ArrowDown",windowsVirtualKeyCode:40,nativeVirtualKeyCode:40});
+    await sleep(75);
+    const selected=await js(async()=>{
+      const before=$("iv-point").value;
+      await load();
+      document.querySelector('[data-iv="recover"]').click();
+      return [before,W.sel.engine];
+    });
+    expect(selected.every(v=>v==="20261116-005413_CertManager"),JSON.stringify(selected));
+  });
+
+  await check("inventory backup retains the source, object, selection and manual transport",async()=>{
+    const n=posted.length;
+    await js(()=>{
+      go("inventory"); ivNavigate(D.infrastructure.sources[0].id);
+      document.querySelector('[data-row$="|vm-4"]').click();
+      document.querySelector('[data-iv="backup"]').click();
+      $("ir-transport").value="vadp"; $("ir-via").value="nbdssl"; $("ir-full").checked=true;
+      renderInventory(D);
+      $("ir-ok").click(); $("dlg-ok").click();
+    });
+    await sleep(150);
+    const a=posted[n];
+    expect(a?.kind==="inventory-backup" && a.object==="vm-4" && a.source.endsWith("000001") && a.selection==="fixture-4" &&
+      a.options.read==="nbdssl" && a.options.verify_full && a.options.transport==="vadp",JSON.stringify(a));
+  });
+
+  await check("Add server selects all platforms and separates registration from discovery",async()=>{
+    const n=posted.length;
+    const ready=await js(()=>{
+      $("iv-add").click();
+      const platforms=[...$("iv-platform").options].map(o=>o.value);
+      $("iv-platform").value="proxmox";
+      $("iv-platform").dispatchEvent(new Event("change"));
+      const choice=$("iv-connection").value;
+      $("iv-connection").value="@new";
+      $("iv-connection").dispatchEvent(new Event("change"));
+      $("iv-address").value="labs.example";
+      $("iv-id").value="labs";
+      $("iv-label").value="Lab server";
+      $("ir-ok").click();
+      return {platforms,choice};
+    });
+    await sleep(1050);
+    expect(ready.platforms.length===6 && ready.choice==="extra4" && posted[n]?.kind==="inventory-register" && posted[n].address==="labs.example" &&
+      posted[n].platform==="proxmox",JSON.stringify([ready,posted[n]]));
+    await js(()=>{
+      $("iv-add").click();
+      $("ir-ok").click();
+    });
+    await sleep(1050);
+    expect(posted[n+1]?.kind==="inventory-add" && posted[n+1]?.connection==="extra0",JSON.stringify(posted[n+1]));
+  });
+
+  await check("removing an entry requires its exact label and cancelling never submits",async()=>{
+    const n=posted.length;
+    const ok=await js(()=>{
+      ivNavigate(D.infrastructure.sources[0].id);
+      document.querySelector('[data-iv="remove"]').click();
+      const locked=$("dlg-ok").disabled;
+      $("dlg-in").value="Main site";$("dlg-in").dispatchEvent(new Event("input"));
+      const enabled=!$("dlg-ok").disabled;
+      $("dlg-no").click();
+      return locked && enabled;
+    });
+    expect(ok && posted.length===n,"confirmation guard");
+  });
+
+  await check("stale imports and reporting-only workstations cannot dispatch jobs",async()=>{
+    const r=await js(()=>{
+      const d=structuredClone(D);
+      const src=d.infrastructure.sources[0]; src.current=false; src.error="example failure";
+      for(const obj of src.objects) delete obj.backup_token;
+      IV.scope=src.id;
+      renderInventory(d);
+      const stale=$("iv-source").textContent.includes("example failure") && !document.querySelector('[data-iv="backup"]');
+      const report=d.infrastructure.sources[2]; report.control=false; IV.scope=report.id;
+      renderInventory(d);
+      const reportOnly=document.querySelector('[data-iv="tree-restore"]').disabled && document.querySelector('[data-iv="tree-backup"]').disabled;
+      ivNavigate("");return {stale,reportOnly};
+    });
+    expect(r.stale && r.reportOnly,JSON.stringify(r));
+  });
+
+  await check("workstation restore keeps its reported run and separate paths",async()=>{
+    const n=posted.length;
+    await js(()=>{
+      ivNavigate(D.infrastructure.sources[2].id);
+      document.querySelector('[data-iv="tree-restore"]').click();
+      $("ir-paths").value="home/owner/One file\nprojects/second";
+      $("ir-ok").click();$("dlg-ok").click();
+    });
+    await sleep(180);
+    const a=posted[n];
+    expect(a?.kind==="workstation" && a.source.endsWith("000003") && a.task.run==="20261117-013008-6000e755" &&
+      a.task.paths.length===2 && a.task.paths[0]==="home/owner/One file",JSON.stringify(a));
+  });
+
+  await check("media and VMware recovery stay distinct and pick the requested destination host",async()=>{
+    const n=posted.length;
+    const r=await js(()=>{
+      const media=pointsOf(D,"media")[0];
+      const separate=!pointsOf(D,"engine").some(p=>p.key===media.key) && !pointsOf(D,"files").some(p=>p.key===media.key);
+      pick("media",media.key);go("restore");
+      const controls=$("rs-act").textContent.includes("Stage stored file") && !$("rs-act").textContent.includes("KVM");
+      const vm=pointsOf(D,"engine").find(p=>p.vm==="Netbox");
+      pick("engine",vm.key,vm.vm);go("restore");
+      $("rs-act").querySelector('[data-inst="start"]').click();
+      $("ir-host").value="192.0.2.11";$("ir-ok").click();$("dlg-ok").click();
+      return separate && controls;
+    });
+    await sleep(150);
+    expect(r && posted[n]?.host==="192.0.2.11" && posted[n].snapshot==="20261117-010000_Netbox",JSON.stringify([r,posted[n]]));
+  });
+
+  await check("Operations exposes the registered media, confirmation, unavailable reason and action log",async()=>{
+    const n=posted.length;
+    const r=await js(async()=>{
+      go("operations");
+      const select=(q)=>{ $("op-search").value=q; $("op-search").dispatchEvent(new Event("input")); $("op-tools").querySelector("button").click(); };
+      select("Apply retention");
+      const guarded=$("dlg-ok").disabled && $("dlg-w").textContent==="COLLECT GARBAGE";$("dlg-no").click();
+      select("GPU adapters");
+      const reason=$("op-tools").textContent.includes("No GPU present") && $("op-tools").querySelector("button").disabled;
+      $("op-history").querySelector("summary").click();
+      await new Promise(r=>setTimeout(r,220));
+      const log=$("op-history").querySelector("pre").textContent.includes("line two");
+      select("frozen disk");$("op-base").selectedIndex=1;$("ir-ok").click();$("dlg-ok").click();
+      return {guarded,reason,log};
+    });
+    await sleep(150);
+    const a=posted[n];
+    expect(r.guarded && r.reason && r.log && a?.kind==="media" && a.task.source==="data" && a.task.previous.endsWith("_rbd-data"),JSON.stringify([r,a]));
+  });
+
+  await check("responsive inventory, operations and source forms fit at desktop and phone widths",async()=>{
+    await evaluate('ivNavigate("");$("op-search").value="";');
+    for(const w of [1440,1280,1024,900,650,390,375,320]) {
+      await s("Emulation.setDeviceMetricsOverride",{width:w,height:900,deviceScaleFactor:1,mobile:w<600});
+      for(const view of ["inventory","operations"]) {
+        await evaluate("go("+JSON.stringify(view)+")");await sleep(80);
+        const sizes=await js(()=>{
+          const overflow=[...document.querySelectorAll(".infra button,.iv-detail dd,#iv-source,.iv-table button>span")].filter(b=>b.offsetWidth>0 && b.scrollWidth>b.clientWidth+1).map(b=>b.textContent.slice(0,32));
+          const page=document.documentElement.scrollWidth-innerWidth;
+          const dialog=W.view==="inventory";
+          if(dialog) $("iv-add").click();
+          const modal=dialog?$("ir-dialog").scrollWidth-$("ir-dialog").clientWidth:0;
+          if(dialog) $("ir-cancel").click();
+          return {overflow,page,modal};
+        });
+        expect(sizes.overflow.length===0 && sizes.page<=0 && sizes.modal<=1,view+" "+w+" "+JSON.stringify(sizes));
+      }
+    }
+    await s("Emulation.clearDeviceMetricsOverride");
+    expect(pageErrors().length===errors,JSON.stringify(pageErrors().slice(errors)));
+  });
+  await evaluate('go("home"); $("iv-notice").hidden=true;OPS.open.clear();');
+}

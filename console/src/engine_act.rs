@@ -50,8 +50,8 @@ fn engine_cmd() -> Result<std::process::Command, String> {
 
 pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Result<String, String> {
     match a {
-        Action::EngineBackup { vm } => {
-            stream(engine_cmd()?.args(["backup", "--vms", vm]), log)?;
+        Action::EngineBackup { vm, options } => {
+            crate::act::stream_redacted(&mut options.command(vm)?, log, &sys::cred_values()?)?;
             Ok(format!("engine backup of {vm} finished"))
         }
         Action::EngineVerify { snapshot } => {
@@ -86,10 +86,15 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             stream(engine_cmd()?.args(["restore-vm", snapshot]), log)?;
             Ok(last_line(id, "restored ").unwrap_or_else(|| format!("{snapshot} restored")))
         }
-        Action::EngineInstant { snapshot } => {
+        Action::EngineInstant { snapshot, host } => {
             let (run, vm) = crate::engine::split_snapshot(snapshot)
                 .ok_or_else(|| format!("bad snapshot name {snapshot}"))?;
-            stream(engine_cmd()?.args(["instant", vm, run]), log)?;
+            let mut cmd = engine_cmd()?;
+            cmd.args(["instant", vm, run]);
+            if let Some(host) = host {
+                cmd.args(["--host", host]);
+            }
+            stream(&mut cmd, log)?;
             Ok(format!(
                 "zz-instant-{vm} running from {snapshot}, isolated; keep it to move it onto a host datastore, or stop it"
             ))
@@ -105,7 +110,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             ))
         }
         Action::EngineReadyFix { vm, confirm } => {
-            let mut c = engine_cmd()?;
+            let mut c = cmd(adapter_engine())?;
             c.args(["ready-fix", vm]);
             if !confirm.is_empty() {
                 c.args(["--confirm", confirm]);
@@ -114,11 +119,11 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             Ok(last_line(id, &format!("{vm}: ")).unwrap_or_else(|| format!("{vm}: done")))
         }
         Action::EngineReadyMark { vm, mark } => {
-            stream(engine_cmd()?.args(["ready-mark", vm, mark]), log)?;
+            stream(cmd(adapter_engine())?.args(["ready-mark", vm, mark]), log)?;
             Ok(last_line(id, &format!("{vm}: ")).unwrap_or_else(|| format!("{vm}: {mark}")))
         }
         Action::EngineReadiness { vm } => {
-            let r = stream(engine_cmd()?.args(["readiness", "--vms", vm]), log);
+            let r = stream(cmd(adapter_engine())?.args(["readiness", "--vms", vm]), log);
             let row = std::fs::read_to_string(format!("{ENGINE_STATE}/readiness.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -186,6 +191,17 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             res.download_name = Some(browse::base_name(path));
             log.line(&format!("copied {disk}:{path}, {n} bytes"));
             Ok(format!("{disk}:{path} ready for download, {n} bytes"))
+        }
+        Action::EngineMount { snapshot } => {
+            let (run, vm) = engine::split_snapshot(snapshot).ok_or("bad snapshot name")?;
+            let dir = format!("{ENGINE_MNT}/{vm}/{run}");
+            if !mounted(&dir) {
+                stream(engine_cmd()?.args(["mount", vm, run]), log)?;
+            }
+            if !mounted(&dir) {
+                return Err("The read-only mount did not appear".into());
+            }
+            Ok(format!("Mounted {snapshot} read-only at {dir}"))
         }
         Action::EngineUnmount { snapshot } => unmount(snapshot, log),
         _ => Err("not an engine action".into()),

@@ -16,6 +16,8 @@ const KINDS = [
   { id: "vm", ic: "OVF", name: "VM image", sub: "full export in B2, encrypted" },
   { id: "engine", ic: "ENG", name: "Engine snapshot", sub: "changed-block snapshot in the engine store" },
   { id: "files", ic: "FIL", name: "Single files", sub: "files from inside an engine snapshot" },
+  { id:"media", ic:"IMG", name:"Disk and file snapshots", sub:"QEMU, LVM, Ceph RBD and CephFS" },
+  { id:"tree", ic:"PC", name:"Workstation files", sub:"committed offsite recovery points" },
   { id: "vcenter", ic: "VC", name: "vCenter appliance", sub: "VAMI archive in B2" },
   { id: "repo", ic: "GIT", name: "Git repository", sub: "bare mirror on this VM" },
   { id: "ha", ic: "HA", name: "Home Assistant file", sub: "configuration version" },
@@ -39,7 +41,7 @@ function lendGuestFiles(on) {
   }
 }
 
-const VIEWS = ["protect", "restore", "backblaze", "points"];
+const VIEWS = ["inventory", "operations", "protect", "restore", "backblaze", "points"];
 
 function viewFromHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -54,6 +56,13 @@ function setView(v) {
   $("ws").hidden = v !== "protect" && v !== "restore";
   $("v-backblaze").hidden = v !== "backblaze";
   $("v-points").hidden = v !== "points";
+  for (const view of ["inventory","operations"]) {
+    const tab = $(`nav-${view}`);
+    $(`v-${view}`).hidden = v !== view;
+    tab.classList.toggle("on", v === view);
+    if (v === view) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
   $("nav-home").hidden = home;
   $("nav-protect").classList.toggle("on", v === "protect");
   $("nav-restore").classList.toggle("on", v === "restore");
@@ -75,8 +84,13 @@ function go(v) {
   setView(v);
 }
 
-window.addEventListener("hashchange", () => setView(viewFromHash()));
-window.addEventListener("popstate", () => setView(viewFromHash()));
+// go() renders immediately. Its subsequent hashchange must not re-create a just-opened log or form.
+function followNavigation() {
+  const view=viewFromHash();
+  if (W.view!==view) setView(view);
+}
+window.addEventListener("hashchange", followNavigation);
+window.addEventListener("popstate", followNavigation);
 for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => go(b.dataset.view));
 // A card or tile with data-goto opens its page: the Offsite card and the B2 storage target the
 // Backblaze page, the Recovery points card the recovery points page. A control inside it keeps
@@ -105,6 +119,7 @@ document.addEventListener(
     ev.stopPropagation();
     const p = JSON.parse(t.dataset.pt);
     if (p.vm) pick("vm", p.vm + "|" + p.point, p.vm);
+    else if (p.snapshot && enginePoints(D).some(x=>x.media && x.snapshot===p.snapshot)) pick("media",p.snapshot);
     else if (p.snapshot) pick("engine", p.snapshot, (enginePoints(D).find((x) => x.snapshot === p.snapshot) || {}).vm);
     else if (p.archive) pick("vcenter", p.archive);
     else if (p.rev) pick("ha", p.rev);
@@ -133,7 +148,9 @@ const vmInfo = (d, name) => (((d.engine && d.engine.vcenter) || {}).vms || []).f
 const vmNames = (d) => [...new Set([...((d.engine && d.engine.vms) || []), ...d.inventory.b2.vms.map((v) => v.name)])].sort((a, b) => a.localeCompare(b));
 
 function renderWorkspace(d) {
-  if (W.view === "protect") renderProtect(d);
+  if (W.view === "inventory") renderInventory(d);
+  else if (W.view === "operations") renderOperations(d);
+  else if (W.view === "protect") renderProtect(d);
   else if (W.view === "restore") renderRestore(d);
   else if (W.view === "backblaze") renderBackblaze(d);
   else if (W.view === "points") renderPoints(d);
@@ -206,8 +223,11 @@ function pointsOf(d, kind) {
   const tag = (cls, text) => `<span class="tag ${cls}">${esc(text)}</span>`;
   if (kind === "vm")
     return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: p.complete ? tag("t", "complete") : tag("a", "incomplete"), raw: { vm: v.name, point: p.stamp, complete: p.complete, ratio: p.ratio } })));
+  if (kind==="media") return enginePoints(d).filter(p=>p.media).map(p=>({key:p.snapshot,time:p.time,title:p.vm,sub:p.snapshot,size:gb(p.stored_bytes),tags:"",raw:p}));
+  if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
+    (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
   if (kind === "engine" || kind === "files")
-    return enginePoints(d).map((p) => ({ key: p.snapshot, vm: p.vm, time: p.time, title: p.vm, sub: when(p.time) + "  " + p.run, size: gb(p.logical_bytes || 0), tags: (p.consistency ? tag(p.consistency === "quiesced" ? "t" : "a", p.consistency) : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : "") + (p.mounted ? " " + tag("a", "mounted") : ""), raw: p }));
+    return enginePoints(d).filter(p=>!p.media).map((p) => ({ key: p.snapshot, vm: p.vm, time: p.time, title: p.vm, sub: when(p.time) + "  " + p.run, size: gb(p.logical_bytes || 0), tags: (p.consistency ? tag(p.consistency === "quiesced" ? "t" : "a", p.consistency) : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : "") + (p.mounted ? " " + tag("a", "mounted") : ""), raw: p }));
   if (kind === "vcenter") return inv.b2.vcenter.map((a) => ({ key: a.name, time: a.time, title: "vCenter " + (a.version || ""), sub: when(a.time) + "  " + a.name, size: gb(a.bytes), tags: "", raw: a }));
   if (kind === "repo")
     return inv.mirrors.groups.flatMap((g) => g.repos.map((m) => ({ key: m.path, time: m.fetched || m.last_change || 0, group: g.key, title: m.name, sub: `${g.key} (${g.source}); fetched ${when(m.fetched)}`, size: gb(m.stored_bytes), tags: "", raw: m })));
@@ -259,6 +279,12 @@ function actionsFor(d, kind, p) {
       actx("Verify", "Check every file the .ovf names is in B2 with a size, and that each disk decrypts to a VMDK header. Changes nothing.", btn("verify", "Verify point", "g")) +
       actx("Stage to the backup disk", "Pull and decrypt the export to /var/backups/vmimages/restore on this VM, checked with rclone check.", btn("stage", "Stage", "", inc || null), inc) +
       actx("Deploy to ESXi", `Import as a new, powered-off VM named ${r.vm}-restored-${r.point} beside the original, on its host and datastore. The original is not touched. You type the new name to confirm.`, btn("deploy", "Deploy to ESXi", "d", d.deploy_disabled || inc || null), d.deploy_disabled ? "Deploy is off: " + d.deploy_disabled : inc);
+  } else if (kind==="media") {
+    body=snapshotTools(r);
+  } else if (kind==="tree") {
+    const s=r.source;
+    const disabled=!s.control?"A workstation control channel is required.":!s.status?.fresh || s.status.busy?"Wait for a current, idle workstation report.":null;
+    body=actx("Stage files","Restore selected files into a separate private directory on this workstation.",btn("tree","Choose files","",disabled),disabled);
   } else if (kind === "engine") {
     const inst = instantOf(d, r.vm);
     const busy = instantBusy(d, r.vm);
@@ -269,7 +295,7 @@ function actionsFor(d, kind, p) {
       actx("Verify", "Restore every file of the snapshot to a hash and compare it with the hash recorded when it was read. About a minute per 40 GB. Changes nothing.", btn("everify", "Verify snapshot", "g")) +
       actx("Boot check", `Restore ${r.vm}'s newest engine snapshot as zz-bootcheck-${r.vm} on the isolated port group, power it on, pass on a VMware Tools heartbeat, then destroy it.`, btn("boot", "Boot check", "")) +
       actx("Single files", "Mount this snapshot read-only and browse its guest file system.", `<button data-ra="files">Browse files</button>`) +
-      instBody +
+      instBody + snapshotTools(r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
   } else if (kind === "files") {
     body = actx("Browse", "Mount the snapshot read-only and open its guest file system; the first open takes about half a minute. Files download one at a time. Unmount when done, since a mounted snapshot holds off garbage collection.", `<button data-ra="browse"${GB.busy ? " disabled" : ""}>Open file browser</button>`) + '<div class="calm" style="font-size:11px">The browser opens below.</div>';
@@ -323,6 +349,7 @@ function restoreAction(a) {
   const r = p.raw;
   if (a === "verify" || a === "stage" || a === "deploy") return vmActions(r.vm, r.point)[a]();
   if (a === "everify") return engineClick({ dataset: { eng: "verify", snap: r.snapshot } });
+  if(a==="tree")return workstationAction(r.source,"restore",r.point);
   if (a === "erestore") return act({ kind: "engine-restore", snapshot: r.snapshot }, "Restore to ESXi", `Restore ${r.snapshot} as a new VM ${r.vm}-restored-<time>: powered off, its network card on airgap-isolated, beside the original, which is not touched. Every disk is read back against the snapshot.`, null, { ok: "Restore", no: "Cancel" });
   if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm } });
   if (a === "files") {
@@ -366,7 +393,7 @@ $("ws").addEventListener("click", (ev) => {
   } else if (t.dataset.ra) restoreAction(t.dataset.ra);
   else if (t.dataset.wsb === "engine") {
     const vm = t.dataset.vm;
-    act({ kind: "engine-backup", vm }, "Engine backup now", `Back up ${vm} into the engine's store now: a VADP snapshot, changed blocks only, the snapshot removed afterwards. Waits if another engine job holds the lock.`);
+    manualVmBackup(vm,{kind:"engine-backup",vm});
   }
 });
 $("ws").addEventListener("change", (ev) => {

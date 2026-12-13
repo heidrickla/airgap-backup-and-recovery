@@ -22,6 +22,10 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/layout.js"),
     "\n",
+    include_str!("../../assets/inventory.js"),
+    "\n",
+    include_str!("../../assets/operations.js"),
+    "\n",
     include_str!("../../assets/workspace.js"),
     "\n",
     include_str!("../../assets/metrics.js")
@@ -264,6 +268,7 @@ mod tests {
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 && !PAGE.contains(&format!("id=\"{id}\""))
                 && !SCRIPT.contains(&format!("id=\"{id}\""))
+                && !SCRIPT.contains(&format!("irField(\"{id}\","))
             {
                 missing.push(id.to_string());
             }

@@ -100,7 +100,7 @@ function renderHeader(d) {
   const bad = d.alerts.filter((a) => a.level === "bad").length, warn = d.alerts.length - bad;
   const s = $("status");
   s.className = "pill " + (bad ? "bad" : warn ? "warn" : "ok");
-  s.innerHTML = '<span class="live">&#9679;</span> ' + esc(bad ? `Degraded: ${bad} alert${bad > 1 ? "s" : ""}` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "All protected");
+  s.innerHTML = '<span class="live">&#9679;</span> ' + esc(bad ? `Degraded: ${bad} alert${bad > 1 ? "s" : ""}` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "No active alerts");
   $("user").textContent = d.user;
 }
 
@@ -594,6 +594,13 @@ function enginePointRows(p, name = "") {
   if (p.workstation) {
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="7"><span class="tag t">Offsite committed</span></td></tr>`;
   }
+  if (p.media) {
+    const mount=p.mounted?"unmount":"mount";
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td>${esc(iso(p.time))}</td><td colspan="7">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>
+      <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns">
+      ${[["verify","Verify"],[mount,p.mounted?"Unmount":"Mount read-only"],["restore","Stage file"]].map(([op,label])=>`<button data-media="${op}" data-snapshot="${esc(p.snapshot)}">${label}</button>`).join("")}
+      </div></td></tr>`;
+  }
   const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
   return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}${p.mounted ? ' <span class="tag a">mounted</span>' : ""}</td><td>${readBar(p.read_bytes, p.logical_bytes)}</td><td class="m">${p.new_bytes != null ? esc(gb(p.new_bytes)) : "-"} &rarr; ${p.stored_bytes != null ? esc(gb(p.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(p.dedup_ratio))}</td><td class="m">${esc(ratio(p.compression_ratio))}</td><td class="m${p.consistency ? "" : " hint"}" title="${esc(p.consistency_note)}">${p.consistency ? `<span class="tag ${p.consistency === "quiesced" ? "t" : "a"}">${esc(p.consistency)}</span>` : "not recorded"}</td><td class="m" title="${esc((p.transport || "transport not recorded") + "; hash backend " + (p.hash_backend || "?"))}">${p.ingest_mb_per_s != null ? mb(p.ingest_mb_per_s) + " MB/s" : "-"}${p.hash_backend ? " " + esc(p.hash_backend) : ""}</td><td>${p.bootcheck ? `<span class="tag ${tagOk(p.bootcheck)}">${esc(p.bootcheck)}</span>` : '<span class="calm">-</span>'}</td></tr>
     <tr class="ptacts" data-snap-acts="${esc(p.snapshot)}"><td colspan="9"><div class="btns"><button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button><button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse</button><button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button><button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button></div></td></tr>`;
@@ -705,7 +712,7 @@ function renderBootchecks(d) {
     ? `<tr><th>VM</th><th>Snapshot</th><th>Result</th><th>Heartbeat</th><th>Restore</th><th>Host, datastore</th><th>Network</th><th>Checked</th></tr>` +
       C.rows.map((c) => `<tr><td>${esc(c.vm)}</td><td class="m">${esc(c.run || "-")}</td><td title="${esc(c.reason || "")}"><span class="tag ${c.result === "pass" ? "t" : c.result === "fail" ? "x" : "g"}">${esc(c.result)}</span>${c.reason ? `<div class="calm" style="font-size:11px;white-space:normal">${esc(c.reason)}</div>` : ""}</td><td class="m">${c.heartbeat_seconds != null ? c.heartbeat_seconds + " s" : "-"}</td><td class="m">${c.restore_seconds != null ? dur(Math.round(c.restore_seconds)) : "-"}${c.restored_bytes ? ", " + esc(gb(c.restored_bytes)) : ""}</td><td class="m" style="white-space:normal">${esc((c.host || "-").split("/").pop())}, ${esc(c.datastore || "-")}</td><td class="m">${esc(C.port_group || "-")}</td><td class="m">${esc(iso(c.started))}</td></tr>`).join("")
     : '<tr><td class="calm">No boot check has run.</td></tr>';
-  const vms = [...new Set(enginePoints(d).map((p) => p.vm))];
+  const vms = [...new Set(enginePoints(d).filter(p=>!p.media).map((p) => p.vm))];
   keepSelect("bc-pick", vms.length ? vms.map((v) => option(v, v + ", newest snapshot")).join("") : option("", "no engine snapshot"));
   $("bc-run").disabled = !vms.length;
 }
@@ -814,7 +821,7 @@ function instantButtons(d, vm) {
 }
 function instantAct(op, vm, snapshot) {
   const i = instantOf(D, vm);
-  if (op === "start") return act({ kind: "engine-instant", snapshot }, "Run from backup", `Start ${vm} straight from ${snapshot} as zz-instant-${vm} in about half a minute. Its disks are read from the backup over a read-only NFS mount; the guest's writes go to a delta on the backups VM's scratch disk, so no host datastore is used and the backup is never written. Its network card is on airgap-isolated, which has no uplink. The original VM is not touched.`, null, { ok: "Start", no: "Cancel" });
+  if (op === "start") return chooseInstantHost(vm,snapshot);
   if (op === "keep") return act({ kind: "engine-instant-keep", vm }, "Keep the instant VM", `Move ${i ? i.name : "zz-instant-" + vm} onto the host's roomiest datastore with Storage vMotion while it runs, every disk consolidated into one, about 8 minutes per 40 GB. Then the NFS mount is released and the VM is renamed ${vm}-restored-<time>. It stays on airgap-isolated; moving it onto a real network is yours to do in vCenter.`, null, { ok: "Keep it", no: "Cancel" });
   if (op === "stop") return act({ kind: "engine-instant-stop", vm }, "Stop the instant VM", `Power off and destroy ${i ? i.name : "zz-instant-" + vm}. What the guest wrote since it started is lost; the backup is unchanged.`, null, { ok: "Stop it", no: "Cancel" });
 }
@@ -838,7 +845,7 @@ function renderVcenter(d) {
 const GB = { snapshot: null, disk: "disk0", path: "/", busy: false, listing: null };
 
 function renderBrowser(d) {
-  const pts = enginePoints(d);
+  const pts = enginePoints(d).filter(p=>!p.media);
   keepSelect("gb-snap", pts.length ? pts.map((p) => option(p.snapshot, `${p.vm}  ${p.run}${p.mounted ? "  mounted" : ""}`)).join("") : option("", "no engine snapshot"));
   const sel = pts.find((p) => p.snapshot === $("gb-snap").value);
   keepSelect("gb-disk", ((sel && sel.disks.length ? sel.disks : ["disk0"])).map((x) => option(x, x)).join(""));
@@ -954,7 +961,10 @@ document.addEventListener("click", (ev) => {
 
 $("gb-snap").onchange = () => renderBrowser(D);
 $("gb-open").onclick = () => { if ($("gb-snap").value) browse($("gb-snap").value, $("gb-disk").value || "disk0", "/"); };
-$("eng-backup").onclick = () => act({ kind: "engine-backup", vm: $("eng-vm").value }, "Engine backup now", `Back up ${$("eng-vm").value} into the engine's store now: a VADP snapshot, changed blocks only, the snapshot removed afterwards. Waits if another engine job holds the lock.`);
+$("eng-backup").onclick = () => {
+  const vm=$("eng-vm").value;
+  if (vm) manualVmBackup(vm,{kind:"engine-backup", vm});
+};
 $("bc-run").onclick = () => { const vm = $("bc-pick").value; if (vm) engineClick({ dataset: { eng: "boot", vm } }); };
 $("hb-test").onclick = () => { const w = $("hb-pick").value; if (w) act({ kind: "worker-test", worker: w }, "Worker self-test", `Run the reference vectors, random chunks against the CPU and a corrupted answer on ${w}. A busy worker is skipped.`); };
 

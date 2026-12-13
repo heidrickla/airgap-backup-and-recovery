@@ -49,6 +49,17 @@ pub const GROUP: &str = "airgap";
 
 /// The backup engine (ENGINE.md): its binary, state files, store and mounts.
 pub const ENGINE_BIN: &str = "/usr/local/bin/airgap-engine";
+
+/// A site can roll out the new import and conversion code independently of
+/// scheduled VM jobs, their reconciler and the matching mount services.
+pub fn adapter_engine() -> &'static str {
+    const ADAPTER: &str = "/usr/local/libexec/airgap/engine-adapters";
+    if std::path::Path::new(ADAPTER).is_file() {
+        ADAPTER
+    } else {
+        ENGINE_BIN
+    }
+}
 pub const ENGINE_STATE: &str = "/var/lib/airgap-engine";
 pub const ENGINE_SNAPSHOTS: &str = "/var/backups/vmimages/airgap-store/snapshots";
 pub const ENGINE_MNT: &str = "/run/airgap-engine/mnt";

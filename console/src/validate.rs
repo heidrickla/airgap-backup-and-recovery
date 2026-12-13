@@ -5,6 +5,48 @@
 use crate::model::Inventory;
 use serde::{Deserialize, Serialize};
 
+/// Optional manual backup overrides. The normal defaults match a scheduled engine run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupOptions {
+    transport: Option<String>,
+    read: Option<String>,
+    verify_full: bool,
+}
+
+impl BackupOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        let transport = self.transport.as_deref().unwrap_or("auto");
+        let read = self.read.as_deref().unwrap_or("auto");
+        if !matches!(transport, "auto" | "vadp" | "clone")
+            || !matches!(read, "auto" | "hotadd" | "nbdssl" | "http")
+            || (transport == "clone" && (read != "auto" || self.verify_full))
+        {
+            return Err("Choose a supported VM backup transport and read method".into());
+        }
+        Ok(())
+    }
+
+    pub fn command(&self, vm: &str) -> Result<std::process::Command, String> {
+        self.validate()?;
+        if !name_ok(vm, 64) {
+            return Err("Invalid backup target".into());
+        }
+        let mut cmd = crate::sys::cmd(crate::paths::ENGINE_BIN)?;
+        cmd.args(["backup", "--vms", vm]);
+        if let Some(t) = &self.transport {
+            cmd.args(["--transport", t]);
+        }
+        if let Some(r) = &self.read {
+            cmd.args(["--read", r]);
+        }
+        if self.verify_full {
+            cmd.arg("--verify-full");
+        }
+        Ok(cmd)
+    }
+}
+
 /// Jobs the console may start. The enabled backup timers' services, as the README lists them.
 pub const RUNNABLE_JOBS: &[&str] = &[
     "git-mirror-backup",
@@ -23,6 +65,44 @@ pub const RUNNABLE_JOBS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
+    Maintenance {
+        task: crate::maintenance::Task,
+        #[serde(default)]
+        confirm: String,
+    },
+    Media {
+        task: crate::media::Task,
+        #[serde(default)]
+        confirm: String,
+    },
+    Workstation {
+        source: String,
+        task: crate::workstation_ops::Task,
+    },
+    InventoryRegister {
+        connection: String,
+        platform: crate::sources::Platform,
+        address: String,
+        label: String,
+    },
+    InventoryAdd {
+        connection: String,
+        label: String,
+    },
+    InventoryRescan {
+        source: String,
+    },
+    InventoryRemove {
+        source: String,
+        confirm: String,
+    },
+    InventoryBackup {
+        source: String,
+        object: String,
+        selection: String,
+        #[serde(default)]
+        options: BackupOptions,
+    },
     Run {
         job: String,
     },
@@ -75,6 +155,8 @@ pub enum Action {
     /// `airgap-engine backup --vms <vm>`.
     EngineBackup {
         vm: String,
+        #[serde(default)]
+        options: BackupOptions,
     },
     /// `airgap-engine check-restore <snapshot>`: every file restored to a hash and compared.
     EngineVerify {
@@ -92,6 +174,9 @@ pub enum Action {
         disk: String,
         path: String,
     },
+    EngineMount {
+        snapshot: String,
+    },
     EngineUnmount {
         snapshot: String,
     },
@@ -106,6 +191,8 @@ pub enum Action {
     /// `airgap-engine instant <vm> <run>`: run the VM from the snapshot over NFS, isolated.
     EngineInstant {
         snapshot: String,
+        #[serde(default)]
+        host: Option<String>,
     },
     /// `airgap-engine instant-finish <vm>`: keep the instant VM, moved onto a host datastore.
     EngineInstantKeep {
@@ -152,6 +239,14 @@ pub struct Request {
 impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
+            Action::Maintenance { .. } => "maintenance",
+            Action::Media { .. } => "media",
+            Action::Workstation { .. } => "workstation",
+            Action::InventoryRegister { .. } => "inventory-register",
+            Action::InventoryAdd { .. } => "inventory-add",
+            Action::InventoryRescan { .. } => "inventory-rescan",
+            Action::InventoryRemove { .. } => "inventory-remove",
+            Action::InventoryBackup { .. } => "inventory-backup",
             Action::Run { .. } => "run",
             Action::VerifyVm { .. } => "verify-vm",
             Action::VerifyVcenter { .. } => "verify-vcenter",
@@ -169,6 +264,7 @@ impl Action {
             Action::EngineVerify { .. } => "engine-verify",
             Action::EngineBrowse { .. } => "engine-browse",
             Action::EngineFetch { .. } => "engine-fetch",
+            Action::EngineMount { .. } => "engine-mount",
             Action::EngineUnmount { .. } => "engine-unmount",
             Action::EngineBootcheck { .. } => "engine-bootcheck",
             Action::EngineReadiness { .. } => "engine-readiness",
@@ -186,6 +282,24 @@ impl Action {
     /// A short line for the action log.
     pub fn summary(&self) -> String {
         match self {
+            Action::Maintenance { task, .. } => task.summary(),
+            Action::Media { task, .. } => task.summary(),
+            Action::Workstation { source, task } => {
+                use crate::workstation_ops::Task;
+                let op = match task {
+                    Task::Backup { .. } => "backup",
+                    Task::Scrub { .. } => "scrub",
+                    Task::Restore { .. } => "restore",
+                };
+                format!("request workstation {op} for {source}")
+            }
+            Action::InventoryRegister { label, .. } => {
+                format!("register {label} for connection setup")
+            }
+            Action::InventoryAdd { label, .. } => format!("import {label}"),
+            Action::InventoryRescan { source } => format!("rescan {source}"),
+            Action::InventoryRemove { confirm, .. } => format!("remove {confirm} from inventory"),
+            Action::InventoryBackup { object, .. } => format!("back up inventory object {object}"),
             Action::Run { job } => format!("run {job}"),
             Action::VerifyVm { vm, point } | Action::StageVm { vm, point } => {
                 format!("{} {vm} {point}", self.kind())
@@ -209,7 +323,7 @@ impl Action {
             Action::CaDownload { file } => format!("download {file}"),
             Action::HaDiff { rev, path } => format!("diff {path} at {}", short(rev)),
             Action::HaRollback { rev, path, .. } => format!("roll back {path} to {}", short(rev)),
-            Action::EngineBackup { vm } => format!("engine backup of {vm}"),
+            Action::EngineBackup { vm, .. } => format!("engine backup of {vm}"),
             Action::EngineVerify { snapshot } => format!("verify engine snapshot {snapshot}"),
             Action::EngineBrowse {
                 snapshot,
@@ -221,6 +335,7 @@ impl Action {
                 disk,
                 path,
             } => format!("copy out {snapshot} {disk}:{path}"),
+            Action::EngineMount { snapshot } => format!("mount {snapshot} read-only"),
             Action::EngineUnmount { snapshot } => format!("unmount {snapshot}"),
             Action::EngineBootcheck { vm } => format!("boot check of {vm}"),
             Action::EngineReadiness { vm } => format!("readiness of {vm}"),
@@ -230,7 +345,7 @@ impl Action {
             }
             Action::EngineReadyMark { vm, .. } => format!("clear {vm}'s conversion mark"),
             Action::EngineRestore { snapshot } => format!("restore {snapshot} as a new VM"),
-            Action::EngineInstant { snapshot } => format!("instant recovery of {snapshot}"),
+            Action::EngineInstant { snapshot, .. } => format!("instant recovery of {snapshot}"),
             Action::EngineInstantKeep { vm } => format!("keep the instant VM of {vm}"),
             Action::EngineInstantStop { vm } => format!("stop the instant VM of {vm}"),
             Action::WorkerTest { worker } => format!("self-test of hash worker {worker}"),
@@ -285,6 +400,8 @@ pub fn expected_confirmation(a: &Action) -> Option<String> {
 
 pub fn expected_confirmation_at(a: &Action, at: i64) -> Option<String> {
     match a {
+        Action::Maintenance { task, .. } => task.confirmation(),
+        Action::Media { task, .. } => task.confirmation(),
         Action::DeployVm { vm, point, .. } => Some(restored_name(vm, point)),
         Action::HaRollback { path, .. } => Some(path.clone()),
         Action::PushForge { mirror, .. } => Some(forge_target(mirror, at)),
@@ -300,7 +417,9 @@ pub fn confirmation_ok(a: &Action) -> bool {
 
 fn confirmation_ok_at(a: &Action, at: i64) -> bool {
     let given = match a {
-        Action::DeployVm { confirm, .. }
+        Action::Maintenance { confirm, .. }
+        | Action::Media { confirm, .. }
+        | Action::DeployVm { confirm, .. }
         | Action::HaRollback { confirm, .. }
         | Action::PushForge { confirm, .. }
         | Action::EngineReadyFix { confirm, .. } => Some(confirm.as_str()),
@@ -326,7 +445,7 @@ pub fn id_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
-fn name_ok(s: &str, max: usize) -> bool {
+pub(crate) fn name_ok(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -450,6 +569,16 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Ok(())
     };
     match &r.action {
+        Action::Maintenance { task, .. } => task.validate(inv),
+        Action::Media { task, .. } => task.validate(inv),
+        Action::Workstation { source, task } => {
+            crate::sources::workstation(source, task).map(|_| ())
+        }
+        Action::InventoryRegister { .. }
+        | Action::InventoryAdd { .. }
+        | Action::InventoryRescan { .. }
+        | Action::InventoryRemove { .. }
+        | Action::InventoryBackup { .. } => crate::sources::validate(&r.action),
         Action::Run { job } => {
             if RUNNABLE_JOBS.contains(&job.as_str()) {
                 Ok(())
@@ -480,10 +609,22 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             }
         }
         Action::HaDiff { rev, path } | Action::HaRollback { rev, path, .. } => ha(rev, path),
-        Action::EngineBackup { vm } | Action::EnableCbt { vm } => covered_vm(inv, vm),
-        Action::EngineVerify { snapshot }
-        | Action::EngineRestore { snapshot }
-        | Action::EngineInstant { snapshot } => engine_snapshot(inv, snapshot),
+        Action::EngineBackup { vm, options } => {
+            options.validate()?;
+            covered_vm(inv, vm)
+        }
+        Action::EnableCbt { vm } => covered_vm(inv, vm),
+        Action::EngineVerify { snapshot } | Action::EngineMount { snapshot } => {
+            engine_snapshot(inv, snapshot)
+        }
+        Action::EngineInstant {
+            host: Some(host), ..
+        } if !crate::maintenance::known_host(inv, host) => {
+            Err("Choose a host from the primary vCenter inventory".into())
+        }
+        Action::EngineRestore { snapshot } | Action::EngineInstant { snapshot, .. } => {
+            vm_snapshot(inv, snapshot)
+        }
         Action::EngineBrowse {
             snapshot,
             disk,
@@ -494,7 +635,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             disk,
             path,
         } => {
-            engine_snapshot(inv, snapshot)?;
+            vm_snapshot(inv, snapshot)?;
             if !disk_ok(disk) {
                 return Err("disk must be disk0, disk1, ...".into());
             }
@@ -566,7 +707,16 @@ fn covered_vm(inv: &Inventory, vm: &str) -> Result<(), String> {
     }
 }
 
+fn vm_snapshot(inv: &Inventory, s: &str) -> Result<(), String> {
+    engine_snapshot(inv, s)?;
+    snap_vm(s).ok_or("Choose a VMware snapshot for this operation")?;
+    Ok(())
+}
+
 fn snap_vm(s: &str) -> Option<&str> {
+    if crate::media::non_vm_snapshot(s) {
+        return None;
+    }
     crate::engine::split_snapshot(s).map(|(_, vm)| vm)
 }
 
@@ -917,18 +1067,27 @@ mod tests {
         // Backups: a VM the image job covers or one with engine snapshots.
         assert!(
             ok(Action::EngineBackup {
+                options: Default::default(),
                 vm: "CertManager".into()
             })
             .is_ok()
         );
         assert!(
             ok(Action::EngineBackup {
+                options: Default::default(),
                 vm: "Netbox".into()
             })
             .is_ok()
         );
         for vm in ["zabbix", "../CertManager", "-x", "a b", ""] {
-            assert!(ok(Action::EngineBackup { vm: vm.into() }).is_err(), "{vm}");
+            assert!(
+                ok(Action::EngineBackup {
+                    vm: vm.into(),
+                    options: Default::default()
+                })
+                .is_err(),
+                "{vm}"
+            );
         }
         // Enabling CBT: the same VMs, and nothing else reaches the engine's argument list.
         assert!(
@@ -1016,6 +1175,7 @@ mod tests {
         );
         assert!(
             ok(Action::EngineInstant {
+                host: None,
                 snapshot: "20261116-011729_Netbox".into()
             })
             .is_ok()
@@ -1047,7 +1207,11 @@ mod tests {
                 "{s}"
             );
             assert!(
-                ok(Action::EngineInstant { snapshot: s.into() }).is_err(),
+                ok(Action::EngineInstant {
+                    snapshot: s.into(),
+                    host: None
+                })
+                .is_err(),
                 "{s}"
             );
         }

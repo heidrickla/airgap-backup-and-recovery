@@ -236,14 +236,7 @@ pub fn view<'a>(
             if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 continue;
             }
-            let path = Path::new(state_dir).join(key).join("status.json");
-            let mut report = OpenOptions::new()
-                .read(true)
-                .custom_flags(REPORT_OPEN_FLAGS)
-                .open(path)
-                .ok()
-                .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
-                .and_then(|f| read_report(f).ok());
+            let mut report = report_for(state_dir, key);
             if let Some(report) = &mut report {
                 let mut points = std::mem::take(&mut report.committed_points);
                 points.retain(|point| (t.saturating_sub(HISTORY_S)..=t).contains(&point.time));
@@ -284,6 +277,33 @@ pub fn view<'a>(
     }
     view.jobs.sort_by_key(|b| b.observation.started);
     view
+}
+
+fn report_for(state_dir: &str, key: &str) -> Option<Report> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let path = Path::new(state_dir).join(key).join("status.json");
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(REPORT_OPEN_FLAGS)
+        .open(path)
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+        .and_then(|f| read_report(f).ok())
+}
+
+pub fn host_status(key: &str, t: i64) -> serde_json::Value {
+    let Some(mut r) = report_for(crate::paths::BACKUP_PROGRESS, key) else {
+        return serde_json::Value::Null;
+    };
+    r.committed_points
+        .retain(|p| (t.saturating_sub(HISTORY_S)..=t).contains(&p.time));
+    r.committed_points
+        .sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
+    let mut seen = std::collections::HashSet::new();
+    r.committed_points.retain(|p| seen.insert(p.run.clone()));
+    serde_json::json!({"observed_at":r.observed_at,"fresh":fresh(t,r.observed_at),"busy":r.job.is_some(),"points":r.committed_points})
 }
 
 fn fresh(t: i64, observed_at: i64) -> bool {

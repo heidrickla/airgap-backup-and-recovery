@@ -1,0 +1,779 @@
+//! Inventory of connected infrastructure. Recovery points keep their separate inventory.
+//! Only the root action and timer may change this catalog or contact a connection.
+mod collect;
+mod platforms;
+mod vmware;
+
+use crate::{
+    act::Log,
+    paths::*,
+    sys,
+    timefmt::now,
+    validate::{self, Action},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, path::Path};
+
+type Res<T> = Result<T, String>;
+const CATALOG: &str = "/var/lib/airgap-console/sources.json";
+const RESCAN: i64 = 900;
+const MAX_SOURCES: usize = 128;
+const MAX_OBJECTS: usize = 25_000;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Vcenter,
+    Esxi,
+    Server,
+    Docker,
+    Proxmox,
+    Hyperv,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Object {
+    pub id: String,
+    pub parent: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub state: Option<String>,
+    pub os: Option<String>,
+    pub address: Option<String>,
+    pub cpu: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub disk_bytes: Option<u64>,
+    pub identity: Option<String>,
+}
+
+// A site administrator binds each credential and backup job to a specific endpoint.
+// The browser sees only a non-secret choice, never an executable or credential name.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    platform: Platform,
+    address: String,
+    #[serde(default)]
+    credential: Option<String>,
+    #[serde(default)]
+    ca_bundle: Option<String>,
+    #[serde(default)]
+    ssh: Option<String>,
+    #[serde(default)]
+    jobs: BTreeMap<String, String>,
+    #[serde(skip)]
+    report: Option<String>,
+    #[serde(skip)]
+    primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Source {
+    id: String,
+    connection: String,
+    platform: Platform,
+    address: String,
+    label: String,
+    instance: Option<String>,
+    scanned: i64,
+    attempted: i64,
+    error: Option<String>,
+    objects: Vec<Object>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Catalog {
+    sources: Vec<Source>,
+}
+
+fn key(s: &str) -> bool {
+    validate::name_ok(s, 64)
+}
+
+fn bounded(s: &str, n: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= n && !s.chars().any(char::is_control)
+}
+
+fn endpoint(address: &str) -> bool {
+    if !bounded(address, 255) {
+        return false;
+    }
+    let valid_name = |host: &str| {
+        host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    };
+    let (host, port) = if let Some(ip) = address.strip_prefix('[') {
+        let Some((ip, rest)) = ip.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(port) = rest.strip_prefix(':') else {
+            return false;
+        };
+        ("ip", Some(port))
+    } else if let Some((host, port)) = address.split_once(':') {
+        (host, Some(port))
+    } else {
+        (address, None)
+    };
+    valid_name(host)
+        && port.is_none_or(|s| {
+            s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|v| v > 0)
+        })
+}
+
+fn object_id(s: &str) -> bool {
+    bounded(s, 160)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+fn validate_objects(rows: &mut [Object]) -> Res<()> {
+    if rows.len() > MAX_OBJECTS {
+        return Err("Too many objects in this source".into());
+    }
+    let mut parents = BTreeMap::new();
+    for r in rows.iter() {
+        if !object_id(&r.id)
+            || !bounded(&r.name, 512)
+            || !matches!(
+                r.kind.as_str(),
+                "datacenter"
+                    | "cluster"
+                    | "host"
+                    | "node"
+                    | "vm"
+                    | "template"
+                    | "container"
+                    | "server"
+            )
+            || [&r.identity, &r.state, &r.os, &r.address]
+                .into_iter()
+                .flatten()
+                .any(|x| !bounded(x, 512))
+            || parents.insert(&r.id, r.parent.as_ref()).is_some()
+        {
+            return Err("Invalid or duplicate object in inventory response".into());
+        }
+    }
+    for r in rows.iter() {
+        let mut p = r.parent.as_ref();
+        for _ in 0..8 {
+            let Some(id) = p else { break };
+            p = *parents.get(id).ok_or("Missing inventory parent")?;
+        }
+        if p.is_some() {
+            return Err("Invalid inventory hierarchy".into());
+        }
+    }
+    rows.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    Ok(())
+}
+
+impl Profile {
+    fn matches(&self, s: &Source) -> bool {
+        self.platform == s.platform && self.address == s.address
+    }
+
+    fn check(&self) -> Res<()> {
+        let vmware = matches!(self.platform, Platform::Vcenter | Platform::Esxi);
+        if !endpoint(&self.address)
+            || self
+                .ca_bundle
+                .as_ref()
+                .is_some_and(|s| !Path::new(s).is_absolute() || !bounded(s, 1024))
+            || self.ssh.as_deref().is_some_and(|s| !key(s))
+            || self.credential.as_deref().is_some_and(|c| {
+                !key(c)
+                    || !c
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+            || self.jobs.iter().any(|(id, unit)| {
+                !object_id(id) || !unit.starts_with("airgap-inventory-") || !key(unit)
+            })
+            || (vmware && (self.ssh.is_some() || (!self.primary && self.credential.is_none())))
+            || (!vmware
+                && (self.credential.is_some()
+                    || self.ca_bundle.is_some()
+                    || (self.ssh.is_none() && self.report.is_none())))
+        {
+            return Err(
+                "Invalid inventory connection. Check platform, endpoint and credential binding."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+type Profiles = BTreeMap<String, Profile>;
+
+fn profiles() -> Res<Profiles> {
+    let site = crate::site::value("console")?;
+    let mut profiles: Profiles = match site.get("inventory_connections") {
+        Some(c) => serde_json::from_value(c.clone())
+            .map_err(|_| "Check console.inventory_connections in the site file")?,
+        None => Profiles::new(),
+    };
+    if profiles
+        .keys()
+        .any(|id| !key(id) || id == "primary" || id.starts_with("report-"))
+    {
+        return Err("Invalid or reserved inventory connection name".into());
+    }
+    if let Ok(address) = crate::site::string("vcenter_fqdn") {
+        profiles.insert(
+            "primary".into(),
+            Profile {
+                platform: Platform::Vcenter,
+                address,
+                primary: true,
+                credential: None,
+                ssh: None,
+                report: None,
+                jobs: BTreeMap::new(),
+                ca_bundle: site["ca_bundle"].as_str().map(String::from),
+            },
+        );
+    }
+    let config = fs::read(CONSOLE_CONFIG)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if let Some(reports) = config
+        .as_ref()
+        .and_then(|v| v["backup_progress_hosts"].as_object())
+    {
+        for (host, label) in reports {
+            let id = format!("report-{host}");
+            if key(&id)
+                && !host.is_empty()
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && let Some(label) = label.as_str().filter(|s| bounded(s, 128))
+            {
+                profiles.insert(
+                    id,
+                    Profile {
+                        platform: Platform::Server,
+                        address: host.clone(),
+                        primary: false,
+                        credential: None,
+                        ssh: None,
+                        ca_bundle: None,
+                        report: Some(label.into()),
+                        jobs: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+    }
+    for p in profiles.values() {
+        p.check()?
+    }
+    Ok(profiles)
+}
+
+fn load(path: &Path) -> Res<Catalog> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Cannot parse the infrastructure inventory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Catalog::default()),
+        Err(_) => Err("Cannot read the infrastructure inventory".into()),
+    }
+}
+
+fn save(c: &Catalog) -> Res<()> {
+    let bytes = serde_json::to_vec(c).map_err(|e| e.to_string())?;
+    sys::write_atomic(CATALOG, &bytes, 0o640, sys::gid_of(GROUP))
+}
+
+fn lock() -> Res<fs::File> {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("{STATE_DIR}/sources.lock"))
+        .map_err(|e| e.to_string())?;
+    f.try_lock()
+        .map_err(|_| "An inventory update is in progress. Try again when it finishes.")?;
+    Ok(f)
+}
+
+impl Catalog {
+    fn get(&self, id: &str) -> Res<&Source> {
+        self.sources
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Source no longer in inventory".into())
+    }
+
+    fn add(
+        &mut self,
+        id: &str,
+        connection: &str,
+        label: &str,
+        p: &Profile,
+        fetch: impl FnOnce() -> Res<collect::Scan>,
+    ) -> Res<String> {
+        if !validate::id_ok(id) || !key(connection) || !bounded(label, 96) || label.trim() != label
+        {
+            return Err("Invalid inventory source or label".into());
+        }
+        if self.sources.len() >= MAX_SOURCES {
+            return Err("Inventory source limit reached".into());
+        }
+        if self.sources.iter().any(|s| {
+            s.connection == connection
+                || s.id == id
+                || (s.platform == p.platform && s.address.eq_ignore_ascii_case(&p.address))
+        }) {
+            return Err("This server is already in inventory".into());
+        }
+        let mut s = Source {
+            id: id.into(),
+            connection: connection.into(),
+            platform: p.platform,
+            address: p.address.clone(),
+            label: label.into(),
+            instance: None,
+            scanned: 0,
+            attempted: 0,
+            error: None,
+            objects: Vec::new(),
+        };
+        let message = s.scan(fetch())?;
+        if s.instance.is_some()
+            && self
+                .sources
+                .iter()
+                .any(|other| other.platform == s.platform && other.instance == s.instance)
+        {
+            return Err("That system is already registered at another address".into());
+        }
+        self.sources.push(s);
+        Ok(message)
+    }
+}
+
+impl Source {
+    fn scan(&mut self, result: Res<collect::Scan>) -> Res<String> {
+        self.attempted = now();
+        let result = result.and_then(|mut scan| {
+            if self.instance.is_some() && self.instance != scan.instance {
+                return Err(
+                    "Endpoint identity changed. Check the connection before adding it again."
+                        .into(),
+                );
+            }
+            validate_objects(&mut scan.objects)?;
+            self.instance = scan.instance;
+            self.objects = scan.objects;
+            self.scanned = self.attempted;
+            Ok(format!(
+                "{} imported {} objects",
+                self.label,
+                self.objects.len()
+            ))
+        });
+        self.error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn profile<'a>(&self, profiles: &'a Profiles) -> Res<&'a Profile> {
+        if self.scanned == 0 && !profiles.contains_key(&self.connection) {
+            return Err(
+                "Waiting for a matching site connection. No inventory has been imported yet."
+                    .into(),
+            );
+        }
+        profiles
+            .get(&self.connection)
+            .filter(|p| p.matches(self))
+            .ok_or_else(|| "The connection was removed or changed. Check its site settings.".into())
+    }
+}
+
+// Bind an action to the object that was actually displayed, including its provider
+// identity. A reused name or a reconfigured job requires a new selection.
+fn token(s: &Source, o: &Object, job: &str) -> String {
+    let data = json!([
+        s.id,
+        s.instance,
+        s.connection,
+        s.address,
+        o.id,
+        o.identity,
+        o.name,
+        o.kind,
+        job
+    ]);
+    let d = ring::digest::digest(&ring::digest::SHA256, data.to_string().as_bytes());
+    d.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn primary_vm(p: &Profile, o: &Object, counts: &BTreeMap<&str, usize>) -> bool {
+    p.primary
+        && o.kind == "vm"
+        && o.identity.is_some()
+        && key(&o.name)
+        && !o.name.starts_with("zz-")
+        && !o.name.starts_with("airgap-proxy-")
+        && counts.get(o.name.as_str()) == Some(&1)
+}
+
+fn counts(s: &Source) -> BTreeMap<&str, usize> {
+    let mut n = BTreeMap::new();
+    for o in &s.objects {
+        if matches!(o.kind.as_str(), "vm" | "template") {
+            *n.entry(o.name.as_str()).or_default() += 1;
+        }
+    }
+    n
+}
+
+fn current(s: &Source, t: i64) -> bool {
+    s.scanned > 0 && s.error.is_none() && (0..=3600).contains(&t.saturating_sub(s.scanned))
+}
+
+fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
+    let p = s.profile(profiles);
+    let mut doc = json!(s);
+    if let Err(e) = &p {
+        doc["error"] = json!(e);
+    }
+    let active = p.is_ok() && current(s, t);
+    doc["current"] = json!(active);
+    doc["available"] = json!(p.is_ok());
+    if let Ok(p) = p {
+        doc["report"] = json!(p.report);
+        if p.report.is_some() {
+            doc["status"] = crate::progress::host_status(&p.address, t);
+            doc["control"] = json!(control_alias(p).is_ok());
+        }
+        doc["primary"] = json!(p.primary);
+        let n = counts(s);
+        for (i, o) in s.objects.iter().enumerate() {
+            let engine = primary_vm(p, o, &n);
+            let row = &mut doc["objects"][i];
+            if engine {
+                row["engine_vm"] = json!(o.name);
+            }
+            if active
+                && let Some(job) = p
+                    .jobs
+                    .get(&o.id)
+                    .map(String::as_str)
+                    .or(engine.then_some("engine"))
+            {
+                row["backup_token"] = json!(token(s, o, job));
+                row["backup_type"] = json!(if job == "engine" { "engine" } else { "job" });
+            }
+        }
+    }
+    doc
+}
+
+fn document(catalog: &Catalog, profiles: &Profiles, t: i64) -> Value {
+    let choices:Vec<_>=profiles.iter().filter(|(id,_)| !catalog.sources.iter().any(|s| &s.connection==*id))
+        .map(|(id,p)| json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address)})).collect();
+    json!({"choices":choices,"sources":catalog.sources.iter().map(|s|source_view(s,profiles,t)).collect::<Vec<_>>()})
+}
+
+pub fn view() -> Value {
+    match (load(Path::new(CATALOG)), profiles()) {
+        (Ok(c), Ok(p)) => document(&c, &p, now()),
+        (Ok(c), Err(e)) => {
+            let mut v = document(&c, &Profiles::new(), now());
+            v["error"] = json!(e);
+            v
+        }
+        (Err(e), _) => json!({"error":e,"choices":[],"sources":[]}),
+    }
+}
+
+fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
+    match a {
+        Action::InventoryRegister {
+            connection,
+            platform,
+            address,
+            label,
+        } => {
+            if !endpoint(address)
+                || !key(connection)
+                || connection == "primary"
+                || connection.starts_with("report-")
+                || !bounded(label, 96)
+                || label.trim() != label
+            {
+                return Err("Provide a valid hostname or IP, connection ID and label".into());
+            }
+            if c.sources.len() >= MAX_SOURCES {
+                return Err("Inventory source limit reached".into());
+            }
+            if profiles.contains_key(connection)
+                || profiles
+                    .values()
+                    .any(|p| p.platform == *platform && p.address.eq_ignore_ascii_case(address))
+            {
+                return Err("A connection already exists. Select it from the server list.".into());
+            }
+            if c.sources.iter().any(|s| {
+                &s.connection == connection
+                    || (s.platform == *platform && s.address.eq_ignore_ascii_case(address))
+            }) {
+                return Err("That connection or server is already in inventory".into());
+            }
+        }
+        Action::InventoryAdd { connection, label } => {
+            if !key(connection)
+                || !profiles.contains_key(connection)
+                || !bounded(label, 96)
+                || label.trim() != label
+            {
+                return Err(
+                    "Select a configured connection and give the server a short name".into(),
+                );
+            }
+            if c.sources.iter().any(|s| s.connection == *connection) {
+                return Err("Server already registered".into());
+            }
+        }
+        Action::InventoryRescan { source } => {
+            c.get(source)?.profile(profiles)?;
+        }
+        Action::InventoryRemove { source, confirm } => {
+            if c.get(source)?.label != *confirm {
+                return Err("Type the exact server label to remove it from inventory".into());
+            }
+        }
+        Action::InventoryBackup {
+            source,
+            object,
+            selection,
+            options,
+        } => {
+            options.validate()?;
+            let s = c.get(source)?;
+            let p = s.profile(profiles)?;
+            let o = s
+                .objects
+                .iter()
+                .find(|o| &o.id == object)
+                .ok_or("The object is no longer in inventory")?;
+            let job = p
+                .jobs
+                .get(object)
+                .map(String::as_str)
+                .or_else(|| primary_vm(p, o, &counts(s)).then_some("engine"));
+            if job != Some("engine") && options != &validate::BackupOptions::default() {
+                return Err("This job uses its configured backup options".into());
+            }
+            if !current(s, now()) || job.is_none_or(|j| token(s, o, j) != *selection) {
+                return Err("Rescan the source and select a current backup target".into());
+            }
+        }
+        _ => return Err("Not an inventory action".into()),
+    }
+    Ok(())
+}
+
+pub fn validate(a: &Action) -> Res<()> {
+    let c = load(Path::new(CATALOG))?;
+    if matches!(a, Action::InventoryRemove { .. }) {
+        return validate_request(a, &c, &Profiles::new());
+    }
+    validate_request(a, &c, &profiles()?)
+}
+
+pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
+    let guard = lock()?;
+    let mut c = load(Path::new(CATALOG))?;
+    let profiles = if matches!(a, Action::InventoryRemove { .. }) {
+        Profiles::new()
+    } else {
+        profiles()?
+    };
+    validate_request(a, &c, &profiles)?;
+    let msg = match a {
+        Action::InventoryRegister {
+            connection,
+            platform,
+            address,
+            label,
+        } => {
+            if c.sources.iter().any(|s| s.id == id) {
+                return Err("Duplicate registration".into());
+            }
+            c.sources.push(Source {
+                id: id.into(),
+                connection: connection.clone(),
+                platform: *platform,
+                address: address.clone(),
+                label: label.clone(),
+                instance: None,
+                scanned: 0,
+                attempted: 0,
+                error: None,
+                objects: Vec::new(),
+            });
+            format!(
+                "Saved {label}. Configure connection {connection} on the backup server to start discovery."
+            )
+        }
+        Action::InventoryAdd { connection, label } => {
+            let p = &profiles[connection];
+            c.add(id, connection, label, p, || collect::scan(p))?
+        }
+        Action::InventoryRemove { source, confirm } => {
+            c.sources.retain(|s| s.id != *source);
+            format!("Removed {confirm} from inventory. Backups and schedules are unchanged.")
+        }
+        Action::InventoryRescan { source } | Action::InventoryBackup { source, .. } => {
+            let s = c
+                .sources
+                .iter_mut()
+                .find(|s| s.id == *source)
+                .ok_or("Unknown source")?;
+            let p = s.profile(&profiles)?;
+            let msg = s.scan(collect::scan(p));
+            save(&c)?;
+            let msg = msg?;
+            if let Action::InventoryBackup {
+                object, options, ..
+            } = a
+            {
+                validate_request(a, &c, &profiles)?;
+                let source = c.get(source)?;
+                let name = &source
+                    .objects
+                    .iter()
+                    .find(|o| &o.id == object)
+                    .ok_or("Missing backup target")?
+                    .name;
+                log.line(&format!("Confirmed {name} on {}", source.label));
+                drop(guard);
+                if let Some(unit) = p.jobs.get(object) {
+                    let status = sys::cmd("systemctl")?
+                        .args(["start", "--no-block", &format!("{unit}.service")])
+                        .status()
+                        .map_err(|e| e.to_string())?;
+                    if !status.success() {
+                        return Err("The system manager refused the backup job".into());
+                    }
+                    return Ok(format!(
+                        "Submitted the backup job for {name}. Check the job for completion."
+                    ));
+                }
+                crate::act::stream_redacted(
+                    &mut options.command(name)?,
+                    log,
+                    &sys::cred_values()?,
+                )?;
+                return Ok(format!("Engine backup of {name} finished"));
+            }
+            return Ok(msg);
+        }
+        _ => return Err("Not an inventory action".into()),
+    };
+    save(&c)?;
+    Ok(msg)
+}
+
+// The existing root inventory timer refreshes imports, never the web process.
+// A busy collector defers to the next tick instead of blocking a backup.
+pub fn refresh() -> Res<()> {
+    if !Path::new(CATALOG).try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let _guard = lock()?;
+    let mut c = load(Path::new(CATALOG))?;
+    let p = profiles()?;
+    let start = now();
+    c.sources.sort_by_key(|s| s.attempted);
+    let mut dirty = false;
+    for s in &mut c.sources {
+        if now() - start > 180 {
+            break;
+        }
+        if start - s.attempted < RESCAN || (s.scanned == 0 && s.profile(&p).is_err()) {
+            continue;
+        }
+        let result = s.profile(&p).and_then(collect::scan);
+        if let Err(e) = s.scan(result) {
+            eprintln!("inventory {}: {e}", s.label)
+        }
+        dirty = true;
+    }
+    if dirty {
+        save(&c)?
+    }
+    Ok(())
+}
+
+fn control_alias(p: &Profile) -> Res<String> {
+    if p.report.is_none() {
+        return Err("This host is not an enrolled workstation".into());
+    }
+    crate::site::value("console.workstation_controls")
+        .ok()
+        .and_then(|v| {
+            v.get(&p.address)
+                .and_then(Value::as_str)
+                .filter(|s| key(s))
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| "No workstation control channel is configured".into())
+}
+
+pub fn workstation(source: &str, task: &crate::workstation_ops::Task) -> Res<String> {
+    task.validate()?;
+    let c = load(Path::new(CATALOG))?;
+    let s = c.get(source)?;
+    let profiles = profiles()?;
+    let p = s.profile(&profiles)?;
+    let alias = control_alias(p)?;
+    let status = crate::progress::host_status(&p.address, now());
+    if status["fresh"] != true || status["busy"] != false {
+        return Err("Wait for a current, idle workstation report".into());
+    }
+    if let crate::workstation_ops::Task::Restore { run, .. } = task
+        && !status["points"]
+            .as_array()
+            .is_some_and(|points| points.iter().any(|pt| pt["run"].as_str() == Some(run)))
+    {
+        return Err("This workstation did not report that recovery point".into());
+    }
+    Ok(alias)
+}
+
+pub fn probe(id: &str) -> Res<String> {
+    let profiles = profiles()?;
+    let p = profiles.get(id).ok_or("Unknown inventory connection")?;
+    let mut scan = collect::scan(p)?;
+    validate_objects(&mut scan.objects)?;
+    let mut counts = BTreeMap::new();
+    for o in scan.objects {
+        *counts.entry(o.kind).or_insert(0usize) += 1;
+    }
+    Ok(json!(counts).to_string())
+}
+
+#[cfg(test)]
+mod tests;

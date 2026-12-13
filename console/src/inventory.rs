@@ -36,6 +36,9 @@ pub fn main(args: &[String]) -> ExitCode {
         }
     };
     let code = listing();
+    if let Err(e) = crate::sources::refresh() {
+        eprintln!("infrastructure refresh: {e}")
+    }
     // Actions whose unit died without a result are written back as failed before the alerts.
     crate::reconcile::pass(now());
     // The alerts come from the inventory just written, or the last one if this run failed (its
@@ -575,7 +578,7 @@ fn disk(errors: &mut Vec<String>) -> Disk {
     if let Ok(rd) = std::fs::read_dir(RESTORE) {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
-            if crate::validate::id_ok(&id) {
+            if e.file_type().is_ok_and(|typ| typ.is_dir()) && crate::act::stage_finished(&id) {
                 let p = format!("{RESTORE}/{id}");
                 stages.push(Stage {
                     bytes: sys::du(&p, false).unwrap_or(0),

@@ -21,7 +21,7 @@ fn path() -> String {
 }
 
 /// The value at `key` (dotted: `console.alert_to`).
-fn value(key: &str) -> Result<Value, String> {
+pub(crate) fn value(key: &str) -> Result<Value, String> {
     let file = path();
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("site file {file} (needed for {key}): {e}"))?;

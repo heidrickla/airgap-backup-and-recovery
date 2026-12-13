@@ -1,5 +1,5 @@
 // Behavioral test of the console page in headless Chromium, driven over the DevTools protocol.
-// The page is served as the console serves it (index.html, the four scripts joined as /app.js,
+// The page is served as the console serves it (index.html, the console scripts joined as /app.js,
 // the same content security policy) with /api/overview from the fixture the console's own
 // `ui_fixture` test writes. Presses and clicks are real input events, so the browser decides
 // what a press on a native scrollbar does, as it does for a person.
@@ -9,6 +9,7 @@
 // The assets directory defaults to console/assets; another one runs the same checks against an
 // older copy of the page (how each check is shown to fail).
 import { spawn } from "node:child_process";
+import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -20,10 +21,11 @@ if (!fixture) {
   process.exit(2);
 }
 const assets = assetsArg || path.join(import.meta.dirname, "..", "assets");
-const overview = fs.readFileSync(fixture, "utf8");
+let overview = fs.readFileSync(fixture, "utf8");
+const posted = [];
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("layout.js"), read("workspace.js"), read("metrics.js")].join("\n");
+const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("workspace.js"), read("metrics.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -37,6 +39,16 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
+    let payload="";
+    req.on("data",b=>{payload+=b;});
+    req.on("end",()=>{
+      posted.push(JSON.parse(payload).action);
+      send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",summary:"Fixture request"}));
+    });
+    return;
+  }
+  if(url.pathname==="/api/actions/20261117T020000-aaaaaa") return send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",state:"ok",message:"Imported"}));
   if (/^\/api\/actions\/[^/]+\/log$/.test(url.pathname)) return send(200, "text/plain", "line one\nline two\n");
   send(404, "application/json", JSON.stringify({ error: "not served by the UI test" }));
 });
@@ -581,6 +593,9 @@ async function main() {
     await s("Emulation.clearDeviceMetricsOverride");
   });
 
+  overview=withInfrastructure(overview);
+  await testInfrastructure({evaluate,check,expect,s,sleep,posted,pageErrors});
+
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;
   if (shots) {
@@ -603,8 +618,9 @@ async function main() {
   if (shots) {
     for (const [w, h, tag] of [[1400, 1000, "desktop"], [390, 844, "phone"]]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w < 600 });
-      for (const v of ["backblaze", "points"]) {
+      for (const v of ["backblaze", "points", "inventory", "operations"]) {
         await evaluate(`go(${JSON.stringify(v)})`);
+        if(v==="inventory") await evaluate('IV.selected=D.infrastructure.sources[0].id+"|vm-1";renderInventory(D)');
         await sleep(400);
         const m = await s("Page.getLayoutMetrics");
         const height = Math.ceil(m.cssContentSize.height);
