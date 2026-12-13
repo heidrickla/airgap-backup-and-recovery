@@ -4,9 +4,17 @@ Start with a [Console overview](../README.md) or compare [coverage with Veeam Ba
 
 ![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
 
+## Find a system and recover a point
+
+- Open Overview to check current work and alerts. Choose Engine to see each system’s most recent point. Expand the arrow beside a system to see its history, newest first. Engine run history opens below the list. Activity shows schedules, job results and requests. Infrastructure covers transports and readers.
+- Choose a VM’s point count in Protected assets, or find it in Inventory. Right-click an Inventory or Engine row, use its menu button or press Shift+F10 for the available actions. On a phone use the navigation menu and the action button on the row.
+- In Restore, pick a type and filter by VM or search for a run. Check the selected identifier before confirming. When a new backup arrives, the selection stays put. If the selected point is removed, select another point explicitly. Only requests tied to the exact point appear here. Operations keeps the broader action history.
+- For an engine snapshot, Boot check tests the selected point on the isolated network. It cannot substitute the newest snapshot. The separate VM-level check tests the latest backup. A historical check leaves the scheduled alert state unchanged.
+- For a Home Assistant file, search the current page or use Older and Newer. The first page lists up to 400 versions. Earlier pages contain up to 100. Latest starts again from the newest inventory. Review the diff before confirming a rollback by file path.
+
 ## VM snapshot consistency
 
-In Protect, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Protect or Engine, or select a recovery point in Restore, to see the explanation.
+In Back up and Inventory, a VM with changed block tracking disabled has an `Enable CBT` button. Review the confirmation before enabling it. CBT tells Airgap which disk areas need to be read. Consistency describes the source VM at capture time. Select the consistency badge in Protect or Engine, or select a recovery point in Restore, to see the explanation.
 
 | Label | What Airgap observed |
 |---|---|
@@ -221,15 +229,13 @@ Storage displays the primary commit separately from the outcome of any follow-up
 
 ### Review old backups in B2
 
-Choose `Browse B2 archive` in Storage. Search the indexed buckets by system, bucket or run. Expand a row to see the newest backups first. `Open in Restore` selects a point without starting a restore. The archive browser uses the console's existing inventory and version listings and needs no delete permission.
+Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storage. Search the indexed buckets by system, bucket or run. Expand a row to see the newest backups first. `Open in Restore` selects a point without starting a restore. The archive browser uses the console's existing inventory and version listings and needs no delete permission.
 
 1. Filter by `Missing from inventory` to find VM names absent from the latest successful VMware inventory. Check `Inventory uncertain` for duplicate names, case changes, templates and unavailable sources. Confirm the identity and any moves or renames in Inventory before deciding to retire a backup.
 2. Use `Absent from current store` to find production VM manifests without matching filenames in the current engine store. A name match does not verify the contents. A separate store or profile can hold another copy. Incomplete or stale evidence pauses the affected comparisons.
 3. Review timestamps, completeness, retention and legal holds. Object Lock dates apply to the marker or manifest shown. Packs can be shared by many points. VM export sizes are measured before encryption. Neither these sizes nor a count of old versions indicates what a deletion would free.
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
 5. `Export review` saves all groups matching the current filter, including groups on other pages, plus source times and bucket context as JSON. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
-
-Inventory and Engine recovery points offer a row menu. Right-click a row, use its menu button, or focus it and press Shift+F10. The same confirmation checks apply as when using the normal controls.
 
 ### Recover from an archive
 

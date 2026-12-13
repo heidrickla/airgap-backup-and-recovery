@@ -15,7 +15,7 @@
 *{box-sizing:border-box}
 html{color-scheme:dark;scrollbar-color:rgba(63,216,255,.38) #070c13}
 *{scrollbar-color:rgba(63,216,255,.32) transparent}
-.tw,.plist,pre.log,.wstabs{scrollbar-width:thin}
+.tw,.plist,pre.log{scrollbar-width:thin}
 ::-webkit-scrollbar{width:12px;height:12px}
 ::-webkit-scrollbar-track{background:#070c13}
 ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,rgba(63,216,255,.45),rgba(46,240,192,.3));border:3px solid #070c13;border-radius:8px}
@@ -74,10 +74,7 @@ tr.ptacts .btns{position:sticky;left:8px;width:max-content;max-width:calc(100cqw
 td.m{font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap}
 .tag{font:600 10px var(--mono);letter-spacing:.08em;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);color:var(--cyan);white-space:nowrap}
 .tag.v{color:var(--violet);border-color:rgba(154,123,255,.4)}.tag.a{color:var(--amber);border-color:rgba(255,181,71,.4)}.tag.t{color:var(--teal);border-color:rgba(46,240,192,.35)}.tag.x{color:var(--red);border-color:rgba(255,77,106,.4)}.tag.g{color:var(--dim);border-color:var(--line)}
-.pts{display:flex;gap:4px;flex-wrap:wrap}
-.pts b{width:10px;height:10px;border-radius:3px;background:var(--teal);box-shadow:0 0 6px rgba(46,240,192,.6)}
-.pts b.o{background:rgba(46,240,192,.35);box-shadow:none}
-.pts b.i{background:var(--amber);box-shadow:none}
+
 .tl{position:relative;padding-left:120px}
 .tl .row{position:relative;height:30px;display:flex;align-items:center}
 .tl .row label{position:absolute;left:-120px;width:112px;text-align:right;font:12px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -153,8 +150,7 @@ dialog code{font:12px var(--mono);color:var(--amber);word-break:break-all}
 #toast{position:fixed;right:20px;bottom:20px;max-width:420px;font:12px var(--mono);padding:10px 14px;border-radius:10px;border:1px solid var(--line2);background:#0b131d;display:none;z-index:5}
 a.dl{color:var(--teal);font:11px var(--mono)}
 .tag.e{color:#04121a;background:var(--cyan);border-color:var(--cyan)}
-.pts b.e{background:var(--cyan);box-shadow:0 0 6px rgba(63,216,255,.6);border-radius:2px;transform:rotate(45deg) scale(.8)}
-.pts b.e.o{background:rgba(63,216,255,.35);box-shadow:none}
+
 .tl .pt.e{border-color:var(--cyan);border-radius:2px;transform:rotate(45deg);box-shadow:0 0 10px var(--cyan);width:11px;height:11px;margin-left:-5px}
 .tl .pt.e:hover{transform:rotate(45deg) scale(1.4)}
 .tlkey{display:flex;gap:16px;flex-wrap:wrap;font:11px var(--mono);color:var(--faint);margin-top:8px}
@@ -228,17 +224,9 @@ td a.nav{color:var(--cyan);cursor:pointer;text-decoration:none}
 .card.card-ph{background:rgba(63,216,255,.035);border:1px dashed var(--line2);backdrop-filter:none;box-shadow:inset 0 0 30px rgba(63,216,255,.06)}
 .card.card-ph::after{display:none}
 body.cards-dragging,body.cards-dragging *{cursor:grabbing!important;-webkit-user-select:none!important;user-select:none!important}
-.views{display:flex;gap:8px}
-button.nav{font-size:12px;letter-spacing:.16em;padding:7px 14px}
-button.nav.on{color:#04121a;background:var(--cyan);border-color:var(--cyan);box-shadow:0 0 18px rgba(63,216,255,.45)}
-button.nav#nav-home{color:var(--teal);border-color:rgba(46,240,192,.45);background:rgba(46,240,192,.08)}
-button.nav#nav-home::before{content:"\2190  "}
+
 [hidden]{display:none!important}
-body[data-view]:not([data-view=home]) #layout-reset{display:none}
-.wstabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto}
-.wstabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:12px 20px 10px;color:var(--dim);font-size:13px;letter-spacing:.2em;text-align:left;box-shadow:none}
-.wstabs button small{display:block;font:10px var(--mono);letter-spacing:.04em;text-transform:none;color:var(--faint);margin-top:3px}
-.wstabs button[aria-selected=true]{color:var(--cyan);border-bottom-color:var(--cyan);text-shadow:0 0 12px rgba(63,216,255,.55)}
+
 .wsg{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
 .vmgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
 .vmt{border:1px solid var(--line);border-radius:12px;padding:14px;background:linear-gradient(160deg,rgba(63,216,255,.06),transparent 60%);display:flex;flex-direction:column;gap:10px;min-width:0}
@@ -309,9 +297,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 @media(max-width:850px){.backup-progress-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}}
 @media(max-width:400px){.backup-progress-row{grid-template-columns:minmax(0,1fr)}}
 /* Infrastructure and operations */
-.views{flex-wrap:wrap}
-header{column-gap:14px}
-.views button.nav{letter-spacing:.09em;padding:8px 11px}
+
 .infra{font:14px/1.45 var(--sans);--readable:#9bafc2;--edge:rgba(139,192,223,.16);overflow-wrap:anywhere}
 .infra :is(h1,h2,h3,p){margin:0}
 .infra h1{font:600 26px/1.3 var(--sans);letter-spacing:-.025em}
@@ -370,7 +356,7 @@ header{column-gap:14px}
 #iv-scope-select{display:none}
 .iv-detail .infra-tools:empty{display:none}
 .iv-detail .ir-back{display:none}
-@media(max-width:1460px){.views{order:5;width:100%;border-top:1px solid var(--line);padding-top:10px}}
+
 .ir-state{font-size:12px}
 .ir-state::before{content:"";display:inline-block;width:6px;height:6px;vertical-align:2px;border-radius:50%;background:currentColor;margin-right:6px}
 .iv-detail h2{font-size:19px;margin:4px 0}
@@ -427,10 +413,7 @@ header{column-gap:14px}
   .infra-top{padding-top:0}
 }
 @media(max-width:610px){
-  .views{gap:6px}
-  .views button.nav{min-height:42px;padding:8px 4px;font-size:11px;letter-spacing:0;flex:1 0 calc(25% - 5px)}
-  .views button.nav#nav-home::before{content:none}
-  body[data-view=home] .views button.nav{flex-basis:calc(33.333% - 5px)}
+
   .iv-detail .infra-tools button{min-height:40px}
   .iv-table .iv-col{display:none}
   .iv-table button{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);padding:12px;gap:4px 12px}
@@ -447,61 +430,89 @@ header{column-gap:14px}
 <link rel="stylesheet" href="/storage.css">
 </head>
 <body>
-<div class="scan"></div>
+<a class="skip" href="#main" id="skip">Skip to content</a>
 <div class="wrap">
-<header>
-  <div class="logo">
-    <svg width="34" height="34" viewBox="0 0 34 34" fill="none"><path d="M17 2 31 9v9c0 7.5-6 12.5-14 14C9 30.5 3 25.5 3 18V9z" stroke="#3fd8ff" stroke-width="1.6"/><path d="M11 17.5l4 4 8-9" stroke="#2ef0c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <div><b>AIRGAP</b><span>BACKUP AND RECOVERY CONSOLE</span></div>
-  </div>
-  <div class="spacer"></div>
-  <span class="pill ok" id="status"><span class="live">&#9679;</span> Loading</span>
-  <nav class="views" aria-label="Pages">
-    <button class="nav home" id="nav-home" data-view="home" hidden title="Back to the dashboard">Home</button>
-    <button class="nav" id="nav-inventory" data-view="inventory" title="Servers and workloads">Inventory</button>
-    <button class="nav" id="nav-jobs" data-view="jobs" title="Backup jobs and schedules">Jobs</button>
-    <button class="nav" id="nav-storage" data-view="storage" title="Primary repositories and independent archives">Storage</button>
-    <button class="nav" id="nav-protect" data-view="protect" title="Back up a VM or run a backup job now">Protect</button>
-    <button class="nav" id="nav-restore" data-view="restore" title="Verify, stage, deploy or download from a recovery point">Restore</button>
-    <button class="nav" id="nav-operations" data-view="operations" title="Jobs, repository tools and action history">Operations</button>
+<header class="bar-top">
+  <a class="logo" href="#/" aria-label="Airgap home">
+    <svg width="34" height="36" viewBox="0 0 34 36" fill="none" aria-hidden="true">
+      <path d="M3 9 17 2l14 7v9q0 12-14 16Q3 30 3 18Z" stroke="currentColor" stroke-width="2"/>
+      <path d="m10 17 5 5 9-10" stroke="var(--teal)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div><b>Airgap</b><span>Backup &amp; recovery</span></div>
+  </a>
+  <button type="button" id="open-nav" popovertarget="main-nav" aria-label="Open navigation" aria-controls="main-nav"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg><span>Menu</span></button>
+  <nav class="views" id="main-nav" aria-label="Pages">
+    <span class="nav-group">Workspace</span>
+    <a id="nav-home" data-view="home" href="#/"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Overview</a>
+    <a id="nav-inventory" data-view="inventory" href="#/inventory"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v11H3zM12 15v5M7 20h10M6 7h3"/></svg>Inventory</a>
+    <a id="nav-jobs" data-view="jobs" href="#/jobs"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v16H4zM8 3v4M16 3v4M4 10h16M9 15l2 2 4-4"/></svg>Jobs</a>
+    <span class="nav-group">Protection</span>
+    <a id="nav-protect" data-view="protect" href="#/protect"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21c-6-2-8-6-8-11V5l8-3 8 3v5c0 5-2 9-8 11ZM12 15V8m-3 3 3-3 3 3"/></svg>Back up</a>
+    <a id="nav-points" data-view="points" href="#/points"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6v5h5M4 11a8.5 8.5 0 1 1 2.2 7M12.5 7v5l3 2"/></svg>Recovery points</a>
+    <a id="nav-restore" data-view="restore" href="#/restore"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v6M4 5v6l-2 4v4h20v-4l-2-4M2 15h5l2 2h6l2-2h5M12 2v10M9 9l3 3 3-3"/></svg>Restore</a>
+    <span class="nav-group">Management</span>
+    <a id="nav-storage" data-view="storage" href="#/storage"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg>Storage</a>
+    <a id="nav-backblaze" data-view="backblaze" href="#/backblaze"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18H6a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 8a5 5 0 0 1 0 10h-1M12 12v9m-3-3 3 3 3-3"/></svg>B2 archive</a>
+    <a id="nav-operations" data-view="operations" href="#/operations"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4m4 0h10M7 4h4v4H7zM3 18h4m4 0h10M7 16h4v4H7zM3 12h10m4 0h4m-8-2h4v4h-4z"/></svg>Operations</a>
   </nav>
-  <button class="g" id="refresh" title="Run the inventory now">Refresh</button>
-  <button class="g" id="layout-reset" hidden title="Put the cards back in their default order. Press and hold a card to move it.">Reset layout</button>
+  <button type="button" class="pill" id="status" title="Review alerts"><span class="live"></span>Loading</button>
+  <div class="spacer"></div>
   <div class="clock"><span id="clkd"></span> <b id="clk"></b> CT</div>
-  <div class="who"><span id="user"></span><a href="/auth/logout">Sign out</a></div>
+  <button type="button" class="g" id="refresh" title="Refresh inventory" aria-label="Refresh inventory"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10a7 7 0 0 1 12-4l3 3m0-5v5h-5m4 5a7 7 0 0 1-12 4l-3-3m0 5v-5h5"/></svg><span>Refresh inventory</span></button>
+  <div class="who"><span id="user"></span><a href="/auth/logout" aria-label="Sign out" title="Sign out"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6m0-8h11m-4-4 4 4-4 4"/></svg><span>Sign out</span></a></div>
 </header>
-<div class="card" id="stale" hidden style="margin:0 0 14px;padding:10px 16px;font:12px var(--mono);color:var(--amber);border-color:var(--amber)"></div>
-
-<div class="grid">
-  <div class="card s3 kpi" data-card="kpi-points" data-goto="points" tabindex="0" role="link" title="Open the recovery points page"><h2><i></i>Recovery points</h2><div class="v" id="k-points">-</div><div class="l" id="k-points-l"></div></div>
-  <div class="card s3 kpi" data-card="kpi-vm"><h2><i></i>Newest VM image</h2><div class="v" id="k-vm">-</div><div class="l" id="k-vm-l"></div><div class="bar"><b id="k-vm-bar"></b></div></div>
-  <div class="card s3 kpi" data-card="kpi-offsite" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page"><h2><i></i>Offsite (B2, encrypted)</h2><div class="v" id="k-b2">-</div><div class="l" id="k-b2-l"></div></div>
-  <div class="card s3 kpi" data-card="kpi-next"><h2><i></i>Next job</h2><div class="v" id="k-next">-</div><div class="l" id="k-next-l"></div></div>
+<main id="main" tabindex="-1">
+<div class="card" id="stale" role="status" hidden></div>
+<section class="board-bar" id="board-bar" aria-label="Dashboard">
+  <h1>Overview</h1>
+  <button class="g" id="layout-reset" hidden title="Restore the default card order">Reset layout</button>
+  <nav class="board-nav" aria-label="Dashboard panels">
+    <a data-panel="summary" href="#/">Summary</a>
+    <a data-panel="engine" href="#/home/engine">Engine</a>
+    <a data-panel="activity" href="#/home/activity">Activity</a>
+    <a data-panel="infra" href="#/home/infra">Infrastructure</a>
+    <a data-panel="all" href="#/home/all">All panels</a>
+  </nav>
+  <select id="panel-picker" aria-label="Dashboard panels"></select>
+</section>
+<div class="grid" id="dashboard">
+  <div class="card s3 kpi" data-card="kpi-points" data-goto="points" tabindex="0" role="link" title="Browse recovery points"><h2>Recovery points</h2><div class="v" id="k-points">–</div><div class="l" id="k-points-l"></div></div>
+  <div class="card s3 kpi" data-card="kpi-vm" data-goto="protect" tabindex="0" role="link" title="Review current protection"><h2>Latest VM image</h2><div class="v" id="k-vm">–</div><div class="l" id="k-vm-l"></div><div class="bar"><b id="k-vm-bar"></b></div></div>
+  <div class="card s3 kpi" data-card="kpi-offsite" data-goto="backblaze" tabindex="0" role="link" title="Review archived backups and storage"><h2>B2 storage</h2><div class="v" id="k-b2">–</div><div class="l" id="k-b2-l"></div></div>
+  <div class="card s3 kpi" data-card="kpi-next" data-goto="jobs" tabindex="0" role="link" title="View jobs and schedules"><h2>Next scheduled job</h2><div class="v" id="k-next">–</div><div class="l" id="k-next-l"></div></div>
 
   <section class="card s12" data-card="backup-progress" aria-labelledby="backup-progress-title">
-    <h2 id="backup-progress-title"><i></i>Backups in progress<span class="r" id="backup-progress-count"></span></h2>
+    <h2 id="backup-progress-title">Backups in progress<span class="r" id="backup-progress-count"></span></h2>
     <p class="backup-progress-note warn" id="backup-progress-stale" hidden>Live status is out of date. Waiting for the Console to refresh.</p>
     <div id="backup-progress-data">
       <p class="backup-progress-note">Checking backup status…</p>
     </div>
   </section>
 
-  <div class="card s4" data-card="posture">
-    <h2><i></i>Protection posture</h2>
+  <section class="card s8" data-card="activity-chart" aria-labelledby="activity-title">
+    <h2 id="activity-title">Engine backups<span class="r">Last 14 days · CT</span></h2>
+    <div class="day-summary" id="day-summary"></div>
+    <div id="activity-days" aria-label="Daily bytes stored" role="group"></div>
+    <div id="day-detail" role="status"></div>
+  </section>
+
+  <section class="card s4" data-card="posture" aria-labelledby="rpo-title">
+    <h2 id="rpo-title">Protection status</h2>
     <div class="posture">
-      <div class="ring"><svg width="150" height="150" viewBox="0 0 150 150" id="ring"></svg><div class="c"><div><b id="ring-n">-</b><span>ASSETS IN RPO</span></div></div></div>
+      <div class="ring"><svg width="150" height="150" viewBox="0 0 150 150" id="ring" aria-hidden="true"></svg><div class="c"><div><b id="ring-n">–</b><span>On target</span></div></div></div>
       <div class="legend" id="legend"></div>
     </div>
-  </div>
+    <details id="rpo-detail"><summary id="rpo-label">Asset details</summary><div id="rpo-list"></div></details>
+  </section>
 
-  <div class="card s8" data-card="alerts">
-    <h2><i></i>Alerts<span class="r">failed units, run history, objectives</span></h2>
+  <section class="card s12" data-card="alerts" aria-labelledby="alerts-title">
+    <h2 id="alerts-title" tabindex="-1">Alerts<span class="r" id="alert-count"></span></h2>
     <div id="alerts"></div>
-  </div>
+  </section>
 
   <div class="card s7" data-card="assets">
-    <h2><i></i>Protected assets<span class="r">last good / objective; hover compression for its pair</span></h2>
-    <div class="tw"><table id="assets"></table></div>
+    <h2>Protected assets<span class="r">By backup type</span></h2>
+    <div class="tw"><table id="assets" aria-label="Backup objectives by asset"></table></div>
   </div>
 
   <div class="card s5" data-card="targets">
@@ -509,19 +520,20 @@ header{column-gap:14px}
     <div class="tg" id="targets"></div>
   </div>
 
-  <div class="card s12" data-card="timeline">
-    <h2><i></i>Recovery points, last 30 days<span class="r">click a point to verify, stage or restore it</span></h2>
-    <div class="tl" id="tl"></div>
-    <div class="tlkey"><span><i style="border-color:var(--violet)"></i>OVF export in B2</span><span><i class="e" style="border-color:var(--cyan)"></i>engine snapshot</span><span><i style="border-color:var(--amber)"></i>incomplete</span><span><i style="border-color:var(--teal)"></i>vCenter</span><span><i style="border-color:var(--pink)"></i>HA config</span><span><i style="border-color:var(--lime)"></i>Root CA</span></div>
-  </div>
-
   <div class="card s12" data-card="engine-points">
     <h2><i></i>Engine recovery points<span class="r" id="eng-store"></span></h2>
     <div class="row2"><select id="eng-vm"></select><button id="eng-backup">Engine backup now</button><span class="calm" id="eng-timers"></span></div>
     <div class="tw"><table id="eng-points"></table></div>
-    <div class="why" id="eng-restore" style="font:11px var(--mono);color:var(--amber);margin-top:8px"></div>
-    <div class="sub">ENGINE RUNS</div>
-    <div class="tw"><table id="eng-runs"></table></div>
+    <div id="eng-restore"></div>
+    <details class="engine-history"><summary>Engine run history</summary>
+      <div class="tw"><table id="eng-runs"></table></div>
+    </details>
+  </div>
+
+  <div class="card s12" data-card="timeline">
+    <h2><i></i>Recovery points, last 30 days<span class="r">click a point to verify, stage or restore it</span></h2>
+    <div class="tl" id="tl"></div>
+    <div class="tlkey"><span><i style="border-color:var(--violet)"></i>OVF export in B2</span><span><i class="e" style="border-color:var(--cyan)"></i>engine snapshot</span><span><i style="border-color:var(--amber)"></i>incomplete</span><span><i style="border-color:var(--teal)"></i>vCenter</span><span><i style="border-color:var(--pink)"></i>HA config</span><span><i style="border-color:var(--lime)"></i>Root CA</span></div>
   </div>
 
   <div class="card s7" data-card="hash-backends">
@@ -560,7 +572,7 @@ header{column-gap:14px}
 
   <div class="card s12" data-card="guest-files">
     <h2><i></i>Guest files<span class="r">a snapshot mounted read-only, its guest file system opened with libguestfs</span></h2>
-    <div class="row2"><select id="gb-snap"></select><select id="gb-disk" style="min-width:90px;flex:0"></select><button id="gb-open">Mount and browse</button></div>
+    <div class="row2"><select id="gb-snap" aria-label="Guest snapshot"></select><select id="gb-disk" aria-label="Guest disk" style="min-width:90px;flex:0"></select><button id="gb-open">Mount and browse</button></div>
     <div id="gb-mounts"></div>
     <div class="crumb" id="gb-crumb"></div>
     <div class="calm" id="gb-status"></div>
@@ -593,9 +605,10 @@ header{column-gap:14px}
       <div class="ro">
         <h3>Roll back Home Assistant config</h3>
         <p>Diff one file of a nightly version against the live file; a rollback copies the live file aside first, then runs ha core check.</p>
-        <select id="ha-rev"></select>
-        <select id="ha-file"></select>
-        <div class="btns"><button id="ha-diff" class="g">Diff with live</button><button id="ha-roll" class="d">Roll back file</button></div>
+        <select id="ha-rev" aria-label="Recent Home Assistant version"></select>
+        <select id="ha-file" aria-label="File from this version"></select>
+        <button class="g" id="ha-refresh" type="button" hidden>Retry file list</button>
+        <div class="btns"><button id="ha-diff" class="g" disabled>Diff with live</button><button id="ha-roll" class="d" disabled>Roll back file</button></div>
       </div>
       <div class="ro">
         <h3>Restore the Root CA</h3>
@@ -636,12 +649,12 @@ header{column-gap:14px}
   <p id="iv-notice" role="status" hidden></p>
   <div class="iv-shell">
     <nav class="ir-panel iv-left" aria-label="Inventory sources">
-      <div class="ir-cap">Sources</div><div id="iv-tree"></div><select id="iv-scope-select" aria-label="Source or host"></select>
+      <label class="ir-cap" for="iv-scope-select">Sources</label><div id="iv-tree"></div><select id="iv-scope-select"></select>
     </nav>
     <div class="ir-panel iv-main">
       <div id="iv-source"></div>
       <div class="iv-toolbar">
-        <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search names, hosts, or IPs" autocomplete="off">
+        <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search inventory" autocomplete="off">
         <select id="iv-filter" aria-label="Filter inventory">
           <option value="all">All workloads</option><option value="vm">Virtual machines</option><option value="server">Servers</option>
           <option value="volume">Storage volumes</option><option value="container">Containers</option><option value="template">Templates</option><option value="objects">All objects</option>
@@ -658,14 +671,26 @@ header{column-gap:14px}
 <section id="v-operations" class="infra" aria-labelledby="ops-heading" hidden>
   <div class="infra-top">
     <div><h1 id="ops-heading">Operations</h1><p>Run backup jobs, manage the store and recover data.</p></div>
-    <input type="search" aria-label="Find an operation" placeholder="Find an operation" id="op-search" autocomplete="off">
+    <button class="g" type="button" id="op-history-jump">Action history</button>
   </div>
-  <div id="op-nav" class="infra-tools" role="group" aria-label="Operation groups"></div>
-  <div id="op-tools"></div>
-  <section class="ir-panel" aria-labelledby="op-history-title">
-    <div class="ir-row"><h2 id="op-history-title">Action history</h2><button class="g" id="op-refresh">Refresh</button></div>
-    <div id="op-history"></div>
-  </section>
+  <div class="op-layout">
+    <section class="ir-panel op-panel" aria-labelledby="op-tasks-title">
+      <div class="op-panel-header">
+        <h2 id="op-tasks-title">Tasks</h2>
+        <div id="op-nav"><input type="search" aria-label="Find an operation" placeholder="Find an operation" id="op-search" autocomplete="off"></div>
+        <div id="op-task-page"></div>
+      </div>
+      <div id="op-tools"></div>
+    </section>
+    <section class="ir-panel op-panel" aria-labelledby="op-history-title">
+      <div class="op-panel-header">
+        <div class="ir-row"><h2 id="op-history-title" tabindex="-1">Action history</h2><button type="button" class="g" id="op-refresh">Refresh</button></div>
+        <div id="op-history-controls"></div>
+        <div id="op-history-page"></div>
+      </div>
+      <div id="op-history"></div>
+    </section>
+  </div>
 </section>
 <dialog id="ir-dialog" class="infra" aria-labelledby="ir-title">
   <form id="ir-form" autocomplete="off" aria-labelledby="ir-title">
@@ -676,23 +701,45 @@ header{column-gap:14px}
   </form>
 </dialog>
 <section id="ws" hidden>
-  <div class="wstabs" role="tablist" aria-label="Protect and restore">
-    <button role="tab" id="tab-protect" data-view="protect" aria-controls="pane-protect">Protect<small>create backups now</small></button>
-    <button role="tab" id="tab-restore" data-view="restore" aria-controls="pane-restore">Restore<small>bring data back from a recovery point</small></button>
+  <div class="vtitle">
+    <h1 id="workspace-title">Restore</h1>
+    <span id="workspace-help"></span>
   </div>
-  <div id="pane-protect" role="tabpanel" aria-labelledby="tab-protect"></div>
-  <div id="pane-restore" role="tabpanel" aria-labelledby="tab-restore" hidden>
+  <div id="pane-protect"></div>
+  <div id="pane-restore" hidden>
     <div class="rs">
-      <div class="card"><h2><i></i><span class="num">1</span>What to restore</h2><div id="rs-kinds"></div></div>
-      <div class="card"><h2><i></i><span class="num">2</span>Recovery point<span class="r" id="rs-count"></span></h2><div id="rs-points"></div></div>
-      <div class="card"><h2><i></i><span class="num">3</span>Action</h2><div id="rs-act"></div></div>
+      <section class="card" aria-labelledby="rs-what">
+        <h2 id="rs-what"><span class="num">1</span>What to restore</h2>
+        <select id="rs-compact" aria-labelledby="rs-what"></select>
+        <div id="rs-kinds"></div>
+      </section>
+      <section class="card" aria-labelledby="rs-where">
+        <h2 id="rs-where"><span class="num">2</span>Recovery point<span class="r" id="rs-count" role="status"></span></h2>
+        <div class="rs-tools">
+          <input type="search" id="rs-search" aria-label="Search these recovery points" placeholder="Search recovery points" autocomplete="off">
+          <select id="rs-machine" aria-label="Filter by VM"></select>
+        </div>
+        <div id="rs-history" hidden>
+          <div class="rs-tools">
+            <button type="button" class="g" id="rs-history-first">Latest</button>
+            <button type="button" class="g" id="rs-history-prev">Newer</button>
+            <button type="button" class="g" id="rs-history-next">Older</button>
+          </div>
+          <p id="rs-page" role="status"></p>
+        </div>
+        <div id="rs-points"></div>
+      </section>
+      <section class="card" aria-labelledby="rs-how">
+        <h2 id="rs-how" tabindex="-1"><span class="num">3</span>Action</h2>
+        <div id="rs-act"></div>
+      </section>
     </div>
-    <div id="rs-files"></div>
+    <div id="rs-files" hidden></div>
   </div>
 </section>
 
 <section id="v-backblaze" class="mv" hidden>
-  <div class="vtitle card"><h1>Backblaze B2</h1><span id="b2-sub"></span></div>
+  <div class="vtitle card"><h1>B2 archive</h1><span id="b2-sub"></span></div>
   <div class="card s3 kpi"><h2><i></i>Stored in B2</h2><div class="v" id="b2-k-bytes">-</div><div class="l" id="b2-k-bytes-l"></div></div>
   <div class="card s3 kpi"><h2><i></i>Storage estimate</h2><div class="v" id="b2-k-cost">-</div><div class="l" id="b2-k-cost-l"></div></div>
   <div class="card s3 kpi"><h2><i></i>Application keys</h2><div class="v" id="b2-k-keys">-</div><div class="l" id="b2-k-keys-l"></div></div>
@@ -730,6 +777,7 @@ header{column-gap:14px}
       <div id="ar-profile-list"></div>
     </details>
     <details class="ar-more" id="ar-capacity"><summary>Storage by bucket, shared packs and older versions</summary><div id="ar-buckets"></div></details>
+    <details class="ar-more"><summary>Storage estimate and pricing</summary><div id="b2-rates"></div></details>
     <details class="ar-more"><summary>How to review old backups</summary>
       <p>The system list covers the indexed buckets above. Only the current engine store is checked for matching manifest names. Previous stores, media, independent sets and unrecognized repositories are outside this comparison.</p>
       <p>Check the system identity and job history. A VM may have been renamed, moved or temporarily hidden. Name matches can also be reused.</p>
@@ -741,17 +789,29 @@ header{column-gap:14px}
   <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
   <div class="card s7"><h2><i></i>Storage over time<span class="r" id="b2-chart-r"></span></h2><div id="b2-chart"></div></div>
   <div class="card s5"><h2><i></i>Caps, alerts and reports</h2><div id="b2-caps"></div></div>
-  <div class="card s7"><h2><i></i>Uploads to B2<span class="r">the engine's offsite runs, from runs.jsonl</span></h2><div class="tw"><table id="b2-uploads"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
+  <div class="card s7"><h2><i></i>Uploads to B2<span class="r">the engine's offsite runs, from runs.jsonl</span></h2><p class="calm" id="b2-production"></p><div class="tw"><table id="b2-uploads"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
   <div class="card s5"><h2><i></i>Keys and allowance<span class="r">b2_authorize_account</span></h2><div id="b2-keys"></div></div>
 </section>
 <section id="v-points" class="mv" hidden>
-  <div class="vtitle card"><h1>Recovery points</h1><span id="rp-sub"></span></div>
-  <div class="card s5"><h2><i></i>Space by type<span class="r">arc sized by the bytes each type takes</span></h2><div class="pring"><div class="ring"><svg width="100%" height="100%" viewBox="0 0 220 220" id="rp-ring"></svg><div class="c"><div><b id="rp-total">-</b><span id="rp-total-l">TOTAL STORED</span></div></div></div><div class="legend" id="rp-legend"></div></div></div>
-  <div class="card s7"><h2><i></i>By type<span class="r">status against each type's objective</span></h2><div class="vmgrid" id="rp-types"></div></div>
-  <div class="card"><h2><i></i>Points<span class="r" id="rp-count"></span></h2><div class="chips" id="rp-chips"></div><div class="tw"><table class="ptab" id="rp-table"></table></div></div>
+  <div class="vtitle card"><h1>Recovery points</h1><span id="rp-sub"></span><button type="button" id="rp-older" hidden>Browse older Home Assistant versions</button></div>
+  <details class="card" id="rp-capacity">
+    <summary><svg width="48" height="48" viewBox="0 0 220 220" id="rp-ring" aria-hidden="true"></svg><span><strong id="rp-total"></strong> <span id="rp-total-l"></span></span><span id="rp-summary"></span><span class="rp-disclose">Capacity and retention</span></summary>
+    <div id="rp-legend"></div><div id="rp-types"></div>
+  </details>
+  <div class="card" id="rp-browser">
+    <div class="rp-tools">
+      <input type="search" id="rp-search" aria-label="Search recovery points" placeholder="Search recovery points">
+      <button type="button" id="rp-clear">Reset filters</button>
+      <span id="rp-count" role="status"></span>
+      <button type="button" id="rp-fold"></button>
+    </div>
+    <div id="rp-chips" role="group" aria-label="Filter by type"></div>
+    <table id="rp-table" aria-label="Recovery points by type"></table>
+  </div>
 </section>
 
 <div class="note" id="foot"></div>
+</main>
 </div>
 
 <dialog id="dlg" aria-labelledby="dlg-t" aria-describedby="dlg-b">

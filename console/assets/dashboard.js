@@ -1,0 +1,167 @@
+// A single movable grid keeps its saved order across every dashboard section.
+const BOARD = new Map([
+  ["summary",["kpi-points","kpi-vm","kpi-offsite","kpi-next","backup-progress","activity-chart","posture","alerts","assets","targets"]],
+  ["engine",["engine-points","timeline","boot-checks","proxmox","guest-files","options"]],
+  ["activity",["backup-progress","schedule","run-history","action-log"]],
+  ["infra",["hash-backends","transports","proxies","vcenter"]],
+  ["all",null],
+]);
+let lastPanel="summary";
+const mobileNav=matchMedia("(max-width: 62rem)");
+
+function closeNavigation() {
+  if ($("main-nav").matches(":popover-open")) $("main-nav").hidePopover();
+}
+function sizeNavigation() {
+  closeNavigation();
+  if (mobileNav.matches) $("main-nav").setAttribute("popover","auto");
+  else $("main-nav").removeAttribute("popover");
+}
+mobileNav.addEventListener("change",sizeNavigation);
+sizeNavigation();
+$("main-nav").addEventListener("toggle",ev=>{
+  const open=ev.newState==="open";
+  $("open-nav").setAttribute("aria-expanded",String(open));
+  if (open) $("main-nav").querySelector('[aria-current="page"]')?.focus();
+});
+const boardLinks=[...$("board-bar").querySelectorAll("[data-panel]")];
+for (const link of boardLinks) $("panel-picker").add(new Option(link.textContent,link.dataset.panel));
+$("panel-picker").addEventListener("change",ev=>go("home",ev.target.value));
+
+function showBoard(panel) {
+  const visible=BOARD.get(panel);
+  lastPanel=panel;
+  $("dashboard").dataset.panel=panel;
+  $("panel-picker").value=panel;
+  for (const link of boardLinks) {
+    if (link.dataset.panel===panel) link.setAttribute("aria-current","page");
+    else link.removeAttribute("aria-current");
+  }
+  for (const el of $("dashboard").querySelectorAll(":scope > [data-card]")) {
+    el.hidden=!!visible && !visible.includes(el.dataset.card);
+  }
+  if (D && !$("ha-file").closest("[data-card]").hidden) requestHaFiles();
+}
+$("status").addEventListener("click",()=>{
+  go("home","summary");
+  $("alerts-title").focus({preventScroll:true});
+  $("alerts-title").scrollIntoView({block:"center"});
+});
+
+function timerSeconds(value) {
+  if (Number.isFinite(value)) return value;
+  const stamp=typeof value==="string" && value.match(/^(?:[A-Za-z]{3} )?(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) UTC$/);
+  return stamp ? Date.parse(stamp[1]+"T"+stamp[2]+"Z")/1000 : null;
+}
+
+function renderKpis(d) {
+  const {inventory:inv,now}=d;
+  const vmPts=inv.b2.vms.reduce((sum,v)=>sum+v.points.length,0);
+  const mirrors=inv.mirrors.groups.reduce((sum,g)=>sum+g.repos.length,0);
+  const engine=enginePoints(d).length, workstations=workstationRecoveryPoints(d).length;
+  const total=engine+workstations+vmPts+inv.b2.vcenter.length+mirrors+inv.ha.count+inv.ca.length;
+  $("k-points").textContent=n0(total);
+  $("k-points-l").textContent=n0(engine)+" engine · "+n0(workstations)+" workstation";
+  $("k-points").parentElement.title=[vmPts+" VM images",engine+" engine snapshots",workstations+" workstation points",
+    inv.b2.vcenter.length+" vCenter archives",mirrors+" repository mirrors",inv.ha.count+" HA config versions",inv.ca.length+" CA backups"].join(" · ");
+
+  const vms=inv.b2.vms;
+  const newest=vms.flatMap(v=>v.points).filter(p=>p.complete).sort((a,b)=>b.time-a.time)[0];
+  const freshVms=vms.filter(v=>v.points.some(p=>p.complete && now-p.time<=8*DAY)).length;
+  const [n,u]=newest ? ago(newest.time,now) : ["—",""];
+  $("k-vm").innerHTML=esc(n)+"<small>"+esc(u)+"</small>";
+  $("k-vm-l").textContent=!inv.b2.listed ? "Last known · listing unavailable" :
+    vms.length ? freshVms+" of "+vms.length+" exported in 8 days" : "No VM exports listed";
+  $("k-vm-bar").style.width=(vms.length ? 100*freshVms/vms.length : 0)+"%";
+
+  // Bucket measurements include previous versions. Do not substitute the plaintext image total.
+  const buckets=d.b2meta?.buckets||[], known=buckets.filter(b=>b.usage?.value?.bytes!=null);
+  const bytes=known.reduce((sum,b)=>sum+b.usage.value.bytes,0);
+  const current=known.length===buckets.length && known.every(b=>!b.error && !b.usage.why && fresh(b.usage,now));
+  const [size,unit]=known.length?arSize(bytes).split(" "):["—",""];
+  $("k-b2").innerHTML=esc(size)+"<small>"+esc(unit)+"</small>";
+  $("k-b2-l").textContent=known.length ? known.length+" of "+buckets.length+" buckets · "+(current?"All versions":"Partial or stale") : "Awaiting bucket listing";
+
+  const next=(d.protection?.jobs||[]).filter(j=>j.timer?.enabled && j.timer.active!==false)
+    .map(j=>({name:j.name,next:timerSeconds(j.timer.next)})).filter(j=>j.next>now).sort((a,b)=>a.next-b.next)[0];
+  $("k-next").innerHTML=next ? esc(fmtHM.format(new Date(next.next*1000)))+"<small>CT</small>" : "—";
+  $("k-next-l").textContent=next ? fmtDay.format(new Date(next.next*1000))+" · "+next.name : "No upcoming job reported";
+}
+
+function renderPosture(d) {
+  const count=state=>d.assets.filter(a=>a.state===state).length;
+  const good=count("ok"), warn=count("warn"), off=count("off"), total=d.assets.length-off;
+  const bad=total-good-warn;
+  let offset=0;
+  const segment=(n,color)=>{
+    if (!total || !n) return "";
+    const width=n*100/total;
+    const svg='<circle cx="75" cy="75" r="62" pathLength="100" stroke="var(--'+color+')" stroke-dasharray="'+width+' 100" stroke-dashoffset="'+(-offset)+'" transform="rotate(-90 75 75)"/>';
+    offset+=width;
+    return svg;
+  };
+  $("ring").innerHTML='<g stroke-width="10" fill="none"><circle cx="75" cy="75" r="62" stroke="var(--line)"/>'+
+    segment(good,"teal")+segment(warn,"amber")+segment(bad,"red")+"</g>";
+  $("ring-n").textContent=total?good+"/"+total:"—";
+  $("legend").innerHTML=[["ok","On target",good],["warn","Warning",warn],["bad","Overdue",bad],["off","Excluded",off]]
+    .map(([state,label,n])=>'<div><span class="dot d-'+state+'"></span>'+label+'<strong>'+n0(n)+'</strong></div>').join("");
+  const extra=d.assets.filter(a=>a.state!=="ok");
+  $("rpo-detail").hidden=!extra.length;
+  $("rpo-label").textContent="Review "+extra.length+(extra.length===1?" exception":" exceptions");
+  $("rpo-list").innerHTML=extra.map(a=>"<p><strong>"+esc(a.name)+"</strong> · "+esc(a.kind)+"<br>"+
+    esc(a.state==="off" ? a.note || "Excluded" : "Last good "+when(a.last_good))+"</p>").join("");
+}
+
+// Bucket runs by site calendar date, even on the 23- and 25-hour days at a DST change.
+const dayKey=new Intl.DateTimeFormat("sv-SE",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit"});
+const shortDay=new Intl.DateTimeFormat("en-GB",{timeZone:"UTC",day:"numeric",month:"short"});
+let selectedDay=null;
+function renderActivityChart(d) {
+  const end=Date.parse(dayKey.format(new Date(d.now*1000))+"T00:00:00Z");
+  const days=Array.from({length:14},(_,i)=>{
+    const date=new Date(end-(13-i)*DAY*1000);
+    return {id:date.toISOString().slice(0,10),label:shortDay.format(date),n:0,bad:0,unknown:0,bytes:0};
+  });
+  const activity=d.engine?.activity??d.engine?.runs??[];
+  for (const run of activity) {
+    if (!run.started || run.started>d.now) continue;
+    const key=dayKey.format(new Date(run.started*1000)), day=days.find(x=>x.id===key);
+    if (!day) continue;
+    day.n+=run.runs??1;
+    day.bad+=run.failed??Number(run.ok===false);
+    day.unknown+=run.unknown??Number(run.stored_bytes==null);
+    day.bytes+=run.stored_bytes??0;
+  }
+  const total=days.reduce((n,x)=>n+x.bytes,0), reported=days.reduce((n,x)=>n+x.n,0);
+  const peak=Math.max(1,...days.map(x=>x.bytes));
+  const summary=reported ? (days.some(x=>x.unknown) ? "Reported size" : "Stored")+" across "+n0(reported)+(reported===1?" run":" runs") : "No runs reported";
+  $("day-summary").innerHTML="<strong>"+esc(reported && days.some(x=>x.n>x.unknown) ? arSize(total) : "—")+"</strong> "+summary;
+  const chart=$("activity-days"),focus=chart.contains(document.activeElement)?document.activeElement.dataset.day:null;
+  const text=x=>x.label+" · "+(x.n ? (x.unknown===x.n ? "Size unavailable" : arSize(x.bytes)+(x.unknown?" reported":" stored"))+
+    " · "+x.n+(x.n===1?" run":" runs")+(x.bad?" · "+x.bad+" failed":"") : "No run reported");
+  const current=days.find(x=>x.id===selectedDay) || days.at(-1);
+  const select=x=>{
+    selectedDay=x.id;
+    for (const b of chart.children) b.setAttribute("aria-pressed",String(b.dataset.day===x.id));
+    $("day-detail").textContent=text(x);
+  };
+  chart.replaceChildren(...days.map(x=>{
+    const b=document.createElement("button");
+    b.type="button"; b.dataset.day=x.id;
+    b.setAttribute("aria-label",text(x));
+    b.title=text(x);
+    b.className=x.bad?"is-failed":!x.n?"empty":"";
+    b.innerHTML='<span><i style="height:'+(100*x.bytes/peak)+'%"></i></span><small>'+x.label+"</small>";
+    b.onclick=()=>select(x);
+    b.onfocus=()=>select(x);
+    b.onkeydown=e=>{
+      if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+      e.preventDefault();
+      const n=e.key==="Home"?0:e.key==="End"?days.length-1:days.indexOf(x)+(e.key==="ArrowRight"?1:-1);
+      chart.children[n]?.focus();
+    };
+    return b;
+  }));
+  select(current);
+  if (focus) [...chart.children].find(b=>b.dataset.day===focus)?.focus({preventScroll:true});
+}

@@ -46,6 +46,18 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
     expect(JSON.stringify(r.matches)===JSON.stringify([["CertManager","Name matches"],["Lab gateway","Missing from inventory"],
       ["Netbox","Check identity"],["zabbix","Name matches"]]) && r.remote===2 && r.other && r.first==="Lab gateway",JSON.stringify(r));
   });
+  await check("An inaccessible inventory entry with a VMX path does not turn into an apparent deletion",async()=>{
+    const flags=await js(()=>{
+      const d=structuredClone(D);
+      const primary=d.infrastructure.sources.find(src=>src.primary && src.platform==="vcenter");
+      const name=encodeURIComponent("/vmfs/volumes/lab/Lab gateway/Lab gateway.vmx");
+      primary.objects.push({kind:"vm",state:"inaccessible",name});
+      const model=archiveModel(d,d.now);
+      const row=model.rows.find(r=>r.name==="Lab gateway");
+      return [model.comparable,row.match,row.unmatched,model.counts.unmatched];
+    });
+    expect(JSON.stringify(flags)===JSON.stringify([true,"Check identity",false,0]),JSON.stringify(flags));
+  });
   await check("stale, failed, absent and partial sources never justify a missing-VM claim",async()=>{
     const bad=await js(()=>{
       const cases=[

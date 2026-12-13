@@ -20,6 +20,7 @@ mod cloud;
 mod destinations;
 mod engine;
 mod engine_act;
+mod ha_history;
 mod health;
 mod inventory;
 mod jobs;

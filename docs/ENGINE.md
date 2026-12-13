@@ -305,7 +305,9 @@ Measured on CertStore:
 5. The disks are written through the host's proxy (see Restore write path). Without a proxy, they are uploaded from the mount as flat extents with descriptors and read back by download.
 6. The VM powers on through the isolation guard. It passes on a green VMware Tools heartbeat within 600 s, and is then powered off and destroyed.
 
-Results go to `bootchecks.json`.
+Scheduled and VM-level checks write `bootchecks.json`. The Console’s point-level Boot check uses `airgap-engine bootcheck-point <snapshot>` instead. It reads the named manifest under the engine lock. A missing or mismatched manifest stops that check. The command never falls back to the newest snapshot.
+
+Manual point results go to `point-checks.json` with a bounded history of 200 checks. The Console shows the latest known check for each exact snapshot and uses only the VM-level history for scheduled health.
 
 Measured 2026-11-16, CertStore from the incremental VADP snapshot `20261116-005413_CertStore`:
 

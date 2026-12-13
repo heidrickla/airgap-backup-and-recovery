@@ -5,15 +5,15 @@
 
 // The recovery point types in the colors the timeline key gives them.
 const RP_TYPES = [
-  { id: "vm", color: "#9a7bff" },
-  { id: "engine", color: "#3fd8ff" },
-  { id: "vcenter", color: "#2ef0c0" },
-  { id: "repo", color: "#5b8cff" },
-  { id: "ha", color: "#ff7ad9" },
-  { id: "ca", color: "#b6f36b" },
+  { id: "tree", name: "Workstations", color: "#ffb547" },
+  { id: "vm", name: "VM images", color: "#9a7bff" },
+  { id: "engine", name: "Engine", color: "#3fd8ff" },
+  { id: "vcenter", name: "vCenter", color: "#2ef0c0" },
+  { id: "repo", name: "Repositories", color: "#5b8cff" },
+  { id: "ha", name: "HA config", color: "#ff7ad9" },
+  { id: "ca", name: "CA backups", color: "#b6f36b" },
 ];
 const rpColor = (id) => (RP_TYPES.find((x) => x.id === id) || {}).color || "#7f93a8";
-const RP = { type: "all", shut: new Set(), seeded: false };
 const CAPS_URL = "https://secure.backblaze.com/b2_caps_alerts.htm";
 const DOCS = [
   ["Caps and alerts are set in the web console", "https://www.backblaze.com/docs/cloud-storage-create-and-manage-caps-and-alerts"],
@@ -111,33 +111,47 @@ function renderBackblaze(d) {
   const E = d.engine || {};
   const notRead = `not read: ${meta.why || "no reading yet"}`;
   $("b2-sub").innerHTML = read
-    ? `read from the B2 API ${esc(when(meta.at))} by airgap-b2-metrics, hourly ${current ? "" : tag("a", "stale", "expected every " + dur(meta.every))}${meta.why ? ` <span style="color:var(--amber)">${esc(meta.why)}</span>` : ""}`
+    ? `Updated ${esc(when(meta.at))} CT · Hourly from B2 ${current ? "" : tag("a","stale","expected every " + dur(meta.every))}${meta.why ? " "+esc(meta.why):""}`
     : esc(notRead);
   // Whole-bucket listings only: a key limited to a prefix never lists a bucket's total.
   const whole = meta.buckets.filter((b) => b.usage && b.usage.value != null);
   const bytes = whole.reduce((n, b) => n + b.usage.value.bytes, 0);
   const gaps = meta.buckets.filter((b) => !fresh(b.usage, now)).map((b) => mGap(b.name, b.usage));
   $("b2-k-bytes").innerHTML = whole.length ? `${esc(tb(bytes).split(" ")[0])}<small>${esc(tb(bytes).split(" ")[1])}</small>` : "-";
-  $("b2-k-bytes-l").innerHTML = `${whole.length} of ${meta.buckets.length} bucket${meta.buckets.length === 1 ? "" : "s"} listed whole, ${esc(n0(whole.reduce((n, b) => n + b.usage.value.versions, 0)))} versions of ${esc(n0(whole.reduce((n, b) => n + b.usage.value.files, 0)))} files${gaps.length ? " " + tag("a", gaps.length + " not current", gaps.join("\n")) : ""}`;
+  $("b2-k-bytes-l").innerHTML=n0(whole.reduce((n,b)=>n+b.usage.value.files,0))+" files · "+
+    n0(whole.reduce((n,b)=>n+b.usage.value.versions,0))+" versions"+
+    (gaps.length?" "+tag("a",gaps.length+" not current",gaps.join("\n")):"");
   const left = est.left_out || [];
   $("b2-k-cost").innerHTML = est.usd_per_month != null ? `${esc(usd(est.usd_per_month))}<small>/ month</small>` : "-";
-  $("b2-k-cost-l").innerHTML =
-    est.usd_per_month != null
-      ? `An estimate: ${esc(tb(est.bytes))} over ${est.accounts} account${est.accounts === 1 ? "" : "s"}, each past its free ${esc(gb(est.free_bytes))}, at $${est.price_usd_per_tb_month}/TB-month, Backblaze's published pay-as-you-go price since ${esc(est.price_since)} (<a class="dl" href="${esc(est.price_url)}" target="_blank" rel="noopener">pricing</a>, read ${esc(est.price_read)}). Inputs from ${esc(when(est.inputs_at))}${left.length ? `; <span style="color:var(--amber)">leaves out: ${esc(left.join("; "))}</span>` : ""}.`
-      : `No estimate: ${esc(left.join("; ") || "nothing was read")}.`;
+  $("b2-k-cost-l").textContent=est.usd_per_month!=null
+    ? (left.length ? "Partial estimate · "+left.length+" excluded" : "Based on "+tb(est.bytes))
+    : "No estimate available";
+  $("b2-rates").innerHTML=est.usd_per_month!=null ?
+    `<p>${esc(tb(est.bytes))} across ${esc(est.accounts)} account${est.accounts===1?"":"s"}. Each includes ${esc(gb(est.free_bytes))} free. The estimate applies $${esc(est.price_usd_per_tb_month)}/TB-month to the balance.</p>
+      <p><a class="dl" href="${esc(est.price_url)}" target="_blank" rel="noopener">Backblaze pricing</a> since ${esc(est.price_since)}, checked ${esc(est.price_read)}. Inputs from ${esc(when(est.inputs_at))} CT.</p>`:"";
+  if (left.length) $("b2-rates").innerHTML+="<p>Excluded from the estimate · "+esc(left.join(", "))+"</p>";
   const okKeys = meta.keys.filter((k) => k.ok).length;
   $("b2-k-keys").innerHTML = !meta.keys.length ? "-" : `${okKeys}<small>of ${meta.keys.length}</small>`;
-  $("b2-k-keys-l").innerHTML = meta.keys.length ? esc(meta.keys.map((k) => `${k.label}_* ${k.ok ? "signed in" : "did not sign in"}${k.discovery ? ", bucket discovery failed" : ""}`).join(", ")) + (current ? "" : " " + tag("a", "stale", "read " + when(meta.at))) : "no key read";
+  const discovery=meta.keys.filter(k=>k.discovery).length;
+  $("b2-k-keys-l").textContent=!meta.keys.length ? "No keys reported" :
+    (okKeys!==meta.keys.length ? "Sign-in incomplete" : discovery ? "Bucket discovery incomplete" : "Signed in")+
+    (current ? "" : " · Last known");
   // The production copy: the newest run the engine recorded as production, from the whole history.
   const offs = E.offsite_runs || [];
   const last = E.offsite_production;
   if (last) {
     const [n, u] = ago(last.started, now);
     $("b2-k-off").innerHTML = `${n}<small>${u}</small>`;
-    $("b2-k-off-l").textContent = `${last.ok ? "ok" : "FAILED"}: ${n0(last.uploaded)} objects${last.uploaded_bytes != null ? ", " + gb(last.uploaded_bytes) : ""} uploaded to ${last.bucket}/${last.prefix}, the production copy`;
+    $("b2-k-off-l").textContent=(last.ok ? "Succeeded" : "Failed")+" · "+n0(last.uploaded)+" objects"+
+      (last.uploaded_bytes!=null?" · "+gb(last.uploaded_bytes):"");
+    const where=last.bucket+"/"+last.prefix;
+    $("b2-k-off-l").title=where;
+    $("b2-production").textContent=where+", the production copy · "+when(last.started)+" CT";
   } else {
     $("b2-k-off").textContent = "-";
-    $("b2-k-off-l").textContent = "no run recorded as the production copy (runs record their destination)";
+    $("b2-k-off-l").textContent="No production run recorded";
+    $("b2-k-off-l").removeAttribute("title");
+    $("b2-production").textContent="";
   }
 
   $("b2-buckets").innerHTML = meta.buckets.length ? meta.buckets.map((b) => bucketCard(b, now)).join("") : `<div class="calm">${esc(notRead)}</div>`;
@@ -195,115 +209,256 @@ function ringSvg(rv) {
   for (const a of ringLayout(rv.arcs, C)) {
     const col = rpColor(a.id);
     const t = rv.types.find((x) => x.id === a.id) || {};
-    out += `<circle cx="110" cy="110" r="88" stroke="${col}" stroke-width="16" fill="none" stroke-dasharray="${a.len.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-a.start).toFixed(2)}" transform="rotate(-90 110 110)" style="filter:drop-shadow(0 0 5px ${col})" data-arc="${esc(a.id)}"><title>${esc(t.label || a.id)}: ${esc(tb((t.bytes && t.bytes.value) || 0))}, ${(a.frac * 100).toFixed(1)}%</title></circle>`;
+    out += `<circle cx="110" cy="110" r="88" stroke="${col}" stroke-width="16" fill="none" stroke-dasharray="${a.len.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-a.start).toFixed(2)}" transform="rotate(-90 110 110)" data-arc="${esc(a.id)}"><title>${esc(t.label || a.id)}: ${esc(tb((t.bytes && t.bytes.value) || 0))}, ${(a.frac * 100).toFixed(1)}%</title></circle>`;
   }
-  return out + `<circle cx="110" cy="110" r="70" stroke="rgba(63,216,255,.15)" stroke-width="1" fill="none" stroke-dasharray="2 4"/>`;
+  return out;
 }
 
-// Every point of every type, newest first: {type, key, time, title, size, shared, loc, done, pt}.
-function allPoints(d) {
-  const inv = d.inventory, E = d.engine || {};
-  const meta = d.b2meta || { keys: [] };
-  const bucketOf = (label) => ((meta.keys || []).find((k) => k.label === label) || {}).bucket;
-  const vmBucket = bucketOf("B2_VMIMAGES");
-  const inB2 = (path) => (vmBucket ? `B2 ${vmBucket}, ` : "B2, ") + "vmcrypt:" + path;
-  const rv = d.recovery || { types: [] };
-  const inferred = (((rv.types.find((t) => t.id === "engine") || {}).count || {}).value == null);
-  const out = [];
-  for (const v of inv.b2.vms)
-    for (const p of v.points)
-      out.push({ type: "vm", time: p.time, title: v.name, sub: p.stamp, size: gb(p.bytes), loc: inB2(`${v.name}/${p.stamp}`), done: p.complete ? tag("t", "complete") : p.complete === false ? tag("a", "incomplete", "a file the .ovf names is missing or has no size") : tag("g", "unknown", "B2 could not be read for it"), pt: { vm: v.name, point: p.stamp } });
-  const offBucket = bucketOf("B2_AIRGAP");
-  for (const p of enginePoints(d))
-    out.push({ type: "engine", time: p.time || 0, title: p.vm, sub: p.run, size: "shared", sizeTip: `Snapshots share deduplicated chunks; this run stored ${p.stored_bytes != null ? gb(p.stored_bytes) : "?"} new of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}.`, loc: `store ${(E.store && E.store.path) || "/var/backups/vmimages/airgap-store"}${offBucket ? `; offsite in B2 ${offBucket}` : ""}`, done: tag(p.ok === false ? "x" : inferred ? "a" : "t", p.ok === false ? "failed" : inferred ? "in store, inferred" : "in store", inferred ? "The store was not listed; membership comes from the engine's state files." : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : ""), pt: { snapshot: p.snapshot } });
-  for (const a of inv.b2.vcenter) out.push({ type: "vcenter", time: a.time, title: "vCenter " + (a.version || ""), sub: a.name, size: gb(a.bytes), loc: inB2("vcenter-dr/" + a.name), done: tag("t", "in B2"), pt: { archive: a.name } });
-  for (const g of inv.mirrors.groups)
-    for (const m of g.repos) out.push({ type: "repo", time: m.fetched || 0, title: m.name, sub: g.key, size: gb(m.stored_bytes), loc: "/srv/git-mirrors/" + m.path, done: tag("t", "mirror", "a bare mirror with every ref; git fsck checks it"), pt: { mirror: m.path } });
-  for (const c of inv.ha.commits) out.push({ type: "ha", time: c.time, title: c.rev.slice(0, 8), sub: c.subject, size: "shared", sizeTip: "Versions share one .git.", loc: "/opt/ha-config at " + c.rev.slice(0, 8), done: tag("t", "commit"), pt: { rev: c.rev } });
-  for (const c of inv.ca) out.push({ type: "ca", time: c.time || 0, title: c.file, sub: "", size: gb(c.bytes), loc: "/var/backups/ucm/" + c.file, done: tag("t", "file"), pt: { ca: c.file } });
-  return out.sort((a, b) => b.time - a.time);
+// Both views use the configured report label. The inventory display name can change.
+// A journal commit alone identifies no Restore target. Only the paired report supplies one.
+function workstationRecoveryPoints(d) {
+  const commits = new Map();
+  const unavailable = new Set((d.backup_progress?.unavailable || []).map(r => r.host));
+  function include(host, points, source) {
+    if (!host || typeof host !== "string" || !Array.isArray(points)) return;
+    for (const p of points) {
+      if (!p?.run || typeof p.run !== "string") continue;
+      const id = JSON.stringify([host, p.run]);
+      const row = commits.get(id) || {host,run:p.run,time:0,sources:new Set()};
+      if (Number.isFinite(p.time)) row.time = Math.max(row.time,p.time);
+      if (source) row.sources.add(source);
+      commits.set(id,row);
+    }
+  }
+  for (const report of d.backup_progress?.workstation_points || []) include(report.host,report.points);
+  for (const source of d.infrastructure?.sources || []) {
+    if (source.platform === "server") include(source.report,source.status?.points,source);
+  }
+  return [...commits.values()].sort((a,b) => b.time - a.time).map(({host,run,time,sources}) => {
+    const [source] = sources;
+    let reason = "";
+    if (sources.size > 1) reason = "Multiple sources";
+    else if (unavailable.has(host) || (source && source.status.fresh !== true)) reason = "Report stale";
+    else if (!source?.id || source.control !== true || source.available === false) reason = "Report only";
+    else if (source.status.busy !== false) reason = "Waiting for idle";
+    return {host,run,time,reason,key:reason ? null : source.id + "|" + run};
+  });
 }
 
-function renderPoints(d) {
-  const rv = d.recovery || { types: [], arcs: [], total_bytes: 0 };
-  const pts = allPoints(d);
-  const now = d.now;
-  // The total names every size it leaves out or that is not current now.
-  const gaps = rv.left_out || [];
-  const known = rv.types.filter((t) => t.count && t.count.value != null).length;
-  $("rp-sub").innerHTML = `${esc(pts.length)} points across ${known} of ${rv.types.length} types; inventory ${esc(when(d.inventory.generated))}`;
-  $("rp-ring").innerHTML = ringSvg(rv);
-  $("rp-total").textContent = rv.arcs.length ? tb(rv.total_bytes) : "-";
-  const lbl = $("rp-total-l");
-  lbl.textContent = !gaps.length ? "TOTAL STORED" : rv.arcs.length ? "KNOWN, NOT ALL CURRENT" : "NOT READ";
-  lbl.title = gaps.join("\n");
-  const size = (t) => (t.bytes && t.bytes.value != null ? esc(tb(t.bytes.value)) + (t.shared ? " shared" : "") : "size unknown");
-  $("rp-legend").innerHTML = rv.types.map((t) => `<div><span class="swatch" style="background:${rpColor(t.id)};box-shadow:0 0 6px ${rpColor(t.id)}"></span><span>${esc(t.label)} ${mTag(t.bytes, now)}</span><span class="calm" style="margin-left:auto;font:11px var(--mono)" title="${esc(t.bytes_note)}">${size(t)}</span></div>`).join("") +
-    (gaps.length ? `<div class="calm" style="font-size:11px;color:var(--amber)" id="rp-gaps">The total leaves out or dates: ${esc(gaps.join("; "))}</div>` : "");
+const renderPoints = (() => {
+  const date = new Intl.DateTimeFormat("en-CA",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit"});
+  const search = $("rp-search"), reset = $("rp-clear"), fold = $("rp-fold");
+  const expanded = new Set(), shut = new Set();
+  let collapseAll = true;
+  let selected = "all", groups = [], total = 0;
 
-  const chip = (t) => {
-    if (t.state === "bad" || t.state === "warn") return `<span class="tag ${t.state === "bad" ? "x" : "a"}" title="${esc("outside the objective: " + t.stale.join(", "))}">stale</span>`;
-    if (t.state === "ok") return '<span class="tag t">on schedule</span>';
-    return '<span class="tag g" title="no objective applies">no objective</span>';
+  function allPoints(d,workstations) {
+    const inv = d.inventory, E = d.engine || {};
+    const meta = d.b2meta || { keys: [] };
+    const bucketOf = (label) => ((meta.keys || []).find((k) => k.label === label) || {}).bucket;
+    const vmBucket = bucketOf("B2_VMIMAGES");
+    const inB2 = (path) => (vmBucket ? `B2 ${vmBucket}, ` : "B2, ") + "vmcrypt:" + path;
+    const rv = d.recovery || { types: [] };
+    const inferred = rv.types.find(t => t.id === "engine")?.count?.value == null;
+    const out = [];
+    for (const v of inv.b2.vms)
+      for (const p of v.points)
+        out.push({ type: "vm", time: p.time, title: v.name, sub: p.stamp, size: gb(p.bytes), loc: inB2(`${v.name}/${p.stamp}`), done: p.complete ? tag("t", "complete") : p.complete === false ? tag("a", "incomplete", "a file the .ovf names is missing or has no size") : tag("g", "unknown", "B2 could not be read for it"), pt: { vm: v.name, point: p.stamp } });
+    const target = bucketOf("B2_AIRGAP");
+    for (const p of enginePoints(d))
+      out.push({ type: "engine", time: p.time || 0, title: p.vm, sub: p.run, size: "shared", sizeTip: `Snapshots share deduplicated chunks; this run stored ${p.stored_bytes != null ? gb(p.stored_bytes) : "?"} new of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}.`, loc: `${E.store?.path || "Engine store"}${target ? ` (B2 target ${target})` : ""}`, done: tag(p.ok === false ? "x" : inferred ? "a" : "t", p.ok === false ? "failed" : inferred ? "in store, inferred" : "in store", inferred ? "The store was not listed; membership comes from the engine's state files." : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : ""), pt: { snapshot: p.snapshot } });
+    for (const a of inv.b2.vcenter) out.push({ type: "vcenter", time: a.time, title: "vCenter " + (a.version || ""), sub: a.name, size: gb(a.bytes), loc: inB2("vcenter-dr/" + a.name), done: tag("t", "in B2"), pt: { archive: a.name } });
+    for (const g of inv.mirrors.groups)
+      for (const m of g.repos) out.push({ type: "repo", time: m.fetched || 0, title: m.name, sub: g.key, size: gb(m.stored_bytes), loc: "/srv/git-mirrors/" + m.path, done: tag("t", "mirror", "a bare mirror with every ref; git fsck checks it"), pt: { mirror: m.path } });
+    for (const c of inv.ha.commits) out.push({ type: "ha", time: c.time, title: c.rev.slice(0, 8), sub: c.subject, size: "shared", sizeTip: "Versions share one .git.", loc: "/opt/ha-config at " + c.rev.slice(0, 8), done: tag("t", "commit"), pt: { rev: c.rev } });
+    for (const c of inv.ca) out.push({ type: "ca", time: c.time || 0, title: c.file, sub: "", size: gb(c.bytes), loc: "/var/backups/ucm/" + c.file, done: tag("t", "file"), pt: { ca: c.file } });
+    for (const p of workstations) {
+      out.push({type:"tree", time:p.time, title:p.host, sub:p.run, size:"Unknown", loc:"Offsite",
+        done:tag("t","committed"), pt:p.key ? {tree:p.key} : null, reason:p.reason});
+    }
+    return out.sort((a, b) => b.time - a.time);
+  }
+
+  function capacity(d, workstations) {
+    const rv = d.recovery || {types:[], arcs:[]};
+    const gaps = [...(rv.left_out || [])];
+    if (workstations.length) gaps.push("Workstations: size unknown. Reports include committed runs from the last 30 days.");
+    const measured = rv.types.filter(t => t.bytes?.value != null).length;
+    const hasBytes = measured && rv.total_bytes != null;
+    $("rp-ring").innerHTML = ringSvg(rv);
+    $("rp-total").textContent = hasBytes ? tb(rv.total_bytes) : "Unknown";
+    const label = $("rp-total-l");
+    label.textContent = !hasBytes ? "NOT READ" : gaps.length ? "KNOWN, NOT ALL CURRENT" : "TOTAL STORED";
+    label.title = gaps.join("\n");
+    $("rp-summary").textContent = gaps.length
+      ? `${gaps.length} ${gaps.length===1 ? "type has" : "types have"} stale or missing sizes`
+      : measured ? `Storage by type` : "No storage measurements";
+    $("rp-legend").innerHTML = gaps.length
+      ? `<ul id="rp-gaps">${gaps.map(text => `<li>${esc(text)}</li>`).join("")}</ul>` : "";
+    $("rp-types").innerHTML = rv.types.map(t => measurement(t,d.now)).join("");
+  }
+
+  function measurement(t, now) {
+    const basis = {"script default":["g","script default","the effective value is not recorded"], effective:["t","in effect"], fixed:["g","by design"]};
+    const source = m => m?.at != null ? `read ${when(m.at)} by ${m.by}` : m?.why || "not read";
+    const size = t.bytes?.value == null ? "size unknown" : tb(t.bytes.value) + (t.shared ? " shared" : "");
+    const growth = t.growth_bytes_30d;
+    const change = growth == null ? "size change unknown" : (growth < 0 ? "-" : "+") + tb(Math.abs(growth));
+    const recent = t.added_points_30d == null ? "unknown" : `${n0(t.added_points_30d)} ${t.added_short}, ${change}`;
+    const state = t.state === "ok" ? tag("t","on schedule") : ["warn","bad"].includes(t.state)
+      ? tag(t.state === "bad" ? "x" : "a","stale") : tag("g","no objective");
+    return `<section data-rptype="${esc(t.id)}">
+      <h3><span class="swatch" style="background:${rpColor(t.id)}"></span>${esc(t.label)} ${state}</h3>
+      <dl>
+        <dt>Points</dt><dd>${t.count?.value == null ? "" : n0(t.count.value)} ${mTag(t.count,now)}</dd>
+        <dt>Size</dt><dd title="${esc(t.bytes_note)}">${esc(size)} ${t.bytes?.value == null ? "" : mTag(t.bytes,now)}</dd>
+        <dt>Oldest</dt><dd>${t.oldest ? esc(when(t.oldest)) : "Unknown"}</dd>
+        <dt>Newest</dt><dd>${t.newest ? esc(when(t.newest)) : "Unknown"}</dd>
+        <dt>Retention</dt><dd title="${esc(t.retention_note)}">${esc(t.retention)} ${tag(...(basis[t.retention_basis] || ["g","unknown"]))}</dd>
+        <dt>30 days</dt><dd title="${esc(t.added_note + ". " + t.growth_note)}">${esc(recent)}</dd>
+        <dt>Source</dt><dd title="${esc(t.count?.why)}">${esc(source(t.count))}</dd>
+        ${t.stale?.length ? `<dt>Stale</dt><dd>${esc(t.stale.join(", "))}</dd>` : ""}
+      </dl>
+      <details><summary>How this was measured</summary><p>${esc(t.bytes_note)} (${esc(source(t.bytes))}).</p>
+        <p>${esc(t.retention_note)}${t.retention_basis === "script default" ? " The effective value is not recorded." : ""}</p>
+        <p>${esc(t.added_note)}. ${esc(t.growth_note)}.</p></details>
+    </section>`;
+  }
+
+  function pointRow(p) {
+    const action = p.pt
+      ? `<button type="button" data-pt="${esc(JSON.stringify(p.pt))}" aria-label="Open in Restore, ${esc(p.title)} ${esc(p.sub)}">Open in Restore</button>`
+      : `<span class="rp-reason">${esc(p.reason)}</span>`;
+    return `<tr class="rp-point">
+      <th scope="row">${esc(p.title)}<small>${esc(p.sub)}</small></th>
+      <td data-label="Time (Central)">${p.date ? `${esc(p.date)}<time>${esc(p.clock)}</time>` : "Unknown"}</td>
+      <td data-label="Size"${p.sizeTip ? ` title="${esc(p.sizeTip)}"` : ""}>${esc(p.size)}</td>
+      <td data-label="Location">${esc(p.loc)}</td>
+      <td data-label="Status">${p.done}</td>
+      <td>${action}</td>
+    </tr>`;
+  }
+
+  function pointGroup({id,label,rows,badge}) {
+    const open = !shut.has(id);
+    const limit = selected === "all" && !search.value.trim() && !expanded.has(id) ? 3 : rows.length;
+    const shown = open ? rows.slice(0,limit) : [];
+    const more = open && rows.length > limit;
+    return `<tbody><tr class="grp" data-rpg="${id}"><td colspan="6">
+      <button type="button" aria-expanded="${open}">
+        <span class="swatch" style="background:${rpColor(id)}"></span>${esc(label)}
+        <span>${n0(rows.length)}</span>${badge}
+        <span class="rp-group-action">${open ? "Collapse" : "Expand"}</span>
+      </button>
+    </td></tr>${shown.map(pointRow).join("")}
+    ${more ? `<tr><td class="rp-more" colspan="6"><button type="button" data-more="${id}">Show all ${n0(rows.length)} points</button></td></tr>` : ""}</tbody>`;
+  }
+
+  function paint() {
+    const terms = search.value.toLowerCase().match(/\S+/g) || [];
+    const matches = groups.map(g => ({...g, rows:g.rows.filter(p => terms.every(term => p.index.includes(term)))}));
+    const visible = matches.filter(g => g.rows.length && (selected === "all" || g.id === selected));
+    const n = visible.reduce((a,g) => a + g.rows.length,0);
+    const count = n === total ? "Newest first" : n0(n) + " of " + n0(total) + " points";
+    if ($("rp-count").textContent !== count) $("rp-count").textContent = count;
+    reset.disabled = !terms.length && selected === "all";
+    fold.disabled = !visible.length;
+    collapseAll = visible.some(g => !shut.has(g.id));
+    fold.textContent = collapseAll ? "Collapse all" : "Expand all";
+    const chip = (id,name,n) => `<button type="button" data-rpt="${id}" aria-pressed="${selected===id}">${esc(name)} <span>${n0(n)}</span></button>`;
+    $("rp-chips").innerHTML = chip("all","All types",matches.reduce((a,g) => a + g.rows.length,0))
+      + matches.map(g => chip(g.id,g.name,g.rows.length)).join("");
+    $("rp-table").innerHTML = n
+      ? `<thead><tr>${["Point","Time (Central)","Size","Location","Status","Action"].map(h => `<th scope="col">${h}</th>`).join("")}</tr></thead>`
+        + visible.map(pointGroup).join("")
+      : `<tbody><tr><td class="rp-empty">${total ? "No matching points. Try a different search or reset filters." : "No recovery points listed in this inventory."}</td></tr></tbody>`;
+  }
+
+  function focusKey(control) {
+    if (control.matches("#rp-types summary")) return control.closest("[data-rptype]").dataset.rptype;
+    const {pt,rpt,more} = control.dataset;
+    if (rpt) return "type-" + rpt;
+    if (more) return "more-" + more;
+    return pt || control.closest("[data-rpg]")?.dataset.rpg;
+  }
+
+  function refresh() {
+    irRefreshView($("rp-browser"), focusKey, search, paint);
+  }
+  search.addEventListener("input", () => {
+    shut.clear();
+    refresh();
+  });
+  search.addEventListener("keydown", e => {
+    if (e.key === "Escape" && search.value) {
+      e.stopPropagation();
+      e.preventDefault();
+      search.value = "";
+      search.dispatchEvent(new Event("input"));
+    }
+  });
+  reset.addEventListener("click", () => {
+    selected = "all";
+    search.value = "";
+    shut.clear();
+    expanded.clear();
+    search.focus();
+    refresh();
+  });
+  fold.addEventListener("click", () => {
+    for (const {id} of groups) {
+      if (selected !== "all" && selected !== id) continue;
+      if (collapseAll) shut.add(id);
+      else {
+        shut.delete(id);
+        expanded.add(id);
+      }
+    }
+    refresh();
+  });
+  $("rp-browser").addEventListener("click", e => {
+    const group = e.target.closest("[data-rpg]")?.dataset.rpg;
+    const chip = e.target.closest("[data-rpt]")?.dataset.rpt;
+    const more = e.target.closest("[data-more]")?.dataset.more;
+    if (group) {
+      if (shut.has(group)) shut.delete(group);
+      else shut.add(group);
+    } else if (chip) {
+      selected = chip;
+      shut.delete(chip);
+    } else if (more) {
+      expanded.add(more);
+      e.target.closest("tbody").querySelector(".grp button").focus({preventScroll:true});
+    } else return;
+    refresh();
+  });
+
+  return d => {
+    const workstations = workstationRecoveryPoints(d);
+    const pts = allPoints(d,workstations);
+    total = pts.length;
+    const extra = d.inventory.ha.count - d.inventory.ha.commits.length;
+    $("rp-older").hidden=extra<=0 || !d.inventory.ha.commits.length;
+    const history = extra > 0 ? `, plus ${n0(extra)} older HA versions in history` : "";
+    $("rp-sub").textContent = `${n0(total)} points listed${history}. Inventory ${when(d.inventory.generated)} Central.`;
+    const opened = [...$("rp-types").querySelectorAll("details[open]")].map(node => node.closest("[data-rptype]").dataset.rptype);
+    irRefreshView($("rp-capacity"), focusKey, $("rp-capacity").querySelector("summary"), () => {
+      capacity(d,workstations);
+      for (const id of opened) $("rp-types").querySelector(`[data-rptype="${CSS.escape(id)}"] details`)?.setAttribute("open","");
+    });
+    groups = RP_TYPES.map(({id,name}) => {
+      const measurement = d.recovery?.types.find(t => t.id === id);
+      const label = measurement?.label || name;
+      const badge = measurement?.count?.value == null && id === "engine"
+        ? tag("a","inferred") : measurement ? mTag(measurement.count,d.now) : "";
+      const rows = pts.filter(p => p.type === id);
+      for (const p of rows) {
+        p.date = p.time ? date.format(p.time*1000) : "";
+        p.clock = p.time ? fmtHM.format(p.time*1000) : "";
+        p.index = [name,label,p.title,p.sub,p.date,p.clock,when(p.time),p.size,p.loc,p.reason,p.done.replace(/<[^>]+>/g," "),...Object.values(p.pt || {})].join(" ").toLowerCase();
+      }
+      return {id,name,label,badge,rows};
+    });
+    refresh();
   };
-  const growth = (t) => {
-    if (t.added_points_30d == null) return "unknown";
-    const g = t.growth_bytes_30d;
-    const b = g == null ? "size change not known" : (g >= 0 ? "+" : "-") + tb(Math.abs(g));
-    return `${t.added_points_30d} ${esc(t.added_short)}, ${esc(b)}`;
-  };
-  const basis = { "script default": ["g", "script default", "the effective value is not recorded"], effective: ["t", "in effect"], fixed: ["g", "by design"], unknown: ["x", "unknown"] };
-  const source = (m) => (m && m.at != null ? `read ${when(m.at)} by ${m.by}` : `unknown: ${(m && m.why) || "not read"}`);
-  $("rp-types").innerHTML = rv.types.map((t) => `<div class="vmt" data-rptype="${t.id}" style="border-left:2px solid ${rpColor(t.id)}"><h3><span class="swatch" style="background:${rpColor(t.id)};box-shadow:0 0 6px ${rpColor(t.id)}"></span>${esc(t.label)}${chip(t)}${mTag(t.count, now)}</h3>
-      <div class="kv">
-        <span>Points</span><b>${t.count.value == null ? "unknown" : t.count.value}</b>
-        <span>Size</span><b class="hint" title="${esc(t.bytes_note + "; " + source(t.bytes))}">${t.bytes.value != null ? esc(tb(t.bytes.value)) : "unknown"}${t.shared ? ", shared by every point" : ""} ${mTag(t.bytes, now)}</b>
-        <span>Oldest</span><b>${esc(when(t.oldest))}</b>
-        <span>Newest</span><b>${esc(when(t.newest))}</b>
-        <span>Retention</span><b class="hint" title="${esc(t.retention_note)}">${esc(t.retention)} ${tag(...(basis[t.retention_basis] || ["g", t.retention_basis]))}</b>
-        <span>30 days</span><b class="hint" title="${esc(t.added_note + "; " + t.growth_note)}">${growth(t)}</b>
-        <span>Source</span><b class="hint" title="${esc(t.count.why)}">${esc(source(t.count))}</b>${t.stale.length ? `
-        <span>Stale</span><b class="old">${esc(t.stale.join(", "))}</b>` : ""}
-      </div></div>`).join("");
-
-  // Types with many points start folded, so the newest of every type is in reach.
-  if (!RP.seeded && pts.length) {
-    for (const t of RP_TYPES) if (pts.filter((p) => p.type === t.id).length > 25) RP.shut.add(t.id);
-    RP.seeded = true;
-  }
-  const label = (id) => (rv.types.find((t) => t.id === id) || {}).label || id;
-  $("rp-chips").innerHTML = ["all", ...RP_TYPES.map((t) => t.id)].map((id) => {
-    const n = id === "all" ? pts.length : pts.filter((p) => p.type === id).length;
-    return `<button class="chip${RP.type === id ? " on" : ""}" data-rpt="${id}">${id === "all" ? "All types" : esc(label(id))} ${n}</button>`;
-  }).join("");
-  const shown = RP.type === "all" ? pts : pts.filter((p) => p.type === RP.type);
-  $("rp-count").textContent = `${shown.length} shown, newest first; click a group to fold it`;
-  const rows = [];
-  for (const t of RP_TYPES) {
-    const mine = shown.filter((p) => p.type === t.id);
-    if (!mine.length) continue;
-    const shut = RP.shut.has(t.id);
-    rows.push(`<tr class="grp${shut ? " shut" : ""}" data-rpg="${t.id}"><td colspan="6"><span class="swatch" style="background:${t.color};margin-right:8px;vertical-align:-1px"></span>${esc(label(t.id))} <span style="color:var(--faint);letter-spacing:.04em">${mine.length} ${shut ? "folded" : ""}</span> ${mTag((rv.types.find((x) => x.id === t.id) || {}).count, now)}</td></tr>`);
-    if (shut) continue;
-    for (const p of mine)
-      rows.push(`<tr><td class="m">${esc(when(p.time))}</td><td><b style="font:600 12px var(--mono)">${esc(p.title)}</b><div class="calm" style="font-size:11px;overflow-wrap:anywhere">${esc(p.sub)}</div></td><td class="m${p.sizeTip ? " hint" : ""}"${p.sizeTip ? ` title="${esc(p.sizeTip)}"` : ""}>${esc(p.size)}</td><td class="loc">${esc(p.loc)}</td><td>${p.done}</td><td><button class="g" data-pt="${esc(JSON.stringify(p.pt))}" title="Open this point on the Restore page">Restore</button></td></tr>`);
-  }
-  $("rp-table").innerHTML = rows.length ? `<tr><th>Time</th><th>Point</th><th>Size</th><th>Location</th><th>Completeness</th><th></th></tr>` + rows.join("") : '<tr><td class="calm">No recovery points of this type.</td></tr>';
-}
-
-$("v-points").addEventListener("click", (ev) => {
-  const c = ev.target.closest("[data-rpt]");
-  if (c) {
-    RP.type = c.dataset.rpt;
-    if (RP.type !== "all") RP.shut.delete(RP.type);
-    renderPoints(D);
-    return;
-  }
-  const g = ev.target.closest("[data-rpg]");
-  if (g) {
-    const id = g.dataset.rpg;
-    if (RP.shut.has(id)) RP.shut.delete(id);
-    else RP.shut.add(id);
-    renderPoints(D);
-  }
-});
+})();

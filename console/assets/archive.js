@@ -25,7 +25,12 @@ function archiveModel(d, now) {
     for (const vm of vms) {
       const key = vm.name.toLowerCase();
       if (!names.has(key)) names.set(key, []);
-      names.get(key).push({name:vm.name,kind:vm.kind,primary:s.primary});
+      names.get(key).push({name:vm.name,kind:vm.kind,primary:s.primary,unavailable:vm.state==="inaccessible"});
+      const alias=ivPlaceholderName(vm).toLowerCase();
+      if (alias) {
+        if (!names.has(alias)) names.set(alias,[]);
+        names.get(alias).push({unavailable:true});
+      }
     }
   }
   if (!comparable) messages.add("VM matching paused. Refresh the primary vCenter and any other VMware sources in Inventory.");
@@ -127,7 +132,7 @@ function archiveModel(d, now) {
       const candidates=names.get(row.name.toLowerCase()) || [], found=candidates[0];
       if (!comparable || !row.complete || !imagesFresh || !row.points.length) row.match="Unknown";
       else if (!found) row.match="Missing from inventory";
-      else if (candidates.length!==1 || found.name!==row.name || !found.primary || found.kind!=="vm") row.match="Check identity";
+      else if (candidates.length!==1 || found.unavailable || found.name!==row.name || !found.primary || found.kind!=="vm") row.match="Check identity";
       else row.match="Name matches";
       row.unmatched=row.match==="Missing from inventory";
       row.unknown=row.match==="Unknown" || row.match==="Check identity";
@@ -295,7 +300,7 @@ function renderArchive(d) {
   $("ar-checked").textContent=(m.sourceTime ? "VMware "+when(m.sourceTime)+" CT · " : "")+
     (m.imageTime ? "Images "+when(m.imageTime)+" CT" : "Awaiting image listing");
   const notes=[...m.messages];
-  if(c.unmatched) notes.unshift("Check the missing names for moves or renames before retiring a backup.");
+  if(c.unmatched) notes.unshift(n0(c.unmatched)+" VM "+(c.unmatched===1?"name is":"names are")+" missing from inventory. Check for moves or renames before retiring a backup.");
   $("ar-notices").innerHTML=notes.map(msg=>"<p>"+esc(msg)+"</p>").join("");
   $("ar-buckets").innerHTML=arCapacity(m);
   arProfiles(m);

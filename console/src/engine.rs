@@ -20,6 +20,7 @@ pub const STATE_FILES: &[&str] = &[
     "runs.jsonl",
     "bench-history.jsonl",
     "bootchecks.json",
+    "point-checks.json",
     "cbt-changes.jsonl",
     "mounts.json",
     "readiness.json",
@@ -621,6 +622,17 @@ pub struct TimerView {
     pub last: Option<i64>,
 }
 
+/// A compact hourly rollup keeps the activity chart independent of the run table limit.
+/// Central time changes offset on hour boundaries. The browser groups the hours by local date.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ActivityHour {
+    pub started: i64,
+    pub runs: usize,
+    pub failed: usize,
+    pub unknown: usize,
+    pub stored_bytes: u64,
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct EngineView {
     /// Any state file was found.
@@ -629,6 +641,7 @@ pub struct EngineView {
     pub store: Option<StoreView>,
     pub points: Vec<PointView>,
     pub runs: Vec<RunView>,
+    pub activity: Vec<ActivityHour>,
     pub backends: BackendsView,
     pub transports: TransportsView,
     pub proxies: ProxiesView,
@@ -665,14 +678,11 @@ pub struct EngineView {
 pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerView>) -> EngineView {
     let mounts = mounts(files, mountinfo);
     let boot = bootchecks(files.get("bootchecks.json"));
+    let checked = point_checks(files, &boot);
     let mut points = points(files, inv);
     for p in &mut points {
         p.mounted = mounts.iter().any(|m| m.snapshot == p.snapshot);
-        p.bootcheck = boot
-            .rows
-            .iter()
-            .find(|r| r.vm == p.vm && r.run.as_deref() == Some(p.run.as_str()))
-            .map(|r| r.result.clone());
+        p.bootcheck = checked.get(&p.snapshot).map(|r| r.result.clone());
     }
     let mut vms: BTreeSet<String> = inv.b2.vms.iter().map(|v| v.name.clone()).collect();
     vms.extend(
@@ -687,6 +697,7 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
         files: files.notes.clone(),
         store: store(files.get("backups.json")),
         runs: runs(files.rows("runs.jsonl")),
+        activity: activity(files.rows("runs.jsonl"), timefmt::now()),
         transports: transports(files.get("transports.json")),
         proxies: proxies(files.json.get("proxies.json")),
         readiness: readiness(
@@ -777,7 +788,26 @@ fn instant(v: &Value) -> Vec<InstantView> {
                 })
         })
         .collect();
-    out.sort_by(|a, b| a.vm.cmp(&b.vm));
+    // A later instant recovery can replace the per-source entry. The kept map
+    // retains the names of the VMs that were moved onto their own datastores.
+    let listed: BTreeSet<_> = out.iter().map(|i| i.name.clone()).collect();
+    for (name, row) in v["kept"].as_object().into_iter().flatten() {
+        if name.is_empty() || listed.contains(name) {
+            continue;
+        }
+        if let (Some(vm), Some(run)) = (s(row, "vm"), s(row, "run")) {
+            out.push(InstantView {
+                vm,
+                run,
+                name: name.clone(),
+                status: "kept".into(),
+                host: String::new(),
+                datastore: s(row, "datastore").unwrap_or_default(),
+                since: time(row, "since"),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.vm.cmp(&b.vm).then_with(|| b.since.cmp(&a.since)));
     out
 }
 
@@ -864,6 +894,26 @@ fn offsite_production(lines: &[Value]) -> Option<OffsiteRunView> {
         .into_iter()
         .find(|l| offsite_scope(l) == "production")
         .map(offsite_row)
+}
+
+fn activity(lines: &[Value], now: i64) -> Vec<ActivityHour> {
+    let mut hours = BTreeMap::<i64, ActivityHour>::new();
+    let range = now.saturating_sub(15 * 86_400)..=now;
+    for row in lines.iter().filter(|r| crate::health::is_backup(r)) {
+        let Some(started) = time(row, "started").filter(|x| range.contains(x)) else {
+            continue;
+        };
+        let at = started.div_euclid(3600) * 3600;
+        let hour = hours.entry(at).or_default();
+        hour.started = at;
+        hour.runs += 1;
+        hour.failed += usize::from(b(row, "ok") == Some(false));
+        match u(row, "stored_bytes") {
+            Some(bytes) => hour.stored_bytes = hour.stored_bytes.saturating_add(bytes),
+            None => hour.unknown += 1,
+        }
+    }
+    hours.into_values().collect()
 }
 
 /// Store size after each backup run within 31 days of the newest such run.
@@ -1394,6 +1444,27 @@ fn boot_row(c: &Value) -> BootRow {
         heartbeat_seconds: f(c, "heartbeat_seconds"),
         restored_bytes: u(c, "restored_bytes"),
     }
+}
+
+/// The newest evidence belongs to an exact VM and run. A manual check can
+/// update a point badge without replacing the scheduled VM health result.
+fn point_checks(files: &Files, boot: &BootView) -> BTreeMap<String, BootRow> {
+    let mut checked = BTreeMap::<String, BootRow>::new();
+    let history = ["bootchecks.json", "point-checks.json"]
+        .into_iter()
+        .flat_map(|file| files.get(file)["history"].as_array().into_iter().flatten())
+        .map(boot_row);
+    for row in history.chain(boot.rows.iter().cloned()) {
+        let Some(run) = &row.run else { continue };
+        let key = format!("{run}_{}", row.vm);
+        if checked
+            .get(&key)
+            .is_none_or(|old| old.started <= row.started)
+        {
+            checked.insert(key, row);
+        }
+    }
+    checked
 }
 
 fn bootchecks(v: &Value) -> BootView {
@@ -2023,6 +2094,50 @@ mod tests {
 
     /// Running, keeping and kept instant VMs show; a removed one does not.
     #[test]
+    fn kept_machines_survive_later_recoveries_without_duplicates() {
+        let rows = instant(&serde_json::json!({
+            "vms":{"one":{"status":"starting","vm":"test","run":"r2"},"two":{"status":"kept","vm":"saved-two","run":"r2"}},
+            "kept":{"saved-one":{"vm":"one","run":"r1","datastore":"disk1","since":100},
+                    "saved-two":{"vm":"two","run":"r2","datastore":"disk1","since":101}}
+        }));
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| r.name == "saved-one"
+            && r.status == "kept"
+            && r.datastore == "disk1"
+            && r.run == "r1"));
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "test" && r.status == "starting")
+        );
+    }
+
+    #[test]
+    fn boot_results_remain_specific_to_the_vm_and_run() {
+        let mut files = Files::default();
+        files.json.insert(
+            "bootchecks.json".into(),
+            serde_json::json!({"history":[
+                {"vm":"site","run":"20261116-102030","result":"fail","started":30},
+                {"vm":"site","run":"20261117-102030","result":"fail","started":50}
+            ]}),
+        );
+        files.json.insert(
+            "point-checks.json".into(),
+            serde_json::json!({"history":[
+                {"vm":"site","run":"20261116-102030","result":"pass","started":60},
+                {"vm":"site","run":"20261117-102030","result":"pass","started":40},
+                {"vm":"site-2","run":"20261117-102030","result":"pass","started":65}
+            ]}),
+        );
+        let boot = bootchecks(files.get("bootchecks.json"));
+        let results = point_checks(&files, &boot);
+        assert_eq!(results["20261116-102030_site"].result, "pass");
+        assert_eq!(results["20261117-102030_site"].result, "fail");
+        assert_eq!(results["20261117-102030_site-2"].result, "pass");
+        assert_eq!(boot.rows[0].result, "fail");
+    }
+
+    #[test]
     fn instant_vms() {
         let v = serde_json::json!({"vms": {
             "CertManager": {"status": "running", "run": "20261116-023648", "vm": "zz-instant-CertManager",
@@ -2052,11 +2167,11 @@ mod tests {
             .filter(|n| n.state == "missing")
             .map(|n| n.file.as_str())
             .collect();
-        // The live capture predates the proxies, the offsite leg, the robust branches' files and
-        // the readiness fixes.
+        // The live capture predates exact boot checks, proxies, offsite copies and readiness fixes.
         assert_eq!(
             missing,
             [
+                "point-checks.json",
                 "proxies.json",
                 "offsite.json",
                 "readyfix.json",
@@ -2573,6 +2688,23 @@ mod tests {
         // Four rows a day: the newest and the 124 before it are within 31 days.
         assert_eq!(sizes.len(), 125);
         assert_eq!(runs(&rows).len(), 50);
+    }
+
+    #[test]
+    fn activity_counts_every_backup_without_sending_unbounded_details() {
+        let now = 1_795_600_000;
+        let mut rows =
+            vec![serde_json::json!({"started":now-7200,"stored_bytes":100,"ok":true}); 65];
+        rows.extend([
+            serde_json::json!({"started":now-10,"ok":false}),
+            serde_json::json!({"started":now-10,"kind":"offsite","ok":false}),
+            serde_json::json!({"started":now-16*86400,"stored_bytes":42}),
+            serde_json::json!({"started":now+1,"stored_bytes":1000}),
+        ]);
+        let a = activity(&rows, now);
+        assert_eq!(a.len(), 2);
+        assert_eq!((a[0].runs, a[0].stored_bytes, a[0].unknown), (65, 6500, 0));
+        assert_eq!((a[1].runs, a[1].failed, a[1].unknown), (1, 1, 1));
     }
 
     #[test]

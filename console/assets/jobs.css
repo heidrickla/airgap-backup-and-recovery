@@ -19,6 +19,7 @@
 .jb-job strong { font-size: 14px; }
 .jb-job small, .jb-detail small, .jb-editor small, .jb-access small { color: var(--readable); font-size: 12px; font-weight: 400; }
 .jb-job .jb-next { justify-self: end; text-align: right; color: var(--text); font-variant-numeric: tabular-nums; font-size: 12px; }
+.jb-badges { display: grid; justify-items: start; align-content: start; gap: 4px; }
 .jb-status { display: inline-flex; align-items: center; gap: 6px; color: var(--readable); font-size: 12px; text-wrap: balance; }
 .jb-status::before { content: ""; width: 6px; height: 6px; flex: none; background: currentColor; border-radius: 50%; }
 .jb-status.good { color: var(--teal); }
@@ -94,7 +95,7 @@
   .jb-root .jb-job { grid-template-columns: minmax(0,1fr) minmax(0,100px); gap: 4px 10px; }
   .jb-job .jb-next { grid-column: 1; justify-self: start; text-align: left; }
   .jb-job .jb-next small { display: inline; margin-right: 4px; }
-  .jb-root .jb-job > .jb-status { justify-self: end; }
+  .jb-root .jb-job > .jb-badges { justify-self: end; }
   .jb-detail { padding: 13px; }
   #ir-dialog:has(.jb-editor) { padding: 14px; }
   #ir-dialog .jb-day-picker label { font-size: 11px; }

@@ -262,6 +262,48 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
       !seen.final.badge.includes("missing") && seen.final.detail.includes("Succeeded"),JSON.stringify(seen));
   });
 
+  await check("Jobs shows each latest result independently of its timer",async () => {
+    const actual = await js(() => {
+      const job = D.protection.jobs.find(j => j.id === "nightly");
+      const previous = {timer:job.timer,last:job.last,running:job.running};
+      const cases = [
+        {ok:false}, {ok:false,partial:true}, {ok:false,unconfirmed:1}, {ok:false,submitted:true},
+        {ok:false,results:[{member:job.members[0],state:"waiting"}]}, {ok:true}, null
+      ];
+      try {
+        return cases.map((last,index) => {
+          job.last = last;
+          job.running = false;
+          job.timer = {...previous.timer,enabled:index !== 1};
+          renderJobs(D);
+          return [...document.querySelectorAll('[data-jb-job="nightly"] .jb-status')].map(el=>el.textContent);
+        });
+      } finally { Object.assign(job,previous); renderJobs(D); }
+    });
+    expect(JSON.stringify(actual) === JSON.stringify([
+      ["Latest: Failed","Scheduled"],["Latest: Partial","Paused"],["Latest: Outcome unknown","Scheduled"],
+      ["Latest: Awaiting confirmation","Scheduled"],["Latest: Incomplete","Scheduled"],
+      ["Latest: Succeeded","Scheduled"],["Scheduled"]
+    ]),JSON.stringify(actual));
+  });
+
+  await check("Run now uses the job shown after filtering and refresh",async () => {
+    await selectJob("nightly");
+    const n = posted.length;
+    try {
+      const visible = await js(async () => {
+        $("jb-search").value = "Repository scrub";
+        $("jb-search").dispatchEvent(new Event("input"));
+        await load();
+        return [$("jb-list").querySelector(".current")?.dataset.jbJob,$("jb-detail").querySelector("h2")?.textContent];
+      });
+      expect(JSON.stringify(visible) === '["local","Repository scrub"]',JSON.stringify(visible));
+      await useAction("run");
+      await confirm();
+      await checkAction(n,{op:"run",id:"local",revision:"job-local-r1"});
+    } finally { await evaluate('$("jb-search").value=""; renderJobs(D)'); }
+  });
+
   await check("Jobs run, pause and resume carry the job revision and explain a possible missed run",async () => {
     let n = posted.length;
     await selectJob("nightly");

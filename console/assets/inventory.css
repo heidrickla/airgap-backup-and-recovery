@@ -1,0 +1,81 @@
+#iv-page {
+  justify-content: flex-start;
+  padding-block: 0 12px;
+  border-block-start: 0;
+}
+
+#iv-count {
+  margin-inline-end: auto;
+  color: var(--dim);
+}
+
+#iv-paging {
+  gap: 6px;
+}
+
+#iv-open-detail {
+  display: none;
+}
+
+#iv-list [data-row] .iv-id > span,
+#iv-detail .iv-id > div {
+  min-inline-size: 0;
+}
+
+#iv-list [data-row] b,
+#iv-detail h2,
+#iv-original-name {
+  overflow-wrap: anywhere;
+}
+
+#iv-detail .ir-state {
+  margin-block: 3px 0;
+}
+
+#iv-detail [data-iv="copy-name"] {
+  margin-block: 7px;
+  margin-inline-end: 6px;
+}
+
+@media (max-width: 1210px) {
+  .iv-shell:not([data-detail]) > .iv-detail,
+  .iv-shell[data-detail] > .iv-main {
+    display: none;
+  }
+
+  #iv-open-detail {
+    display: inline-flex;
+  }
+
+  #iv-detail {
+    scroll-margin-block-start: 14px;
+  }
+
+  #iv-detail .ir-back {
+    margin-block: 0 12px;
+  }
+}
+
+@media (max-width: 880px) {
+  .iv-left {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .iv-left > .ir-cap {
+    padding: 0;
+    white-space: nowrap;
+  }
+}
+
+@media (pointer: coarse) {
+  #iv-page button,
+  #iv-detail .ir-back,
+  #iv-detail [data-iv="copy-name"],
+  #iv-scope-select,
+  .iv-toolbar input,
+  .iv-toolbar select {
+    min-block-size: 44px;
+  }
+}

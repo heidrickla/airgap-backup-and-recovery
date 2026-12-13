@@ -1002,10 +1002,16 @@ pub async fn create_action(
         requested_at: t,
         action: n.action,
     };
-    let inv = load_inventory().unwrap_or_default();
-    if let Err(e) = validate::validate(&req, &inv) {
-        return bad(e);
-    }
+    let req = match blocking_read(move || {
+        let mut inv = load_inventory().unwrap_or_default();
+        req.validate_current(&mut inv, HA_REPO.as_ref())?;
+        Ok(req)
+    })
+    .await
+    {
+        Ok(req) => req,
+        Err(e) => return bad(e),
+    };
     let path = format!("{REQUESTS}/{}.json", req.id);
     let write = std::fs::OpenOptions::new()
         .write(true)
@@ -1194,6 +1200,35 @@ pub async fn download(
         .into_response()
 }
 
+async fn blocking_read<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|_| "Cannot finish reading backup data.")?
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    anchor: String,
+    offset: u32,
+}
+
+pub async fn ha_history(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    match blocking_read(move || crate::ha_history::page(HA_REPO.as_ref(), q.anchor, q.offset)).await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct FilesQuery {
     rev: String,
@@ -1207,37 +1242,10 @@ pub async fn ha_files(
     if let Err(r) = guard(&state, &headers) {
         return *r;
     }
-    let inv = load_inventory().unwrap_or_default();
-    if !validate::rev_ok(&q.rev) || !inv.ha.commits.iter().any(|c| c.rev == q.rev) {
-        return bad("not a listed version");
+    match blocking_read(move || crate::ha_history::files(HA_REPO.as_ref(), &q.rev)).await {
+        Ok(files) => Json(files).into_response(),
+        Err(e) => bad(e),
     }
-    let Ok(mut git) = crate::sys::tokio_cmd("git") else {
-        return Json(Vec::<String>::new()).into_response();
-    };
-    let out = git
-        .args([
-            "-c",
-            &format!("safe.directory={HA_REPO}"),
-            "-C",
-            HA_REPO,
-            "ls-tree",
-            "-r",
-            "--name-only",
-            &q.rev,
-        ])
-        .output()
-        .await;
-    let files: Vec<String> = out
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| validate::ha_path_ok(l))
-                .take(5000)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    Json(files).into_response()
 }
 
 #[cfg(test)]

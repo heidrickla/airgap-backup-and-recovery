@@ -17,7 +17,7 @@ export async function testMenus({evaluate, check, expect, s, sleep, posted}) {
     };
   });
   const engine = () => js(() => {
-    go("home");
+    go("home","engine");
     const point = (vm,snapshot,time,extra={}) => ({vm,snapshot,time,in_store:true,...extra});
     renderEngine({...D, engine:{...D.engine, points:[
       point("Menu VM","menu-new",D.now-10), point("Menu VM","menu-old",D.now-20),
@@ -68,7 +68,7 @@ export async function testMenus({evaluate, check, expect, s, sleep, posted}) {
     await evaluate(`document.querySelector('[data-snap="menu-old"] [data-menu-trigger]').focus()`);
     await press("ContextMenu",93);
     const history = await js(() => [...document.querySelectorAll('[data-snap="menu-old"] [role=menuitem]')].map(item=>item.textContent.trim()));
-    expect(history.join() === "Verify,Browse files,Restore",JSON.stringify(history));
+    expect(history.join() === "Verify,Browse files,Boot check,Restore",JSON.stringify(history));
     await press("Enter",13,0,"\r");
     expect(await evaluate(`$("dlg").open && $("dlg").textContent.includes("menu-old")`),"Verify did not open the existing confirmation for the historical snapshot");
     await press("Escape",27);
@@ -178,7 +178,7 @@ export async function testMenus({evaluate, check, expect, s, sleep, posted}) {
       await js(() => dismissRowActionMenu());
       await s("Emulation.setTouchEmulationEnabled",{enabled:false});
       await s("Emulation.clearDeviceMetricsOverride");
-      await evaluate('go("home"); renderEngine(D)');
+      await evaluate('go("home","engine"); renderEngine(D)');
     }
   });
 }

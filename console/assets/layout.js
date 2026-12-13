@@ -5,7 +5,7 @@
   const HOLD_MS = 450;
   const SLOP = 8; // pixels a press may wander before it counts as a scroll or a selection
   const EDGE = 70; // pixels from the viewport edge where a drag scrolls the page
-  const NO_DRAG = "button,select,input,textarea,a,[contenteditable],dialog";
+  const NO_DRAG = "button,select,input,textarea,a,summary,[contenteditable],dialog";
   const grid = document.querySelector(".grid");
   if (!grid) return;
   const reset = document.getElementById("layout-reset");

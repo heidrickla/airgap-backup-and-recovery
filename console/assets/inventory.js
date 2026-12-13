@@ -1,10 +1,10 @@
 // Infrastructure is independent of the recovery-point index. Source-scoped IDs
 // keep imported names from being used as authority for a backup.
-const IV = { scope: "", selected: "", folded: new Set(), page: 0, point: "", busy: false, rows: [], tree: new Map() };
+const IV = { scope: "", selected: "", folded: new Set(), page: 0, point: "", detailFromButton: false, busy: false, rows: [], tree: new Map() };
 const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage"};
 const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container", volume:"Storage volume"};
 const WORKLOADS = new Set(["vm", "server", "container", "template", "volume"]);
-const PAGE_SIZE = 60;
+const PAGE_SIZE = 8;
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
 const irIcon = (kind) => {
@@ -206,7 +206,28 @@ function ivState(src,obj) {
   if (src.report) return !src.status?.fresh?"No recent status":src.status.busy?"Backing up":"Idle";
   if (!src.current) return "Stale";
   const value=obj.state;
-  return ({poweredOn:"Powered on",poweredOff:"Powered off",running:"Running",connected:"Connected",stopped:"Stopped",suspended:"Suspended"})[value] || value || "Unknown";
+  return ({poweredOn:"Powered on",poweredOff:"Powered off",running:"Running",connected:"Connected",stopped:"Stopped",suspended:"Suspended",inaccessible:"Inaccessible"})[value] || value || "Unknown";
+}
+
+// A VMware property fault can leave the datastore path as the VM's name.
+function ivPlaceholderName(object) {
+  if (object.kind !== "vm" || object.state !== "inaccessible" || !object.name) return "";
+  try {
+    const parts = decodeURIComponent(object.name).split("/");
+    if (parts.length < 5 || parts.slice(0,3).join("/") !== "/vmfs/volumes") return "";
+    if (parts.slice(3).some(part => !part || part === "." || part === ".." || /[\u0000-\u001f\u007f\\]/.test(part))) return "";
+    const file = parts.at(-1);
+    const complete = file.match(/^(.+)\.vmx$/i);
+    if (complete) return complete[1];
+
+    // vCenter can clip an encoded fallback name at 80 characters.
+    const truncated = file.match(/^(.+)\.vm$/i);
+    if (object.name.length !== 80 || parts.length < 6 || truncated?.[1] !== parts.at(-2)) return "";
+    const encoded = encodeURIComponent(parts.join("/"));
+    return object.name.toLowerCase() === encoded.toLowerCase() ? truncated[1] : "";
+  } catch {
+    return "";
+  }
 }
 
 function ivIndex(d) {
@@ -229,7 +250,8 @@ function ivIndex(d) {
       const history = src.report ? (src.status?.points || []).map(pt=>({...pt,key:pt.run,kind:"tree"}))
         : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
         : o.engine_vm && points.get(o.engine_vm) || [];
-      const row={key,obj:o,src,kind:o.kind,name:o.name,history,workload,state:ivState(src,o),children:[],count:0};
+      const displayName=(src.platform==="vcenter" && ivPlaceholderName(o)) || o.name;
+      const row={key,obj:o,src,kind:o.kind,name:o.name,displayName,history,workload,state:ivState(src,o),children:[],count:0};
       tree.set(key,row);
       rows.push(row);
     }
@@ -247,7 +269,7 @@ function ivIndex(d) {
     }
   }
   IV.tree=tree;
-  IV.rows=rows.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}) || a.key.localeCompare(b.key));
+  IV.rows=rows.sort((a,b)=>a.displayName.localeCompare(b.displayName,undefined,{numeric:true}) || a.key.localeCompare(b.key));
   return sources;
 }
 
@@ -274,9 +296,10 @@ function ivSource(scope, sources) {
   const s=scope?.src;
   if (!s) {
     const issues=sources.filter(src=>!src.current || (src.report && !src.status?.fresh));
-    return `<h2>All sources</h2><small>${issues.length
+    const note=issues.length
       ? `<span class="ir-amber">Check ${issues.map(src=>esc(src.label)).join(", ")}</span>`
-      : sources.length ? "Select a workload to see recovery points and actions." : "Add a server to begin discovery."}</small>`;
+      : sources.length ? "" : "Add a server to begin discovery.";
+    return `<h2>All sources</h2>${note?`<small>${note}</small>`:""}`;
   }
   return `<div class="ir-row"><h2>${esc(scope.name)}</h2>
     <div class="infra-tools"><button data-iv="scan" class="g"${!s.available || IV.busy?" disabled":""}>Rescan</button>
@@ -294,21 +317,23 @@ function ivSearchRows() {
     if (!r.workload && filter!=="objects") return false;
     if (OBJECTS[filter] && r.kind!==filter) return false;
     if (filter==="with" && !r.history.length || filter==="without" && r.history.length) return false;
-    return !search || [r.name,r.obj.id,r.obj.address,r.obj.os,r.src.address,r.state,...r.ancestors.map(p=>p.name)].some(v=>v && v.toLowerCase().includes(search));
+    if (filter==="inaccessible" && r.obj.state!=="inaccessible") return false;
+    return !search || [r.displayName,r.name,r.obj.id,r.obj.address,r.obj.os,r.src.address,r.state,...r.ancestors.map(p=>p.name)].some(v=>v && v.toLowerCase().includes(search));
   });
 }
 
 function ivTableRow(r) {
   const current=IV.selected===r.key;
   const good=["Powered on","Running","Idle","Connected","Backing up"].includes(r.state);
+  const tone=good?"ir-good":r.state==="Inaccessible"?"ir-amber":"";
   const recent=r.history[0];
   const location=r.up?.name || r.src.label;
   const {buttons}=ivActions(r);
-  const menu=rowActionMenu("Actions for "+r.name, buttons+ivRecoveryButtons(r,recent,true));
+  const menu=rowActionMenu("Actions for "+r.displayName, buttons+ivRecoveryButtons(r,recent,true));
   return `<div data-menu-row="${esc(r.key)}" data-menu-point="${esc(recent?.key)}" data-menu-point-kind="${esc(recent?.kind)}">
     <button class="${current?"current":""}" data-row="${esc(r.key)}" aria-pressed="${current}">
-    <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.name)}</b><small>${esc(OBJECTS[r.kind])}</small></span></span>
-    <span>${esc(location)}</span><span class="ir-state ${good?"ir-good":""}">${esc(r.state)}</span>
+    <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.displayName)}</b><small>${esc(OBJECTS[r.kind])}</small></span></span>
+    <span>${esc(location)}</span><span class="ir-state ${tone}">${esc(r.state)}</span>
     <span>${recent?`${esc(when(recent.time))}<small>${r.history.length} point${r.history.length===1?"":"s"}</small>`
       : !r.workload ? `${r.count} workloads` : '<small class="ir-amber">No known point</small>'}</span>
     </button>${menu}</div>`;
@@ -355,7 +380,7 @@ function ivActions(r) {
 function ivDetails(r) {
   if (!r) return '<h2>Object details</h2><p>Select an object to view its identity, backup status and available actions.</p>';
   const o=r.obj,s=r.src;
-  const data=ivFacts([["Source",s.label],["State",r.state],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
+  const data=ivFacts([["Source",s.label],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
     ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],["OS",o.os]]);
   const memberships=(D.protection?.jobs||[]).filter(j=>j.members.some(m=>m.source===s.id&&m.object===o.id));
   const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
@@ -365,11 +390,14 @@ function ivDetails(r) {
   const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot"})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   const {buttons,note}=ivActions(r);
-  return `<div class="iv-id">${irIcon(r.kind)}<div><div class="ir-cap">${esc(OBJECTS[r.kind])}</div><h2>${esc(o.name)}</h2></div></div>
+  const original=r.displayName===o.name?"":`<p>Original name</p><p><code id="iv-original-name">${esc(o.name)}</code></p>
+    <button class="g" data-iv="copy-name">Copy original name</button>`;
+  return `<button class="g ir-back" data-iv="back">Back to list</button>
+    <div class="iv-id">${irIcon(r.kind)}<div><div class="ir-cap">${esc(OBJECTS[r.kind])}</div><h2>${esc(r.displayName)}</h2>
+  <p class="ir-state${r.state==="Inaccessible"?" ir-amber":""}">${esc(r.state)}</p></div></div>
     <div class="infra-tools">${buttons}</div>${note?`<p>${esc(note)}</p>`:""}<div class="ir-cut">${recovery}</div>${protection}<div class="ir-cut">${data}</div>
     <details><summary>Identity and connection</summary>${ivFacts([["Connection",s.connection],["Endpoint",s.address],["Object",o.id],["Identity",o.identity],["Last scan",when(s.scanned)]])}
-    <button class="g" data-iv="source">Open source</button></details>
-    <button class="g ir-back" data-iv="back">Back to list</button>`;
+    ${original}<button class="g" data-iv="source">Open source</button></details>`;
 }
 
 function ivRecoveryButtons(r,p,latest=false) {
@@ -391,37 +419,81 @@ function ivRecovery() {
   $("iv-recover").innerHTML=ivRecoveryButtons(r,p)+(p.kind==="tree"?`<small>${esc(p.key)}</small>`:"");
 }
 
-function ivRefreshTable(focus) {
+function ivPreferredRow(rows) {
+  const current=rows.filter(r=>r.workload && r.src.current && r.obj.state!=="inaccessible");
+  return current.find(r=>r.history.length) ||
+    current.find(r=>r.obj.backup_token || r.src.control) ||
+    current[0] || rows.find(r=>r.workload && r.obj.state!=="inaccessible") || rows[0];
+}
+
+function ivPaintDetails(details) {
+  const detail=$("iv-detail"), open=$("iv-open-detail");
+  const key=details?.key || "";
+  const expanded=detail.dataset.object===key && detail.querySelector("details")?.open;
+  if (IV.selected!==key) IV.point="";
+  IV.selected=key;
+  detail.dataset.object=key;
+  detail.innerHTML=ivDetails(details);
+  detail.setAttribute("aria-label",details ? "Details for "+details.displayName : "Object details");
+  open.hidden=!details;
+  if (details) open.setAttribute("aria-label","View details for "+details.displayName);
+  if (expanded) detail.querySelector("details").open=true;
+  ivRecovery();
+}
+
+function ivRefreshTable(onPage=false) {
   const list=$("iv-list");
   dismissRowActionMenu(list);
   const rows=ivSearchRows();
   IV.page=Math.min(Math.max(0,IV.page),Math.max(0,Math.ceil(rows.length/PAGE_SIZE)-1));
+  const selected=rows.find(r=>r.key===IV.selected);
+  const preferred=onPage ? null : selected || ivPreferredRow(rows);
+  if (preferred) IV.page=Math.floor(rows.indexOf(preferred)/PAGE_SIZE);
   const start=IV.page*PAGE_SIZE, page=rows.slice(start,start+PAGE_SIZE);
-  const selected=page.find(r=>r.key===IV.selected) || page[0];
-  if (IV.selected!==selected?.key) IV.point="";
-  IV.selected=selected?.key || "";
   const scope=IV.tree.get(IV.scope);
-  const details=selected || (scope?.obj && !rows.length ? scope : null);
-  const active=document.activeElement;
-  const focused=active?.matches("[data-row]")?active.dataset.row:null;
-  const trigger=active?.matches("[data-menu-trigger]")?active.closest("[data-menu-row]").dataset.menuRow:null;
+  const details=preferred || (page.includes(selected) ? selected : ivPreferredRow(page)) ||
+    (scope?.obj && !rows.length ? scope : null);
+  if ((details?.key || "")!==IV.selected) delete $("iv-detail").parentElement.dataset.detail;
+  ivPaintDetails(details);
   list.innerHTML=rows.length
     ? `<div class="iv-table"><div class="iv-col"><span>Object</span><span>Location</span><span>State</span><span>Latest point</span></div>${page.map(ivTableRow).join("")}</div>`
-    : `<div class="ir-empty"><h3>${IV.tree.size?"No matching workloads":"Import your first server"}</h3>
-      ${IV.tree.size?'<p>Try another source or filter. New addresses need a site connection before workloads appear.</p><button data-iv="clear">Show all workloads</button>'
+    : `<div class="ir-empty"><h3>${IV.tree.size?"No matching objects":"Import your first server"}</h3>
+      ${IV.tree.size?'<p>Change the source, search, or filter.</p><button data-iv="clear">Show all workloads</button>'
         :'<p>Import a vCenter, ESXi, Docker, Proxmox or Hyper-V inventory, or add an individual server.</p><button data-iv="add">Add server</button>'}</div>`;
-  $("iv-page").innerHTML=`<small>${rows.length?start+1:0}–${start+page.length} of ${rows.length} objects</small>`+
-    (rows.length>PAGE_SIZE?`<div class="infra-tools"><button data-iv="prev"${start?"":" disabled"}>Previous</button><button data-iv="next"${start+page.length>=rows.length?" disabled":""}>Next</button></div>`:"");
-  const expanded=$("iv-detail").querySelector("details")?.open;
-  $("iv-detail").dataset.object=details?.key || "";
-  $("iv-detail").innerHTML=ivDetails(details);
-  if (expanded && $("iv-detail").querySelector("details")) $("iv-detail").querySelector("details").open=true;
-  if (details && !selected) IV.selected=details.key;
-  ivRecovery();
-  if (focus || focused) list.querySelector("button.current")?.focus({preventScroll:true});
-  else if (trigger != null) {
-    const restored=list.querySelector(`[data-menu-row="${CSS.escape(trigger)}"] [data-menu-trigger]`);
-    (restored || $("iv-search")).focus({preventScroll:true});
+  const range=page.length===1 ? start+1 : `${start+1}–${start+page.length}`;
+  const count=rows.length ? `${range} of ${rows.length} ${rows.length===1?"object":"objects"}` : "0 objects";
+  if ($("iv-count").textContent!==count) $("iv-count").textContent=count;
+  $("iv-paging").hidden=rows.length<=PAGE_SIZE;
+  $("iv-prev").disabled=start===0;
+  $("iv-next").disabled=start+page.length>=rows.length;
+}
+
+function ivOpenDetails(fromButton=false) {
+  if (!$("iv-open-detail").getClientRects().length) return;
+  const detail=$("iv-detail");
+  detail.parentElement.dataset.detail="true";
+  IV.detailFromButton=fromButton;
+  detail.focus({preventScroll:true});
+  detail.scrollIntoView({block:"start"});
+}
+
+function ivCloseDetails() {
+  delete $("iv-detail").parentElement.dataset.detail;
+  const row=$("iv-list").querySelector("[data-row].current");
+  const target=(IV.detailFromButton ? $("iv-open-detail") : row) || $("iv-search");
+  target.focus({preventScroll:true});
+  target.scrollIntoView({block:"nearest"});
+}
+
+async function ivCopyOriginalName() {
+  const original=$("iv-original-name");
+  try {
+    await navigator.clipboard.writeText(original.textContent);
+    toast("Original name copied.");
+  } catch {
+    if (!original.isConnected) return;
+    getSelection().selectAllChildren(original);
+    toast("Original name selected. Use your device’s copy command.");
   }
 }
 
@@ -468,7 +540,7 @@ function paintInventory(d) {
   tree.parentElement.scrollTop=scroll;
   $("iv-source").innerHTML=ivSource(IV.tree.get(IV.scope),sources);
   $("iv-export").disabled=!IV.rows.length;
-  ivRefreshTable(false);
+  ivRefreshTable();
 }
 
 function ivNavigate(scope) {
@@ -476,6 +548,7 @@ function ivNavigate(scope) {
   IV.page=0;
   IV.selected="";
   IV.point="";
+  delete $("iv-detail").parentElement.dataset.detail;
   $("iv-search").value="";
   $("iv-filter").value="all";
   renderInventory(D);
@@ -551,8 +624,17 @@ async function replaceVolume(source,object,target) {
 }
 $("iv-storage").onclick=()=>storageDialog();
 $("iv-export").onclick=ivExport;
+$("iv-list").before($("iv-page"));
+$("iv-page").innerHTML=`
+  <small id="iv-count" role="status"></small>
+  <nav class="infra-tools" id="iv-paging" aria-label="Inventory pages" hidden>
+    <button type="button" class="g" id="iv-prev" data-iv="prev">Previous</button>
+    <button type="button" class="g" id="iv-next" data-iv="next">Next</button>
+  </nav>
+  <button type="button" class="g" id="iv-open-detail" data-iv="show-details" aria-controls="iv-detail" hidden>View details</button>`;
+$("iv-filter").add(new Option("Inaccessible","inaccessible"));
 $("iv-scope-select").onchange=()=>ivNavigate($("iv-scope-select").value);
-$("iv-search").oninput=$("iv-filter").onchange=()=>{IV.page=0;ivRefreshTable(false);};
+$("iv-search").oninput=$("iv-filter").onchange=()=>{IV.page=0;ivRefreshTable(true);};
 $("iv-detail").onchange=(e)=>{if(e.target.id==="iv-point"){ IV.point=e.target.value;ivRecovery(); }};
 $("v-inventory").addEventListener("click",ev=>{
   const b=ev.target.closest("button");
@@ -564,28 +646,24 @@ $("v-inventory").addEventListener("click",ev=>{
   }
   if(scope!=null) return ivNavigate(scope);
   if(row) {
-    if(IV.selected!==row) IV.point="";
-    IV.selected=row;
-    ivRefreshTable(true);
-    if(matchMedia("(max-width:1210px)").matches) {
-      $("iv-detail").focus({preventScroll:true});
-      $("iv-detail").scrollIntoView({block:"nearest"});
-    }
-    return;
+    const previous=$("iv-list").querySelector("[data-row].current");
+    previous?.classList.remove("current");
+    previous?.setAttribute("aria-pressed","false");
+    b.classList.add("current");
+    b.setAttribute("aria-pressed","true");
+    ivPaintDetails(IV.tree.get(row));
+    return ivOpenDetails();
   }
   if(!iv) return;
-  if(iv==="back") {
-    const target=$("iv-list").querySelector("button.current") || $("iv-search");
-    target.focus();
-    target.scrollIntoView({block:"center"});
-    return;
-  }
+  if(iv==="show-details") return ivOpenDetails(true);
+  if(iv==="back") return ivCloseDetails();
+  if(iv==="copy-name") return ivCopyOriginalName();
   if(iv==="clear") return ivNavigate("");
   if(iv==="add") return inventoryAdd();
   if(iv==="prev" || iv==="next") {
     IV.page+=iv==="next"?1:-1;
-    ivRefreshTable(false);
-    $("iv-source").scrollIntoView({block:"nearest"});
+    ivRefreshTable(true);
+    if (b.disabled) $(iv==="next" ? "iv-prev" : "iv-next").focus({preventScroll:true});
     return;
   }
   if(iv==="remove" || iv==="scan") {

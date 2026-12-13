@@ -60,6 +60,23 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
                 "{snapshot}: every file restored with every chunk authenticated and re-hashed against its id; whole-file hashes compared where the run recorded one"
             ))
         }
+        Action::EngineBootcheckPoint { snapshot } => {
+            let (run, vm) = engine::split_snapshot(snapshot).ok_or("choose a valid snapshot")?;
+            stream(engine_cmd()?.args(["bootcheck-point", snapshot]), log)?;
+            let state = std::fs::read(format!("{ENGINE_STATE}/point-checks.json"))
+                .map_err(|e| format!("read selected boot check: {e}"))?;
+            let report: serde_json::Value =
+                serde_json::from_slice(&state).map_err(|e| e.to_string())?;
+            let point = &report["latest"][vm];
+            if point["run"] != run || point["vm"] != vm || point["result"] != "pass" {
+                return Err(format!("no matching successful boot check for {snapshot}"));
+            }
+            Ok(format!(
+                "{snapshot}: boot check passed, heartbeat after {} s on {}",
+                point["heartbeat_seconds"],
+                point["host"].as_str().unwrap_or("?")
+            ))
+        }
         Action::EngineBootcheck { vm } => {
             let r = stream(engine_cmd()?.args(["bootcheck", "--vms", vm]), log);
             let latest = std::fs::read_to_string(format!("{ENGINE_STATE}/bootchecks.json"))

@@ -6,11 +6,12 @@ use crate::parse;
 use crate::paths::*;
 use crate::sys::{self, cmd, output};
 use crate::timefmt::{self, now};
-use crate::validate::{self, Action, Request};
+use crate::validate::{self, Action, RecoveryPoint, Request};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 /// Linux O_NOFOLLOW: a request path that is a link is refused rather than followed.
@@ -34,6 +35,8 @@ pub struct ActResult {
     pub download: Option<String>,
     pub download_name: Option<String>,
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_point: Option<RecoveryPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<crate::destinations::recovery::Archive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,7 +158,6 @@ pub fn main(id: Option<&String>) -> ExitCode {
     res.archive_operation = req.action.archive_operation();
     res.requested_by = req.requested_by.clone();
     res.requested_at = req.requested_at;
-    save(&res);
     log.line(&format!(
         "{} requested by {} at {}",
         res.summary,
@@ -163,7 +165,7 @@ pub fn main(id: Option<&String>) -> ExitCode {
         timefmt::iso(req.requested_at)
     ));
 
-    let inv: Inventory = match crate::inventory::current() {
+    let mut inv: Inventory = match crate::inventory::current() {
         Some(i) => i,
         None => {
             res.state = "failed".into();
@@ -173,8 +175,12 @@ pub fn main(id: Option<&String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = match validate::validate(&req, &inv) {
-        Ok(()) => execute(&req, &inv, &mut log, &mut res),
+    let outcome = match req.validate_current(&mut inv, Path::new(HA_REPO)) {
+        Ok(point) => {
+            res.recovery_point = point;
+            save(&res);
+            execute(&req, &inv, &mut log, &mut res)
+        }
         Err(e) => {
             res.refused = true;
             Err(format!("refused: {e}"))
@@ -875,6 +881,7 @@ fn execute(
         | Action::EngineFetch { .. }
         | Action::EngineUnmount { .. }
         | Action::EngineBootcheck { .. }
+        | Action::EngineBootcheckPoint { .. }
         | Action::EngineReadiness { .. }
         | Action::EngineReadyFix { .. }
         | Action::EngineReadyMark { .. }
@@ -1109,20 +1116,7 @@ fn deploy(
 
 /// The version's bytes from the HA config history, and the live file (None when absent).
 fn ha_versions(rev: &str, path: &str, log: &mut Log) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    output(cmd("git")?.args(["-C", HA_REPO, "merge-base", "--is-ancestor", rev, "HEAD"]))
-        .map_err(|_| "revision is not in the HA config history".to_string())?;
-    let kind =
-        output(cmd("git")?.args(["-C", HA_REPO, "cat-file", "-t", &format!("{rev}:{path}")]))
-            .map_err(|_| format!("{path} is not in version {}", &rev[..8]))?;
-    if kind.trim() != "blob" {
-        return Err(format!("{path} is not a file in that version"));
-    }
-    let version = cmd("git")?
-        .args(["-C", HA_REPO, "show", &format!("{rev}:{path}")])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?
-        .stdout;
+    let version = crate::ha_history::file_version(Path::new(HA_REPO), rev, path)?;
     let remote = format!(
         "if [ -f '{HA_CONFIG_DIR}/{path}' ]; then echo present; cat -- '{HA_CONFIG_DIR}/{path}'; else echo absent; fi"
     );

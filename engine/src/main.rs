@@ -85,7 +85,8 @@ airgap-engine ls <vm> <run|latest> <guest-dir> [--disk diskN] [--keep]
 airgap-engine cp <vm> <run|latest> <guest-file> [<dest-dir>] [--disk diskN] [--keep]
 airgap-engine ls-image <image> <guest-dir> [--keep]
 airgap-engine cp-image <image> <guest-file> [<dest-dir>] [--keep]
-airgap-engine bootcheck [--vms a,b]       restore each VM onto airgap-isolated and wait for a heartbeat
+airgap-engine bootcheck [--vms a,b]       check each VM’s newest snapshot on airgap-isolated
+airgap-engine bootcheck-point <snapshot>  check exactly this snapshot on airgap-isolated
 airgap-engine instant <vm> <run|latest> [--host <ip>]   run the VM from the snapshot over NFS, isolated; --host picks the ESXi host
 airgap-engine instant-teardown <vm>
 airgap-engine instant-finish <vm>         keep the instant VM: move it onto a host datastore while it runs, drop NFS
@@ -497,6 +498,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
         )
         .map(|_| true),
         ("bootcheck", []) => bootcheck::run(&vm_list(&a)?),
+        ("bootcheck-point", [snapshot]) if args.len() == 2 => bootcheck::run_point(snapshot),
         ("instant", [vm, run]) => instant::start(vm, run, a.opt("--host")).map(|_| true),
         ("instant-teardown", [vm]) => instant::teardown(vm).map(|_| true),
         ("instant-finish", [vm]) => instant::finish(vm).map(|_| true),

@@ -406,6 +406,61 @@ mod tests {
     }
 
     #[test]
+    fn settlement_preserves_validated_point_identity_and_reads_legacy_results() {
+        use crate::validate::{Action, RecoveryPoint};
+        use serde_json::json;
+
+        let d = scratch("point");
+        let running_id = "20261116T080000-aaaaaa";
+        let queued_id = "20261116T100500-ffffff";
+        let path = format!("{}/{running_id}.json", d.res);
+        let mut running: ActResult =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(running.recovery_point.is_none());
+        assert!(
+            serde_json::to_value(&running)
+                .unwrap()
+                .get("recovery_point")
+                .is_none()
+        );
+
+        let point = "zabbix|20261115-110000";
+        running.recovery_point = Some(RecoveryPoint::Vm(point.into()));
+        std::fs::write(&path, serde_json::to_vec(&running).unwrap()).unwrap();
+
+        let queued = Request {
+            id: queued_id.into(),
+            requested_at: T - 600,
+            requested_by: "fixture-admin".into(),
+            action: Action::EngineVerify {
+                snapshot: "20261115-100005_Example".into(),
+            },
+        };
+        std::fs::write(
+            format!("{}/{queued_id}.json", d.req),
+            serde_json::to_vec(&queued).unwrap(),
+        )
+        .unwrap();
+
+        let (all, settled) = settle(&d.res, &d.req, T, |_| Some(show()));
+        let lines = write_back(&d.res, &d.req, &all, &settled, None);
+        assert!(lines.iter().all(|line| line.is_ok()), "{lines:?}");
+
+        let read = |id| {
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(format!("{}/{id}.json", d.res)).unwrap(),
+            )
+            .unwrap()
+        };
+        let result = read(running_id);
+        assert_eq!(result["state"], "failed");
+        assert_eq!(result["recovery_point"], json!({"kind":"vm","key":point}));
+        let unvalidated = read(queued_id);
+        assert_eq!(unvalidated["state"], "failed");
+        assert!(unvalidated.get("recovery_point").is_none());
+    }
+
+    #[test]
     fn an_action_that_finished_between_the_reads_is_not_overwritten() {
         let d = scratch("race");
         let (res, req) = (d.res.clone(), d.req.clone());

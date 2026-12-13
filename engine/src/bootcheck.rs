@@ -1,4 +1,4 @@
-//! Automated restore tests. For each VM in turn: its latest complete run is restored into a new VM
+//! Automated restore tests. The requested snapshot, or each VM’s newest snapshot, is restored into a new VM
 //! `zz-bootcheck-<vm>` whose only NIC is on `airgap-isolated` from creation, the VM is powered on
 //! through the isolation guard, it passes when VMware Tools reports a green heartbeat within the
 //! limit, and it is powered off and destroyed. One at a time, after a free-memory check.
@@ -229,15 +229,34 @@ fn heartbeat(g: &Govc, vm: &str) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Bind the manifest name before the restore. A point that aged out while the request
+/// was queued must fail, even if a newer snapshot exists for the same VM.
+fn check_snapshot(
+    repo: &Repo,
+    vm: &str,
+    point: Option<&str>,
+) -> Res<crate::store::snapshot::Snapshot> {
+    let name = match point {
+        Some(s) if split_name(s).is_some_and(|(_, owner)| owner == vm) => s.to_owned(),
+        Some(_) => return Err("the selected snapshot does not belong to this VM".into()),
+        None => latest(repo, vm)?,
+    };
+    let snap = repo.load_snapshot(&name)?;
+    if snap.name() != name {
+        return Err("the manifest does not match the requested snapshot".into());
+    }
+    Ok(snap)
+}
+
 fn check_vm(
     g: &Govc,
     repo: &Repo,
     vm: &str,
+    point: Option<&str>,
     c: &mut Check,
     proxies: &mut crate::proxy::Session,
 ) -> Res<()> {
-    let name = latest(repo, vm)?;
-    let snap = repo.load_snapshot(&name)?;
+    let snap = check_snapshot(repo, vm, point)?;
     c.run = Some(snap.run.clone());
     let hw = hardware(&snap.meta)?;
     let need_mb = hw.memory_mb + RAM_MARGIN_MB;
@@ -638,6 +657,21 @@ pub fn restore_vm(snapshot: &str) -> Res<bool> {
 }
 
 pub fn run(vms: &[String]) -> Res<bool> {
+    run_checks(vms, None)
+}
+
+pub fn run_point(point: &str) -> Res<bool> {
+    let (_, vm) = split_name(point).ok_or("choose a valid snapshot")?;
+    run_checks(&[vm.to_string()], Some(point))
+}
+
+fn run_checks(vms: &[String], point: Option<&str>) -> Res<bool> {
+    // A successful check of an old backup must never clear the alert for the latest one.
+    let state = if point.is_some() {
+        "point-checks.json"
+    } else {
+        "bootchecks.json"
+    };
     for v in vms {
         if !valid_vm_name(v) {
             return Err(format!("bad VM name {v:?}"));
@@ -653,7 +687,7 @@ pub fn run(vms: &[String]) -> Res<bool> {
     for vm in vms {
         let mut c = Check {
             vm: vm.clone(),
-            run: None,
+            run: point.and_then(split_name).map(|(run, _)| run.to_owned()),
             result: "fail".into(),
             reason: None,
             host: None,
@@ -667,7 +701,7 @@ pub fn run(vms: &[String]) -> Res<bool> {
             chunks_verified: 0,
         };
         log(&format!("{vm}: boot check"));
-        match check_vm(&g, &repo, vm, &mut c, &mut proxies) {
+        match check_vm(&g, &repo, vm, point, &mut c, &mut proxies) {
             Ok(()) => c.result = "pass".into(),
             Err(e) => {
                 log(&format!("{vm}: FAILED: {e}"));
@@ -683,8 +717,8 @@ pub fn run(vms: &[String]) -> Res<bool> {
         teardown(&g, vm, c.datastore.as_deref());
         checks.push(c);
         // A result that cannot be recorded fails the run at its end; the other VMs are still checked.
-        if let Err(e) = write_state(&checks) {
-            log(&format!("bootchecks.json not written: {e}"));
+        if let Err(e) = write_state_at(&Path::new(STATE_DIR).join(state), &checks) {
+            log(&format!("{state} not written: {e}"));
             unrecorded = Some(e);
         }
     }
@@ -701,10 +735,6 @@ pub fn run(vms: &[String]) -> Res<bool> {
     Ok(ok)
 }
 
-fn write_state(checks: &[Check]) -> Res<()> {
-    write_state_at(&Path::new(STATE_DIR).join("bootchecks.json"), checks)
-}
-
 /// Unreadable is an error and the file is left as it is: it holds the other VMs' latest results.
 fn write_state_at(path: &Path, checks: &[Check]) -> Res<()> {
     let _l = crate::util::state_lock(path)?;
@@ -717,7 +747,9 @@ fn write_state_at(path: &Path, checks: &[Check]) -> Res<()> {
     // The newest result per VM replaces that VM's entry for this run; history keeps 200 rows.
     for c in checks {
         let row = serde_json::to_value(c).map_err(|e| e.to_string())?;
-        history.retain(|h| !(h["vm"] == row["vm"] && h["started"] == row["started"]));
+        history.retain(|h| {
+            !(h["vm"] == row["vm"] && h["run"] == row["run"] && h["started"] == row["started"])
+        });
         history.push(row);
     }
     let excess = history.len().saturating_sub(200);
@@ -1070,6 +1102,42 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("Wiki") && d.starts_with("unmount"))
         );
+    }
+
+    #[test]
+    fn selected_boot_checks_read_only_the_requested_manifest() -> Res<()> {
+        let t = crate::testdir::TempDir::new("bootcheck-points");
+        let key = [42; 32];
+        Repo::init(&t.0, &key, 16 * 1024, 256 * 1024)?;
+        let repo = Repo::open(&t.0, &key)?;
+        for run in ["20261116-030000", "20261117-030000"] {
+            let point = crate::store::snapshot::Snapshot {
+                vm: "Demo_vm".into(),
+                run: run.into(),
+                time: "2026-11-17T03:00:00Z".into(),
+                meta: json!({}),
+                files: vec![],
+            };
+            repo.save_snapshot(&point)?;
+        }
+        let selected = "20261116-030000_Demo_vm";
+        assert_eq!(
+            check_snapshot(&repo, "Demo_vm", None)?.run,
+            "20261117-030000"
+        );
+        assert_eq!(
+            check_snapshot(&repo, "Demo_vm", Some(selected))?.name(),
+            selected
+        );
+        assert!(check_snapshot(&repo, "Demo", Some(selected)).is_err());
+        assert!(check_snapshot(&repo, "Demo_vm", Some("wrong")).is_err());
+        repo.delete_snapshot(selected)?;
+        assert!(check_snapshot(&repo, "Demo_vm", Some(selected)).is_err());
+        assert_eq!(
+            check_snapshot(&repo, "Demo_vm", None)?.run,
+            "20261117-030000"
+        );
+        Ok(())
     }
 
     /// bootchecks.json carries every VM's latest result, which the console's boot-check alerts

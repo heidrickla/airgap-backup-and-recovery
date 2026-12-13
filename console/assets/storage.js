@@ -8,8 +8,11 @@ const STORAGE_SET_STATES = {
 const storageProvider = provider => STORAGE_PROVIDERS[provider] || provider;
 const storagePrimary = view => view.primary || view.network?.current || "";
 const storageKey = (op, id = "", set = "") => JSON.stringify([op,id,set]);
-const storageDate = value => typeof value === "number" && value > 0 ? when(value)
-  : typeof value === "string" && value !== "n/a" ? value : "";
+const storageDate = value => {
+  const seconds=timerSeconds(value);
+  if (seconds>0) return when(seconds)+" CT";
+  return typeof value==="string" && value!=="n/a" ? value : "";
+};
 
 function storageButton(op, label, id = "", {set = "", disabled = false, primary = false} = {}) {
   const key = storageKey(op,id,set), pending = STORAGE_UI.pending.has(key);

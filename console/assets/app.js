@@ -105,7 +105,8 @@ function renderHeader(d) {
   const bad = d.alerts.filter((a) => a.level === "bad").length, warn = d.alerts.length - bad;
   const s = $("status");
   s.className = "pill " + (bad ? "bad" : warn ? "warn" : "ok");
-  s.innerHTML = '<span class="live">&#9679;</span> ' + esc(bad ? `Degraded: ${bad} alert${bad > 1 ? "s" : ""}` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "No active alerts");
+  const n=bad+warn;
+  s.innerHTML='<span class="live"></span>'+esc(n ? n+(n===1?" alert":" alerts") : "No active alerts");
   $("user").textContent = d.user;
 }
 
@@ -148,7 +149,8 @@ function renderBackupProgress(d) {
   const { jobs, unavailable } = d.backup_progress ?? {
     jobs: [], unavailable: [{ host: "Backup server", last_seen: null }],
   };
-  $("backup-progress-count").textContent = jobs.length ? `${jobs.length} in progress` : "";
+  $("backup-progress-count").textContent = jobs.length ? `${jobs.length} running` : "";
+  $("backup-progress-title").closest("section").classList.toggle("idle",!jobs.length && !unavailable.length);
   const phase = { starting: "Starting", running: "Running", finishing: "Finishing" };
   const rows = jobs.map((job) => {
     const elapsed = job.started == null ? null : Math.max(0, d.now - job.started);
@@ -177,74 +179,49 @@ function renderBackupProgress(d) {
   $("backup-progress-data").innerHTML = (rows ? `<ul class="backup-progress-list">${rows}</ul>` : `<p class="backup-progress-note">${empty}</p>`) + missing;
 }
 
-function renderKpis(d) {
-  const inv = d.inventory, now = d.now;
-  const vmPts = inv.b2.vms.reduce((n, v) => n + v.points.length, 0);
-  const mirrors = inv.mirrors.groups.reduce((n, g) => n + g.repos.length, 0);
-  const engPts = ((d.engine && d.engine.points) || []).filter((p) => p.in_store).length;
-  $("k-points").textContent = vmPts + engPts + inv.b2.vcenter.length + mirrors + inv.ha.count + inv.ca.length;
-  $("k-points-l").textContent = `${vmPts} VM images, ${engPts} engine snapshots, ${inv.b2.vcenter.length} vCenter archives, ${mirrors} repo mirrors, ${inv.ha.count} HA config versions, ${inv.ca.length} CA backups`;
-  const newest = inv.b2.vms.flatMap((v) => v.points).filter((p) => p.complete).sort((a, b) => b.time - a.time)[0];
-  if (newest) {
-    const [n, u] = ago(newest.time, now);
-    $("k-vm").innerHTML = `${n}<small>${u}</small>`;
-    const fresh = inv.b2.vms.filter((v) => v.points.some((p) => p.complete && now - p.time <= 8 * DAY)).length;
-    $("k-vm-l").textContent = `${fresh} of ${inv.b2.vms.length} VMs have a complete export inside 8 days; newest ${when(newest.time)}`;
-    $("k-vm-bar").style.width = (inv.b2.vms.length ? (100 * fresh) / inv.b2.vms.length : 0) + "%";
-  }
-  $("k-b2").innerHTML = `${(inv.b2.total_bytes / 1e9).toFixed(1)}<small>GB</small>`;
-  $("k-b2-l").textContent = `rclone crypt; ${inv.b2.points} points; VM images ${ratio(inv.b2.ratio)} against disk used` + (inv.b2.listed ? "" : " (B2 not listed this run)");
-  const next = d.units.filter((u) => u.next && u.next > now).sort((a, b) => a.next - b.next);
-  if (next.length) {
-    const s = next[0].next - now;
-    $("k-next").innerHTML = s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}<small>min</small>` : `${(s / 3600).toFixed(1)}<small>h</small>`;
-    $("k-next-l").textContent = next.slice(0, 2).map((u) => u.job).join(", then ");
-  }
-}
-
-function renderPosture(d) {
-  const scored = d.assets.filter((a) => a.state !== "off");
-  const ok = scored.filter((a) => a.state === "ok").length, warn = scored.filter((a) => a.state === "warn").length;
-  const C = 389.6, n = scored.length || 1;
-  const okLen = (C * ok) / n, warnLen = (C * warn) / n, badLen = C - okLen - warnLen;
-  $("ring").innerHTML =
-    `<circle cx="75" cy="75" r="62" stroke="rgba(255,255,255,.06)" stroke-width="10" fill="none"/>` +
-    (okLen ? `<circle cx="75" cy="75" r="62" stroke="#2ef0c0" stroke-width="10" fill="none" stroke-dasharray="${okLen} ${C}" transform="rotate(-90 75 75)" style="filter:drop-shadow(0 0 6px #2ef0c0)"/>` : "") +
-    (warnLen ? `<circle cx="75" cy="75" r="62" stroke="#ffb547" stroke-width="10" fill="none" stroke-dasharray="${warnLen} ${C}" stroke-dashoffset="${-okLen}" transform="rotate(-90 75 75)"/>` : "") +
-    (badLen > 0.5 ? `<circle cx="75" cy="75" r="62" stroke="#ff4d6a" stroke-width="10" fill="none" stroke-dasharray="${badLen} ${C}" stroke-dashoffset="${-(okLen + warnLen)}" transform="rotate(-90 75 75)"/>` : "") +
-    `<circle cx="75" cy="75" r="48" stroke="rgba(63,216,255,.15)" stroke-width="1" fill="none" stroke-dasharray="2 4"/>`;
-  $("ring-n").textContent = `${ok}/${scored.length}`;
-  const lines = [`<div><span class="dot d-ok"></span>${ok} assets inside their recovery point objective</div>`];
-  for (const a of d.assets.filter((x) => x.state === "warn" || x.state === "bad"))
-    lines.push(`<div><span class="dot d-${a.state}"></span>${esc(a.name)}: last good ${esc(when(a.last_good))}</div>`);
-  for (const a of d.assets.filter((x) => x.state === "off")) lines.push(`<div><span class="dot d-off"></span>${esc(a.name)}${a.kind === "engine snapshot" ? " (engine)" : ""}: ${esc(a.note)}</div>`);
-  $("legend").innerHTML = lines.join("");
-}
-
 function renderAlerts(d) {
+  $("alert-count").textContent=d.alerts.length ? n0(d.alerts.length)+" active" : "No active alerts";
+  $("alerts").hidden=!d.alerts.length;
   $("alerts").innerHTML = d.alerts.length
     ? d.alerts
         .map((a) => `<div class="alert ${a.level === "bad" ? "" : "k"}"><span class="dot d-${a.level === "bad" ? "bad" : "warn"}" style="margin-top:5px"></span><div><b>${esc(a.title)}</b><span>${esc(a.detail)}</span></div><span class="t">${esc(a.time ? when(a.time) : "")}</span></div>`)
         .join("")
-    : '<div class="calm">No alerts: every job succeeded on its last run and every asset is inside its objective.</div>';
+    : "";
 }
 
 function renderAssets(d) {
-  const tag = { "VM image": "v", "engine snapshot": "e", "VAMI archive": "", "git mirror": "t", "git history": "a", "UCM backup": "a" };
-  const rows = d.assets.map((a) => {
-    let pts = esc(a.points);
-    if (a.kind === "engine snapshot") {
-      const ep = enginePoints(d).filter((p) => p.vm === a.name);
-      pts = ep.length ? `<div class="pts">${ep.map((p, i) => `<b class="e${i ? " o" : ""}" title="${esc(p.snapshot)} (engine)"></b>`).join("")}</div>` : '<span class="calm">none</span>';
-    } else if (a.kind === "VM image") {
-      const vm = d.inventory.b2.vms.find((v) => v.name === a.name);
-      pts = `<div class="pts">${vm.points.toSorted((x, y) => y.time - x.time).map((p, i) => `<b class="${p.complete ? (i ? "o" : "") : "i"}" title="${esc(p.stamp)}${p.complete ? "" : " incomplete"}"></b>`).join("")}</div>`;
-    }
-    const obj = a.objective_s ? `${a.objective_s / DAY} d` : "none";
-    return `<tr><td>${esc(a.name)}</td><td><span class="tag ${tag[a.kind] ?? ""}">${esc(a.kind)}</span></td><td class="m">${esc(when(a.last_good))}</td><td class="m">${obj}</td><td>${pts}</td><td class="m">${esc(a.target)}</td><td class="m hint" title="${esc(a.compression_note)}">${esc(a.compression)}</td><td><span class="dot d-${esc(a.state)}" title="${esc(a.note)}"></span></td></tr>`;
+  const status={ok:"On target", warn:"Warning", bad:"Overdue", off:"Excluded"};
+  const table=$("assets");
+  const key=b=>b.dataset.asset;
+  irRefreshView(table,key,$("nav-home"),()=>{
+    const rows=d.assets.map(a=>{
+      const kind=a.kind==="engine snapshot" ? "engine" : a.kind==="VM image" ? "vm" : "";
+      const obj=a.objective_s ? a.objective_s/DAY+" d" : "None";
+      const mark='<span class="dot d-'+esc(a.state)+'" aria-hidden="true"></span>';
+      const label=esc(status[a.state] || "Unknown");
+      const points=kind && a.points>0
+        ? `<button type="button" class="g asset-link" data-asset="${esc(JSON.stringify([kind,a.name]))}"
+            aria-label="View ${esc(a.points)} recovery points for ${esc(a.name)}, ${esc(a.kind)}">${esc(a.points)}</button>`
+        : esc(a.points);
+      return `<tr>
+        <td><b>${esc(a.name)}</b><small>${esc(a.kind)}</small></td>
+        <td>${esc(when(a.last_good))}<small title="${esc(a.note)}">${mark}${label}</small></td>
+        <td>${esc(obj)}</td><td>${points}</td>
+        <td>${esc(a.target)}<small title="${esc(a.compression_note)}">${a.compression && a.compression!=="n/a"?"Compression "+esc(a.compression):""}</small></td>
+      </tr>`;
+    });
+    table.innerHTML='<thead><tr><th>Asset</th><th>Last good</th><th title="Recovery point objective">RPO</th><th>Points</th><th>Target</th></tr></thead><tbody>'+rows.join("")+"</tbody>";
   });
-  $("assets").innerHTML = `<tr><th>Asset</th><th>Kind</th><th>Last good</th><th>RPO</th><th>Points</th><th>Target</th><th>Compression</th><th></th></tr>` + rows.join("");
 }
+$("assets").addEventListener("click",event=>{
+  const button=event.target.closest("[data-asset]");
+  if (!button) return;
+  const [kind,vm]=JSON.parse(button.dataset.asset);
+  if (!pointsOf(D,kind).some(p=>p.vm===vm)) return toast("No points for this system in the current inventory.",true);
+  pick(kind,null,vm);
+  go("restore");
+  $("rs-search").focus({preventScroll:true});
+});
 
 function renderTargets(d) {
   const inv = d.inventory, out = [];
@@ -262,7 +239,7 @@ function renderTargets(d) {
     out.push(`<div class="tgt">${icon("#3fd8ff", diskI)}<div><b>${esc(label)}</b><span>${esc(detail)}</span><div class="meter"><b style="width:${pct}%"></b></div></div><div class="u">${pct}%<small>${gb(used)} of ${gb(fs.total)}</small></div></div>`);
   }
   out.push(`<div class="tgt">${icon("#2ef0c0", gitI)}<div><b>Git mirrors, /srv/git-mirrors</b><span title="Sum of uncompressed object sizes against pack and loose object sizes (git count-objects).">${gb(inv.mirrors.raw_bytes)} of objects in ${gb(inv.mirrors.pack_bytes)}, ${ratio(inv.mirrors.ratio)}</span></div><div class="u">${inv.mirrors.groups.reduce((n, g) => n + g.repos.length, 0)}<small>mirrors</small></div></div>`);
-  out.push(`<div class="tgt">${icon("#ffb547", gitI)}<div><b>GitHub, example/ha-config, and /opt/ha-config</b><span title="Working tree size against the .git size holding every version.">tree ${gb(inv.ha.tree_bytes || 0)} against .git ${gb(inv.ha.git_bytes || 0)}, ${ratio(inv.ha.ratio)}</span></div><div class="u">${inv.ha.count}<small>commits</small></div></div>`);
+  out.push(`<div class="tgt">${icon("#ffb547", gitI)}<div><b>Home Assistant configuration</b><span title="Working tree size against the .git size holding every version.">tree ${gb(inv.ha.tree_bytes || 0)} against .git ${gb(inv.ha.git_bytes || 0)}, ${ratio(inv.ha.ratio)}</span></div><div class="u">${inv.ha.count}<small>commits</small></div></div>`);
   for (const s of inv.disk.stages)
     out.push(`<div class="tgt">${icon("#ffb547", diskI)}<div><b>Staged copy ${esc(s.id)}</b><span>${esc(gb(s.bytes))}, ${esc(when(s.time))}</span></div><div class="u"><button class="g" data-discard="${esc(s.id)}">Discard</button></div></div>`);
   $("targets").innerHTML = out.join("");
@@ -308,17 +285,39 @@ function renderOptions(d) {
   keepSelect("ha-rev", inv.ha.commits.map((c) => option(c.rev, `${c.rev.slice(0, 8)}  ${when(c.time)}  ${c.subject}`)).join(""));
   keepSelect("ca-pick", inv.ca.toReversed().map((c) => option(c.file, `${c.file}  ${gb(c.bytes)}`)).join(""));
   keepSelect("job-pick", d.jobs.map((j) => option(j, j)).join(""));
-  if ($("ha-rev").value && $("ha-file").dataset.rev !== $("ha-rev").value) loadHaFiles();
+  if (document.body.dataset.view==="home" && !$("ha-file").closest("[data-card]").hidden) requestHaFiles();
 }
 
+function requestHaFiles() {
+  const rev=$("ha-rev").value;
+  if ($("ha-file").dataset.rev!==rev) loadHaFiles();
+}
+
+let haOptionsRequest=0;
+$("ha-refresh").onclick=()=>loadHaFiles();
 async function loadHaFiles() {
-  const rev = $("ha-rev").value;
-  $("ha-file").dataset.rev = rev;
+  const rev=$("ha-rev").value;
+  const request=++haOptionsRequest;
+  const select=$("ha-file");
+  select.dataset.rev=rev;
+  select.replaceChildren();
+  select.disabled=$("ha-diff").disabled=$("ha-roll").disabled=true;
+  $("ha-refresh").hidden=true;
+  if (!rev) return;
   try {
-    const files = await api("/api/ha/files?rev=" + encodeURIComponent(rev));
-    keepSelect("ha-file", files.map((f) => option(f, f)).join(""));
+    const files=await api("/api/ha/files?rev="+encodeURIComponent(rev));
+    if (request!==haOptionsRequest || $("ha-rev").value!==rev) return;
+    if (!files.length) {
+      select.add(new Option("No eligible files",""));
+      return;
+    }
+    keepSelect("ha-file",files.map(f=>option(f,f)).join(""));
+    select.disabled=$("ha-diff").disabled=$("ha-roll").disabled=false;
   } catch (e) {
-    toast(e.message, true);
+    if (request!==haOptionsRequest || $("ha-rev").value!==rev) return;
+    $("ha-refresh").hidden=false;
+    select.add(new Option("File list unavailable",""));
+    toast(e.message,true);
   }
 }
 
@@ -368,6 +367,16 @@ function spark(runs, failed) {
   return `<svg class="spark" width="${w}" height="${h}" viewBox="-2 0 ${w + 4} ${h}"><title>max ${dur(max)}</title><polyline fill="none" stroke="${failed ? "#ff4d6a" : "#3fd8ff"}" stroke-width="1.5" points="${xy}"/>${bad}</svg>`;
 }
 
+function detailButton(key,title) {
+  return `<button type="button" class="row-toggle" data-detail="${esc(key)}" aria-expanded="${OPEN.has(key)}">${esc(title)}</button>`;
+}
+
+function refreshHistory(id,rows) {
+  const table=$(id);
+  const key=b=>b.dataset.detail || (b.dataset.log ? "log:"+b.dataset.log : b.dataset.run ? "run-job:"+b.dataset.run : b.getAttribute("href"));
+  irRefreshView(table,key,$("main"),()=>{ table.innerHTML=rows; });
+}
+
 function renderRuns(d) {
   const rows = d.units.map((u) => {
     const jr = d.inventory.runs.find((r) => r.job === u.job) || { runs: [], source: "" };
@@ -375,9 +384,9 @@ function renderRuns(d) {
     const ok = last && last.result === "success";
     const res = last ? (ok ? '<span class="tag t">success</span>' : `<span class="tag x">${esc(last.exit && last.exit !== "0" ? "exit " + last.exit : last.result)}</span>`) : '<span class="tag g">no runs</span>';
     const key = "job:" + u.job;
-    return `<tr data-open="${esc(key)}" class="opens${OPEN.has(key) ? " on" : ""}"><td>${esc(u.job)}</td><td class="m">${esc(last ? when(last.started) : "-")}</td><td>${res}</td><td class="m">${esc(!last ? "-" : last.result === "running" ? "running" : dur(last.duration_s))}</td><td>${spark(jr.runs, last && !ok)}</td><td class="m">${esc(jr.source)}</td><td class="m">${esc(u.next ? when(u.next) : "-")}</td><td><button class="g" data-run="${esc(u.job)}">Run</button></td></tr>` + (OPEN.has(key) ? detailRow(8, jobDetail(d, u.job, jr)) : "");
+    return `<tr data-open="${esc(key)}" class="opens${OPEN.has(key) ? " on" : ""}"><td>${detailButton(key,u.job)}</td><td class="m">${esc(last ? when(last.started) : "-")}</td><td>${res}</td><td class="m">${esc(!last ? "-" : last.result === "running" ? "running" : dur(last.duration_s))}</td><td>${spark(jr.runs, last && !ok)}</td><td class="m">${esc(jr.source)}</td><td class="m">${esc(u.next ? when(u.next) : "-")}</td><td><button class="g" data-run="${esc(u.job)}">Run</button></td></tr>` + (OPEN.has(key) ? detailRow(8, jobDetail(d, u.job, jr)) : "");
   });
-  $("runs").innerHTML = `<tr><th>Job</th><th>Last run</th><th>Result</th><th>Duration</th><th>Last 20 runs</th><th>Source</th><th>Next</th><th></th></tr>` + rows.join("");
+  refreshHistory("runs",`<tr><th>Job</th><th>Last run</th><th>Result</th><th>Duration</th><th>Last 20 runs</th><th>Source</th><th>Next</th><th></th></tr>` + rows.join(""));
   const vr = d.inventory.vm_runs;
   $("vmruns").innerHTML = vr.length
     ? `<tr><th>VM, newest image run</th><th>Run</th><th>Outcome</th><th>Detail</th></tr>` + vr.map((r) => `<tr><td>${esc(r.vm)}</td><td class="m">${esc(when(r.run_epoch))}</td><td><span class="tag ${r.outcome === "success" ? "t" : r.outcome === "started" ? "a" : "x"}">${esc(r.outcome)}</span></td><td class="m">${esc(r.detail)}</td></tr>`).join("")
@@ -386,10 +395,10 @@ function renderRuns(d) {
 
 function renderActions(d) {
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
-  $("actions").innerHTML = d.actions.length
+  refreshHistory("actions",d.actions.length
     ? `<tr><th>Requested</th><th>Action</th><th>By</th><th>State</th><th>Result</th><th></th></tr>` +
-      d.actions.map((a) => `<tr data-open="act:${esc(a.id)}" class="opens${OPEN.has("act:" + a.id) ? " on" : ""}"><td class="m">${esc(when(a.requested_at))}</td><td>${esc(a.summary)}</td><td class="m">${esc(a.requested_by)}</td><td><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span></td><td class="m" style="white-space:normal">${esc(a.message)}${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}</td><td><button class="g" data-log="${esc(a.id)}">${OPEN.has("act:" + a.id) ? "Close" : "Log"}</button></td></tr>` + (OPEN.has("act:" + a.id) ? detailRow(6, `<pre class="log" data-actlog="${esc(a.id)}">${esc(ACTLOG[a.id] ?? "loading...")}</pre>`) : "")).join("")
-    : '<tr><td class="calm">No actions yet.</td></tr>';
+      d.actions.map((a) => `<tr data-open="act:${esc(a.id)}" class="opens${OPEN.has("act:" + a.id) ? " on" : ""}"><td class="m">${esc(when(a.requested_at))}</td><td>${esc(a.summary)}</td><td class="m">${esc(a.requested_by)}</td><td><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span></td><td class="m" style="white-space:normal">${esc(a.message)}${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}</td><td><button class="g" data-log="${esc(a.id)}" aria-expanded="${OPEN.has("act:"+a.id)}" aria-label="Action log for ${esc(a.summary)}">${OPEN.has("act:" + a.id) ? "Close" : "Log"}</button></td></tr>` + (OPEN.has("act:" + a.id) ? detailRow(6, `<pre class="log" data-actlog="${esc(a.id)}">${esc(ACTLOG[a.id] ?? "loading...")}</pre>`) : "")).join("")
+    : '<tr><td class="calm">No actions yet.</td></tr>');
   for (const a of d.actions) if (OPEN.has("act:" + a.id)) fetchActLog(a.id);
 }
 
@@ -468,11 +477,11 @@ async function load() {
   D = r;
   D.sent = sent;
   staleCheck();
-  const parts = [renderHeader, renderKpis, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace];
+  const parts = [renderHeader, renderKpis, renderActivityChart, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace];
   for (const f of parts) {
     try { f(D); } catch (e) { console.error(f.name, e); }
   }
-  $("foot").textContent = `inventory written ${when(D.inventory.generated)}; page refreshed ${when(D.now)} CT; refreshes every 30 s`;
+  $("foot").textContent = `Inventory ${when(D.inventory.generated)} CT · Updated ${when(D.now)} CT · Refreshes every 30 seconds`;
 }
 
 // The server judged every figure once and said until when that holds; past it without a newer
@@ -514,6 +523,7 @@ function vmActions(vm, point) {
 document.addEventListener("click", (ev) => {
   const t = ev.target.closest("button,[data-pt]");
   if (!t) return;
+  if (t.dataset.detail) return toggleOpen(t.dataset.detail);
   if (t.dataset.eng) return engineClick(t);
   if (t.dataset.run) act({ kind: "run", job: t.dataset.run }, "Run job now", `Start ${t.dataset.run}.service now.`);
   else if (t.dataset.log) toggleOpen("act:" + t.dataset.log);
@@ -633,7 +643,7 @@ function readBar(read, disk) {
   return `<div class="rb" title="${esc(gb(read))} read of a ${esc(gb(disk))} disk (${((100 * read) / disk).toFixed(2)}%)"><div class="meter"><b style="width:${pct}%"></b></div><span>${esc(gb(read))} / ${esc(gb(disk))}</span></div>`;
 }
 
-function enginePointRows(p, name = "", latestVmPoint = false) {
+function enginePointRows(p, name = "") {
   if (p.workstation) {
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span></td></tr>`;
   }
@@ -644,7 +654,7 @@ function enginePointRows(p, name = "", latestVmPoint = false) {
     const menu=rowActionMenu(`Actions for ${p.vm} recovery point ${p.snapshot}`,actions);
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}" data-menu-row="${esc(p.snapshot)}"><td><div class="row-menu-cell">${menu}${name}</div></td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>`;
   }
-  const boot=latestVmPoint?`<button class="g" data-eng="boot" data-vm="${esc(p.vm)}">Boot check</button>`:"";
+  const boot=`<button class="g" data-eng="boot" data-vm="${esc(p.vm)}" data-snap="${esc(p.snapshot)}">Boot check</button>`;
   const actions=`<button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button>
     <button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse files</button>${boot}
     <button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button>`;
@@ -668,8 +678,8 @@ function renderEnginePoints(d) {
 
 function paintEnginePoints(table,d) {
   const groups = new Map();
-  const workstation = (d.backup_progress?.workstation_points || []).flatMap(({host, points}) =>
-    points.map(({run, time}) => ({vm: host, snapshot: run, run, time, workstation: true})));
+  const workstation = workstationRecoveryPoints(d).map(({host,run,time}) =>
+    ({vm:host, snapshot:run, run, time, workstation:true}));
   const points = [...enginePoints(d), ...workstation].sort(newestPointFirst);
   for (const point of points) {
     const key = `${point.workstation ? "workstation" : "vm"}:${point.vm}`;
@@ -686,11 +696,10 @@ function paintEnginePoints(table,d) {
           ? `<button type="button" class="point-disclosure" data-point-system="${esc(key)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
           : esc(vm);
         const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : "engine"}</span></span>`;
-        const latestVmPoint = [latest, ...history].find(p => !p.workstation && !p.media);
         const rows = history.length
-          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p, "", p === latestVmPoint)).join("")}</tbody>`
+          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p)).join("")}</tbody>`
           : "";
-        return `<tbody>${enginePointRows(latest, label, latest === latestVmPoint)}</tbody>${rows}`;
+        return `<tbody>${enginePointRows(latest, label)}</tbody>${rows}`;
       }).join("")
     : `<tbody><tr><td class="calm">${d.engine?.present ? "No engine snapshot in the store yet." : "The engine has written no state on this VM."}</td></tr></tbody>`;
 }
@@ -720,15 +729,15 @@ function renderEngine(d) {
   const tm = (E.timers || []).map((x) => `${x.unit.replace("airgap-engine-", "").replace(".timer", "")}: ${x.installed ? x.enabled + (x.next ? ", next " + when(x.next) : "") : "timer not installed"}`);
   $("eng-timers").textContent = tm.join("; ");
   renderEnginePoints(d);
-  $("eng-restore").innerHTML = (E.instant || []).filter((i) => i.status !== "kept").map((i) => `<div class="notice" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="flex:1">${esc(i.name)} ${i.status === "keeping" ? "is being moved onto a host datastore to keep it, still running" : `is running from run ${esc(i.run)} on ${esc(i.host)}, isolated, its disks on the backup over NFS`}.</span>${instantButtons(d, i.vm)}</div>`).join("");
+  renderInstantRecovery(d);
   const runs = (E.runs || []).slice(0, 10);
-  $("eng-runs").innerHTML = runs.length
+  const historyRows = runs.length
     ? `<tr><th>Run</th><th>Started</th><th>Time</th><th>Result</th><th>VMs</th><th>Stored</th><th>Dedup and compression</th><th>Store after</th><th>Retention</th></tr>` +
-      runs.map((r) => `<tr data-open="run:${esc(r.run)}" class="opens${OPEN.has("run:" + r.run) ? " on" : ""}"><td class="m">${esc(r.run)}</td><td class="m">${esc(iso(r.started))}</td><td class="m">${esc(dur(r.seconds != null ? Math.round(r.seconds) : null))}</td><td><span class="tag ${r.ok ? "t" : r.ok === false ? "x" : "g"}">${r.ok ? "ok" : r.ok === false ? "failed" : "?"}</span></td><td class="m" style="white-space:normal">${r.vms.map((v) => `<span title="${esc(v.error || v.snapshot || "")}" style="color:${v.ok === false ? "var(--red)" : "inherit"}">${esc(v.vm)}</span>`).join(", ")}</td><td class="m">${r.stored_bytes != null ? esc(gb(r.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(r.dedup_ratio))}</td><td class="m">${r.repo_bytes != null ? esc(gb(r.repo_bytes)) : "-"}</td><td class="m" style="white-space:normal">${esc([r.deleted.length ? "deleted " + r.deleted.join(", ") : "", r.gc].filter(Boolean).join("; "))}</td></tr>` + (OPEN.has("run:" + r.run) ? detailRow(9, runDetail(r)) : "")).join("")
+      runs.map((r) => `<tr data-open="run:${esc(r.run)}" class="opens${OPEN.has("run:" + r.run) ? " on" : ""}"><td class="m">${detailButton("run:"+r.run,r.run)}</td><td class="m">${esc(iso(r.started))}</td><td class="m">${esc(dur(r.seconds != null ? Math.round(r.seconds) : null))}</td><td><span class="tag ${r.ok ? "t" : r.ok === false ? "x" : "g"}">${r.ok ? "ok" : r.ok === false ? "failed" : "?"}</span></td><td class="m" style="white-space:normal">${r.vms.map((v) => `<span title="${esc(v.error || v.snapshot || "")}" style="color:${v.ok === false ? "var(--red)" : "inherit"}">${esc(v.vm)}</span>`).join(", ")}</td><td class="m">${r.stored_bytes != null ? esc(gb(r.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(r.dedup_ratio))}</td><td class="m">${r.repo_bytes != null ? esc(gb(r.repo_bytes)) : "-"}</td><td class="m" style="white-space:normal">${esc([r.deleted.length ? "deleted " + r.deleted.join(", ") : "", r.gc].filter(Boolean).join("; "))}</td></tr>` + (OPEN.has("run:" + r.run) ? detailRow(9, runDetail(r)) : "")).join("")
     : '<tr><td class="calm">No engine runs recorded.</td></tr>';
   // A VM a failed run left owed that is no longer configured: the debt ends, and says so here.
   const notOwed = (E.health && E.health.not_owed) || [];
-  $("eng-runs").innerHTML += notOwed.map((n) => `<tr><td colspan="9" class="calm">${esc(n.vm)} is no longer configured, so it is no longer owed the backup that run ${esc(n.run)} did not make.</td></tr>`).join("");
+  refreshHistory("eng-runs",historyRows + notOwed.map((n) => `<tr><td colspan="9" class="calm">${esc(n.vm)} is no longer configured, so it is no longer owed the backup that run ${esc(n.run)} did not make.</td></tr>`).join(""));
 }
 
 function renderBackends(d) {
@@ -870,17 +879,46 @@ function instantOf(d, vm) {
   return ((d.engine && d.engine.instant) || []).find((i) => i.vm === vm && i.status !== "kept");
 }
 function instantBusy(d, vm) {
-  return d.actions.some((a) => /^engine-instant/.test(a.kind) && (a.state === "running" || a.state === "queued") && (a.summary || "").includes(vm));
+  return d.actions.some(a=>{
+    if (!["running","queued"].includes(a.state)) return false;
+    if (a.kind==="engine-instant") return a.recovery_point?.kind==="engine"
+      ? enginePoints(d).some(p=>p.vm===vm && p.snapshot===a.recovery_point.key)
+      : (a.summary||"").endsWith("_"+vm);
+    return (a.kind==="engine-instant-keep" || a.kind==="engine-instant-stop") && (a.summary||"").endsWith(" of "+vm);
+  });
+}
+function instantDescription(i) {
+  const machine=i.name || i.vm;
+  if (i.status==="kept") return machine+" was kept on "+(i.datastore || "a host datastore")+" from "+i.vm+" · "+i.run+".";
+  if (i.status==="starting") return machine+" is starting from "+i.run+". Waiting for the engine to confirm startup.";
+  if (i.status==="keeping") return machine+" is moving to a host datastore. Finish keeping resumes an interrupted move.";
+  return machine+" is running from "+i.run+" on "+i.host+" with an isolated network. Keep it to move it onto a host datastore.";
+}
+function renderInstantRecovery(d) {
+  const all=d.engine?.instant || [];
+  const live=all.filter(i=>i.status!=="kept");
+  const kept=all.filter(i=>i.status==="kept").sort((a,b)=>(b.since||0)-(a.since||0));
+  const area=$("eng-restore"), open=area.querySelector("details")?.open;
+  const identify=b=>b.dataset.inst?JSON.stringify([b.dataset.inst,b.dataset.vm]):b.tagName==="SUMMARY"?"history":null;
+  irRefreshView(area,identify,$("eng-vm"),()=>{
+    area.innerHTML=live.map(i=>`<div class="notice inst-live"><span>${esc(instantDescription(i))}</span>${instantButtons(d,i.vm)}</div>`).join("")+
+      (kept.length?`<details${open?" open":""}><summary>Kept recoveries (${kept.length})</summary>${kept.map(i=>"<p>"+esc(instantDescription(i))+" "+esc(when(i.since))+"</p>").join("")}</details>`:"");
+  });
 }
 function instantButtons(d, vm) {
   const off = instantBusy(d, vm) ? " disabled" : "";
   const i = instantOf(d, vm);
-  if (i && i.status === "keeping") return `<button data-inst="keep" data-vm="${esc(vm)}"${off} title="The move onto a host datastore is under way or was cut off; this waits for it and finishes the keep">Finish keeping</button>`;
-  return `<button data-inst="keep" data-vm="${esc(vm)}"${off}>Keep it</button><button class="d" data-inst="stop" data-vm="${esc(vm)}"${off}>Stop</button>`;
+  if (!i) return "";
+  if (i.status === "keeping") return `<button data-inst="keep" data-vm="${esc(vm)}"${off}>Finish keeping</button>`;
+  const stop=`<button class="d" data-inst="stop" data-vm="${esc(vm)}"${off}>Stop</button>`;
+  if (i.status === "starting") return stop;
+  if (i.status !== "running") return "";
+  return `<button data-inst="keep" data-vm="${esc(vm)}"${off}>Keep it</button>`+stop;
 }
 function instantAct(op, vm, snapshot) {
   const i = instantOf(D, vm);
   if (op === "start") return chooseInstantHost(vm,snapshot);
+  if (!i || instantBusy(D,vm) || (op==="stop" && i.status==="keeping") || (op==="keep" && i.status==="starting")) return;
   if (op === "keep") return act({ kind: "engine-instant-keep", vm }, "Keep the instant VM", `Move ${i ? i.name : "zz-instant-" + vm} onto the host's roomiest datastore with Storage vMotion while it runs, every disk consolidated into one, about 8 minutes per 40 GB. Then the NFS mount is released and the VM is renamed ${vm}-restored-<time>. It stays on airgap-isolated; moving it onto a real network is yours to do in vCenter.`, null, { ok: "Keep it", no: "Cancel" });
   if (op === "stop") return act({ kind: "engine-instant-stop", vm }, "Stop the instant VM", `Power off and destroy ${i ? i.name : "zz-instant-" + vm}. What the guest wrote since it started is lost; the backup is unchanged.`, null, { ok: "Stop it", no: "Cancel" });
 }
@@ -908,7 +946,11 @@ function renderBrowser(d) {
   keepSelect("gb-snap", pts.length ? pts.map((p) => option(p.snapshot, `${p.vm}  ${p.run}${p.mounted ? "  mounted" : ""}`)).join("") : option("", "no engine snapshot"));
   const sel = pts.find((p) => p.snapshot === $("gb-snap").value);
   keepSelect("gb-disk", ((sel && sel.disks.length ? sel.disks : ["disk0"])).map((x) => option(x, x)).join(""));
-  $("gb-open").disabled = !pts.length || GB.busy;
+  $("gb-open").disabled = !sel || GB.busy;
+  if (GB.listing && (GB.snapshot!==sel?.snapshot || GB.disk!==$("gb-disk").value)) {
+    GB.listing=null;
+    for (const id of ["gb-crumb","gb-list","gb-status"]) $(id).replaceChildren();
+  }
   const M = (d.engine && d.engine.mounts) || [];
   $("gb-mounts").innerHTML = M.length
     ? M.map((m) => `<div class="notice" style="display:flex;gap:10px;align-items:center"><span style="flex:1">${esc(m.snapshot)} mounted at ${esc(m.path)}${m.guest.length ? "; guest file system open: " + esc(m.guest.join(", ")) : ""}. A mounted snapshot holds off garbage collection; unmount when done.</span><button class="g" data-eng="unmount" data-snap="${esc(m.snapshot)}">Unmount</button></div>`).join("")
@@ -970,6 +1012,10 @@ async function browse(snapshot, disk, path) {
   try {
     const res = await runAndWait({ kind: "engine-browse", snapshot, disk, path });
     if (res.state !== "ok" || !res.listing) throw new Error(res.message || "failed");
+    if ($("gb-snap").value!==snapshot || $("gb-disk").value!==disk) {
+      $("gb-status").textContent="Selection changed. Open the selected disk to view files.";
+      return;
+    }
     GB.snapshot = snapshot; GB.disk = disk; GB.path = path; GB.listing = res.listing;
     $("gb-status").textContent = res.message;
     renderListing();
@@ -985,11 +1031,16 @@ async function browse(snapshot, disk, path) {
 
 async function fetchFile(path) {
   if (GB.busy || !GB.listing) return;
+  const {snapshot,disk}=GB.listing;
   GB.busy = true;
   $("gb-status").textContent = `Copying ${path} out of the snapshot...`;
   try {
-    const res = await runAndWait({ kind: "engine-fetch", snapshot: GB.listing.snapshot, disk: GB.listing.disk, path });
+    const res = await runAndWait({ kind: "engine-fetch", snapshot, disk, path });
     if (res.state !== "ok") throw new Error(res.message || "failed");
+    if (GB.listing?.snapshot!==snapshot || GB.listing?.disk!==disk) {
+      toast("Selection changed. The requested file is available in Operations.");
+      return;
+    }
     $("gb-status").innerHTML = `${esc(res.message)} <a class="dl" href="/api/download/${esc(res.id)}">download ${esc(res.download_name || "")}</a>`;
     location.href = `/api/download/${encodeURIComponent(res.id)}`;
   } catch (e) {
@@ -1008,6 +1059,10 @@ function engineClick(t) {
     renderBrowser(D);
     $("gb-snap").scrollIntoView({ behavior: "smooth", block: "center" });
     browse(s, $("gb-disk").value || "disk0", "/");
+  } else if (t.dataset.eng==="boot" && s) {
+    if (!enginePoints(D).some(p=>p.snapshot===s && p.vm===vm && !p.media)) return toast("This point is no longer available. Select another snapshot.",true);
+    act({kind:"engine-bootcheck-point",snapshot:s},"Boot check for "+vm,
+      "Test "+s+" on the isolated network, wait for a VMware Tools heartbeat, then remove the temporary VM. Scheduled check results stay separate.");
   } else if (t.dataset.eng === "boot") act({ kind: "engine-bootcheck", vm }, "Boot check", `Restore ${vm}'s newest engine snapshot as zz-bootcheck-${vm} on the airgap-isolated port group (no uplink), power it on through the isolation guard, pass on a VMware Tools heartbeat, then destroy it.`);
   else if (t.dataset.eng === "unmount") act({ kind: "engine-unmount", snapshot: s }, "Unmount snapshot", `Close the guest file systems of ${s} and unmount it.`);
 }
@@ -1020,7 +1075,14 @@ document.addEventListener("click", (ev) => {
   else browse(GB.listing.snapshot, GB.listing.disk, a.dataset.gb);
 });
 
-$("gb-snap").onchange = () => renderBrowser(D);
+$("gb-snap").onchange = () => {
+  if (W.view==="restore" && W.kind==="files") {
+    const p=enginePoints(D).find(p=>p.snapshot===$("gb-snap").value && !p.media);
+    if (p) { pick("files",p.snapshot,p.vm); renderRestore(D); }
+  }
+  renderBrowser(D);
+};
+$("gb-disk").onchange=()=>renderBrowser(D);
 $("gb-open").onclick = () => { if ($("gb-snap").value) browse($("gb-snap").value, $("gb-disk").value || "disk0", "/"); };
 $("eng-backup").onclick = () => {
   const vm=$("eng-vm").value;

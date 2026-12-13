@@ -37,6 +37,8 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/archive.js"),
     "\n",
+    include_str!("../../assets/dashboard.js"),
+    "\n",
     include_str!("../../assets/workspace.js")
 );
 
@@ -196,7 +198,15 @@ async fn serve(cfg: Config) -> Result<(), String> {
                         "\n",
                         include_str!("../../assets/menus.css"),
                         "\n",
-                        include_str!("../../assets/archive.css")
+                        include_str!("../../assets/archive.css"),
+                        "\n",
+                        include_str!("../../assets/shell.css"),
+                        "\n",
+                        include_str!("../../assets/points.css"),
+                        "\n",
+                        include_str!("../../assets/inventory.css"),
+                        "\n",
+                        include_str!("../../assets/operations.css")
                     ),
                 )
             }),
@@ -211,6 +221,7 @@ async fn serve(cfg: Config) -> Result<(), String> {
         .route("/api/actions/{id}", get(api::action_result))
         .route("/api/actions/{id}/log", get(api::action_log))
         .route("/api/download/{id}", get(api::download))
+        .route("/api/ha/history", get(api::ha_history))
         .route("/api/ha/files", get(api::ha_files))
         .route("/api/refresh", post(api::refresh))
         .layer(axum::middleware::map_response(security_headers))

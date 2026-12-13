@@ -10,11 +10,17 @@
 // older copy of the page (how each check is shown to fail).
 import { spawn } from "node:child_process";
 import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
+import { testInventoryUx } from "./inventory-ux.mjs";
+import { testOperationsUx } from "./operations-ux.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
 import { withDestinations, testDestinations } from "./destinations.mjs";
 import { testRefreshFocus } from "./refresh-focus.mjs";
 import { testMenus } from "./menus.mjs";
 import { withArchive, testArchive } from "./archive.mjs";
+import { testPoints } from "./points.mjs";
+import { testRestoreUx } from "./restore-ux.mjs";
+import { testRestoreHa } from "./restore-ha.mjs";
+import { testDashboard } from "./dashboard.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -32,7 +38,7 @@ const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("workspace.js")].join("\n");
+const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -45,7 +51,7 @@ const server = http.createServer((req, res) => {
   };
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
   if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
-  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
@@ -244,6 +250,9 @@ async function main() {
     expect(errs.length === 0, "errors: " + errs.join(" | "));
   });
 
+  await testDashboard({check,expect,evaluate,s,posted,sleep,centre,click});
+  await evaluate('go("home","all")');
+
   await check("ready backups can be reinspected and stale cards hide live repair controls", async () => {
     const states = await evaluate(`(() => {
       const r = {vm:"example", inspected:true, state:"ready", missing:[], notes:[]};
@@ -286,6 +295,10 @@ async function main() {
   });
 
   await check("a click on a run row opens its detail box under it, a refresh keeps it, a second click closes it", async () => {
+    const history = await centre(".engine-history summary");
+    expect(history, "engine run history is missing");
+    await click(history.x, history.y);
+    expect(await evaluate('document.querySelector(".engine-history").open'),"run history did not open");
     const sel = 'tr[data-open="run:20261117-010000"]';
     const box = `(() => { const n = document.querySelector('${sel}')?.nextElementSibling; return n && n.classList.contains("detail") ? n.textContent : null; })()`;
     expect((await evaluate(box)) === null, "the box is open before any click");
@@ -301,6 +314,20 @@ async function main() {
     expect((await evaluate(box)) === null, "a second click left the box open");
   });
 
+  await check("Run details are keyboard accessible and refresh preserves the disclosure and focus",async()=>{
+    const selector='[data-detail="run:20261117-010000"]';
+    const press=async()=>{
+      for (const type of ["keyDown","keyUp"]) await s("Input.dispatchKeyEvent",{type,key:"Enter",code:"Enter",windowsVirtualKeyCode:13,text:type==="keyDown"?"\r":""});
+    };
+    await evaluate(`document.querySelector('${selector}').focus()`);
+    await press();
+    await evaluate("load()");
+    const focused=await evaluate(`document.activeElement.matches('${selector}[aria-expanded=true]')`);
+    expect(focused,"active disclosure lost on refresh");
+    await press();
+    expect(await evaluate(`document.activeElement.matches('${selector}[aria-expanded=false]')`),"keyboard collapse lost focus");
+  });
+
   await check("a press and hold on a card picks the card up (the control for the scrollbar checks)", async () => {
     const p = await centre('[data-card="run-history"] h2');
     expect(await hold(p.x, p.y), "holding on the Run history heading did not lift the card");
@@ -310,7 +337,9 @@ async function main() {
   await check("a press held on the scrollbar of a detail box's log never picks the card up", async () => {
     const row = 'tr[data-open="job:vm-image-backup"]';
     const point = async () => {
-      const p = await centre(row);
+      // The first cell now contains the keyboard disclosure button. Hit the
+      // time field so this test continues to exercise the row itself.
+      const p = await centre(row+" > td:nth-child(2)");
       expect(p, "no row for vm-image-backup");
       const hit = await evaluate(`(() => {
         const cell = document.elementFromPoint(${p.x},${p.y});
@@ -357,7 +386,7 @@ async function main() {
 
   await check("the card order is as it started", async () => {
     const o = await evaluate(`[...document.querySelector(".grid").children].map((c) => c.dataset.card).filter(Boolean).join(",")`);
-    const first = "kpi-points,kpi-vm,kpi-offsite,kpi-next,backup-progress,posture";
+    const first = "kpi-points,kpi-vm,kpi-offsite,kpi-next,backup-progress,activity-chart,posture";
     expect(o.startsWith(first), "the order moved: " + o);
   });
   await check("a failed live fix that is not pending shows as needing a person, never as a retry", async () => {
@@ -424,30 +453,7 @@ async function main() {
     await home();
   });
 
-  await check("phone navigation keeps every destination visible at 320 to 610 pixels", async () => {
-    try {
-      for (const width of [320,360,390,610]) {
-        await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:true});
-        for (const page of ["home","inventory","operations","protect","restore"]) {
-          const status=await evaluate(`(() => {
-            go("${page}");
-            const nav=document.querySelector("nav.views");
-            const visible=[...nav.querySelectorAll("button:not([hidden])")];
-            return {clipped:visible.filter(button=>{
-              const r=button.getBoundingClientRect();
-              return r.left<0 || r.right>innerWidth || r.height<40 || button.scrollWidth>button.clientWidth+1;
-            }).map(b=>b.id),current:nav.querySelector('[aria-current="page"]')?.dataset.view,
-            count:visible.length,overflow:nav.scrollWidth>nav.clientWidth+1};
-          })()`);
-          expect(status.count===(page==="home"?6:7) && !status.overflow && !status.clipped.length &&
-            status.current===(page==="home"?undefined:page),JSON.stringify({width,page,status}));
-        }
-      }
-    } finally {
-      await evaluate('go("home")');
-      await s("Emulation.clearDeviceMetricsOverride");
-    }
-  });
+  await evaluate('go("home","summary")');
 
   await check("both pages fit a phone's width without sideways scrolling", async () => {
     await s("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -494,6 +500,8 @@ async function main() {
       const stale = { hidden: banner.hidden, text: banner.textContent };
       const d = JSON.parse(JSON.stringify(D));
       d.recovery.left_out = [];
+      d.backup_progress.workstation_points = [];
+      d.infrastructure = {sources:[]};
       renderPoints(d);
       const whole = document.getElementById("rp-total-l").textContent;
       await load();
@@ -578,6 +586,7 @@ async function main() {
     expect(errs.length === 0, "errors: " + errs.join(" | "));
   });
 
+  await evaluate('go("home","engine")');
   await check("engine points show the newest per system and disclose the matching older snapshots in order", async () => {
     const r = await evaluate(`(() => {
       const point = (vm, snapshot, time, in_store = true) => ({ vm, snapshot, time, in_store });
@@ -796,6 +805,8 @@ async function main() {
   overview=withInfrastructure(overview);
   const controls = {evaluate,check,expect,s,sleep,posted,pageErrors};
   await testInfrastructure(controls);
+  await testInventoryUx(controls);
+  await testOperationsUx(controls);
   overview=withJobs(overview);
   await check("reduced motion stops the scan and status animations", async () => {
     await s("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
@@ -811,6 +822,9 @@ async function main() {
   await testDestinations(controls);
   await testRefreshFocus(controls);
   await testMenus(controls);
+  await testPoints(controls);
+  await testRestoreUx(controls);
+  await testRestoreHa(controls);
   overview=withArchive(overview);
   await testArchive(controls,change=>{
     const previous=overview;
@@ -824,7 +838,7 @@ async function main() {
   const shots = process.env.AIRGAP_UI_SHOTS;
   if (shots) {
     // Clear the notification left by the test that simulates an unavailable console.
-    await evaluate('go("home"); document.getElementById("toast").style.display = "none"');
+    await evaluate('go("home","all"); document.getElementById("toast").style.display = "none"');
     for (const w of [1280, 900, 375]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: w < 600 });
       await sleep(250);

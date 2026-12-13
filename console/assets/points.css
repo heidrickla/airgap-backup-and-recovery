@@ -1,0 +1,98 @@
+/* Recovery points */
+#v-points { gap:12px; font:14px/1.45 var(--sans); font-variant-numeric:tabular-nums }
+#v-points .card::after, #rp-table .grp td::before { content:none }
+#v-points :is(button,input,th,td,.tag), #v-points #rp-sub {
+  font:inherit; text-transform:none; letter-spacing:normal; box-shadow:none;
+}
+#v-points :is(button,input) { padding:7px 11px; min-height:36px; border-radius:6px; border:1px solid var(--line) }
+#v-points button { color:var(--cyan); background:none; font-weight:500 }
+#v-points button:enabled:hover, #v-points summary:hover { background:#1b3547 }
+#v-points :is(summary,button,input):focus-visible { outline:2px solid var(--cyan); outline-offset:2px }
+#v-points .tag { display:inline-block; padding:1px 6px; font-size:13px; white-space:normal }
+#v-points :is(#rp-sub,small,#rp-summary,#rp-count,.rp-reason) { font-size:13px; color:var(--dim) }
+#rp-capacity, #rp-browser { container-type:inline-size; padding:0; overflow:clip }
+#rp-capacity { overflow-wrap:anywhere }
+#rp-capacity summary { cursor:pointer; color:var(--cyan); padding:6px 0; font-size:13px }
+#rp-capacity > summary { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; padding:9px 16px; font-size:14px; color:var(--text); list-style:none }
+#rp-capacity > summary::-webkit-details-marker { display:none }
+#v-points #rp-capacity > summary:focus-visible, #rp-table .grp button:focus-visible { outline-offset:-3px }
+#rp-total { font-size:18px; font-weight:600 }
+#rp-total-l { display:block; font-size:13px; text-transform:lowercase; color:var(--dim) }
+#rp-capacity #rp-summary { margin-inline:auto }
+#rp-capacity .rp-disclose { display:flex; gap:12px; align-items:center; color:var(--cyan); padding-right:3px }
+#rp-capacity .rp-disclose::after, #rp-table .grp button::before {
+  content:""; display:block; flex:none; width:7px; height:7px;
+  border-right:2px solid currentColor; border-bottom:2px solid currentColor; transform:rotate(-45deg)
+}
+#rp-capacity[open] .rp-disclose::after, #rp-table .grp [aria-expanded=true]::before { transform:rotate(45deg) }
+#rp-gaps { padding:8px 20px 8px 36px; margin:0; font-size:13px; color:var(--amber); border-block-start:1px solid var(--line) }
+#rp-types { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,max(33.33%,330px)),1fr)) }
+#rp-types section { border-top:1px solid var(--line); padding:12px 16px }
+#rp-types h3 { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font:600 14px var(--sans); margin:0 }
+#rp-types dl { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; margin:10px 0 4px; font-size:13px }
+#rp-types dd { margin:0 }
+#rp-types dt, #rp-types p { color:var(--dim) }
+#rp-types p { font-size:13px; margin:4px 0 }
+
+#rp-browser .rp-tools, #rp-chips { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:14px 16px 0 }
+#rp-browser #rp-search { background:var(--bg2); color:var(--text); flex:1 1 300px; min-width:0; max-width:460px }
+#rp-search::placeholder { color:var(--dim); opacity:1 }
+#rp-count { margin-inline-start:auto }
+#rp-browser #rp-chips { padding-block:10px 14px; gap:6px }
+#rp-browser #rp-chips button { padding:5px 9px; font-size:13px; color:var(--dim) }
+#rp-browser #rp-chips [aria-pressed=true] { background:#143848; border-color:var(--cyan); color:var(--text) }
+#rp-chips span { margin-inline-start:4px; color:var(--text); font-weight:600 }
+#rp-browser #rp-chips [aria-pressed=true] span { color:var(--cyan) }
+
+#rp-browser #rp-table { border-collapse:separate; border-spacing:0; font-size:14px; table-layout:fixed }
+#rp-table :is(th,td) { color:var(--text); border:0; border-top:1px solid var(--line); padding:10px; overflow-wrap:anywhere; white-space:normal }
+#rp-table :is(th,td):first-child { padding-inline-start:16px }
+#rp-table :is(th,td):last-child { padding-inline-end:16px; text-align:right }
+#rp-table thead th { font-size:13px; color:var(--dim); background:var(--bg2); padding-block:8px }
+#rp-table thead th:nth-child(2) { width:140px }
+#rp-table thead th:nth-child(3) { width:100px }
+#rp-table thead th:nth-child(5) { width:15% }
+#rp-table thead th:nth-child(6) { width:166px }
+#rp-table .rp-point th { font-weight:600 }
+#rp-table .rp-point time { display:block; color:var(--dim); font-size:13px }
+#rp-table .rp-point small { display:block; font-weight:400; margin-top:2px }
+#rp-table .rp-point td:nth-child(4) { font-size:13px; color:var(--dim) }
+#rp-table .rp-point:hover > *, #rp-table .rp-point:focus-within > * { background:#14293a }
+#rp-table tr.grp td { padding:0; background:#162b3c }
+#rp-table .grp button {
+  display:flex; align-items:center; width:100%; text-align:left; gap:9px; padding:9px 16px;
+  color:var(--text); border:0; border-radius:0; font-weight:600;
+}
+#rp-table .grp .rp-group-action { margin-inline-start:auto; color:var(--cyan); font-weight:400 }
+#rp-table .grp button::before { margin-inline-end:3px; color:var(--cyan) }
+#rp-table .grp button span:not([class]) { color:var(--dim); font-weight:400 }
+#rp-table td.rp-more, #rp-table td.rp-empty { text-align:center; padding:6px 12px }
+#rp-table td.rp-empty { padding:24px; color:var(--dim) }
+#rp-table .rp-more button { border-color:transparent; font-size:13px }
+
+@container (width < 880px) {
+  #rp-table, #rp-table tbody, #rp-table tr, #rp-table td, #rp-table th { display:block }
+  #rp-table thead { display:none }
+  #rp-table tr.rp-point { display:grid; grid-template-columns:1fr 1fr; gap:8px 14px; padding:12px 16px; border-top:1px solid var(--line) }
+  #rp-table .rp-point :is(td,th) { padding:0; border:0; text-align:left; min-width:0 }
+  #rp-table .rp-point :is(th,td:nth-child(4)) { grid-column:1/-1 }
+  #rp-table .rp-point td[data-label]::before { display:block; content:attr(data-label); font-size:13px; color:var(--dim) }
+  #rp-table .rp-point td:last-child { align-self:end; text-align:right }
+  #rp-capacity #rp-summary { margin:0 }
+  #rp-capacity .rp-disclose { margin-inline-start:auto }
+}
+@container (width < 550px) {
+  #rp-capacity > summary { gap:5px 9px; padding:10px 12px }
+  #rp-capacity :is(#rp-summary,.rp-disclose) { width:100%; justify-content:space-between }
+  #rp-browser .rp-tools, #rp-browser #rp-chips { padding-inline:12px }
+  #rp-browser #rp-search { flex-basis:100%; max-width:none; font-size:16px }
+  #rp-browser #rp-count { order:3; margin-inline-start:0 }
+  #rp-fold { margin-inline-start:auto }
+  #rp-browser #rp-chips { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  #rp-browser #rp-chips button { display:flex; align-items:center; justify-content:space-between; text-align:left; padding:6px; overflow-wrap:anywhere }
+  #rp-table .grp button { flex-wrap:wrap; padding-inline:12px }
+  #rp-table .rp-point td:last-child { grid-column:1/-1; text-align:left }
+}
+@media (pointer:coarse) {
+  #v-points button, #rp-capacity summary { min-height:44px }
+}

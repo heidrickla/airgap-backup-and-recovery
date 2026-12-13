@@ -206,6 +206,10 @@ pub enum Action {
     EngineBootcheck {
         vm: String,
     },
+    /// A manual check of exactly one stored snapshot, independent of the scheduled check.
+    EngineBootcheckPoint {
+        snapshot: String,
+    },
     /// `airgap-engine restore-vm <snapshot>`: a new powered-off VM `<vm>-restored-<stamp>`.
     EngineRestore {
         snapshot: String,
@@ -258,7 +262,84 @@ pub struct Request {
     pub action: Action,
 }
 
+/// The exact recovery point addressed by an action, using the Restore view's keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "key", rename_all = "kebab-case")]
+pub enum RecoveryPoint {
+    Vm(String),
+    Vcenter(String),
+    Repo(String),
+    Ha(String),
+    Ca(String),
+    Engine(String),
+    Media(String),
+    Tree(String),
+}
+
+impl Request {
+    pub fn validate_current(
+        &self,
+        inv: &mut Inventory,
+        ha_repo: &std::path::Path,
+    ) -> Result<Option<RecoveryPoint>, String> {
+        crate::ha_history::include_action(ha_repo, &self.action, inv)?;
+        self.validated_recovery_point(inv)
+    }
+
+    pub fn validated_recovery_point(
+        &self,
+        inv: &Inventory,
+    ) -> Result<Option<RecoveryPoint>, String> {
+        validate(self, inv)?;
+        Ok(self.action.recovery_point())
+    }
+}
+
 impl Action {
+    fn recovery_point(&self) -> Option<RecoveryPoint> {
+        let point = match self {
+            Self::VerifyVm { vm, point }
+            | Self::StageVm { vm, point }
+            | Self::DeployVm { vm, point, .. } => RecoveryPoint::Vm(format!("{vm}|{point}")),
+            Self::VerifyVcenter { archive } | Self::StageVcenter { archive } => {
+                RecoveryPoint::Vcenter(archive.clone())
+            }
+            Self::VerifyMirror { mirror }
+            | Self::Bundle { mirror }
+            | Self::PushForge { mirror, .. } => RecoveryPoint::Repo(mirror.clone()),
+            Self::HaDiff { rev, .. } | Self::HaRollback { rev, .. } => {
+                RecoveryPoint::Ha(rev.clone())
+            }
+            Self::CaDownload { file } => RecoveryPoint::Ca(file.clone()),
+            Self::Workstation {
+                source,
+                task: crate::workstation_ops::Task::Restore { run, .. },
+            } => RecoveryPoint::Tree(format!("{source}|{run}")),
+            Self::EngineVerify { snapshot }
+            | Self::EngineBootcheckPoint { snapshot }
+            | Self::EngineBrowse { snapshot, .. }
+            | Self::EngineFetch { snapshot, .. }
+            | Self::EngineMount { snapshot }
+            | Self::EngineUnmount { snapshot }
+            | Self::EngineRestore { snapshot }
+            | Self::EngineInstant { snapshot, .. }
+            | Self::Media {
+                task:
+                    crate::media::Task::Restore { snapshot, .. }
+                    | crate::media::Task::RestoreKvm { snapshot },
+                ..
+            } => {
+                if crate::media::non_vm_snapshot(snapshot) {
+                    RecoveryPoint::Media(snapshot.clone())
+                } else {
+                    RecoveryPoint::Engine(snapshot.clone())
+                }
+            }
+            _ => return None,
+        };
+        Some(point)
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Action::ArchiveRecovery { .. } => "archive-recovery",
@@ -299,6 +380,7 @@ impl Action {
             Action::EngineMount { .. } => "engine-mount",
             Action::EngineUnmount { .. } => "engine-unmount",
             Action::EngineBootcheck { .. } => "engine-bootcheck",
+            Action::EngineBootcheckPoint { .. } => "engine-bootcheck-point",
             Action::EngineReadiness { .. } => "engine-readiness",
             Action::EngineReadyFix { .. } => "engine-ready-fix",
             Action::EngineReadyMark { .. } => "engine-ready-mark",
@@ -386,6 +468,9 @@ impl Action {
             Action::EngineMount { snapshot } => format!("mount {snapshot} read-only"),
             Action::EngineUnmount { snapshot } => format!("unmount {snapshot}"),
             Action::EngineBootcheck { vm } => format!("boot check of {vm}"),
+            Action::EngineBootcheckPoint { snapshot } => {
+                format!("boot check of snapshot {snapshot}")
+            }
             Action::EngineReadiness { vm } => format!("readiness of {vm}"),
             Action::EngineReadyFix { vm, .. } => format!("live readiness fix of {vm}"),
             Action::EngineReadyMark { vm, mark } if mark == "convert" => {
@@ -687,9 +772,9 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         } if !crate::maintenance::known_host(inv, host) => {
             Err("Choose a host from the primary vCenter inventory".into())
         }
-        Action::EngineRestore { snapshot } | Action::EngineInstant { snapshot, .. } => {
-            vm_snapshot(inv, snapshot)
-        }
+        Action::EngineBootcheckPoint { snapshot }
+        | Action::EngineRestore { snapshot }
+        | Action::EngineInstant { snapshot, .. } => vm_snapshot(inv, snapshot),
         Action::EngineBrowse {
             snapshot,
             disk,
@@ -881,6 +966,133 @@ mod tests {
             requested_at: crate::timefmt::now(),
             action: a,
         }
+    }
+
+    #[test]
+    fn validated_recovery_points_keep_the_exact_inventory_keys() {
+        use serde_json::json;
+
+        let mut inventory = inv();
+        let vm = "CertManager";
+        let stamp = "20261115-110005";
+        let older = "20261108-231112";
+        let snapshot = "20261116-005413_CertManager";
+        let media = "20261116-005413_cephfs-example";
+        let mirror = "gitea/example/tool-pxe.git";
+        let file = "ucm_backup_20261114_174646.ucmbkp";
+        let archive = "vcsa-8.0.3.00900-20261025-130008.tar.enc";
+        inventory.engine.snapshots.push(media.into());
+        inventory.b2.vcenter.push(VcArchive {
+            name: archive.into(),
+            ..Default::default()
+        });
+
+        for (action, kind, key) in [
+            (
+                json!({"kind": "stage-vcenter", "archive": archive}),
+                "vcenter",
+                archive.into(),
+            ),
+            (
+                json!({"kind": "verify-vm", "vm": vm, "point": older}),
+                "vm",
+                format!("{vm}|{older}"),
+            ),
+            (
+                json!({"kind": "stage-vm", "vm": vm, "point": stamp}),
+                "vm",
+                format!("{vm}|{stamp}"),
+            ),
+            (
+                json!({"kind": "engine-bootcheck-point", "snapshot": snapshot}),
+                "engine",
+                snapshot.into(),
+            ),
+            (
+                json!({"kind": "engine-browse", "snapshot": snapshot, "disk": "disk0", "path": "/"}),
+                "engine",
+                snapshot.into(),
+            ),
+            (
+                json!({"kind": "media", "task": {"op": "restore-kvm", "snapshot": snapshot}}),
+                "engine",
+                snapshot.into(),
+            ),
+            (
+                json!({"kind": "engine-verify", "snapshot": media}),
+                "media",
+                media.into(),
+            ),
+            (
+                json!({"kind": "media", "task": {"op": "restore", "snapshot": media, "file": "tree/item"}}),
+                "media",
+                media.into(),
+            ),
+            (
+                json!({"kind": "bundle", "mirror": mirror}),
+                "repo",
+                mirror.into(),
+            ),
+            (
+                json!({"kind": "ha-diff", "rev": REV, "path": "configuration.yaml"}),
+                "ha",
+                REV.into(),
+            ),
+            (
+                json!({"kind": "ca-download", "file": file}),
+                "ca",
+                file.into(),
+            ),
+        ] {
+            let request = req(serde_json::from_value(action).unwrap());
+            let point = request.validated_recovery_point(&inventory).unwrap();
+            assert_eq!(
+                serde_json::to_value(point).unwrap(),
+                json!({"kind": kind, "key": key})
+            );
+        }
+
+        for invalid in [media, "20261117-030003_Unknown", "../not-a-point"] {
+            let request = req(Action::EngineBootcheckPoint {
+                snapshot: invalid.into(),
+            });
+            assert!(request.validated_recovery_point(&inventory).is_err());
+        }
+        let implicit = req(Action::EngineBootcheck { vm: vm.into() });
+        assert_eq!(implicit.validated_recovery_point(&inventory), Ok(None));
+        let invalid = req(Action::StageVm {
+            vm: vm.into(),
+            point: older.into(),
+        });
+        assert!(invalid.validated_recovery_point(&inventory).is_err());
+        let latest = req(Action::EngineVerify {
+            snapshot: "latest".into(),
+        });
+        assert!(latest.validated_recovery_point(&inventory).is_err());
+    }
+
+    #[test]
+    fn workstation_recovery_point_contains_the_source_and_run_only() {
+        use crate::workstation_ops::Task;
+
+        let source = "example-workstation";
+        let run = "20261115-110005-abcdef01";
+        let restore = Action::Workstation {
+            source: source.into(),
+            task: Task::Restore {
+                run: run.into(),
+                paths: vec!["some/file".into()],
+            },
+        };
+        assert_eq!(
+            restore.recovery_point(),
+            Some(RecoveryPoint::Tree(format!("{source}|{run}")))
+        );
+        let check = Action::Workstation {
+            source: source.into(),
+            task: Task::Check {},
+        };
+        assert_eq!(check.recovery_point(), None);
     }
 
     #[test]

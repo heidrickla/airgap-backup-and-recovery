@@ -6,7 +6,7 @@
 const W = {
   view: "home",
   kind: "vm",
-  vm: "all", // VM filter for VM images, engine snapshots and single files
+  vm: "", // Empty means every VM. A real VM can be named "all".
   sel: {}, // kind -> selected point key
   haFiles: {}, // rev -> file list
   haFile: {}, // rev -> chosen file
@@ -34,6 +34,7 @@ function lendGuestFiles(on) {
   if (on && !gbHome) {
     gbHome = document.createComment("guest-files");
     gbCard.before(gbHome);
+    gbCard.hidden = false;
     $("rs-files").appendChild(gbCard);
   } else if (!on && gbHome) {
     gbHome.replaceWith(gbCard);
@@ -43,56 +44,66 @@ function lendGuestFiles(on) {
 
 const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points"];
 
-function viewFromHash() {
-  const h = location.hash.replace(/^#\/?/, "");
-  return VIEWS.includes(h) ? h : "home";
+function currentRoute() {
+  const [name,panel] = location.hash.replace(/^#\/?/, "").split("/");
+  if (name==="home" && BOARD.has(panel)) return ["home", panel];
+  return [VIEWS.includes(name)?name:"home", "summary"];
 }
 
-function setView(v) {
+function setView(v, panel="summary") {
   dismissRowActionMenu();
+  closeNavigation();
   W.view = v;
   document.body.dataset.view = v;
   const home = v === "home";
-  document.querySelector(".grid").hidden = !home;
+  $("dashboard").hidden = !home;
+  $("board-bar").hidden = !home;
   $("ws").hidden = v !== "protect" && v !== "restore";
-  $("v-backblaze").hidden = v !== "backblaze";
-  $("v-points").hidden = v !== "points";
-  for (const view of ["inventory","jobs","storage","operations"]) {
+  for (const view of ["backblaze","points","inventory","jobs","storage","operations"]) {
     $(`v-${view}`).hidden = v !== view;
   }
-  $("nav-home").hidden = home;
-  for (const button of document.querySelectorAll("nav.views button[data-view]")) {
-    const current = !button.hidden && v === button.dataset.view;
-    button.classList.toggle("on", current);
-    if (current) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
+  const nav = $(`nav-${v}`);
+  for (const link of $("main-nav").querySelectorAll("a")) {
+    if (link===nav) link.setAttribute("aria-current","page");
+    else link.removeAttribute("aria-current");
   }
-  $("tab-protect").setAttribute("aria-selected", String(v === "protect"));
-  $("tab-restore").setAttribute("aria-selected", String(v === "restore"));
+  document.title = nav.textContent+" · Airgap";
+  $("workspace-title").textContent = v==="protect" ? "Back up" : "Restore";
+  $("workspace-help").textContent = v==="protect" ? "Run a backup now or review the next scheduled run." : "Select a source, a recovery point and an action.";
   $("pane-protect").hidden = v !== "protect";
   $("pane-restore").hidden = v !== "restore";
   lendGuestFiles(v === "restore" && W.kind === "files");
+  if (home) showBoard(panel);
   if (D) renderWorkspace(D);
   window.scrollTo(0, 0);
 }
 
-function go(v) {
-  const h = v === "home" ? "" : "#/" + v;
-  if (location.hash !== h) {
-    if (h) location.hash = h;
-    else history.pushState(null, "", location.pathname + location.search);
-  }
-  setView(v);
+function go(v,panel=lastPanel) {
+  const h = v!=="home" ? "#/"+v : panel==="summary" ? "" : "#/home/"+panel;
+  if (location.hash !== h) history.pushState(null, "", location.pathname+location.search+h);
+  setView(v,panel);
 }
 
-// go() renders immediately. Its subsequent hashchange must not re-create a just-opened log or form.
+// Preserve an open log or form when the browser sends both navigation events.
 function followNavigation() {
-  const view=viewFromHash();
-  if (W.view!==view) setView(view);
+  const [view,panel]=currentRoute();
+  if (W.view!==view || view==="home" && panel!==lastPanel) setView(view,panel);
 }
 window.addEventListener("hashchange", followNavigation);
 window.addEventListener("popstate", followNavigation);
-for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => go(b.dataset.view));
+for (const link of document.querySelectorAll("a[data-view],a[data-panel],a.logo,#skip")) {
+  link.addEventListener("click", event=>{
+    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (link.id==="skip") {
+      $("main").focus();
+      return;
+    }
+    const section=link.dataset.panel;
+    go(link.dataset.view || "home",section || "summary");
+    if (!section) $("main").focus({preventScroll:true});
+  });
+}
 // A card or tile with data-goto opens its page: the Offsite card and the B2 storage target the
 // Backblaze page, the Recovery points card the recovery points page. A control inside it keeps
 // its own click.
@@ -108,7 +119,8 @@ document.addEventListener("keydown", (ev) => {
   go(t.dataset.goto);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && W.view !== "home" && !document.querySelector("dialog[open]")) go("home");
+  if (e.key!=="Escape" || e.defaultPrevented || W.view==="home" || document.querySelector("dialog[open],:popover-open")) return;
+  if (!e.target.closest("input,select,textarea,[contenteditable]")) go("home");
 });
 
 // A recovery point clicked on the dashboard's timeline opens it on the Restore tab.
@@ -122,6 +134,7 @@ document.addEventListener(
     if (p.vm) pick("vm", p.vm + "|" + p.point, p.vm);
     else if (p.snapshot && enginePoints(D).some(x=>x.media && x.snapshot===p.snapshot)) pick("media",p.snapshot);
     else if (p.snapshot) pick("engine", p.snapshot, (enginePoints(D).find((x) => x.snapshot === p.snapshot) || {}).vm);
+    else if (p.tree) pick("tree", p.tree);
     else if (p.archive) pick("vcenter", p.archive);
     else if (p.rev) pick("ha", p.rev);
     else if (p.ca) pick("ca", p.ca);
@@ -134,7 +147,10 @@ document.addEventListener(
 function pick(kind, key, vm) {
   W.kind = kind;
   W.sel[kind] = key;
-  if (vm) W.vm = vm;
+  W.vm = vm || "";
+  $("rs-search").value="";
+  historyPending=null;
+  if (kind==="ha") resetHistory();
 }
 
 // ---------- shared pieces ----------
@@ -227,7 +243,7 @@ function pointsOf(d, kind) {
   const inv = d.inventory;
   const tag = (cls, text) => `<span class="tag ${cls}">${esc(text)}</span>`;
   if (kind === "vm")
-    return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: p.complete ? tag("t", "complete") : tag("a", "incomplete"), raw: { vm: v.name, point: p.stamp, complete: p.complete, ratio: p.ratio } })));
+    return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: p.complete ? tag("t", "complete") : tag("a", p.complete===false?"incomplete":"unknown"), raw: { vm: v.name, point: p.stamp, complete: p.complete, ratio: p.ratio } })));
   if (kind==="media") return enginePoints(d).filter(p=>p.media).map(p=>({key:p.snapshot,time:p.time,title:p.vm,sub:p.snapshot,size:gb(p.stored_bytes),tags:"",raw:p}));
   if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
     (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
@@ -242,41 +258,195 @@ function pointsOf(d, kind) {
   if (kind === "vcenter") return inv.b2.vcenter.map((a) => ({ key: a.name, time: a.time, title: "vCenter " + (a.version || ""), sub: when(a.time) + "  " + a.name, size: gb(a.bytes), tags: "", raw: a }));
   if (kind === "repo")
     return inv.mirrors.groups.flatMap((g) => g.repos.map((m) => ({ key: m.path, time: m.fetched || m.last_change || 0, group: g.key, title: m.name, sub: `${g.key} (${g.source}); fetched ${when(m.fetched)}`, size: gb(m.stored_bytes), tags: "", raw: m })));
-  if (kind === "ha") return inv.ha.commits.map((c) => ({ key: c.rev, time: c.time, title: c.rev.slice(0, 8), sub: when(c.time) + "  " + c.subject, size: "", tags: "", raw: c }));
+  if (kind === "ha") return haCommits(d).map((c) => ({ key: c.rev, time: c.time, title: c.rev.slice(0, 8), sub: when(c.time) + "  " + c.subject, size: "", tags: "", raw: c }));
   if (kind === "ca") return inv.ca.map((c) => ({ key: c.file, time: c.time || 0, title: c.file, sub: c.time ? when(c.time) : "", size: gb(c.bytes), tags: "", raw: c }));
   return [];
 }
 
-function renderRestore(d) {
-  const counts = Object.fromEntries(KINDS.map((k) => [k.id, pointsOf(d, k.id).length]));
-  $("rs-kinds").innerHTML = KINDS.map((k) => `<button class="kind${W.kind === k.id ? " on" : ""}" data-rk="${k.id}"><span class="ic">${k.ic}</span><span>${esc(k.name)}<small>${esc(k.sub)}</small></span><span class="n">${counts[k.id]}</span></button>`).join("");
+// The latest 400 revisions travel with the inventory. Each earlier page is
+// anchored to that same HEAD, including across refreshes and new backups.
+let historyPage=null, historyPending=null, historyError="";
+const haPending=new Set();
+const haFailures=new Map();
+function resetHistory() {
+  historyPage=null;
+  historyPending=null;
+  historyError="";
+}
 
-  let pts = pointsOf(d, W.kind).sort(newestPointFirst);
-  const byVm = W.kind === "vm" || W.kind === "engine" || W.kind === "files";
-  let chips = "";
-  if (byVm) {
-    const vms = [...new Set(pts.map((p) => p.vm))].sort((a, b) => a.localeCompare(b));
-    if (W.vm !== "all" && !vms.includes(W.vm)) W.vm = "all";
-    chips = `<div class="chips">${["all", ...vms].map((v) => `<button class="chip${W.vm === v ? " on" : ""}" data-rvm="${esc(v)}">${esc(v === "all" ? "All VMs" : v)}</button>`).join("")}</div>`;
-    if (W.vm !== "all") pts = pts.filter((p) => p.vm === W.vm);
+function haCommits(d) {
+  return historyPage?.commits || d.inventory.ha.commits;
+}
+
+async function changeHistory(direction) {
+  if (!D || W.kind!=="ha") return;
+  const first=historyPage?.first || D.inventory.ha.commits;
+  const previous=historyPage?.trail || [];
+  if (direction==="first" || (direction==="prev" && previous.length===0)) {
+    // The saved preview remains adjacent to older pages if a backup landed in
+    // the meantime. Only Latest moves to the new head.
+    const pinned=direction==="prev" && first[0]?.rev!==D.inventory.ha.commits[0]?.rev;
+    resetHistory();
+    if (pinned) historyPage={anchor:first[0].rev,first,commits:first,offset:0,trail:[],next_offset:first.length};
+    $("rs-search").value="";
+    W.sel.ha=null;
+    renderRestore(D);
+    $("rs-search").focus();
+    return;
   }
-  if (!pts.some((p) => p.key === W.sel[W.kind])) W.sel[W.kind] = pts.length ? pts[0].key : null;
-  $("rs-count").textContent = pts.length ? `${pts.length} available, newest first` : "";
-  $("rs-points").innerHTML = chips + (pts.length
-    ? `<div class="plist">${pts.map((p) => `<button class="prow${p.key === W.sel[W.kind] ? " on" : ""}" data-rp="${esc(p.key)}"><span class="rd"></span><span><b>${esc(p.title)}</b><span>${esc(p.sub)}</span>${p.tags ? `<span class="tags">${p.tags}</span>` : ""}</span><span class="s">${esc(p.size)}</span></button>`).join("")}</div>`
-    : '<div class="calm">Nothing of this kind is available.</div>');
-
-  const sel = pts.find((p) => p.key === W.sel[W.kind]);
-  $("rs-act").innerHTML = sel ? actionsFor(d, W.kind, sel) : '<div class="calm">Pick a recovery point.</div>';
-  if (W.kind === "ha" && sel && !W.haFiles[sel.key]) loadHaList(sel.key);
-  if (W.kind === "files" && sel && $("gb-snap").value !== sel.key && !GB.busy) {
-    $("gb-snap").value = sel.key;
-    renderBrowser(d);
+  if (historyPending) return;
+  const anchor=historyPage?.anchor ?? first[0]?.rev;
+  const offset=direction==="prev" ? previous.at(-1) : historyPage ? historyPage.next_offset : first.length;
+  if (!anchor || offset==null) return;
+  const trail=direction==="prev" ? previous.slice(0,-1) : historyPage?.offset ? [...previous,historyPage.offset] : [];
+  const token={};
+  historyPending=token;
+  historyError="";
+  renderRestore(D);
+  try {
+    const page=await api("/api/ha/history?"+new URLSearchParams({anchor,offset}));
+    if (token!==historyPending) return;
+    if (page.anchor!==anchor || !Array.isArray(page.commits) || !page.commits.length)
+      throw new Error("This page is unavailable. Return to the latest versions.");
+    historyPage={...page,first,offset,trail};
+    W.sel.ha=page.commits[0].rev;
+    $("rs-search").value="";
+  } catch(err) {
+    if (token===historyPending) historyError=err.message;
+  } finally {
+    if (token===historyPending) {
+      historyPending=null;
+      if (W.view==="restore" && W.kind==="ha") {
+        renderRestore(D);
+        if (!historyError) $("rs-search").focus({preventScroll:true});
+      }
+    }
   }
 }
 
+function paintHistory(d) {
+  const ha=d.inventory.ha;
+  const pane=$("rs-history");
+  pane.hidden=W.kind!=="ha" || (!historyPage && ha.count<=ha.commits.length && !historyError);
+  if (pane.hidden) return;
+  const position=historyPage?.offset || 0;
+  const page=haCommits(d);
+  const changed=historyPage && ha.commits[0]?.rev!==historyPage.anchor;
+  $("rs-history-first").disabled=!historyPage && !historyPending && !historyError;
+  $("rs-history-prev").disabled=!!historyPending || !position;
+  $("rs-history-next").disabled=!!historyPending || (historyPage?historyPage.next_offset==null:!ha.commits.length);
+  $("rs-page").textContent=historyError || (historyPending ? "Loading versions…" :
+    !page.length ? "No versions available." : "Versions "+n0(position+1)+"–"+n0(position+page.length)+(changed ? " · Inventory changed. Latest opens current history." : " of "+n0(ha.count)));
+}
+
+function restoreFocus(control) {
+  if (control.id) return control.id;
+  const item=control.dataset;
+  if (item.rk!=null) return "kind:"+item.rk;
+  if (item.rp!=null) return "point:"+item.rp;
+  const action=item.ra || item.inst || item.media;
+  if (action) return JSON.stringify([action,control.closest("#rs-act")?.dataset.identity]);
+  return null;
+}
+
+function renderRestore(d) {
+  irRefreshView($("pane-restore"),restoreFocus,$("rs-search"),()=>paintRestore(d));
+}
+
+function paintRestore(d) {
+  const pane=$("rs-points"), actions=$("rs-act");
+  const previous=pane.querySelector(".plist");
+  const oldScroll=previous?.scrollTop||0;
+  const oldIdentity=actions.dataset.identity;
+  const byVm=["engine","files","vm"].includes(W.kind);
+  const all=pointsOf(d,W.kind).sort(newestPointFirst);
+  const count=k=>k==="ha"?d.inventory.ha.count:k===W.kind?all.length:pointsOf(d,k).length;
+  const counts=Object.fromEntries(KINDS.map(k=>[k.id,n0(count(k.id))]));
+  $("rs-kinds").innerHTML=KINDS.map(k=>`<button type="button" class="kind${W.kind===k.id?" on":""}" aria-pressed="${W.kind===k.id}" data-rk="${k.id}"><span class="ic" aria-hidden="true">${k.ic}</span><span>${esc(k.name)}<small>${esc(k.sub)}</small></span><span class="n">${counts[k.id]}</span></button>`).join("");
+  keepSelect("rs-compact", KINDS.map(k=>option(k.id,k.name+" ("+counts[k.id]+")")).join(""));
+  $("rs-compact").value=W.kind;
+  const machine=$("rs-machine");
+  machine.hidden=!byVm;
+  if (byVm) {
+    const vms=[...new Set(all.map(p=>p.vm))].sort((a,b)=>a.localeCompare(b));
+    if (W.vm && !vms.includes(W.vm)) W.vm="";
+    keepSelect("rs-machine",option("","All VMs")+vms.map(v=>option(v,v)).join(""));
+    machine.value=W.vm;
+  }
+  const search=$("rs-search");
+  search.placeholder=W.kind==="ha"?"Search this page":"Search points";
+  const query=search.value.trim().toLowerCase();
+  const pts=all.filter(p=>(!byVm || !W.vm || W.vm===p.vm) && (!query ||
+    [p.title,p.sub,p.key,p.consistency?.label].some(v=>v?.toLowerCase().includes(query))));
+  paintHistory(d);
+  const key=W.sel[W.kind];
+  // Only a deliberate selection or filter change can choose a different
+  // recovery point. Losing one during a live refresh clears its actions.
+  if (key==null && pts.length) W.sel[W.kind]=pts[0].key;
+  const matches=pts.filter(p=>p.key===W.sel[W.kind]);
+  const sel=matches.length===1 ? matches[0] : null;
+  $("rs-count").textContent=pts.length===all.length?n0(all.length)+" available":n0(pts.length)+" of "+n0(all.length);
+  pane.innerHTML=pts.length ? `<div class="plist">${pts.map(p=>`<button type="button" class="prow${p===sel?" on":""}" aria-pressed="${p===sel}" data-rp="${esc(p.key)}">
+    <span class="rd" aria-hidden="true"></span>
+    <span><b>${esc(p.title)}</b><span>${esc(p.sub)}</span>${p.tags?`<span class="tags">${p.tags}</span>`:""}</span>
+    <span class="s">${esc(p.size)}</span></button>`).join("")}</div>`
+    : `<div class="calm">${all.length?"No matching recovery points.":"No points available for this type."}</div>`;
+  actions.dataset.identity=JSON.stringify([W.kind,sel?.key]);
+  actions.innerHTML=sel?actionsFor(d,W.kind,sel):matches.length>1?
+    '<p class="ir-warn" role="alert">Multiple records use this identifier. Check the source before proceeding.</p>':
+    key!=null?'<p class="ir-warn" role="status">The selected point is no longer available. Choose a recovery point.</p>':
+      '<p class="calm">Choose a recovery point.</p>';
+  const list=pane.querySelector(".plist");
+  if (list) {
+    list.scrollTop=oldScroll;
+    const row=list.querySelector(".on");
+    if (row && (!previous || oldIdentity!==actions.dataset.identity)) {
+      list.scrollTop+=row.getBoundingClientRect().top-list.getBoundingClientRect().top;
+    }
+  }
+  if (W.kind==="ha" && !historyPending && sel && !W.haFiles[sel.key] && !haFailures.has(sel.key)) loadHaList(sel.key);
+  if (W.kind==="files") {
+    $("rs-files").hidden=!sel;
+    if (sel && $("gb-snap").value!==sel.key) {
+      $("gb-snap").value=sel.key;
+      renderBrowser(d);
+    }
+  }
+}
+
+function selectRestoreType(kind) {
+  if (!D || W.kind===kind) return;
+  W.kind=kind;
+  historyPending=null;
+  W.vm="";
+  $("rs-search").value="";
+  lendGuestFiles(W.kind==="files");
+  renderRestore(D);
+}
+
+$("rs-compact").onchange=e=>selectRestoreType(e.target.value);
+$("rs-machine").onchange=e=>{
+  W.vm=e.target.value;
+  W.sel[W.kind]=null;
+  $("rs-search").value="";
+  renderRestore(D);
+};
+$("rs-search").oninput=()=>{
+  if (!D) return;
+  W.sel[W.kind]=null;
+  renderRestore(D);
+};
+$("rs-history-first").onclick=()=>changeHistory("first");
+$("rs-history-prev").onclick=()=>changeHistory("prev");
+$("rs-history-next").onclick=()=>changeHistory("next");
+$("rp-older").onclick=()=>{
+  pick("ha",null);
+  go("restore");
+  changeHistory("next");
+};
+
 function actx(title, text, button, why) {
-  return `<div class="actx"><b style="font-size:13px">${esc(title)}</b><p>${esc(text)}</p>${button}${why ? `<div class="why">${esc(why)}</div>` : ""}</div>`;
+  return `<div class="actx"><b>${esc(title)}</b><p>${esc(text)}</p>${button}${why ? `<div class="why">${esc(why)}</div>` : ""}</div>`;
 }
 
 function actionsFor(d, kind, p) {
@@ -301,11 +471,11 @@ function actionsFor(d, kind, p) {
     const inst = instantOf(d, r.vm);
     const busy = instantBusy(d, r.vm);
     const instBody = inst
-      ? actx("Instant recovery", inst.status === "keeping" ? `${inst.name} is being moved onto a host datastore to keep it; it keeps running meanwhile.` : `${inst.name} is running from run ${inst.run} on ${inst.host}, isolated. Keep it to move it onto a host datastore while it runs, or stop it.`, instantButtons(d, r.vm))
+      ? actx("Instant recovery", instantDescription(inst), inst.run===r.run ? instantButtons(d,r.vm) : '<p class="calm">Open that run in Engine to manage its recovery.</p>')
       : actx("Instant recovery", `Run ${r.vm} straight from this snapshot in about half a minute, isolated, while the backup stays read-only. Keep it afterwards to move it onto a host datastore while it runs.`, `<button data-inst="start" data-vm="${esc(r.vm)}" data-snap="${esc(r.snapshot)}"${busy ? " disabled" : ""}>Run from backup</button>`);
     body =
       actx("Verify", "Restore every file of the snapshot to a hash and compare it with the hash recorded when it was read. About a minute per 40 GB. Changes nothing.", btn("everify", "Verify snapshot", "g")) +
-      actx("Boot check", `Restore ${r.vm}'s newest engine snapshot as zz-bootcheck-${r.vm} on the isolated port group, power it on, pass on a VMware Tools heartbeat, then destroy it.`, btn("boot", "Boot check", "")) +
+      actx("Boot check", `Test ${r.snapshot} on the isolated network. Check for a VMware Tools heartbeat, then remove the temporary VM.`, btn("boot", "Boot check", "")) +
       actx("Single files", "Mount this snapshot read-only and browse its guest file system.", `<button data-ra="files">Browse files</button>`) +
       instBody + snapshotTools(r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
@@ -321,49 +491,62 @@ function actionsFor(d, kind, p) {
       actx("Check", "Run git fsck on the mirror. Changes nothing.", btn("fsck", "git fsck", "g")) +
       actx("Push to the forge", "Push the mirror to a new forge repository named after it with -restored and the date.", btn("push", "Push to forge", "", d.forge_push_disabled || null), d.forge_push_disabled ? "Push to forge is off: " + d.forge_push_disabled : "");
   } else if (kind === "ha") {
-    const files = W.haFiles[p.key];
-    const cur = W.haFile[p.key] || "";
-    const list = !files ? '<div class="calm">Reading the files of this version...</div>'
-      : `<select id="rs-hafile">${files.map((f) => option(f, f, f === cur)).join("")}</select>`;
+    const files=W.haFiles[p.key], failure=!historyPending && haFailures.get(p.key);
+    const cur=W.haFile[p.key] || "";
+    const reason=historyPending ? "Loading versions…" : failure || (files ? (files.length ? "" : "No eligible files in this version.") : "Loading file list…");
+    const list=reason ? '<p class="calm" role="status">'+esc(reason)+'</p>'+(failure?btn("retry","Retry file list","g"):"")
+      : `<select id="rs-hafile" aria-label="File from this version">${files.map(f=>option(f,f,f===cur)).join("")}</select>`;
     body =
-      `<div class="actx"><b style="font-size:13px">File</b>${list}</div>` +
-      actx("Diff with live", "Compare the file at this version with the live file on Home Assistant. Changes nothing.", btn("hdiff", "Diff with live", "g", files ? null : "loading")) +
-      actx("Roll back the file", "Replace the live file with this version. The live file is copied to /homeassistant/.airgap-rollback/ first, then ha core check runs. You type the file path to confirm.", btn("hroll", "Roll back file", "d", files ? null : "loading"));
+      `<div class="actx"><b>File</b>${list}</div>` +
+      actx("Diff with live", "Compare this version with the live file in Home Assistant. Changes nothing.", btn("hdiff","Diff with live","g",reason)) +
+      actx("Roll back the file", "Airgap copies the live file to /homeassistant/.airgap-rollback/ first and runs ha core check after replacement. Type the path to confirm.",btn("hroll","Roll back file","d",reason));
   } else if (kind === "ca") {
     body = actx("Download", "Prepare the certificate manager backup for download; the link appears when it is ready.", btn("ca", "Download", ""));
   }
-  const mine = d.actions.filter((a) => (a.summary || "").includes(kind === "vm" ? r.vm : kind === "engine" || kind === "files" ? r.snapshot : p.key)).slice(0, 4);
+  const type=kind==="files"?"engine":kind;
+  const mine=d.actions.filter(a=>a.recovery_point?.kind===type && a.recovery_point.key===p.key).slice(0,4);
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
   const recent = mine.length
-    ? `<div class="sub">RECENT REQUESTS FOR THIS POINT</div>` + mine.map((a) => `<div style="font-size:12px;margin-bottom:6px"><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span> ${esc(a.summary)} <span class="calm" style="font-size:11px">${esc(when(a.requested_at))}</span>${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}<div class="calm" style="font-size:11px">${esc(a.message || "")}</div></div>`).join("")
+    ? `<h3>Recent requests for this point</h3>` + mine.map((a) => `<div style="font-size:12px;margin-bottom:6px"><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span> ${esc(a.summary)} <span class="calm" style="font-size:11px">${esc(when(a.requested_at))}</span>${a.download && a.state === "ok" ? ` <a class="dl" href="/api/download/${esc(a.id)}">download</a>` : ""}<div class="calm" style="font-size:11px">${esc(a.message || "")}</div></div>`).join("")
     : "";
   return head + `<div class="acts">${body}</div>` + recent;
 }
 
 async function loadHaList(rev) {
-  W.haFiles[rev] = W.haFiles[rev] || null;
-  if (loadHaList.busy === rev) return;
-  loadHaList.busy = rev;
+  if (haPending.has(rev)) return;
+  haPending.add(rev);
+  haFailures.delete(rev);
   try {
-    W.haFiles[rev] = await api("/api/ha/files?rev=" + encodeURIComponent(rev));
-    if (!W.haFile[rev] && W.haFiles[rev].length) W.haFile[rev] = W.haFiles[rev].includes("configuration.yaml") ? "configuration.yaml" : W.haFiles[rev][0];
-  } catch (e) {
-    toast(e.message, true);
+    const files=await api("/api/ha/files?rev="+encodeURIComponent(rev));
+    if (!Array.isArray(files) || files.some(f=>typeof f!=="string")) throw new Error("The file list could not be read.");
+    W.haFiles[rev]=files;
+    if (!files.includes(W.haFile[rev])) W.haFile[rev]=files.includes("configuration.yaml") ? "configuration.yaml" : files[0] || "";
+    // Keep file lists for recent choices only. They may contain thousands of paths.
+    const older=Object.keys(W.haFiles).filter(id=>id!==W.sel.ha);
+    for (const id of older.slice(0,-4)) { delete W.haFiles[id]; delete W.haFile[id]; }
+  } catch(e) {
+    haFailures.set(rev,e.message);
   } finally {
-    loadHaList.busy = null;
+    haPending.delete(rev);
   }
-  if (W.view === "restore" && W.kind === "ha") renderRestore(D);
+  if (W.view==="restore" && W.kind==="ha" && W.sel.ha===rev) renderRestore(D);
 }
 
 function restoreAction(a) {
-  const p = pointsOf(D, W.kind).find((x) => x.key === W.sel[W.kind]);
-  if (!p) return;
+  if (W.kind==="ha" && historyPending) return;
+  const matching=pointsOf(D, W.kind).filter(x=>x.key===W.sel[W.kind]);
+  if (matching.length!==1 || $("rs-act").dataset.identity!==JSON.stringify([W.kind,W.sel[W.kind]])) {
+    toast("The selection changed. Choose a recovery point again.",true);
+    return;
+  }
+  const p=matching[0];
+  if (a==="retry" && W.kind==="ha") return loadHaList(p.key);
   const r = p.raw;
   if (a === "verify" || a === "stage" || a === "deploy") return vmActions(r.vm, r.point)[a]();
   if (a === "everify") return engineClick({ dataset: { eng: "verify", snap: r.snapshot } });
   if(a==="tree")return workstationAction(r.source,"restore",r.point);
   if (a === "erestore") return act({ kind: "engine-restore", snapshot: r.snapshot }, "Restore to ESXi", `Restore ${r.snapshot} as a new VM ${r.vm}-restored-<time>: powered off, its network card on airgap-isolated, beside the original, which is not touched. Every disk is read back against the snapshot.`, null, { ok: "Restore", no: "Cancel" });
-  if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm } });
+  if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm, snap:r.snapshot } });
   if (a === "files") {
     pick("files", r.snapshot, r.vm);
     setView("restore");
@@ -372,6 +555,7 @@ function restoreAction(a) {
   if (a === "browse") {
     $("gb-snap").value = r.snapshot;
     renderBrowser(D);
+    $("rs-files").scrollIntoView({block:"start"});
     browse(r.snapshot, $("gb-disk").value || "disk0", "/");
     gbCard && gbCard.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
@@ -381,7 +565,11 @@ function restoreAction(a) {
   if (a === "bundle") return act({ kind: "bundle", mirror: r.path }, "Repository bundle", `Make a git bundle of ${r.path}; a download link appears when it is ready.`);
   if (a === "fsck") return act({ kind: "verify-mirror", mirror: r.path }, "Check mirror", `Run git fsck on ${r.path}.`);
   if (a === "push") return pushForge(r.path);
-  const file = W.haFile[r.rev] || ($("rs-hafile") && $("rs-hafile").value);
+  const file = W.haFile[r.rev];
+  if (W.kind==="ha" && (!W.haFiles[r.rev]?.includes(file) || file!==$("rs-hafile")?.value)) {
+    toast("Choose a file from the selected version.",true);
+    return;
+  }
   if (a === "hdiff" && file) return act({ kind: "ha-diff", rev: r.rev, path: file }, "Diff with live", `Compare ${file} at ${r.rev.slice(0, 8)} with the live file on Home Assistant.`);
   if (a === "hroll" && file) return act({ kind: "ha-rollback", rev: r.rev, path: file }, "Roll back a Home Assistant file", `Replace /homeassistant/${file} with version ${r.rev.slice(0, 8)}. The live file is copied to /homeassistant/.airgap-rollback/ first, then ha core check runs.`, file);
   if (a === "ca") return act({ kind: "ca-download", file: r.file }, "Root CA backup", `Prepare ${r.file} for download.`);
@@ -391,17 +579,14 @@ $("ws").addEventListener("click", (ev) => {
   const t = ev.target.closest("button");
   if (!t || t.disabled) return;
   if (t.dataset.rk) {
-    W.kind = t.dataset.rk;
-    lendGuestFiles(W.kind === "files");
-    renderRestore(D);
-  } else if (t.dataset.rvm) {
-    W.vm = t.dataset.rvm;
-    renderRestore(D);
+    selectRestoreType(t.dataset.rk);
   } else if (t.dataset.rp) {
-    W.sel[W.kind] = t.dataset.rp;
+    W.sel[W.kind]=t.dataset.rp;
     renderRestore(D);
-    // Stacked on a narrow screen, the actions are below the list.
-    if (window.matchMedia("(max-width:1100px)").matches) $("rs-act").scrollIntoView({ behavior: "smooth", block: "start" });
+    if (window.matchMedia("(max-width:1100px)").matches) {
+      $("rs-how").focus({preventScroll:true});
+      $("rs-how").scrollIntoView({block:"start"});
+    }
   } else if (t.dataset.ra) restoreAction(t.dataset.ra);
   else if (t.dataset.wsb === "engine") {
     const vm = t.dataset.vm;
@@ -412,4 +597,4 @@ $("ws").addEventListener("change", (ev) => {
   if (ev.target.id === "rs-hafile") W.haFile[W.sel.ha] = ev.target.value;
 });
 
-setView(viewFromHash());
+setView(...currentRoute());
