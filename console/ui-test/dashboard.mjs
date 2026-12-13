@@ -6,6 +6,27 @@ export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
     await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
     await evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))");
   };
+  await check("one running backup shows its entire estimate without a nested scroll on phones",async()=>{
+    try {
+      await evaluate('go("home","summary")');
+      for(const width of [320,390,412,1440]){
+        await resize(width);
+        const status=await js(()=>{
+          const job=D.backup_progress.jobs.find(j=>j.name==="Project files");
+          if(!job) throw new Error("Missing active job with a completion estimate");
+          renderBackupProgress({...D,backup_progress:{jobs:[job],unavailable:[]}});
+          const list=$("active-backups");
+          return {eta:list.innerText.includes("Backup ETA"),height:list.clientHeight,content:list.scrollHeight,
+            width:list.clientWidth,required:list.scrollWidth};
+        });
+        expect(status.eta && status.height>0 && status.height>=status.content && status.width>=status.required,
+          JSON.stringify({viewport:width,...status}));
+      }
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await evaluate("renderBackupProgress(D)");
+    }
+  });
   await check("a keyboard can scroll backup progress, alerts and B2 uploads through a refresh",async()=>{
     const result=await js(()=>{
       go("home","summary");

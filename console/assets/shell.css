@@ -296,7 +296,8 @@ td.m,.m {font:13px/1.45 var(--sans);font-variant-numeric:tabular-nums}
 .alert b {font-size:14px}
 .alert span,.alert .t {font:13px/1.4 var(--sans)}
 .backup-progress-note {font-size:13px;margin:0}
-.backup-progress-list {max-height:clamp(270px,36vh,480px);overflow:auto}
+/* Keep a single estimate in the page flow, even when its text wraps on a phone. */
+.backup-progress-list:has(> :nth-child(2)) {max-height:clamp(270px,36vh,480px);overflow:auto}
 .backup-progress-row {align-items:start}
 .backup-progress-row span {font-size:13px}
 .backup-progress-row progress {height:8px;accent-color:var(--cyan)}
