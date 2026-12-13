@@ -28,12 +28,15 @@ impl BackupOptions {
     }
 
     pub fn command(&self, vm: &str) -> Result<std::process::Command, String> {
+        self.command_for(&[vm])
+    }
+    pub fn command_for(&self, names: &[&str]) -> Result<std::process::Command, String> {
         self.validate()?;
-        if !name_ok(vm, 64) {
+        if names.is_empty() || names.iter().any(|vm| !name_ok(vm, 64)) {
             return Err("Invalid backup target".into());
         }
         let mut cmd = crate::sys::cmd(crate::paths::ENGINE_BIN)?;
-        cmd.args(["backup", "--vms", vm]);
+        cmd.args(["backup", "--vms", &names.join(",")]);
         if let Some(t) = &self.transport {
             cmd.args(["--transport", t]);
         }
@@ -65,6 +68,18 @@ pub const RUNNABLE_JOBS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
+    Destination {
+        task: crate::destinations::Task,
+    },
+    Protection {
+        task: crate::jobs::Task,
+    },
+    StorageChange {
+        change: crate::sources::storage::Change,
+    },
+    StorageAdd {
+        target: crate::sources::storage::Target,
+    },
     Maintenance {
         task: crate::maintenance::Task,
         #[serde(default)]
@@ -239,6 +254,10 @@ pub struct Request {
 impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
+            Action::Destination { .. } => "destination",
+            Action::Protection { .. } => "protection",
+            Action::StorageChange { .. } => "storage-change",
+            Action::StorageAdd { .. } => "storage-add",
             Action::Maintenance { .. } => "maintenance",
             Action::Media { .. } => "media",
             Action::Workstation { .. } => "workstation",
@@ -282,12 +301,17 @@ impl Action {
     /// A short line for the action log.
     pub fn summary(&self) -> String {
         match self {
+            Action::Destination { task } => task.summary(),
+            Action::Protection { task } => task.summary(),
+            Action::StorageChange { change } => change.summary(),
+            Action::StorageAdd { target } => format!("add storage volume {}", target.name),
             Action::Maintenance { task, .. } => task.summary(),
             Action::Media { task, .. } => task.summary(),
             Action::Workstation { source, task } => {
                 use crate::workstation_ops::Task;
                 let op = match task {
                     Task::Backup { .. } => "backup",
+                    Task::Check { .. } => "check",
                     Task::Scrub { .. } => "scrub",
                     Task::Restore { .. } => "restore",
                 };
@@ -569,6 +593,10 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Ok(())
     };
     match &r.action {
+        Action::Destination { task } => task.validate(),
+        Action::Protection { task } => task.validate(),
+        Action::StorageChange { change } => change.validate(),
+        Action::StorageAdd { target } => target.validate(),
         Action::Maintenance { task, .. } => task.validate(inv),
         Action::Media { task, .. } => task.validate(inv),
         Action::Workstation { source, task } => {

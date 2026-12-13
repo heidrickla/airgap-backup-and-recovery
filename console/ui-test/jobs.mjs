@@ -1,0 +1,435 @@
+const PRIMARY = "20261117T011000-000001";
+const EDGE = "20261117T011000-000002";
+const STORAGE = "20261117T011000-000007";
+
+export function withJobs(overview) {
+  const d = JSON.parse(overview);
+  const main = d.infrastructure.sources.find(source => source.id === PRIMARY);
+  const edge = d.infrastructure.sources.find(source => source.id === EDGE);
+  const target = {driver:"zfs",name:"Projects",target:"tank/projects"};
+  const archive = {id:"filesystem",kind:"volume",name:"Projects",state:"mounted",selection:"select-projects",job_type:"storage"};
+  const scope = (object,type,receipt,profile,status) => Object.assign(object, {
+    job_type:type, selection:receipt,
+    access:{
+      choices:[
+        {id:profile,label:profile === "main" ? "Primary backup service" : "Edge backup service",detail:"Site-managed backup access."},
+        {id:profile+"-alternate",label:"Alternate backup service",detail:"Read-only inspection is available."}
+      ],
+      assigned:profile,revision:"access-"+receipt,status,checked:d.now-180,message:"One check needs attention.",
+      checks:[{name:"Read disk",ok:false,message:"The service account cannot read this disk."}]
+    }
+  });
+  for (const item of main.objects.filter(object => object.kind === "vm")) scope(item,"engine","select-"+item.id,"main","limited");
+  scope(edge.objects.find(object => object.name === "Netbox"),"job","select-edge-netbox","edge","ready");
+  d.infrastructure.sources.push({
+    id:STORAGE,platform:"storage",connection:"projects",label:"Projects pool",address:"backup.example.test",
+    current:true,available:true,attempted:d.now-60,scanned:d.now-60,storage:target,
+    objects:[archive]
+  });
+  const member = (source, id) => {
+    const object = source.objects.find(object => object.id === id);
+    return {source:source.id,object:id,name:object.name,selection:object.selection};
+  };
+  const options = {transport:"auto",read:"auto",verify_full:false};
+  const timer = (enabled = true) => ({
+    installed:true,enabled,active:enabled,calendar:"Mon..Fri 01:00 UTC",
+    schedule:{days:[1,2,3,4,5],time:"01:00",zone:"UTC",every_hours:0},
+    next:enabled ? d.now+3600 : null,last:d.now-3600,jitter:"5 min"
+  });
+  d.protection = {admin:true,jobs:[
+    {id:"nightly",name:"Nightly workloads",kind:"managed",description:"Primary site",revision:"job-nightly-r1",window_minutes:120,
+      members:[member(main,"vm-1"),member(main,"vm-2")],options,timer:timer(),running:false,
+      last:{time:d.now-3600,ok:true,message:"Completed both systems."}},
+    {id:"lone",name:"Single runner",kind:"managed",description:"Paused by an administrator",revision:"job-lone-r1",
+      members:[member(main,"vm-5")],options,timer:timer(false),running:false,last:null},
+    {id:"image",name:"Image export",kind:"image",revision:"job-image-r1",members:[member(main,"vm-1")],options,timer:timer(),running:false,last:null},
+    {id:"local",name:"Repository scrub",kind:"service",revision:"job-local-r1",members:[],options:{},timer:timer(),running:false,last:null},
+    {id:"stale",name:"Retired application",kind:"engine",revision:"job-stale-r1",members:[
+      {source:"retired",object:"previous",selection:"retired-receipt",name:"Missing VM"}
+    ],options,timer:timer(false),running:false,last:null}
+  ]};
+  return JSON.stringify(d);
+}
+
+export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,pageErrors}) {
+  const errors = pageErrors().length;
+  const js = fn => evaluate(`(${fn.toString()})()`);
+  const settle = async n => {
+    const deadline = Date.now() + 2200;
+    while (!posted[n] && Date.now() < deadline) await sleep(25);
+    return posted[n];
+  };
+  const checkAction = async (n, expected) => {
+    const response = await settle(n);
+    expect(response && Object.entries(expected).every(([key,value]) =>
+      JSON.stringify(response.task?.[key]) === JSON.stringify(value)),JSON.stringify({expected,response:response || null}));
+    expect(response.kind === "protection",JSON.stringify(response));
+    await evaluate("load()");
+    return response;
+  };
+  const selectJob = id => evaluate(`document.querySelector('[data-jb-job="${id}"]').click()`);
+  const useAction = action => evaluate(`document.querySelector('#jb-detail [data-jb-action="${action}"]').click()`);
+  const confirm = () => js(async () => {
+    const dialog = $("dlg");
+    const button = $("dlg-ok");
+    if (!dialog.open || button.disabled) throw new Error("Confirmation is not ready: " + $("dlg-t").textContent);
+    const closed = new Promise(resolve => dialog.addEventListener("close",resolve,{once:true}));
+    button.click();
+    await closed;
+  });
+  const submit = () => evaluate('$("ir-ok").click()');
+  const cancel = () => js(async () => {
+    for (const [id,button] of [["ir-dialog","ir-cancel"],["dlg","dlg-no"]]) {
+      const dialog = $(id);
+      if (!dialog.open) continue;
+      const closed = new Promise(resolve => dialog.addEventListener("close",resolve,{once:true}));
+      $(button).click();
+      await closed;
+    }
+  });
+  const check = (name, fn) => checkCase(name, async () => {
+    try { await fn(); }
+    finally { await cancel(); }
+  });
+  const inventory = (source,id) => evaluate(`go("inventory"); ivNavigate(${JSON.stringify(source)}); document.querySelector(${JSON.stringify(`[data-row="${source}|${id}"]`)}).click()`);
+
+  await evaluate('load().then(()=>go("inventory"))');
+  await check("Inventory access shows binding, access evidence, and tests the active assignment before the Jobs tab opens",async () => {
+    const n = posted.length;
+    await inventory(PRIMARY,"vm-2");
+    const dom = await js(() => {
+      document.querySelector('[data-iv="access"]').click();
+      const fields = $("ir-fields");
+      const result = {table:fields.querySelector(".jb-access-result").innerText, active:$("jb-access-profile").value,
+        passwords:fields.querySelectorAll('input[type="password"]').length, jobsVisible:!$("v-jobs").hidden};
+      $("jb-access-profile").value = "main-alternate";
+      $("jb-access-profile").dispatchEvent(new Event("change"));
+      $("jb-test-access").click();
+      $("dlg-ok").click();
+      return result;
+    });
+    const action = await checkAction(n,{op:"test-access",source:PRIMARY,object:"vm-2",selection:"select-vm-2",revision:"access-select-vm-2"});
+    expect(!dom.jobsVisible && !dom.passwords && dom.active === "main" && dom.table.includes("Service binding") &&
+      dom.table.includes("Primary backup service") && dom.table.includes("Access test") && dom.table.includes("Read disk") &&
+      dom.table.includes("cannot read this disk") && dom.table.includes("Last tested") && !("profile" in action.task),JSON.stringify([dom,action]));
+  });
+
+  await check("backup access Save and test stays scoped to the Edge object with the same name",async () => {
+    const n = posted.length;
+    await inventory(EDGE,"vm-1");
+    const dom = await js(() => {
+      document.querySelector('[data-iv="access"]').click();
+      const current = $("jb-access-profile").value;
+      $("jb-access-profile").value = "edge-alternate";
+      $("jb-access-profile").dispatchEvent(new Event("change"));
+      const detail = $("jb-access-detail").innerText;
+      $("ir-ok").click();
+      $("dlg-ok").click();
+      return {current,detail};
+    });
+    expect(dom.current === "edge" && dom.detail.includes("Read-only inspection"),JSON.stringify(dom));
+    await checkAction(n,{op:"access",source:EDGE,object:"vm-1",selection:"select-edge-netbox",revision:"access-select-edge-netbox",profile:"edge-alternate"});
+  });
+
+  await check("changing a selection while access is open requires reselecting before a test",async () => {
+    await evaluate('go("jobs")');
+    await inventory(PRIMARY,"vm-2");
+    const n = posted.length;
+    const dom = await js(() => {
+      document.querySelector('[data-iv="access"]').click();
+      D = structuredClone(D);
+      const vm = D.infrastructure.sources[0].objects.find(object => object.id === "vm-2");
+      vm.selection = "replacement-selection";
+      renderInventory(D);
+      $("jb-test-access").click();
+      return {error:$("ir-error").innerText,open:$("ir-dialog").open,review:$("dlg").open};
+    });
+    await cancel();
+    await evaluate("load()");
+    expect(dom.open && !dom.review && dom.error.includes("Access settings changed") && posted.length === n,JSON.stringify([dom,posted[n]]));
+  });
+
+  await check("a schedule edit retains an offline member and refuses to substitute a replacement",async () => {
+    const n = posted.length;
+    await evaluate('go("jobs")');
+    await selectJob("nightly");
+    await js(() => {
+      D = structuredClone(D);
+      D.infrastructure.sources[0].objects.find(o => o.id === "vm-2").job_available = false;
+      renderJobs(D);
+    });
+    await useAction("edit");
+    const offline = await js(() => $("jb-selected").innerText);
+    await submit();
+    await confirm();
+    const saved = await checkAction(n,{op:"save",id:"nightly"});
+    expect(offline.includes("awaiting refresh") && saved.task.members[1].selection === "select-vm-2",JSON.stringify([offline,saved]));
+    await selectJob("nightly");
+    await useAction("edit");
+    const changed = await js(() => {
+      D = structuredClone(D);
+      D.infrastructure.sources[0].objects.find(o => o.id === "vm-2").selection = "changed";
+      renderJobs(D);
+      $("ir-ok").click();
+      return {open:$("ir-dialog").open,review:$("dlg").open,message:$("ir-error").textContent};
+    });
+    await cancel();
+    await evaluate("load()");
+    expect(changed.open && !changed.review && changed.message.includes("identity changed") && posted.length === n+1,JSON.stringify(changed));
+  });
+
+  await check("Jobs preserves the selected editor draft and submits the edited schedule",async () => {
+    const n = posted.length;
+    await evaluate('$("nav-jobs").click()');
+    await selectJob("nightly");
+    await useAction("edit");
+    const dom = await js(async () => {
+      const originalWindow = $("jb-window").value;
+      $("jb-name").value = "Nightly applications";
+      $("jb-time").value = "03:41";
+      $("jb-repeat").value = "4";
+      $("jb-timezone").value = "UTC";
+      $("jb-window").value = "240";
+      for (const box of document.querySelectorAll("[data-jb-day]")) box.checked = [1,5].includes(Number(box.value));
+      $("jb-name").focus();
+      const input = $("jb-time");
+      await load();
+      const draft = {same:input === $("jb-time"),time:input.value,focused:document.activeElement.id,open:$("ir-dialog").open,
+        originalWindow,window:$("jb-window").value};
+      $("ir-ok").click();
+      $("dlg-ok").click();
+      return draft;
+    });
+    const action = await checkAction(n,{op:"save",id:"nightly",revision:"job-nightly-r1",name:"Nightly applications",enabled:true,window_minutes:240});
+    const schedule = action.task.schedule;
+    expect(dom.same && dom.open && dom.focused === "jb-name" && dom.time === "03:41" && dom.originalWindow === "120" && dom.window === "240" &&
+      schedule.time === "03:41" && schedule.zone === "UTC" && schedule.every_hours === 4 &&
+      JSON.stringify(schedule.days) === "[1,5]" && action.task.members.length === 2,JSON.stringify([dom,action]));
+  });
+
+  await check("Jobs can create one backup job with systems from two sources",async () => {
+    const n = posted.length;
+    const dom = await js(() => {
+      $("jb-new").click();
+      $("jb-name").value = "Mixed jobs";
+      const select = (source,object) => {
+        const key = JSON.stringify([source,object]);
+        [...$("jb-systems").querySelectorAll("input")].find(input => input.dataset.jbPick === key).click();
+      };
+      select(D.infrastructure.sources[0].id,"vm-2");
+      select(D.infrastructure.sources.find(source => source.platform === "storage").id,"filesystem");
+      const evidence = {selected:$("jb-selected").innerText,schedule:$("jb-enabled").checked,window:$("jb-window").value,
+        storage:$("jb-systems").innerText.includes("Storage media")};
+      $("ir-ok").click();
+      $("dlg-ok").click();
+      return evidence;
+    });
+    const action = await checkAction(n,{op:"save",id:"",revision:"",name:"Mixed jobs",enabled:true,window_minutes:240});
+    expect(dom.storage && dom.schedule && dom.window === "240" && dom.selected.includes("2 selected") &&
+      action.task.members.some(member => member.source === PRIMARY && member.object === "vm-2" && member.selection === "select-vm-2") &&
+      action.task.members.some(member => member.source === STORAGE && member.object === "filesystem" && member.selection === "select-projects"),JSON.stringify([dom,action]));
+  });
+
+  await check("Jobs shows a missed system until its specific receipt, including while queued and after expiry",async () => {
+    await evaluate('go("jobs")');
+    await selectJob("nightly");
+    const seen = await js(() => {
+      const j=D.protection.jobs.find(row=>row.id==="nightly"), original=j.last;
+      const results=j.members.map((member,i)=>({member,state:i?"missing":"done",missed:!!i,message:i?"Host offline":"Committed"}));
+      const read=()=>{
+        renderJobs(D);
+        return {status:[...document.querySelectorAll("#jb-detail .jb-members .jb-status")].map(e=>e.innerText),
+          detail:$("jb-detail").innerText,badge:document.querySelector('[data-jb-job="nightly"] .jb-status').innerText};
+      };
+      j.last={results,partial:true,ok:false,message:"1 of 2 systems backed up.",time:D.now,scheduled:true,missing:["Netbox"],until:D.now+60};
+      const first=read();
+      j.last.until=D.now-1;
+      const expired=read();
+      results[1].state="queued";
+      results[1].message="Awaiting confirmation";
+      j.last.submitted=true;
+      const queued=read();
+      Object.assign(results[1],{state:"done",missed:false,message:"Committed"});
+      j.last={...j.last,message:"2 of 2 systems backed up.",ok:true,submitted:false,partial:false,missing:[]};
+      const final=read();
+      j.last=original;
+      renderJobs(D);
+      return {first,expired,queued,final};
+    });
+    expect(seen.first.status.join("/") === "Backed up/Missing" && seen.first.detail.includes("Automatic retry until") &&
+      seen.first.badge.includes("missing") && seen.expired.detail.includes("window has ended") &&
+      seen.queued.status[1]==="Missing" && seen.final.status.join("/")==="Backed up/Backed up" &&
+      !seen.final.badge.includes("missing") && seen.final.detail.includes("Succeeded"),JSON.stringify(seen));
+  });
+
+  await check("Jobs run, pause and resume carry the job revision and explain a possible missed run",async () => {
+    let n = posted.length;
+    await selectJob("nightly");
+    await useAction("run");
+    await confirm();
+    await checkAction(n++,{op:"run",id:"nightly",revision:"job-nightly-r1"});
+    await useAction("toggle");
+    await confirm();
+    await checkAction(n++,{op:"toggle",id:"nightly",revision:"job-nightly-r1",enabled:false});
+    await selectJob("lone");
+    await useAction("toggle");
+    const warning = await js(() => ({open:$("dlg").open,title:$("dlg-t").textContent,body:$("dlg-b").textContent}));
+    await confirm();
+    await checkAction(n,{op:"toggle",id:"lone",revision:"job-lone-r1",enabled:true});
+    expect(warning.open && warning.title === "Resume schedule" && warning.body.includes("missed run may start automatically"),JSON.stringify(warning));
+  });
+
+  await check("Jobs clones as a paused managed job and requires the displayed name to remove a managed job",async () => {
+    let n = posted.length;
+    await selectJob("image");
+    await useAction("clone");
+    const clone = await js(() => ({name:$("jb-name").value,enabled:$("jb-enabled").checked,systems:$("jb-selected").innerText}));
+    await submit();
+    await confirm();
+    const cloned = await checkAction(n++,{op:"save",id:"",revision:"",name:"Image export copy",enabled:false});
+    expect(!clone.enabled && clone.name === "Image export copy" && clone.systems.includes("CertManager") &&
+      cloned.task.members[0].selection === "select-vm-1",JSON.stringify([clone,cloned]));
+    await selectJob("nightly");
+    await useAction("remove");
+    const guard = await js(() => {
+      const field=$("dlg-in"), button=$("dlg-ok"), initial=button.disabled;
+      field.value="nightly";
+      field.dispatchEvent(new Event("input"));
+      const rejectsId=button.disabled;
+      field.value="Nightly workloads";
+      field.dispatchEvent(new Event("input"));
+      const acceptsName=!button.disabled;
+      return {initial,rejectsId,acceptsName};
+    });
+    await confirm();
+    const action = await checkAction(n,{op:"remove",id:"nightly",revision:"job-nightly-r1",confirm:"nightly"});
+    expect(guard.initial && guard.rejectsId && guard.acceptsName && !("confirm" in action),JSON.stringify([guard,action]));
+  });
+
+  await check("Inventory membership adds and removes the selected object while retaining its backups",async () => {
+    let n = posted.length;
+    await inventory(PRIMARY,"vm-5");
+    const membership = id => evaluate(`document.querySelector('[data-iv="membership"]').click(); $("jb-membership-job").value=${JSON.stringify(id)}; $("jb-membership-job").dispatchEvent(new Event("change")); $("ir-ok").click()`);
+    await membership("nightly");
+    await submit();
+    await confirm();
+    const added = await checkAction(n++,{op:"save",id:"nightly",revision:"job-nightly-r1"});
+    expect(added.task.members.length === 3 && added.task.members.some(member => member.selection === "select-vm-5"),JSON.stringify(added));
+    await inventory(PRIMARY,"vm-2");
+    await membership("nightly");
+    const note = await js(() => $("ir-fields").innerText);
+    await submit();
+    await confirm();
+    const removed = await checkAction(n,{op:"save",id:"nightly",revision:"job-nightly-r1"});
+    expect(note.includes("keeps its existing backups") && removed.task.members.length === 1 &&
+      removed.task.members[0].selection === "select-vm-1",JSON.stringify([note,removed]));
+  });
+
+  await check("Jobs refuses one-member removal, shows unavailable members, and limits image candidates",async () => {
+    const n = posted.length;
+    await inventory(PRIMARY,"vm-5");
+    const guidance = await js(() => {
+      document.querySelector('[data-iv="membership"]').click();
+      $("jb-membership-job").value = "lone";
+      $("jb-membership-job").dispatchEvent(new Event("change"));
+      const message = $("jb-membership-note").innerText;
+      $("ir-ok").click();
+      $("ir-ok").click();
+      return [message,$("ir-error").innerText];
+    });
+    await cancel();
+    await evaluate('go("jobs")');
+    await selectJob("stale");
+    await useAction("edit");
+    const stale = await js(() => $("jb-selected").innerText);
+    await submit();
+    const staleError = await js(() => $("ir-error").innerText);
+    await cancel();
+    await selectJob("image");
+    await useAction("edit");
+    const image = await js(() => $("jb-systems").innerText);
+    await cancel();
+    expect(guidance.every(text => text.includes("replacement") || text.includes("Replace the last")) &&
+      stale.includes("Missing VM") && stale.includes("Unavailable") && staleError.includes("Remove unavailable") &&
+      image.includes("CertManager") && !image.includes("Storage media") && !image.includes("Edge server") &&
+      posted.length === n,JSON.stringify({guidance,stale,staleError,image,action:posted[n]}));
+  });
+
+  await check("a service job can edit its schedule without changing membership or engine options",async () => {
+    const n = posted.length;
+    await selectJob("local");
+    const service = await js(() => ({
+      clone:!!document.querySelector('#jb-detail [data-jb-action="clone"]'),
+      remove:!!document.querySelector('#jb-detail [data-jb-action="remove"]')
+    }));
+    await useAction("edit");
+    const edit = await js(() => ({
+      name:$("jb-name").readOnly, members:!!$("jb-systems"), engine:!!$("jb-transport")
+    }));
+    await submit();
+    await confirm();
+    await checkAction(n,{op:"save",id:"local",revision:"job-local-r1",name:"Repository scrub",members:[],options:{}});
+    expect(!service.clone && !service.remove && edit.name && !edit.members && !edit.engine,JSON.stringify([service,edit]));
+  });
+
+  await check("Inventory Add storage describes native drivers and posts the registered dataset only",async () => {
+    const n = posted.length;
+    await evaluate('go("inventory")');
+    const dom = await js(() => {
+      $("iv-storage").click();
+      const options = [...$("iv-driver").options].map(option => option.value);
+      $("iv-driver").value = "zfs";
+      $("iv-driver").dispatchEvent(new Event("change"));
+      const hint = $("iv-storage-hint").innerText;
+      $("iv-volume-name").value = "Docs";
+      $("iv-target").value = "tank/docs";
+      $("ir-ok").click();
+      return {options,hint};
+    });
+    const action = await settle(n);
+    expect(JSON.stringify(dom.options) === '["rbd","cephfs","lvm","zfs"]' &&
+      dom.hint.includes("Mounted filesystem dataset") && action?.kind === "storage-add" &&
+      action.target.name === "Docs" && action.target.driver === "zfs" &&
+      action.target.target === "tank/docs" && Object.keys(action.target).length === 3,JSON.stringify([dom,action]));
+    await sleep(1050);
+  });
+
+  await check("the Jobs list and editor fit phone widths and keep search and selection across refresh",async () => {
+    await evaluate('go("jobs")');
+    await selectJob("nightly");
+    const refresh = await js(async () => {
+      const search = $("jb-search");
+      search.value = "Nightly";
+      search.dispatchEvent(new Event("input"));
+      search.focus();
+      await load();
+      return [search.value,document.activeElement.id,$("jb-list").querySelector(".current")?.dataset.jbJob];
+    });
+    expect(JSON.stringify(refresh) === '["Nightly","jb-search","nightly"]',JSON.stringify(refresh));
+    try {
+      for (const width of [1280,900,390,320]) {
+        await s("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:width<600});
+        const size = await js(() => {
+          const root = $("v-jobs");
+          const region = root.getBoundingClientRect();
+          const outside = [...root.querySelectorAll("button")].filter(button => {
+            const box = button.getBoundingClientRect();
+            return box.width && (box.left < region.left - 1 || box.right > region.right + 1);
+          }).map(button => button.innerText);
+          $("jb-new").click();
+          const dialog = $("ir-dialog");
+          const overflow = dialog.scrollWidth - dialog.clientWidth;
+          $("ir-cancel").click();
+          return {outside,overflow,page:document.documentElement.scrollWidth-document.documentElement.clientWidth};
+        });
+        expect(!size.outside.length && size.overflow <= 1 && size.page <= 0,width+" "+JSON.stringify(size));
+      }
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await evaluate('$("jb-search").value=""; renderJobs(D)');
+    }
+    expect(pageErrors().length === errors,JSON.stringify(pageErrors().slice(errors)));
+  });
+  await cancel();
+  await evaluate('go("home")');
+}

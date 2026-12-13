@@ -1,0 +1,10 @@
+[Unit]
+Description=Revisit missing Airgap backup members and check queued completions
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

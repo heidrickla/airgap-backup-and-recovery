@@ -26,6 +26,10 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/operations.js"),
     "\n",
+    include_str!("../../assets/jobs.js"),
+    "\n",
+    include_str!("../../assets/storage.js"),
+    "\n",
     include_str!("../../assets/workspace.js"),
     "\n",
     include_str!("../../assets/metrics.js")
@@ -168,6 +172,24 @@ async fn serve(cfg: Config) -> Result<(), String> {
     let app = Router::new()
         .route("/", get(api::page))
         .route("/app.js", get(script))
+        .route(
+            "/jobs.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../assets/jobs.css"),
+                )
+            }),
+        )
+        .route(
+            "/storage.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../assets/storage.css"),
+                )
+            }),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))

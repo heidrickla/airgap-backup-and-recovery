@@ -2,7 +2,7 @@
 
 use crate::act::{Log, stream_redacted};
 use crate::model::Inventory;
-use crate::paths::{BACKUP_DISK, ENGINE_BIN, ENGINE_SNAPSHOTS, ENGINE_STATE};
+use crate::paths::{BACKUP_DISK, ENGINE_BIN, ENGINE_STATE};
 use crate::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -275,7 +275,7 @@ fn job_label(job: &str) -> Option<&str> {
         .or_else(|| crate::validate::RUNNABLE_JOBS.contains(&job).then_some(job))
 }
 
-fn unit_file_exists(job: &str) -> bool {
+pub(crate) fn unit_file_exists(job: &str) -> bool {
     [
         "/etc/systemd/system",
         "/run/systemd/system",
@@ -290,6 +290,10 @@ fn unit_file_exists(job: &str) -> bool {
 
 fn start_job(job: &str) -> Result<String, String> {
     let label = job_label(job).ok_or("Unknown maintenance job.")?;
+    submit(job, label)
+}
+
+pub(crate) fn submit(job: &str, label: &str) -> Result<String, String> {
     let unit = format!("{job}.service");
     let shown = sys::cmd("systemctl")?
         .args(["show", "-p", "LoadState", "-p", "ActiveState", &unit])
@@ -305,7 +309,7 @@ fn start_job(job: &str) -> Result<String, String> {
         return Ok(format!("{label} is already running."));
     }
     let status = sys::cmd("systemctl")?
-        .args(["start", "--no-block", &unit])
+        .args(["start", "--no-block", "--job-mode=fail", &unit])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -352,9 +356,7 @@ fn backup_disk_mounted() -> bool {
 }
 
 fn store_exists() -> bool {
-    Path::new(ENGINE_SNAPSHOTS)
-        .parent()
-        .is_some_and(|root| root.join("config.json").exists())
+    crate::repository::root().map_or(true, |root| root.join("config.json").exists())
 }
 
 fn vm_name_ok(name: &str) -> bool {

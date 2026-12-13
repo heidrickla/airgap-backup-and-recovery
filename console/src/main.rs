@@ -15,10 +15,14 @@ mod act;
 mod alertmail;
 mod b2meta;
 mod browse;
+#[path = "../../shared/cloud.rs"]
+mod cloud;
+mod destinations;
 mod engine;
 mod engine_act;
 mod health;
 mod inventory;
+mod jobs;
 mod maintenance;
 mod measure;
 mod media;
@@ -29,6 +33,8 @@ mod progress;
 mod ratio;
 mod reconcile;
 mod recovery;
+#[path = "../../shared/repository.rs"]
+mod repository;
 mod serve;
 mod site;
 mod sources;
@@ -36,6 +42,7 @@ mod sys;
 #[cfg(test)]
 mod testdir;
 mod timefmt;
+mod timers;
 mod validate;
 mod workstation_ops;
 
@@ -45,6 +52,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("serve") => serve::main(),
+        Some("archive-job") if args.len() == 3 => destinations::run(&args[2]),
+        Some("run-job") if args.len() == 3 => jobs::run(&args[2]),
+        Some("retry-job") if args.len() == 3 => jobs::retry(&args[2]),
+        Some("retry-jobs") if args.len() == 2 => jobs::dispatch(),
         Some("workstation-request") if args.len() == 2 => workstation_ops::receive(),
         Some("inventory-probe") if args.len() == 3 => match sources::probe(&args[2]) {
             Ok(msg) => {
@@ -65,7 +76,7 @@ fn main() -> ExitCode {
         Some("guest-stop") => engine_act::guest_stop(args.get(2)),
         _ => {
             eprintln!(
-                "usage: airgap-console serve | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
+                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
             );
             ExitCode::from(2)
         }

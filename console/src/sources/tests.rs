@@ -12,6 +12,7 @@ fn home() -> Profile {
         ssh: None,
         report: None,
         jobs: BTreeMap::new(),
+        storage: None,
     }
 }
 
@@ -32,7 +33,7 @@ fn scan(rows: Vec<Object>) -> Res<Scan> {
     })
 }
 
-fn fixture() -> (Catalog, Profiles) {
+pub(super) fn fixture() -> (Catalog, Profiles) {
     let mut c = Catalog::default();
     c.add(ID, "primary", "Lab", &home(), || scan(vec![guest()]))
         .unwrap();
@@ -232,6 +233,16 @@ fn vmware_reads_unprotected_vms_and_rejects_partial_or_wrong_kind_responses() {
     assert!(vmware::discover(Platform::Vcenter, |cmd| driver(false, cmd)).is_err());
     assert!(vmware::discover(Platform::Esxi, |cmd| driver(true, cmd)).is_err());
     assert!(vmware::discover(Platform::Esxi, |_| Ok("garbage".into())).is_err());
+    let restored=vmware::discover(Platform::Esxi,|cmd|{
+        let mut raw=driver(false,cmd)?;
+        if cmd[0]!="about"&&cmd[3]=="m"{
+            raw.push_str(&json!({"obj":{"type":"VirtualMachine","value":"vm-4"},"changeSet":[{"name":"name","val":"unavailable"}],"missingSet":[{"path":"config.uuid"}]}).to_string());
+        }
+        Ok(raw)
+    }).unwrap();
+    assert_eq!(restored.objects[1].identity.as_deref(), Some("uuid"));
+    assert_eq!(restored.objects[2].state.as_deref(), Some("inaccessible"));
+    assert_eq!(restored.objects[2].identity, None);
 }
 
 #[test]

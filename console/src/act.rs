@@ -48,6 +48,9 @@ pub struct Log {
 }
 
 impl Log {
+    pub fn journal() -> Self {
+        Self { file: None }
+    }
     pub fn line(&mut self, s: &str) {
         println!("{s}");
         if let Some(f) = &mut self.file {
@@ -191,25 +194,27 @@ pub fn main(id: Option<&String>) -> ExitCode {
     save(&res);
     let _ = std::fs::remove_file(format!("{REQUESTS}/{id}.json"));
     // Actions that change what exists are followed by a fresh inventory, so the page shows it.
-    if matches!(
-        req.action,
-        Action::Run { .. }
-            | Action::StageVm { .. }
-            | Action::StageVcenter { .. }
-            | Action::Discard { .. }
-            | Action::DeployVm { .. }
-            | Action::Media { .. }
-            | Action::InventoryBackup { .. }
-            | Action::EngineBackup { .. }
-            | Action::EngineMount { .. }
-            | Action::EngineUnmount { .. }
-            | Action::WorkerTest { .. }
-            | Action::EnableCbt { .. }
-            | Action::EngineRestore { .. }
-            | Action::EngineInstant { .. }
-            | Action::EngineInstantKeep { .. }
-            | Action::EngineInstantStop { .. }
-    ) && let Ok(mut c) = cmd("systemctl")
+    if (res.stage.is_some()
+        || matches!(
+            req.action,
+            Action::Run { .. }
+                | Action::StageVm { .. }
+                | Action::StageVcenter { .. }
+                | Action::Discard { .. }
+                | Action::DeployVm { .. }
+                | Action::Media { .. }
+                | Action::InventoryBackup { .. }
+                | Action::EngineBackup { .. }
+                | Action::EngineMount { .. }
+                | Action::EngineUnmount { .. }
+                | Action::WorkerTest { .. }
+                | Action::EnableCbt { .. }
+                | Action::EngineRestore { .. }
+                | Action::EngineInstant { .. }
+                | Action::EngineInstantKeep { .. }
+                | Action::EngineInstantStop { .. }
+        ))
+        && let Ok(mut c) = cmd("systemctl")
     {
         let _ = c
             .args(["start", "--no-block", "airgap-inventory.service"])
@@ -526,6 +531,16 @@ fn execute(
 ) -> Result<String, String> {
     let id = req.id.as_str();
     match &req.action {
+        Action::Protection { task } => task.execute(&req.id),
+        Action::Destination { task } => {
+            let result = task.execute(id)?;
+            if task.stages_restore() {
+                res.stage = Some(id.to_string());
+            }
+            Ok(result)
+        }
+        Action::StorageChange { change } => change.execute(),
+        Action::StorageAdd { target } => crate::sources::storage::enroll(&req.id, target),
         Action::Maintenance { task, .. } => task.execute(log),
         Action::Media { task, .. } => task.execute(id, log, res),
         Action::Workstation { source, task } => {

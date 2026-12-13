@@ -1,7 +1,10 @@
 //! Inventory of connected infrastructure. Recovery points keep their separate inventory.
 //! Only the root action and timer may change this catalog or contact a connection.
+pub(crate) mod access;
 mod collect;
 mod platforms;
+mod privileges;
+pub(crate) mod storage;
 mod vmware;
 
 use crate::{
@@ -30,6 +33,7 @@ pub enum Platform {
     Docker,
     Proxmox,
     Hyperv,
+    Storage,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,6 +70,8 @@ struct Profile {
     report: Option<String>,
     #[serde(skip)]
     primary: bool,
+    #[serde(skip)]
+    storage: Option<storage::Target>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,11 +86,21 @@ struct Source {
     attempted: i64,
     error: Option<String>,
     objects: Vec<Object>,
+    #[serde(default)]
+    access: BTreeMap<String, access::Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    membership: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<storage::Target>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Catalog {
     sources: Vec<Source>,
+    #[serde(default)]
+    storage_owners: BTreeMap<String, String>,
 }
 
 fn key(s: &str) -> bool {
@@ -159,6 +175,7 @@ fn validate_objects(rows: &mut [Object]) -> Res<()> {
                     | "template"
                     | "container"
                     | "server"
+                    | "volume"
             )
             || [&r.identity, &r.state, &r.os, &r.address]
                 .into_iter()
@@ -189,6 +206,13 @@ impl Profile {
     }
 
     fn check(&self) -> Res<()> {
+        if self.platform == Platform::Storage {
+            return self
+                .storage
+                .as_ref()
+                .ok_or("Use Add storage for native snapshots".to_string())?
+                .validate();
+        }
         let vmware = matches!(self.platform, Platform::Vcenter | Platform::Esxi);
         if !endpoint(&self.address)
             || self
@@ -222,6 +246,20 @@ impl Profile {
 
 type Profiles = BTreeMap<String, Profile>;
 
+fn connections(c: &Catalog) -> Res<Profiles> {
+    let mut p = profiles()?;
+    for s in &c.sources {
+        if let Some(target) = &s.storage {
+            let profile = target.profile();
+            if !profile.matches(s) || s.connection != format!("storage-{}", s.id) {
+                return Err("Inconsistent storage source".into());
+            }
+            p.insert(s.connection.clone(), profile);
+        }
+    }
+    Ok(p)
+}
+
 fn profiles() -> Res<Profiles> {
     let site = crate::site::value("console")?;
     let mut profiles: Profiles = match site.get("inventory_connections") {
@@ -229,10 +267,9 @@ fn profiles() -> Res<Profiles> {
             .map_err(|_| "Check console.inventory_connections in the site file")?,
         None => Profiles::new(),
     };
-    if profiles
-        .keys()
-        .any(|id| !key(id) || id == "primary" || id.starts_with("report-"))
-    {
+    if profiles.keys().any(|id| {
+        !key(id) || id == "primary" || id.starts_with("report-") || id.starts_with("storage-")
+    }) {
         return Err("Invalid or reserved inventory connection name".into());
     }
     if let Ok(address) = crate::site::string("vcenter_fqdn") {
@@ -242,6 +279,7 @@ fn profiles() -> Res<Profiles> {
                 platform: Platform::Vcenter,
                 address,
                 primary: true,
+                storage: None,
                 credential: None,
                 ssh: None,
                 report: None,
@@ -270,6 +308,7 @@ fn profiles() -> Res<Profiles> {
                         platform: Platform::Server,
                         address: host.clone(),
                         primary: false,
+                        storage: None,
                         credential: None,
                         ssh: None,
                         ca_bundle: None,
@@ -279,9 +318,6 @@ fn profiles() -> Res<Profiles> {
                 );
             }
         }
-    }
-    for p in profiles.values() {
-        p.check()?
     }
     Ok(profiles)
 }
@@ -353,6 +389,10 @@ impl Catalog {
             attempted: 0,
             error: None,
             objects: Vec::new(),
+            access: BTreeMap::new(),
+            previous_slots: vec![],
+            membership: None,
+            storage: p.storage.clone(),
         };
         let message = s.scan(fetch())?;
         if s.instance.is_some()
@@ -378,6 +418,11 @@ impl Source {
                         .into(),
                 );
             }
+            if self.storage.is_some()
+                && let Some(row) = scan.objects.first_mut()
+            {
+                row.name = self.label.clone()
+            }
             validate_objects(&mut scan.objects)?;
             self.instance = scan.instance;
             self.objects = scan.objects;
@@ -401,7 +446,7 @@ impl Source {
         }
         profiles
             .get(&self.connection)
-            .filter(|p| p.matches(self))
+            .filter(|p| p.matches(self) && p.check().is_ok())
             .ok_or_else(|| "The connection was removed or changed. Check its site settings.".into())
     }
 }
@@ -454,6 +499,9 @@ fn current(s: &Source, t: i64) -> bool {
 fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     let p = s.profile(profiles);
     let mut doc = json!(s);
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("access");
+    }
     if let Err(e) = &p {
         doc["error"] = json!(e);
     }
@@ -474,16 +522,7 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
             if engine {
                 row["engine_vm"] = json!(o.name);
             }
-            if active
-                && let Some(job) = p
-                    .jobs
-                    .get(&o.id)
-                    .map(String::as_str)
-                    .or(engine.then_some("engine"))
-            {
-                row["backup_token"] = json!(token(s, o, job));
-                row["backup_type"] = json!(if job == "engine" { "engine" } else { "job" });
-            }
+            access::decorate(row, s, o, profiles, p, engine, active);
         }
     }
     doc
@@ -496,7 +535,9 @@ fn document(catalog: &Catalog, profiles: &Profiles, t: i64) -> Value {
 }
 
 pub fn view() -> Value {
-    match (load(Path::new(CATALOG)), profiles()) {
+    let c = load(Path::new(CATALOG));
+    let p = c.as_ref().map_err(Clone::clone).and_then(connections);
+    match (c, p) {
         (Ok(c), Ok(p)) => document(&c, &p, now()),
         (Ok(c), Err(e)) => {
             let mut v = document(&c, &Profiles::new(), now());
@@ -519,6 +560,8 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
                 || !key(connection)
                 || connection == "primary"
                 || connection.starts_with("report-")
+                || connection.starts_with("storage-")
+                || *platform == Platform::Storage
                 || !bounded(label, 96)
                 || label.trim() != label
             {
@@ -543,7 +586,7 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
         }
         Action::InventoryAdd { connection, label } => {
             if !key(connection)
-                || !profiles.contains_key(connection)
+                || profiles.get(connection).is_none_or(|p| p.check().is_err())
                 || !bounded(label, 96)
                 || label.trim() != label
             {
@@ -571,22 +614,11 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
         } => {
             options.validate()?;
             let s = c.get(source)?;
-            let p = s.profile(profiles)?;
-            let o = s
-                .objects
-                .iter()
-                .find(|o| &o.id == object)
-                .ok_or("The object is no longer in inventory")?;
-            let job = p
-                .jobs
-                .get(object)
-                .map(String::as_str)
-                .or_else(|| primary_vm(p, o, &counts(s)).then_some("engine"));
-            if job != Some("engine") && options != &validate::BackupOptions::default() {
+            let route = access::manual(s, object, selection, profiles)?;
+            if !matches!(route, access::Route::Engine)
+                && options != &validate::BackupOptions::default()
+            {
                 return Err("This job uses its configured backup options".into());
-            }
-            if !current(s, now()) || job.is_none_or(|j| token(s, o, j) != *selection) {
-                return Err("Rescan the source and select a current backup target".into());
             }
         }
         _ => return Err("Not an inventory action".into()),
@@ -599,7 +631,7 @@ pub fn validate(a: &Action) -> Res<()> {
     if matches!(a, Action::InventoryRemove { .. }) {
         return validate_request(a, &c, &Profiles::new());
     }
-    validate_request(a, &c, &profiles()?)
+    validate_request(a, &c, &connections(&c)?)
 }
 
 pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
@@ -608,7 +640,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
     let profiles = if matches!(a, Action::InventoryRemove { .. }) {
         Profiles::new()
     } else {
-        profiles()?
+        connections(&c)?
     };
     validate_request(a, &c, &profiles)?;
     let msg = match a {
@@ -632,6 +664,10 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
                 attempted: 0,
                 error: None,
                 objects: Vec::new(),
+                access: BTreeMap::new(),
+                previous_slots: vec![],
+                membership: None,
+                storage: None,
             });
             format!(
                 "Saved {label}. Configure connection {connection} on the backup server to start discovery."
@@ -642,6 +678,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
             c.add(id, connection, label, p, || collect::scan(p))?
         }
         Action::InventoryRemove { source, confirm } => {
+            crate::jobs::can_remove_source(source)?;
             c.sources.retain(|s| s.id != *source);
             format!("Removed {confirm} from inventory. Backups and schedules are unchanged.")
         }
@@ -656,7 +693,10 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
             save(&c)?;
             let msg = msg?;
             if let Action::InventoryBackup {
-                object, options, ..
+                object,
+                options,
+                selection,
+                ..
             } = a
             {
                 validate_request(a, &c, &profiles)?;
@@ -668,25 +708,12 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
                     .ok_or("Missing backup target")?
                     .name;
                 log.line(&format!("Confirmed {name} on {}", source.label));
-                drop(guard);
-                if let Some(unit) = p.jobs.get(object) {
-                    let status = sys::cmd("systemctl")?
-                        .args(["start", "--no-block", &format!("{unit}.service")])
-                        .status()
-                        .map_err(|e| e.to_string())?;
-                    if !status.success() {
-                        return Err("The system manager refused the backup job".into());
-                    }
-                    return Ok(format!(
-                        "Submitted the backup job for {name}. Check the job for completion."
-                    ));
+                let route = access::manual(source, object, selection, &profiles)?;
+                if matches!(route, access::Route::Service(_)) {
+                    access::verify_service_target(source, object, &profiles)?;
                 }
-                crate::act::stream_redacted(
-                    &mut options.command(name)?,
-                    log,
-                    &sys::cred_values()?,
-                )?;
-                return Ok(format!("Engine backup of {name} finished"));
+                drop(guard);
+                return route.start(id, name, options, log);
             }
             return Ok(msg);
         }
@@ -704,7 +731,7 @@ pub fn refresh() -> Res<()> {
     }
     let _guard = lock()?;
     let mut c = load(Path::new(CATALOG))?;
-    let p = profiles()?;
+    let p = connections(&c)?;
     let start = now();
     c.sources.sort_by_key(|s| s.attempted);
     let mut dirty = false;
@@ -766,6 +793,7 @@ pub fn workstation(source: &str, task: &crate::workstation_ops::Task) -> Res<Str
 pub fn probe(id: &str) -> Res<String> {
     let profiles = profiles()?;
     let p = profiles.get(id).ok_or("Unknown inventory connection")?;
+    p.check()?;
     let mut scan = collect::scan(p)?;
     validate_objects(&mut scan.objects)?;
     let mut counts = BTreeMap::new();

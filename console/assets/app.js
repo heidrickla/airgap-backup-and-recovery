@@ -83,8 +83,13 @@ function ask(title, body, expect, labels) {
 async function act(action, title, body, expect, labels) {
   const typed = await ask(title, body, expect, labels);
   if (typed == null) return;
-  if (expect) action.confirm = typed;
+  const {kind,task} = action;
+  if (expect && kind !== "destination" && kind !== "protection") action.confirm = typed;
   try {
+    if (kind === "destination" && task.revision !== D?.destinations?.revision) {
+      throw new Error("Storage settings changed. Review the current settings before continuing.");
+    }
+    if (kind === "protection") jobConfirmCurrent(task);
     const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
     toast("Started: " + r.summary);
     OPEN.add("act:" + r.id);

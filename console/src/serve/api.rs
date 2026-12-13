@@ -713,6 +713,7 @@ pub async fn gather() -> Gathered {
         token.as_ref().map(Option::as_deref).map_err(String::as_str),
         t,
     ));
+    alerts.extend(crate::jobs::alerts());
     alerts.extend(mail_alert(ALERT_STATE));
     Gathered {
         b2: crate::b2meta::load(crate::b2meta::B2_METRICS),
@@ -803,7 +804,22 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     let g = gather().await;
     let mut doc = overview_doc(&g, who);
     doc["backup_progress"] = json!(backup_progress(&g, CONSOLE_CONFIG, BACKUP_PROGRESS));
-    doc["infrastructure"] = crate::sources::view();
+    let (infrastructure, protection, destinations) = tokio::task::spawn_blocking(|| {
+        let inventory = crate::sources::view();
+        let protection = crate::jobs::view(&inventory);
+        (inventory, protection, crate::destinations::view())
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            json!({"error":"Cannot load sources","sources":[],"choices":[]}),
+            json!({"error":"Cannot load jobs","jobs":[]}),
+            json!({"error":"Cannot load storage destinations","profiles":[]}),
+        )
+    });
+    doc["infrastructure"] = infrastructure;
+    doc["protection"] = protection;
+    doc["destinations"] = destinations;
     doc["maintenance"] = crate::maintenance::menu(&g.inv);
     doc["media"] = crate::media::menu(&g.inv);
     doc

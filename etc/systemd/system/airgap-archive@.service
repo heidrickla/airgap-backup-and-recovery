@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy committed Airgap backups to archive profile %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/airgap-console archive-job %i
+TimeoutStartSec=6h
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

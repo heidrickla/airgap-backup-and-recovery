@@ -61,7 +61,10 @@ pub fn adapter_engine() -> &'static str {
     }
 }
 pub const ENGINE_STATE: &str = "/var/lib/airgap-engine";
-pub const ENGINE_SNAPSHOTS: &str = "/var/backups/vmimages/airgap-store/snapshots";
+pub fn snapshot_dir() -> std::io::Result<std::fs::ReadDir> {
+    let pinned = crate::repository::pin_active().map_err(std::io::Error::other)?;
+    std::fs::read_dir(pinned.io_path().join("snapshots"))
+}
 pub const ENGINE_MNT: &str = "/run/airgap-engine/mnt";
 /// The instant VMs' scratch disk (`/dev/sdc`, mounted with nofail).
 pub const ENGINE_SCRATCH: &str = "/srv/airgap-scratch";

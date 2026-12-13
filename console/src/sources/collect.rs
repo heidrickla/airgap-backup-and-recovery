@@ -53,7 +53,7 @@ fn output(c: &mut Command) -> Res<String> {
     String::from_utf8(bytes).map_err(|_| "Invalid inventory encoding".into())
 }
 
-fn govc(p: &Profile, args: &[&str]) -> Res<String> {
+pub(super) fn govc(p: &Profile, args: &[&str]) -> Res<String> {
     let mut c = tool("govc")?;
     let family = if p.primary {
         if std::env::var("VCENTER_FQDN")
@@ -108,6 +108,13 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
     let objects = match p.platform {
         Platform::Vcenter | Platform::Esxi => {
             return vmware::discover(p.platform, |args| govc(p, args));
+        }
+        Platform::Storage => {
+            return p
+                .storage
+                .as_ref()
+                .ok_or("Storage binding is missing")?
+                .scan();
         }
         Platform::Server => {
             let (name, os, state) = if let Some(label) = &p.report {

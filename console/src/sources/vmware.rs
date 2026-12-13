@@ -31,14 +31,30 @@ fn rows(raw: &str) -> Res<Vec<(Reference, Value)>> {
         .into_iter::<Update>()
         .map(|result| {
             let r = result.map_err(|_| "Invalid VMware property response")?;
-            if !r.missing.is_empty() {
+            let partial = !r.missing.is_empty();
+            if partial
+                && (!matches!(r.obj.kind.as_str(), "VirtualMachine" | "HostSystem")
+                    || r.missing
+                        .iter()
+                        .any(|e| e["path"].as_str().is_none_or(str::is_empty)))
+            {
                 return Err("VMware could not read all requested properties".into());
             }
-            let values = r
+            let mut values = r
                 .changes
                 .into_iter()
                 .map(|c| (c.name, c.val))
                 .collect::<serde_json::Map<_, _>>();
+            // A property fault affects this object, not its healthy siblings.
+            if partial {
+                values.insert(
+                    "runtime.connectionState".into(),
+                    Value::from("inaccessible"),
+                );
+                values
+                    .entry("name")
+                    .or_insert_with(|| Value::from(r.obj.value.clone()));
+            }
             Ok((r.obj, Value::Object(values)))
         })
         .collect()
@@ -142,6 +158,7 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         &[
             "runtime.host",
             "runtime.powerState",
+            "runtime.connectionState",
             "config.uuid",
             "config.template",
             "summary.config.numCpu",
@@ -157,7 +174,9 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
             None => "vm",
         };
         let mut vm = item(r, &v, kind, text(&v["runtime.host"]["value"]))?;
-        vm.state = text(&v["runtime.powerState"]);
+        vm.state = text(&v["runtime.connectionState"])
+            .filter(|state| state != "connected")
+            .or_else(|| text(&v["runtime.powerState"]));
         if v["config.template"] == false {
             vm.identity = text(&v["config.uuid"]).map(|s| s.to_ascii_lowercase());
         }

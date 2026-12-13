@@ -179,6 +179,28 @@ fn sources() -> Result<BTreeMap<String, Source>, String> {
     Ok(sources)
 }
 
+pub(crate) fn slot_reserved(slot: &str) -> Result<bool, String> {
+    if sources()?
+        .iter()
+        .any(|(k, v)| v.slot(k).as_deref() == Some(slot))
+    {
+        return Ok(true);
+    }
+    let entries = crate::paths::snapshot_dir()
+        .map_err(|_| "Cannot verify the recovery point index. Mount the repository and retry.")?;
+    for item in entries {
+        let name = item.map_err(|e| e.to_string())?.file_name();
+        if name.to_str().is_some_and(|s| {
+            s.strip_suffix(".snap")
+                .and_then(split_snapshot)
+                .is_some_and(|(_, n)| n == slot)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn source(key: &str, operation: &str) -> Result<Source, String> {
     if !validate::name_ok(key, 64) {
         return Err("media source key is malformed".into());
@@ -192,7 +214,7 @@ fn source(key: &str, operation: &str) -> Result<Source, String> {
 /// These name prefixes are assigned by the native media snapshot writers.
 pub fn non_vm_snapshot(snapshot: &str) -> bool {
     split_snapshot(snapshot).is_some_and(|(_, slot)| {
-        ["qemu-", "lvm-", "rbd-", "cephfs-"]
+        ["qemu-", "lvm-", "rbd-", "cephfs-", "zfs-"]
             .iter()
             .any(|prefix| slot.starts_with(prefix))
     })

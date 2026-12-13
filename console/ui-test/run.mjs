@@ -10,6 +10,8 @@
 // older copy of the page (how each check is shown to fail).
 import { spawn } from "node:child_process";
 import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
+import { withJobs, testJobs } from "./jobs.mjs";
+import { withDestinations, testDestinations } from "./destinations.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -25,7 +27,7 @@ let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("workspace.js"), read("metrics.js")].join("\n");
+const script = [read("app.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("workspace.js"), read("metrics.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -37,6 +39,8 @@ const server = http.createServer((req, res) => {
     res.end(body);
   };
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
+  if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
@@ -611,7 +615,21 @@ async function main() {
   });
 
   overview=withInfrastructure(overview);
-  await testInfrastructure({evaluate,check,expect,s,sleep,posted,pageErrors});
+  const controls = {evaluate,check,expect,s,sleep,posted,pageErrors};
+  await testInfrastructure(controls);
+  overview=withJobs(overview);
+  await check("reduced motion stops the scan and status animations", async () => {
+    await s("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+    try {
+      const styles = await evaluate('[...document.querySelectorAll(".scan,.live")].map(e => getComputedStyle(e).animationName)');
+      expect(styles.length > 0 && styles.every(name => name === "none"),JSON.stringify(styles));
+    } finally {
+      await s("Emulation.setEmulatedMedia",{features:[]});
+    }
+  });
+  await testJobs(controls);
+  overview=withDestinations(overview);
+  await testDestinations(controls);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;
@@ -635,7 +653,7 @@ async function main() {
   if (shots) {
     for (const [w, h, tag] of [[1400, 1000, "desktop"], [390, 844, "phone"]]) {
       await s("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w < 600 });
-      for (const v of ["backblaze", "points", "inventory", "operations"]) {
+      for (const v of ["backblaze", "points", "inventory", "jobs", "storage", "operations"]) {
         await evaluate(`go(${JSON.stringify(v)})`);
         if(v==="inventory") await evaluate('IV.selected=D.infrastructure.sources[0].id+"|vm-1";renderInventory(D)');
         await sleep(400);

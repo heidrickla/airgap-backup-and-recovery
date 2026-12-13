@@ -16,7 +16,7 @@ const KINDS = [
   { id: "vm", ic: "OVF", name: "VM image", sub: "full export in B2, encrypted" },
   { id: "engine", ic: "ENG", name: "Engine snapshot", sub: "changed-block snapshot in the engine store" },
   { id: "files", ic: "FIL", name: "Single files", sub: "files from inside an engine snapshot" },
-  { id:"media", ic:"IMG", name:"Disk and file snapshots", sub:"QEMU, LVM, Ceph RBD and CephFS" },
+  { id:"media", ic:"IMG", name:"Disk and file snapshots", sub:"QEMU, LVM, ZFS, Ceph RBD and CephFS" },
   { id:"tree", ic:"PC", name:"Workstation files", sub:"committed offsite recovery points" },
   { id: "vcenter", ic: "VC", name: "vCenter appliance", sub: "VAMI archive in B2" },
   { id: "repo", ic: "GIT", name: "Git repository", sub: "bare mirror on this VM" },
@@ -41,7 +41,7 @@ function lendGuestFiles(on) {
   }
 }
 
-const VIEWS = ["inventory", "operations", "protect", "restore", "backblaze", "points"];
+const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points"];
 
 function viewFromHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -56,7 +56,7 @@ function setView(v) {
   $("ws").hidden = v !== "protect" && v !== "restore";
   $("v-backblaze").hidden = v !== "backblaze";
   $("v-points").hidden = v !== "points";
-  for (const view of ["inventory","operations"]) {
+  for (const view of ["inventory","jobs","storage","operations"]) {
     const tab = $(`nav-${view}`);
     $(`v-${view}`).hidden = v !== view;
     tab.classList.toggle("on", v === view);
@@ -150,6 +150,8 @@ const vmNames = (d) => [...new Set([...((d.engine && d.engine.vms) || []), ...d.
 function renderWorkspace(d) {
   if (W.view === "inventory") renderInventory(d);
   else if (W.view === "operations") renderOperations(d);
+  else if (W.view === "jobs") renderJobs(d);
+  else if (W.view === "storage") renderStorage(d);
   else if (W.view === "protect") renderProtect(d);
   else if (W.view === "restore") renderRestore(d);
   else if (W.view === "backblaze") renderBackblaze(d);

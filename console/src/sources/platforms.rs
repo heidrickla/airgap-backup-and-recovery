@@ -51,7 +51,7 @@ pub(super) fn collect(
         Platform::Docker => parse_docker(&run(DOCKER_COMMAND)?),
         Platform::Proxmox => parse_proxmox(&run(PROXMOX_COMMAND)?),
         Platform::Hyperv => parse_hyperv(&run(HYPERV_COMMAND)?),
-        Platform::Server | Platform::Vcenter | Platform::Esxi => {
+        Platform::Storage | Platform::Server | Platform::Vcenter | Platform::Esxi => {
             Err("platform has no SSH inventory collector here".into())
         }
     }

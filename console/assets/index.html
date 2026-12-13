@@ -437,6 +437,8 @@ header{column-gap:14px}
   .op-history-entry summary span:last-child{grid-row:1;grid-column:2}
 }
 </style>
+<link rel="stylesheet" href="/jobs.css">
+<link rel="stylesheet" href="/storage.css">
 </head>
 <body>
 <div class="scan"></div>
@@ -451,6 +453,8 @@ header{column-gap:14px}
   <nav class="views" aria-label="Pages">
     <button class="nav home" id="nav-home" data-view="home" hidden title="Back to the dashboard">Home</button>
     <button class="nav" id="nav-inventory" data-view="inventory" title="Servers and workloads">Inventory</button>
+    <button class="nav" id="nav-jobs" data-view="jobs" title="Backup jobs and schedules">Jobs</button>
+    <button class="nav" id="nav-storage" data-view="storage" title="Primary repositories and independent archives">Storage</button>
     <button class="nav" id="nav-protect" data-view="protect" title="Back up a VM or run a backup job now">Protect</button>
     <button class="nav" id="nav-restore" data-view="restore" title="Verify, stage, deploy or download from a recovery point">Restore</button>
     <button class="nav" id="nav-operations" data-view="operations" title="Jobs, repository tools and action history">Operations</button>
@@ -621,7 +625,7 @@ header{column-gap:14px}
 <section id="v-inventory" class="infra" aria-labelledby="infra-heading" hidden>
   <div class="infra-top">
     <div><h1 id="infra-heading">Inventory</h1><p id="iv-summary"></p></div>
-    <div class="infra-tools"><button class="g" id="iv-export">Export JSON</button><button class="ir-primary" id="iv-add">Add server</button></div>
+    <div class="infra-tools"><button class="g" id="iv-export">Export JSON</button><button class="g" id="iv-storage">Add storage</button><button class="ir-primary" id="iv-add">Add server</button></div>
   </div>
   <p id="iv-notice" role="status" hidden></p>
   <div class="iv-shell">
@@ -634,7 +638,7 @@ header{column-gap:14px}
         <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search names, hosts, or IPs" autocomplete="off">
         <select id="iv-filter" aria-label="Filter inventory">
           <option value="all">All workloads</option><option value="vm">Virtual machines</option><option value="server">Servers</option>
-          <option value="container">Containers</option><option value="template">Templates</option><option value="objects">All objects</option>
+          <option value="volume">Storage volumes</option><option value="container">Containers</option><option value="template">Templates</option><option value="objects">All objects</option>
           <option value="with">With recovery points</option><option value="without">No known point</option>
         </select>
       </div>
@@ -643,6 +647,8 @@ header{column-gap:14px}
     <aside class="ir-panel iv-detail" id="iv-detail" aria-label="Selected object" tabindex="-1"></aside>
   </div>
 </section>
+<section id="v-storage" class="infra" aria-label="Storage and archives" hidden><div id="storage-root"></div></section>
+<section id="v-jobs" class="infra" aria-label="Backup jobs" hidden><div id="jobs-root"></div></section>
 <section id="v-operations" class="infra" aria-labelledby="ops-heading" hidden>
   <div class="infra-top">
     <div><h1 id="ops-heading">Operations</h1><p>Run backup jobs, manage the store and recover data.</p></div>

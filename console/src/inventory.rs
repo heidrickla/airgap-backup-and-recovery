@@ -734,7 +734,7 @@ fn failed_tails(logs: &BTreeMap<String, crate::model::RunLog>) -> BTreeMap<Strin
 /// sealed), with each snapshot's disks, the remote workers and the mounts from its state files.
 fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
     let mut e = EngineInv::default();
-    match std::fs::read_dir(ENGINE_SNAPSHOTS) {
+    match snapshot_dir() {
         Ok(rd) => {
             e.listed = true;
             for d in rd.flatten() {
@@ -750,7 +750,7 @@ fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
                 && !std::path::Path::new(ENGINE_BIN).exists() => {}
-        Err(err) => errors.push(format!("engine store {ENGINE_SNAPSHOTS}: {err}")),
+        Err(err) => errors.push(format!("engine repository: {err}")),
     }
     let files = crate::engine::load(std::path::Path::new(ENGINE_STATE));
     let v = crate::engine::view(&files, &Inventory::default(), "", vec![]);

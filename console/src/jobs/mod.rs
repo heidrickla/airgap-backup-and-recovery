@@ -1,0 +1,580 @@
+//! The console operates the host's timers. A definition captures the identities
+//! selected in Inventory. A timer is never itself evidence that a backup ran.
+mod batch;
+mod receipts;
+mod runner;
+use crate::{
+    paths::*,
+    sources::{
+        self,
+        access::{self, Member, Route},
+    },
+    sys,
+    timefmt::now,
+    timers::{self, Schedule},
+    validate::BackupOptions,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::ExitCode,
+};
+
+type Res<T> = Result<T, String>;
+const FILE: &str = "/var/lib/airgap-console/jobs.json";
+const ENGINE: &str = "airgap-engine-backup";
+const IMAGE: &str = "vm-image-backup";
+const EXISTING: &[(&str, &str)] = &[
+    (ENGINE, "VM backups"),
+    (IMAGE, "VM image exports"),
+    ("airgap-engine-offsite", "Offsite repository copy"),
+    ("airgap-engine-bootcheck", "Isolated VM boot checks"),
+    ("airgap-engine-worker-test", "Worker benchmarks"),
+    ("airgap-engine-tree-backup", "Local workstation backup"),
+    ("airgap-engine-tree-scrub", "Workstation integrity checks"),
+    ("git-mirror-backup", "Git mirrors"),
+    ("gitea-backup", "Forge backup"),
+    ("gitea-backup-offsite", "Offsite Forge backup"),
+    ("openbao-store-backup", "Vault store backup"),
+    ("ha-config-sync", "Home Assistant configuration"),
+    ("ucm-backup-pull", "Certificate manager backup"),
+    ("ucm-backup-offsite", "Offsite certificate manager backup"),
+    ("vcsa-offsite", "Offsite vCenter backup"),
+];
+pub fn existing_timer(id: &str) -> bool {
+    EXISTING.iter().any(|(name, _)| *name == id)
+}
+fn kind(id: &str) -> &'static str {
+    match id {
+        ENGINE => "engine",
+        IMAGE => "image",
+        id if existing_timer(id) => "service",
+        _ => "managed",
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    name: String,
+    #[serde(default = "default_window")]
+    window_minutes: u16,
+    members: Vec<Member>,
+    options: BackupOptions,
+}
+type Jobs = BTreeMap<String, Job>;
+
+fn default_window() -> u16 {
+    240
+}
+fn check_window(minutes: u16) -> Res<()> {
+    if (1..=1440).contains(&minutes) {
+        Ok(())
+    } else {
+        Err("Choose a backup window from 1 to 1,440 minutes".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Task {
+    Save {
+        id: String,
+        revision: String,
+        name: String,
+        members: Vec<Member>,
+        schedule: Option<Schedule>,
+        #[serde(default = "default_window")]
+        window_minutes: u16,
+        enabled: bool,
+        #[serde(default)]
+        options: BackupOptions,
+    },
+    Remove {
+        id: String,
+        revision: String,
+        confirm: String,
+    },
+    Toggle {
+        id: String,
+        revision: String,
+        enabled: bool,
+    },
+    Run {
+        id: String,
+        revision: String,
+    },
+    Access {
+        source: String,
+        object: String,
+        selection: String,
+        revision: String,
+        profile: String,
+    },
+    TestAccess {
+        source: String,
+        object: String,
+        selection: String,
+        revision: String,
+    },
+}
+
+fn lock() -> Res<fs::File> {
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(format!("{STATE_DIR}/jobs.lock"))
+        .map_err(|e| e.to_string())?;
+    f.lock().map_err(|e| e.to_string())?;
+    Ok(f)
+}
+fn read() -> Res<Jobs> {
+    let bytes = match fs::read(FILE) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Jobs::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let jobs: Jobs = serde_json::from_slice(&bytes)
+        .map_err(|_| "Cannot read saved jobs. No change was made.")?;
+    if jobs
+        .keys()
+        .any(|id| !matches!(id.as_str(), ENGINE | IMAGE) && !timers::is_job_id(id))
+    {
+        return Err("Invalid saved job identifier".into());
+    }
+    Ok(jobs)
+}
+fn write(jobs: &Jobs) -> Res<()> {
+    sys::write_atomic(
+        FILE,
+        &serde_json::to_vec(jobs).map_err(|e| e.to_string())?,
+        0o640,
+        sys::gid_of(GROUP),
+    )
+}
+pub fn can_remove_source(source: &str) -> Res<()> {
+    let _guard = lock()?;
+    for j in read()?.values() {
+        if j.members.iter().any(|m| m.source == source) {
+            return Err(format!(
+                "Remove this system from {} before removing its source.",
+                j.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn defaults(infra: &Value, vm_names: &[String]) -> Vec<Member> {
+    let sources = infra["sources"].as_array().map_or(&[][..], Vec::as_slice);
+    vm_names
+        .iter()
+        .map(|n| {
+            for src in sources.iter().filter(|s| s["primary"] == true) {
+                if let Some(o) = src["objects"]
+                    .as_array()
+                    .and_then(|objects| objects.iter().find(|o| o["engine_vm"].as_str() == Some(n)))
+                {
+                    return Member {
+                        source: src["id"].as_str().unwrap_or_default().into(),
+                        object: o["id"].as_str().unwrap_or_default().into(),
+                        selection: o["selection"].as_str().unwrap_or_default().into(),
+                        name: n.clone(),
+                    };
+                }
+            }
+            // Missing systems remain visible until an administrator explicitly removes them.
+            Member {
+                source: "unresolved".into(),
+                object: n.clone(),
+                selection: String::new(),
+                name: n.clone(),
+            }
+        })
+        .collect()
+}
+
+fn definitions(jobs: &Jobs, infra: &Value) -> Jobs {
+    let mut defs = jobs.clone();
+    let vms = crate::site::string_list("vms").unwrap_or_default();
+    for &(id, name) in EXISTING {
+        if defs.contains_key(id) {
+            continue;
+        }
+        if !crate::maintenance::unit_file_exists(id) {
+            continue;
+        }
+        let members = match id {
+            ENGINE => defaults(infra, &vms),
+            IMAGE => defaults(
+                infra,
+                &crate::site::string_list("console.image_vms").unwrap_or_else(|_| vms.clone()),
+            ),
+            _ => vec![],
+        };
+        defs.insert(
+            id.into(),
+            Job {
+                name: name.into(),
+                members,
+                options: BackupOptions::default(),
+                window_minutes: default_window(),
+            },
+        );
+    }
+    defs
+}
+
+fn digest(v: &Value) -> String {
+    ring::digest::digest(&ring::digest::SHA256, v.to_string().as_bytes())
+        .as_ref()
+        .iter()
+        .map(|v| format!("{v:02x}"))
+        .collect()
+}
+fn revision(id: &str, j: &Job, t: &Value) -> String {
+    digest(&json!([
+        id,
+        j,
+        t["installed"],
+        t["enabled"],
+        t["active"],
+        t["calendar"],
+        t["monotonic"],
+        t["jitter"]
+    ]))
+}
+fn describe(id: &str, j: &Job) -> Value {
+    let mut timer = timers::view(id);
+    let rev = revision(id, j, &timer);
+    let (running, last) = runner::status(id);
+    if timer["calendar"].as_array().is_some_and(Vec::is_empty) {
+        timer["calendar"] = Value::Null;
+    }
+    let description = match kind(id) {
+        "engine" => {
+            "Engine VM snapshots and assigned systems. Backup options apply to VMware members."
+        }
+        "image" => "Encrypted full VM exports to the configured offsite bucket.",
+        "service" => {
+            "The installed service defines the systems and destination. The schedule is editable."
+        }
+        _ => {
+            "Each system uses its assigned backup service. VMware members share a single engine run."
+        }
+    };
+    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last})
+}
+
+pub fn view(infra: &Value) -> Value {
+    let saved = match read() {
+        Ok(j) => j,
+        Err(e) => return json!({"admin":false,"jobs":[],"error":e}),
+    };
+    let mut rows: Vec<_> = definitions(&saved, infra)
+        .iter()
+        .map(|(id, j)| describe(id, j))
+        .filter(|row| row["timer"]["installed"] == true || row["kind"] != "service")
+        .collect();
+    rows.sort_by_key(|r| match r["kind"].as_str() {
+        Some("engine") => 0,
+        Some("image") => 1,
+        Some("managed") => 2,
+        _ => 3,
+    });
+    json!({"admin":true,"jobs":rows})
+}
+fn validate_members(members: &[Member]) -> Res<()> {
+    if members.is_empty() || members.len() > 128 {
+        return Err("Choose between 1 and 128 systems per job".into());
+    }
+    let mut seen = BTreeSet::new();
+    for m in members {
+        if !crate::validate::id_ok(&m.source)
+            || !seen.insert((&m.source, &m.object))
+            || m.selection.len() != 64
+            || m.name.is_empty()
+        {
+            return Err("Select distinct systems from the current inventory".into());
+        }
+    }
+    Ok(())
+}
+fn check_save(
+    id: &str,
+    name: &str,
+    members: &[Member],
+    schedule: Option<&Schedule>,
+    enabled: bool,
+    options: &BackupOptions,
+    all: &Jobs,
+) -> Res<()> {
+    if name.is_empty()
+        || name.len() > 96
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || all
+            .iter()
+            .any(|(k, j)| k != id && j.name.eq_ignore_ascii_case(name))
+    {
+        return Err("Choose a unique job name up to 96 bytes long".into());
+    }
+    if let Some(s) = schedule {
+        timers::validate(s)?
+    } else if enabled {
+        return Err("Enabled jobs need a schedule".into());
+    }
+    options.validate()?;
+    if kind(id) == "service" {
+        if !members.is_empty()
+            || options != &BackupOptions::default()
+            || all.get(id).is_none_or(|j| j.name != name)
+        {
+            return Err("Only this service's schedule can be changed".into());
+        }
+        return Ok(());
+    }
+    validate_members(members)?;
+    let mut services = BTreeSet::new();
+    let previous = all.get(id).map_or(&[][..], |job| job.members.as_slice());
+    for route in access::resolve(members, access::Resolution::Save(previous))? {
+        match route? {
+            Route::Engine => {}
+            _ if id == IMAGE => {
+                return Err("VM image exports only accept primary VMware VMs".into());
+            }
+            Route::Service(unit) if !services.insert(unit.clone()) => {
+                return Err("Two members use the same backup service".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl Task {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Save { name, .. } => format!("save backup job {name}"),
+            Self::Toggle { id, enabled, .. } => format!(
+                "{} schedule for {id}",
+                if *enabled { "resume" } else { "pause" }
+            ),
+            Self::Remove { id, .. } => format!("remove backup job {id}"),
+            Self::Run { id, .. } => format!("run backup job {id}"),
+            Self::Access { object, .. } => format!("assign and test backup access for {object}"),
+            Self::TestAccess { object, .. } => format!("test backup access for {object}"),
+        }
+    }
+
+    pub fn validate(&self) -> Res<()> {
+        let (id, rev) = match self {
+            Self::Access {
+                source,
+                object,
+                selection,
+                revision,
+                profile,
+            } => {
+                return access::validate_binding(
+                    source,
+                    object,
+                    selection,
+                    revision,
+                    Some(profile),
+                );
+            }
+            Self::TestAccess {
+                source,
+                object,
+                selection,
+                revision,
+            } => return access::validate_binding(source, object, selection, revision, None),
+            Self::Save { id, revision, .. }
+            | Self::Toggle { id, revision, .. }
+            | Self::Remove { id, revision, .. }
+            | Self::Run { id, revision } => (id, revision),
+        };
+        if let Self::Save { window_minutes, .. } = self {
+            check_window(*window_minutes)?;
+        }
+        let all = definitions(&read()?, &sources::view());
+        if id.is_empty() && matches!(self, Self::Save { .. }) {
+            if !rev.is_empty() || all.len() >= 256 {
+                return Err("New job has an invalid revision or the job limit was reached".into());
+            }
+        } else {
+            let job = all.get(id).ok_or("Job is no longer available")?;
+            let timer = timers::view(id);
+            if *rev != revision(id, job, &timer) {
+                return Err("The job changed. Refresh before editing it.".into());
+            }
+            if matches!(self, Self::Remove { .. } | Self::Run { .. }) && runner::status(id).0 {
+                return Err("The job is already running.".into());
+            }
+            if matches!(self, Self::Toggle { .. }) && timer["installed"] != true {
+                return Err("No schedule is installed".into());
+            }
+        }
+        match self {
+            Self::Save {
+                name,
+                members,
+                schedule,
+                enabled,
+                options,
+                ..
+            } => check_save(
+                id,
+                name,
+                members,
+                schedule.as_ref(),
+                *enabled,
+                options,
+                &all,
+            ),
+            Self::Remove { confirm, .. } if !timers::is_job_id(id) || confirm != id => {
+                Err("Confirm removal of a console-created job".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn execute(&self, request: &str) -> Res<String> {
+        match self {
+            Self::Access {
+                source,
+                object,
+                selection,
+                revision,
+                profile,
+            } => return access::test(request, source, object, selection, revision, Some(profile)),
+            Self::TestAccess {
+                source,
+                object,
+                selection,
+                revision,
+            } => return access::test(request, source, object, selection, revision, None),
+            _ => {}
+        }
+        let _guard = lock()?;
+        self.validate()?;
+        let mut jobs = read()?;
+        let original = jobs.clone();
+        match self {
+            Self::Toggle { id, enabled, .. } => {
+                timers::apply(id, None, *enabled)?;
+                Ok(if *enabled {
+                    "Schedule resumed"
+                } else {
+                    "Schedule paused. Existing backups were kept."
+                }
+                .into())
+            }
+            Self::Run { id, .. } => crate::maintenance::submit(id, id),
+            Self::Remove { id, .. } => {
+                let job = jobs.remove(id).ok_or("Missing job")?;
+                write(&jobs)?;
+                if let Err(e) = timers::remove(id) {
+                    write(&original)?;
+                    return Err(e);
+                }
+                Ok(format!(
+                    "Removed {}. All recovery points were kept.",
+                    job.name
+                ))
+            }
+            Self::Save {
+                id,
+                name,
+                window_minutes,
+                members,
+                schedule,
+                enabled,
+                options,
+                ..
+            } => {
+                let job_id = if id.is_empty() {
+                    format!("airgap-job@{}", &digest(&json!([request, name]))[..16])
+                } else {
+                    id.clone()
+                };
+                if id.is_empty() && jobs.contains_key(&job_id) {
+                    return Err("Job already exists".into());
+                }
+                let service = kind(&job_id) == "service";
+                let job = Job {
+                    name: name.clone(),
+                    members: members.clone(),
+                    options: options.clone(),
+                    window_minutes: *window_minutes,
+                };
+                let overlay = runner::install(&job_id)?;
+                let result = (|| {
+                    if !service {
+                        jobs.insert(job_id.clone(), job);
+                        write(&jobs)?;
+                    }
+                    if schedule.is_none() && timers::is_job_id(&job_id) {
+                        if !id.is_empty() {
+                            timers::remove(&job_id)?;
+                        }
+                    } else {
+                        timers::apply(&job_id, schedule.as_ref(), *enabled)?;
+                    }
+                    Ok::<(), String>(())
+                })();
+                if let Err(e) = result {
+                    if !service {
+                        write(&original)?;
+                    }
+                    if let Some(path) = overlay {
+                        runner::uninstall(&path)?;
+                    }
+                    return Err(e);
+                }
+                Ok(format!(
+                    "Saved {name}. {} Existing recovery points were kept.",
+                    if *enabled {
+                        "Schedule enabled."
+                    } else if !service && schedule.is_none() {
+                        "Manual runs only."
+                    } else {
+                        "Schedule paused."
+                    }
+                ))
+            }
+            _ => Err("Not a schedule operation".into()),
+        }
+    }
+}
+
+pub fn run(id: &str) -> ExitCode {
+    exit(runner::run(id, false))
+}
+pub fn retry(instance: &str) -> ExitCode {
+    if matches!(instance, ENGINE | IMAGE) {
+        return exit(runner::run(instance, true));
+    }
+    exit(runner::run(&format!("airgap-job@{instance}"), true))
+}
+pub fn dispatch() -> ExitCode {
+    exit(runner::dispatch())
+}
+pub fn alerts() -> Vec<crate::model::Alert> {
+    runner::alerts()
+}
+fn exit(result: Res<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Backup job: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+#[cfg(test)]
+mod tests;

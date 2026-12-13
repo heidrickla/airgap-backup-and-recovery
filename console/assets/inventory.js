@@ -1,9 +1,9 @@
 // Infrastructure is independent of the recovery-point index. Source-scoped IDs
 // keep imported names from being used as authority for a backup.
 const IV = { scope: "", selected: "", folded: new Set(), page: 0, point: "", busy: false, rows: [], tree: new Map() };
-const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V"};
-const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container"};
-const WORKLOADS = new Set(["vm", "server", "container", "template"]);
+const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage"};
+const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container", volume:"Storage volume"};
+const WORKLOADS = new Set(["vm", "server", "container", "template", "volume"]);
 const PAGE_SIZE = 60;
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
@@ -68,7 +68,7 @@ function manualVmBackup(vm, action, source) {
 function inventoryAdd() {
   const choices = D.infrastructure?.choices || [];
   irDialog("Add server",
-    irField("iv-platform","Platform",Object.entries(PLATFORMS)) +
+    irField("iv-platform","Platform",Object.entries(PLATFORMS).filter(([id])=>id!=="storage")) +
     irField("iv-connection","Connection",[]) +
     '<div id="iv-new"><label>Hostname or IP address<input required id="iv-address" type="text" maxlength="255" placeholder="server.example.org"></label>' +
     '<label>Site connection ID<input required id="iv-id" type="text" maxlength="64" placeholder="east-office"></label></div>' +
@@ -126,7 +126,7 @@ async function inventoryChange(action) {
   try {
     const result = await runAndWait(action);
     if (result.state!=="ok") throw new Error(result.message || "Inventory update failed.");
-    if (action.connection) {
+    if (action.connection || action.kind==="storage-add") {
       IV.scope=result.id;
       $("iv-search").value="";
       $("iv-filter").value="all";
@@ -160,6 +160,7 @@ function ivIndex(d) {
     }
   }
   for (const group of points.values()) group.sort((a,b)=>b.time-a.time);
+  const media=pointsOf(d,"media");
   const sources=(d.infrastructure?.sources || []).toSorted((a,b)=>a.label.localeCompare(b.label));
   for (const src of sources) {
     const parent = {key:src.id, name:src.label,src,children:[],count:0,kind:"source"};
@@ -167,6 +168,7 @@ function ivIndex(d) {
     for (const o of src.objects) {
       const key=src.id+"|"+o.id, workload=WORKLOADS.has(o.kind);
       const history = src.report ? (src.status?.points || []).map(pt=>({...pt,key:pt.run,kind:"tree"}))
+        : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
         : o.engine_vm && points.get(o.engine_vm) || [];
       const row={key,obj:o,src,kind:o.kind,name:o.name,history,workload,state:ivState(src,o),children:[],count:0};
       tree.set(key,row);
@@ -271,6 +273,11 @@ function ivActions(r) {
   else if (r.workload) note=r.kind==="template"?"This template is listed for reference.":s.primary
       ?"A VM needs a unique, supported name and identity to use the primary engine."
       :"Inventory only. Assign this object a backup job on the backup server to enable one-time runs.";
+  if (o.selection && D.protection?.admin) {
+    buttons+=btn("access","Backup access");
+    if (o.job_type) buttons+=btn("membership","Manage jobs");
+    if (o.volume_revision) buttons+=btn("replace","Replace source");
+  }
   if (o.engine_vm && s.current && r.history.some(p=>p.kind==="engine")) {
     buttons+=btn("boot","Boot check")+btn("ready","KVM readiness");
   }
@@ -286,12 +293,15 @@ function ivDetails(r) {
   const o=r.obj,s=r.src;
   const data=ivFacts([["Source",s.label],["State",r.state],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
     ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],["OS",o.os]]);
+  const memberships=(D.protection?.jobs||[]).filter(j=>j.members.some(m=>m.source===s.id&&m.object===o.id));
+  const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
+  <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${j.timer.enabled?"Scheduled":j.timer.installed?"Paused":"Manual"}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
-  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image"})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
+  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot"})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   return `<div class="iv-id">${irIcon(r.kind)}<div><div class="ir-cap">${esc(OBJECTS[r.kind])}</div><h2>${esc(o.name)}</h2></div></div>
-    ${ivActions(r)}<div class="ir-cut">${recovery}</div><div class="ir-cut">${data}</div>
+    ${ivActions(r)}<div class="ir-cut">${recovery}</div>${protection}<div class="ir-cut">${data}</div>
     <details><summary>Identity and connection</summary>${ivFacts([["Connection",s.connection],["Endpoint",s.address],["Object",o.id],["Identity",o.identity],["Last scan",when(s.scanned)]])}
     <button class="g" data-iv="source">Open source</button></details>
     <button class="g ir-back" data-iv="back">Back to list</button>`;
@@ -405,6 +415,44 @@ function workstationAction(s,op,point) {
 }
 
 $("iv-add").onclick=()=>{ if(D) inventoryAdd(); };
+function storageDialog(source,object) {
+  const options=[["rbd","Ceph RBD"],["cephfs","CephFS"],["lvm","LVM thin"],["zfs","ZFS filesystem"]];
+  irDialog(source?"Replace storage source":"Add storage",
+    irField("iv-driver","Storage API",options)+
+    `<label>Backup name<input id="iv-volume-name" maxlength="56" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]*" value="${esc(source?.label || "")}" required></label>
+    <label>Live volume or dataset<input id="iv-target" required maxlength="480" value="${esc(source?.storage.target || "")}"></label>
+    <p id="iv-storage-hint"></p>${source?"<p>Use this only for a new logical volume. Replacing a drive within the same array needs no change.</p>":""}
+    <p>Airgap checks the source on the backup host. No backup or schedule starts during enrollment.</p>`,
+    source?"Inspect replacement":"Add storage",()=>{
+      const target={driver:$("iv-driver").value,name:$("iv-volume-name").value.trim(),target:$("iv-target").value.trim()};
+      return source ? ()=>replaceVolume(source,object,target.target) : ()=>inventoryChange({kind:"storage-add",target});
+    });
+  const driver=$("iv-driver");
+  if(source){driver.value=source.storage.driver;driver.disabled=true;$("iv-volume-name").readOnly=true;}
+  driver.onchange=()=>{
+    const [example,info]={
+      rbd:["vm-rbd/vm-101-disk-0","Pool and image. One crash-consistent image per snapshot."],
+      cephfs:["/mnt/cephfs/templates","Mounted subtree. Regular file contents only."],
+      zfs:["tank/documents","Mounted filesystem dataset. Regular file contents only. Use a workstation backup for full system metadata."],
+      lvm:["vg01/guest-101","Active thin logical volume. One crash-consistent volume per snapshot."]
+    }[driver.value];
+    $("iv-target").placeholder=example;
+    $("iv-storage-hint").textContent=info;
+  };
+  driver.onchange();
+}
+async function replaceVolume(source,object,target) {
+  const change={source:source.id,revision:object.volume_revision,target};
+  ivNotice("Checking replacement identity…");
+  try{
+    const res=await runAndWait({kind:"storage-change",change});
+    if(res.state!=="ok")throw new Error(res.message);
+    const confirm=await ask("Replace storage source",`Keep ${source.label}'s job memberships. Change ${source.storage.target} (${source.instance}) to ${target} (${res.message}). A new volume gets a full first backup. Prior points remain available.`,source.label,{ok:"Replace"});
+    if(!confirm)return ivNotice("No storage changes made.");
+    await inventoryChange({kind:"storage-change",change:{...change,expected:res.message,confirm}});
+  }catch(e){ivNotice(e.message,true);}
+}
+$("iv-storage").onclick=()=>storageDialog();
 $("iv-export").onclick=ivExport;
 $("iv-scope-select").onchange=()=>ivNavigate($("iv-scope-select").value);
 $("iv-search").oninput=$("iv-filter").onchange=()=>{IV.page=0;ivRefreshTable(false);};
@@ -452,10 +500,15 @@ $("v-inventory").addEventListener("click",ev=>{
   if(!r) return;
   const o=r.obj,s=r.src,vm=o.engine_vm;
   const point=r.history.find(p=>p.key===IV.point);
+  if(iv==="membership") return jobMembership(s,o);
+  if(iv==="access") return jobPermissions(s,o);
+  if(iv==="replace") return storageDialog(s,o);
+  if(iv==="job-open") {JOBS_UI.selected=b.dataset.jobId; return go("jobs");}
   if(iv==="children") return ivNavigate(r.key);
   if(iv==="source") return ivNavigate(s.id);
   if(iv==="backup" && o.backup_token) {
     const action={kind:"inventory-backup",source:s.id,object:o.id,selection:o.backup_token};
+    if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to the primary repository, verify the point and clean up the temporary snapshot.`);
     return o.backup_type==="engine" ? manualVmBackup(vm,action,s.label) :
       act(action,"Run backup job",`Rescan ${s.label} and request the configured job for ${o.name} once. Check the job history for its result.`,null,{ok:"Run job"});
   }

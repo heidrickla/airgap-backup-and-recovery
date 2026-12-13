@@ -1,0 +1,36 @@
+.st-root { min-width: 0; }
+.st-layout { display: grid; grid-template-columns: minmax(270px, .85fr) minmax(0, 1.4fr); align-items: start; gap: 18px; }
+.st-local, .st-archives { display: grid; gap: 14px; min-width: 0; }
+.st-panel { padding: 17px; }
+.st-panel > h2 { margin-bottom: 7px; }
+.st-current { border-top-color: var(--cyan); }
+.st-current .st-name { margin: 6px 0; font-size: 20px; font-weight: 600; color: var(--text); }
+.st-current p + p, .st-note { margin-top: 7px; }
+.st-root > .st-note { margin: 0 0 12px; }
+.st-archives > h2 { padding: 0 2px; align-self: end; }
+.st-network-list { list-style: none; padding: 0; margin: 10px 0 0; }
+.st-network-list li { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-top: 1px solid var(--edge); padding: 11px 0 0; }
+.st-network-list li + li { margin-top: 10px; }
+.st-network-list li > div:first-child, .st-profile > .ir-row > div { min-width: 0; }
+.st-network-list h3, .st-profile h3 { overflow-wrap: anywhere; }
+.st-network-list li p, .st-primary-label { font-size: 12px; }
+.st-profile > .infra-tools { margin-top: 12px; }
+.st-root button[aria-disabled="true"] { opacity: .6; cursor: wait; }
+.st-facts { display: grid; grid-template-columns: minmax(85px, max-content) minmax(0, 1fr); gap: 5px 12px; margin: 9px 0 0; font-size: 12px; }
+.st-facts:empty { display: none; }
+.st-facts dt { color: var(--readable); }
+.st-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.st-schedule { margin: 12px 0 0; }
+.st-schedule > p + p, .st-schedule dd + p { margin-top: 5px; }
+.st-sets { margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--edge); }
+.st-sets > p { margin-top: 8px; }
+.st-sets .infra-tools { margin-top: 10px; }
+.st-set-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--readable); }
+.st-set-picker select { width: auto; max-width: 100%; }
+.st-help { margin: 16px 0 0; }
+.st-help .st-facts { max-width: 680px; }
+.st-form { display: grid; gap: 11px; }
+@media (max-width: 815px) {
+  .st-layout { grid-template-columns: minmax(0,1fr); }
+  .st-root button { min-height: 38px; }
+}

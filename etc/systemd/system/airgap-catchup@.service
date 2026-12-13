@@ -1,0 +1,13 @@
+[Unit]
+Description=Airgap catch-up for backup job %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'set -ae; . /etc/backups/creds.env; set +a; exec /usr/local/bin/airgap-console retry-job "$$1"' airgap-catchup %i
+ExecStopPost=-/usr/local/bin/airgap-engine reconcile --no-wait
+TimeoutStartSec=8h
+TimeoutStopSec=30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

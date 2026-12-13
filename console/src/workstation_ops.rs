@@ -25,6 +25,7 @@ const MAX_REPLY: u64 = 1024;
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Task {
     Backup {},
+    Check {},
     Scrub {},
     Restore { run: String, paths: Vec<String> },
 }
@@ -95,6 +96,7 @@ impl Request {
 #[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
 enum Receipt {
     Queued { id: String },
+    Available { id: String },
     Refused { reason: Refusal },
 }
 
@@ -171,7 +173,10 @@ pub fn send(alias: &str, id: &str, task: &Task) -> Result<String, String> {
     let (status, reply) = run(&mut ssh_command(alias)?, Some(&bytes), MAX_REPLY)
         .map_err(|_| "Could not confirm workstation queueing")?;
     match serde_json::from_slice(&reply) {
-        Ok(Receipt::Queued { id: saved }) if status.success() && saved == id => {
+        Ok(Receipt::Available { id: saved }) if status.success() && saved == id && matches!(task,Task::Check {}) => {
+            Ok("The restricted command accepted the access check. The backup service and sealed credential files are present.".into())
+        }
+        Ok(Receipt::Queued { id: saved }) if status.success() && saved == id && !matches!(task, Task::Check {}) => {
             Ok("Workstation queued the request. Completion is pending.".into())
         }
         Ok(Receipt::Refused { reason }) if status.code() == Some(1) => Err(reason.message().into()),
@@ -192,13 +197,39 @@ pub fn receive() -> ExitCode {
         read_limit(io::stdin().lock(), MAX_REQUEST)
             .map_err(|_| Refusal::Invalid)
             .and_then(|bytes| Request::decode(&bytes))
-            .and_then(|request| enqueue(&request).map(|()| request.id))
+            .and_then(|request| {
+                let id = request.id.clone();
+                if matches!(request.task, Task::Check {}) {
+                    let mut cmd = system_command(SYSTEMCTL)?;
+                    let loaded = system_output(cmd.args([
+                        "show",
+                        "-p",
+                        "LoadState",
+                        "--value",
+                        BACKUP_UNIT,
+                    ]))?;
+                    if loaded != b"loaded\n"
+                        || ["airgap-workstation-b2.json", "airgap-workstation-store-key"]
+                            .iter()
+                            .any(|key| {
+                                !Path::new("/etc/airgap-engine/workstation-credentials")
+                                    .join(key)
+                                    .is_file()
+                            })
+                    {
+                        return Err(Refusal::Unavailable);
+                    }
+                    Ok(Receipt::Available { id })
+                } else {
+                    enqueue(&request).map(|()| Receipt::Queued { id })
+                }
+            })
     } else {
         Err(Refusal::Unauthorized)
     };
     let success = result.is_ok();
     let receipt = match result {
-        Ok(id) => Receipt::Queued { id },
+        Ok(receipt) => receipt,
         Err(reason) => Receipt::Refused { reason },
     };
     if serde_json::to_writer(io::stdout().lock(), &receipt).is_ok() && success {
@@ -347,6 +378,7 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
     lock.try_lock().map_err(|_| Refusal::Busy)?;
     ensure_idle()?;
     let mut command = match &request.task {
+        Task::Check {} => return Err(Refusal::Invalid),
         Task::Backup {} | Task::Scrub {} => {
             let mut command = system_command(SYSTEMCTL)?;
             command.args([
