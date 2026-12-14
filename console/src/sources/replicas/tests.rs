@@ -650,6 +650,27 @@ fn replicas_round_trip_two_sites_with_isolated_drill_and_restart_after_lost_rece
     let mut plan: Plan = serde_json::from_slice(&saved).map_err(|err| err.to_string())?;
     assert!(plan.pending.as_ref().unwrap().point.is_some());
     assert!(plan.pending.as_ref().unwrap().materialized.is_none());
+    let mut journal = |p: &Plan| -> Res<()> {
+        saved = serde_json::to_vec(p).map_err(|err| err.to_string())?;
+        Ok(())
+    };
+    sites.lose_promotion_reply = true;
+    assert!(
+        run(&mut plan, &mut sites, &mut journal)
+            .unwrap_err()
+            .contains("after qm start")
+    );
+    let mut plan: Plan = serde_json::from_slice(&saved).map_err(|err| err.to_string())?;
+    assert!(plan.pending.as_ref().unwrap().activation_authorized);
+    // Never recreate a lost fence after the destination may have accepted writes.
+    sites.vm(&plan.recovery, &replica).state.fenced = false;
+    assert!(
+        run(&mut plan, &mut sites, &mut |_| Ok(()))
+            .unwrap_err()
+            .contains("fence")
+    );
+    assert!(!sites.vm(&plan.recovery, &replica).state.fenced);
+    sites.vm(&plan.recovery, &replica).state.fenced = true;
     run(&mut plan, &mut sites, &mut |_| Ok(()))?;
     let restored = &plan.active.guest;
     assert_eq!(plan.active.side, Side::Origin);

@@ -143,6 +143,9 @@ fn vmware_replica_fence_requires_manual_shutdown_and_converges() -> Res<()> {
     nic.connected = true;
     nic.start = true;
     let f = FakeVm::new(vm, site)?;
+    let observed = f.run(None, Operation::Inspect { owner: None })?;
+    assert!(observed.running && !observed.fenced && !observed.isolated);
+    assert!(f.writes.borrow().is_empty());
     let fence = || Operation::Fence { owner: None };
     assert!(f.run(None, fence()).unwrap_err().contains("Shut down"));
     assert!(f.writes.borrow().is_empty());
@@ -218,6 +221,16 @@ fn vmware_replica_drill_loses_its_nic_before_boot_and_requires_manual_shutdown()
     };
     assert!(f.run(Some(OWNER), drill()).is_err());
     f.pin.drill = true;
+    assert!(
+        f.run(
+            Some(OWNER),
+            Operation::Promote {
+                owner: OWNER.into()
+            }
+        )
+        .is_err()
+    );
+    assert!(f.writes.borrow().is_empty());
     let state = f.run(Some(OWNER), drill())?;
     assert!(state.running && state.isolated && !state.fenced);
     assert_eq!(*f.writes.borrow(), ["device.remove", "vm.power"]);
@@ -327,8 +340,11 @@ fn vmware_replica_rechecks_isolation_and_liveness_after_an_acknowledged_write() 
         assert!(written.is_empty());
     }
     assert!(attempt(promote(), true, vec![off.clone()]).0.is_err());
-    assert!(attempt(drill(), true, vec![fenced.clone()]).0.is_err());
-    assert!(attempt(drill(), true, vec![on.clone()]).0.is_err());
+    for input in [fenced.clone(), on.clone(), armed.clone()] {
+        let (r, written) = attempt(drill(), true, vec![input]);
+        assert!(r.is_err());
+        assert!(written.is_empty());
+    }
     let mut no_nic = off.clone();
     no_nic.nic = None;
     let mut drill_fenced = no_nic.clone();
