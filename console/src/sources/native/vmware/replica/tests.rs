@@ -5,6 +5,83 @@ const OWNER: &str = "20261214T030000-000001";
 const OTHER: &str = "20261214T030000-000002";
 const UUID: &str = "52050820-d76c-5ead-0244-891f0d9c9744";
 
+#[test]
+fn vmware_lists_accept_empty_typed_views_but_reject_unrecognized_values() {
+    let host = json!({"type":"HostSystem","value":"host-20"});
+    for empty in [
+        Value::Null,
+        json!([]),
+        json!({"_value": null}),
+        json!({"_value":[]}),
+    ] {
+        assert!(list(&empty).unwrap().is_empty());
+    }
+    for row in [json!([host]), json!({"_value":[host]})] {
+        assert_eq!(list(&row).unwrap(), std::slice::from_ref(&host));
+    }
+    for bad in [
+        json!({}),
+        json!({"fault":null}),
+        json!([null]),
+        json!({"_value":[host, null]}),
+        json!({"_value":null,"fault":"missing"}),
+        json!({"_value":[1],"fault":"missing"}),
+        json!({"_value":false}),
+        json!({"_value":{}}),
+        json!(""),
+        host,
+    ] {
+        assert!(list(&bad).is_err());
+    }
+    assert!(
+        autostart_disabled(&json!({"powerInfo":{"_value":null}}), "VirtualMachine:vm-4").is_ok()
+    );
+}
+
+#[test]
+fn vmware_host_port_group_names_can_contain_spaces_in_network_ids() {
+    let longest = format!("HaNetwork-VM {}", "a".repeat(115));
+    assert_eq!(longest.len(), 128);
+    assert!(reference_id("Network", &longest));
+    assert!(!reference_id("Network", &format!("{longest}b")));
+    for id in [
+        "network-6",
+        "HaNetwork-VM Network",
+        "HaNetwork-Recovery LAN 2",
+    ] {
+        let reference = format!("Network:{id}");
+        assert!(valid_reference(&reference, "Network"));
+        assert_eq!(
+            moref(&json!({"type":"Network","value":id}), "Network").unwrap(),
+            reference
+        );
+    }
+    for id in [
+        "",
+        " vm-1",
+        "network-2 Network",
+        "HaNetwork-",
+        "HaNetwork-VM  Network",
+        "HaNetwork- VM",
+        "HaNetwork-VM ",
+        "HaNetwork-A/B",
+        "HaNetwork-a:b",
+        "HaNetwork-VM\nNetwork",
+        "HaNetwork-d*",
+        "HaNetwork-VM\tNetwork",
+    ] {
+        assert!(!valid_reference(&format!("Network:{id}"), "Network"));
+        assert!(moref(&json!({"type":"Network","value":id}), "Network").is_err());
+    }
+    for kind in ["VirtualMachine", "HostSystem", "ResourcePool"] {
+        assert!(!valid_reference(
+            &format!("{kind}:HaNetwork-VM Network"),
+            kind
+        ));
+        assert!(moref(&json!({"type":kind,"value":"HaNetwork-VM Network"}), kind).is_err());
+    }
+}
+
 fn fixture() -> (SitePin, Vm) {
     let network = |id: &str, name: &str| Network {
         reference: format!("Network:{id}"),

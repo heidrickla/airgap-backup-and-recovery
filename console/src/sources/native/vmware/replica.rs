@@ -72,7 +72,7 @@ fn placement(target: &Target, path: &str, kind: &str) -> Res<String> {
 }
 
 fn moref(value: &Value, kind: &str) -> Res<String> {
-    let id = value["value"].as_str().filter(|v| object_ref(v));
+    let id = value["value"].as_str().filter(|v| reference_id(kind, v));
     match id {
         Some(id) if value["type"] == kind => Ok(format!("{kind}:{id}")),
         _ => Err(format!("VMware did not report an exact {kind} reference")),
@@ -80,14 +80,17 @@ fn moref(value: &Value, kind: &str) -> Res<String> {
 }
 
 fn list(value: &Value) -> Res<&[Value]> {
-    if value.is_null() {
-        return Ok(&[]);
+    // govc returns a typed empty array such as config.network.consoleVnic
+    // as {"_value":null}. Only unwrap the exact list envelope.
+    let rows = match value {
+        Value::Object(fields) if fields.len() == 1 => fields.get("_value").unwrap_or(value),
+        _ => value,
+    };
+    match rows {
+        Value::Null => Ok(&[]),
+        Value::Array(items) if !items.iter().any(Value::is_null) => Ok(items),
+        _ => Err("Invalid VMware list property".into()),
     }
-    value
-        .as_array()
-        .or_else(|| value["_value"].as_array())
-        .map(Vec::as_slice)
-        .ok_or("Invalid VMware list property".into())
 }
 
 fn unique(rows: &[Value], matches: impl FnMut(&&Value) -> bool) -> Res<&Value> {
@@ -544,7 +547,7 @@ fn lookup(target: &Target, destination: &str) -> Res<Option<String>> {
         .as_ref()
         .ok_or("Missing VMware import folder")?
         .folder;
-    exact(target, &format!("{folder}/{destination}"), "VirtualMachine")
+    find(target, folder, destination)
 }
 
 pub(in crate::sources) fn existing(

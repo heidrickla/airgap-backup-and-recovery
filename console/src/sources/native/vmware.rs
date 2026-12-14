@@ -138,7 +138,17 @@ fn endpoint(target: &Target) -> Res<()> {
 fn valid_reference(candidate: &str, kind: &str) -> bool {
     candidate
         .split_once(':')
-        .is_some_and(|(kind_name, id)| kind_name == kind && object_ref(id))
+        .is_some_and(|(kind_name, id)| kind_name == kind && reference_id(kind, id))
+}
+
+fn reference_id(kind: &str, id: &str) -> bool {
+    // Direct ESXi embeds the port group name in the MoRef, e.g. HaNetwork-VM Network.
+    if kind == "Network"
+        && let Some(name) = id.strip_prefix("HaNetwork-")
+    {
+        return id.len() <= 128 && name.split(' ').all(object_ref);
+    }
+    object_ref(id)
 }
 
 fn reference(target: &Target) -> Res<String> {
@@ -504,13 +514,30 @@ fn export(target: &Target, reference: &str, snapshot: Option<&str>, stage: &Path
 }
 
 fn find(target: &Target, folder: &str, name: &str) -> Res<Option<String>> {
+    find_child(folder, name, |args| collect::govc(&target.profile, args))
+}
+
+fn find_child(
+    folder: &str,
+    name: &str,
+    run: impl FnOnce(&[&str]) -> Res<String>,
+) -> Res<Option<String>> {
     if !valid_destination(name) || !exact_path(folder) {
         return Err("Invalid VMware restore destination".into());
     }
-    let found = collect::govc(
-        &target.profile,
-        &["find", "-i", "-type", "m", "-name", name, folder],
-    )?;
+    // An exact path lookup fails when the VM does not exist yet. List only
+    // direct matches under the verified import folder and propagate lookup errors.
+    let found = run(&[
+        "find",
+        "-i",
+        "-maxdepth",
+        "1",
+        "-type",
+        "m",
+        "-name",
+        name,
+        folder,
+    ])?;
     let mut found = found.lines();
     match (found.next(), found.next()) {
         (Some(r), None) if valid_reference(r, "VirtualMachine") => Ok(Some(r.into())),
@@ -684,6 +711,54 @@ mod tests {
         Device {
             name: name.into(),
             kind: kind.into(),
+        }
+    }
+
+    #[test]
+    fn vmware_destination_lookup_distinguishes_absence_from_an_unavailable_folder() {
+        let folder = "/DC0/vm/Isolated copies";
+        let name = "restore-2";
+        let lookup = |answer: Res<String>| {
+            find_child(folder, name, |args| {
+                assert_eq!(
+                    args,
+                    [
+                        "find",
+                        "-i",
+                        "-maxdepth",
+                        "1",
+                        "-type",
+                        "m",
+                        "-name",
+                        name,
+                        folder
+                    ]
+                );
+                answer
+            })
+        };
+        assert_eq!(lookup(Ok(String::new())), Ok(None));
+        assert_eq!(
+            lookup(Ok("VirtualMachine:vm-23\n".into())),
+            Ok(Some("VirtualMachine:vm-23".into()))
+        );
+        assert_eq!(
+            lookup(Err("folder inaccessible".into())),
+            Err("folder inaccessible".into())
+        );
+        for bad in [
+            "HostSystem:ha-host",
+            "VirtualMachine:vm-23\nVirtualMachine:vm-24",
+            "VirtualMachine:",
+        ] {
+            assert!(lookup(Ok(bad.into())).is_err());
+        }
+        for (folder, name) in [
+            ("not/absolute", name),
+            (folder, "vm*"),
+            (folder, "../restore"),
+        ] {
+            assert!(find_child(folder, name, |_| panic!("unsafe selection")).is_err());
         }
     }
 
