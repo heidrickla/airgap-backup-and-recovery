@@ -113,7 +113,8 @@ fn read_marker(tmp: &Pinned) -> Res<Option<String>> {
     }
     let mut bytes = Vec::new();
     entry_file(tmp, Path::new(MARKER))?
-        .take((HEADER.len() + 2 * 64 + 4) as u64)
+        // The marker is under 160 bytes. Read past the last field to reject trailing data.
+        .take(256)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     Ok(String::from_utf8(bytes).ok().filter(|marker| {
@@ -158,4 +159,58 @@ pub(super) fn reclaim_scratch(tmp: &Pinned) -> Res<PathBuf> {
         Err(error) => return Err(io_error(error)),
     }
     Ok(scratch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TempDir;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn an_active_path_or_directory_cannot_be_a_migration_candidate() {
+        let root = TempDir::new("pinned-retry");
+        fs::create_dir(root.join("tmp")).unwrap();
+        let target = repository::pin_test(&root).unwrap();
+        let mut attempt = Attempt {
+            key: "b".repeat(64),
+            active: Vec::new(),
+        };
+        attempt.remember(&target).unwrap();
+        assert!(attempt.resume(&target).unwrap().is_some());
+        let identity = directory_identity(&target).unwrap();
+        attempt.active = vec![(root.join("other"), identity)];
+        assert!(attempt.resume(&target).unwrap().is_none());
+        attempt.active = vec![(target.path.clone(), (identity.0, identity.1 ^ 1))];
+        assert!(attempt.resume(&target).unwrap().is_none());
+    }
+
+    #[test]
+    fn reclaim_leaves_foreign_links_and_reports_inaccessible_state() {
+        let dir = TempDir::new("primary-scratch");
+        let tmp = repository::pin_test(&dir).unwrap();
+        let marker = dir.join(MARKER);
+        let scratch = dir.join(SCRATCH);
+        let hex = "c".repeat(64);
+        fs::write(&marker, format!("{HEADER}\n{hex}\n{hex}\n")).unwrap();
+        symlink(&marker, &scratch).unwrap();
+        assert!(reclaim_scratch(&tmp).is_err());
+        assert_eq!(fs::read_link(&scratch).unwrap(), marker);
+        fs::remove_file(&scratch).unwrap();
+        fs::write(&scratch, b"interrupted").unwrap();
+        // Only unprivileged processes get EACCES from the directory mode bits.
+        if unsafe { libc::geteuid() } != 0 {
+            let original = fs::metadata(&dir.0).unwrap().permissions();
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o400)).unwrap();
+            let inaccessible = read_marker(&tmp);
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500)).unwrap();
+            let read_only = reclaim_scratch(&tmp);
+            fs::set_permissions(&dir.0, original).unwrap();
+            assert!(inaccessible.is_err());
+            assert!(read_only.is_err());
+            assert_eq!(fs::read(&scratch).unwrap(), b"interrupted");
+        }
+        assert_eq!(reclaim_scratch(&tmp).unwrap(), tmp.io_path().join(SCRATCH));
+        assert!(!scratch.exists());
+    }
 }

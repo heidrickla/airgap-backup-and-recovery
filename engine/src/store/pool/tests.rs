@@ -356,6 +356,17 @@ fn duplicate_pack_ids_and_linked_or_missing_member_directories_fail_closed() {
 }
 
 #[test]
+fn space_estimates_include_the_largest_readable_pack_index() {
+    use crate::store::pack::PackWriter;
+    let entries = ((16 << 20) - 24 - 16) / 48;
+    let payload = 41 * entries as u64;
+    let bytes = 8 + payload + 16_777_192 + 20;
+    assert_eq!(PackWriter::initial_size(payload, entries).unwrap(), bytes);
+    assert!(PackWriter::initial_size(payload, entries + 1).is_err());
+    assert!(PackWriter::initial_size(u64::MAX, 1).is_err());
+}
+
+#[test]
 fn ingest_fits_sealed_bytes_and_reuses_the_first_pack_after_a_capacity_failure() {
     let first = pseudo_random(89, 1024);
     let second = pseudo_random(90, 1024);

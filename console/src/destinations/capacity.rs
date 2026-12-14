@@ -321,6 +321,36 @@ mod tests {
     }
 
     #[test]
+    fn pool_reports_only_the_online_primary_at_the_selected_target() {
+        let standby = "a".repeat(64);
+        let report = json!({"current": LOCAL_ID, "capacity": {
+            "revision":"b".repeat(64), "pack_bytes": 10,
+            "volumes":[
+                {"id":standby, "role":"active", "available":true, "free_bytes":20, "usable_bytes":10},
+                {"id":LOCAL_ID, "role":"primary", "available":true, "free_bytes":1, "usable_bytes":0}
+            ]
+        }});
+        let summary = pool(&report).unwrap().unwrap();
+        assert_eq!(summary.primary.unwrap().free_bytes, Some(1));
+        assert_eq!(summary.blocked, Ok(None));
+
+        for (path, value) in [
+            ("/capacity/volumes/1/available", json!(false)),
+            ("/current", json!(standby)),
+        ] {
+            let mut changed = report.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            let summary = pool(&changed).unwrap().unwrap();
+            assert!(summary.primary.is_none(), "{path}");
+            assert!(summary.blocked.is_err(), "{path}");
+        }
+        let mut unknown = report;
+        unknown["capacity"]["pack_bytes"] = json!(0);
+        let error = pool(&unknown).unwrap().unwrap().blocked.unwrap_err();
+        assert!(error.contains("pack size is unavailable"), "{error}");
+    }
+
+    #[test]
     fn capacity_commands_address_the_working_engine_with_exact_parameters() {
         let id = "a".repeat(64);
         let revision = "b".repeat(64);
