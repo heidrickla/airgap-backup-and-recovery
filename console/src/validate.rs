@@ -203,6 +203,13 @@ pub enum Action {
         #[serde(default)]
         options: BackupOptions,
     },
+    /// Verify and hold a stored VMware recovery map from its original capture.
+    EngineRollup {
+        snapshot: String,
+        days: u16,
+        #[serde(default)]
+        confirm: String,
+    },
     /// `airgap-engine check-restore <snapshot>`: every file restored to a hash and compared.
     EngineVerify {
         snapshot: String,
@@ -358,6 +365,7 @@ impl Action {
                 task: crate::workstation_ops::Task::Restore { run, .. },
             } => RecoveryPoint::Tree(format!("{source}|{run}")),
             Self::EngineVerify { snapshot }
+            | Self::EngineRollup { snapshot, .. }
             | Self::EngineBootcheckPoint { snapshot }
             | Self::EngineBrowse { snapshot, .. }
             | Self::EngineFetch { snapshot, .. }
@@ -422,6 +430,7 @@ impl Action {
             Action::HaRollback { .. } => "ha-rollback",
             Action::EngineBackup { .. } => "engine-backup",
             Action::EngineVerify { .. } => "engine-verify",
+            Action::EngineRollup { .. } => "engine-rollup",
             Action::EngineBrowse { .. } => "engine-browse",
             Action::EngineFetch { .. } => "engine-fetch",
             Action::StagedVmBrowse { .. } => "staged-vm-browse",
@@ -528,6 +537,9 @@ impl Action {
             Action::HaRollback { rev, path, .. } => format!("roll back {path} to {}", short(rev)),
             Action::EngineBackup { vm, .. } => format!("engine backup of {vm}"),
             Action::EngineVerify { snapshot } => format!("verify engine snapshot {snapshot}"),
+            Action::EngineRollup { snapshot, days, .. } => {
+                format!("roll up {snapshot} for {days} days from capture")
+            }
             Action::EngineBrowse {
                 snapshot,
                 disk,
@@ -625,6 +637,7 @@ pub fn expected_confirmation(a: &Action) -> Option<String> {
 pub fn expected_confirmation_at(a: &Action, at: i64) -> Option<String> {
     match a {
         Action::Maintenance { task, .. } => task.confirmation(),
+        Action::EngineRollup { snapshot, .. } => Some(snapshot.clone()),
         Action::Media { task, .. } => task.confirmation(),
         Action::Replica { task, .. } => task.confirmation(),
         Action::NativeRecovery { task, .. } => task.confirmation(),
@@ -644,6 +657,7 @@ pub fn confirmation_ok(a: &Action) -> bool {
 fn confirmation_ok_at(a: &Action, at: i64) -> bool {
     let given = match a {
         Action::Maintenance { confirm, .. }
+        | Action::EngineRollup { confirm, .. }
         | Action::Media { confirm, .. }
         | Action::Replica { confirm, .. }
         | Action::NativeRecovery { confirm, .. }
@@ -883,6 +897,22 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             covered_vm(inv, vm)
         }
         Action::EnableCbt { vm } => covered_vm(inv, vm),
+        Action::EngineRollup { snapshot, days, .. } => {
+            vm_snapshot(inv, snapshot)?;
+            let (run, _) = crate::engine::split_snapshot(snapshot).ok_or("Invalid capture")?;
+            let captured = crate::timefmt::parse_stamp(run)
+                .filter(|t| crate::timefmt::stamp(*t) == run)
+                .ok_or("Invalid capture time")?;
+            if !matches!(days, 30 | 90 | 365)
+                || captured > r.requested_at
+                || captured + i64::from(*days) * 86400 <= r.requested_at
+            {
+                return Err(
+                    "Choose a valid 30, 90 or 365 day window from the original capture".into(),
+                );
+            }
+            Ok(())
+        }
         Action::EngineVerify { snapshot } | Action::EngineMount { snapshot } => {
             engine_snapshot(inv, snapshot)
         }
@@ -1550,6 +1580,38 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    #[test]
+    fn engine_rollup_requires_the_exact_stored_vm_name_and_a_live_window() {
+        let mut inventory = inv();
+        let snapshot = "20261116-005413_CertManager";
+        let media = "20261116-005413_cephfs-demo";
+        inventory.engine.snapshots.push(media.into());
+        let captured = crate::timefmt::parse_stamp("20261116-005413").unwrap();
+        let check = |snapshot: &str, days, confirm: &str, at| {
+            let mut r = req(Action::EngineRollup {
+                snapshot: snapshot.into(),
+                days,
+                confirm: confirm.into(),
+            });
+            r.requested_at = at;
+            r.validated_recovery_point(&inventory)
+        };
+        for days in [30, 90, 365] {
+            let until = captured + i64::from(days) * 86400;
+            assert_eq!(
+                check(snapshot, days, snapshot, until - 1).unwrap(),
+                Some(RecoveryPoint::Engine(snapshot.into()))
+            );
+            assert!(check(snapshot, days, snapshot, until).is_err());
+        }
+        for bad in ["latest", media, "20261116-005413_Absent"] {
+            assert!(check(bad, 90, bad, captured).is_err());
+        }
+        assert!(check(snapshot, 90, "", captured).is_err());
+        assert!(check(snapshot, 14, snapshot, captured).is_err());
+        assert!(check(snapshot, 90, snapshot, captured - 1).is_err());
     }
 
     #[test]

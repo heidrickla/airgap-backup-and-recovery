@@ -972,6 +972,7 @@ fn execute(
         Action::EngineBackup { .. }
         | Action::EngineMount { .. }
         | Action::EngineVerify { .. }
+        | Action::EngineRollup { .. }
         | Action::EngineBrowse { .. }
         | Action::EngineFetch { .. }
         | Action::EngineUnmount { .. }

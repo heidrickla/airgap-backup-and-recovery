@@ -86,6 +86,7 @@ fn category(action: &Action) -> Option<Category> {
             task: Job::Remove { .. } | Job::Toggle { .. } | Job::Save { .. },
         }
         | Action::InventoryRemove { .. }
+        | Action::EngineRollup { .. }
         | Action::Workstation {
             task: crate::workstation_ops::Task::Rollup { .. },
             ..

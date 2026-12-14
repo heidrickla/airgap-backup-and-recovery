@@ -284,6 +284,8 @@ pub struct StoreView {
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct PointView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollup: Option<Value>,
     pub media: bool,
     pub vm: String,
     pub snapshot: String,
@@ -1095,6 +1097,32 @@ fn consistency_of(rows: &[&Value]) -> Option<String> {
     })
 }
 
+// Copy only the engine's aggregate evidence for this particular map.
+fn map_protection(point: &Value, mirror: &Value, snapshot: &str) -> Option<Value> {
+    let r = &point["rollup"];
+    let status = r["status"].as_str()?;
+    if !matches!(status, "eligible" | "active" | "expired" | "unknown") {
+        return None;
+    }
+    let latest = &mirror["last_run"];
+    let verified = latest["production"] == true
+        && latest["ok"] == true
+        && latest["dependency_locks_verified"] == true
+        && mirror["lock"] == "enabled";
+    let key = format!("snapshots/{snapshot}.snap");
+    let until = time(&latest["verified_maps"], &key)
+        .filter(|t| verified && Some(*t) == time(&mirror["objects"][&key], "retain_until"));
+    Some(serde_json::json!({
+        "status":status,"reason":s(r,"reason"),
+        "until":u(r,"until"), "requested_until":u(r,"requested_until"),
+        "verified_at":u(r,"verified_at"),"verification_scope":s(r,"verification_scope"),
+        "authenticated_pack_indexes":u(r,"authenticated_pack_indexes"),
+        "inherited_bytes":u(r,"inherited_bytes"),
+        "logical_bytes_shared_with_older_vm_points":u(r,"logical_bytes_shared_with_older_vm_points"),
+        "offsite_until":until
+    }))
+}
+
 fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
     // Every snapshot named anywhere: the store listing, backups.json and the run history.
     let mut by_name: BTreeMap<String, PointView> = BTreeMap::new();
@@ -1177,6 +1205,9 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
             .iter()
             .find_map(|r| s(r, "transport").or_else(|| s(&r["meta"], "transport")));
         let p = PointView {
+            rollup: brow
+                .filter(|_| in_store)
+                .and_then(|row| map_protection(row, files.get("offsite.json"), &name)),
             media: crate::media::non_vm_snapshot(&name),
             vm: vm.to_string(),
             snapshot: name.clone(),
@@ -2298,6 +2329,33 @@ mod tests {
         let st = v.store.as_ref().unwrap();
         assert_eq!(st.packs, Some(79));
         assert_eq!(st.policy, "7 daily, 4 weekly, 6 monthly, 1 annual");
+    }
+
+    #[test]
+    fn rollup_offsite_requires_a_matching_managed_copy_and_proof() {
+        let point = serde_json::json!({"rollup":{"status":"active","until":1800000000u64,"inherited_bytes":17}});
+        let mut mirror = serde_json::json!({"lock":"enabled","objects":{"snapshots/s.snap":{"retain_until":"2026-11-15T00:00:00Z"}},
+            "last_run":{"production":true,"ok":true,"dependency_locks_verified":true,
+             "verified_maps":{"snapshots/s.snap":"2026-11-15T00:00:00Z"}}});
+        let proof = map_protection(&point, &mirror, "s").unwrap();
+        assert_eq!(proof["inherited_bytes"], 17);
+        assert_eq!(proof["offsite_until"], 1794700800);
+        assert!(map_protection(&point, &mirror, "different").unwrap()["offsite_until"].is_null());
+        let mut stale = mirror.clone();
+        stale["objects"]["snapshots/different.snap"] =
+            mirror["objects"]["snapshots/s.snap"].clone();
+        assert!(map_protection(&point, &stale, "different").unwrap()["offsite_until"].is_null());
+        stale["last_run"]["verified_maps"]["snapshots/s.snap"] =
+            serde_json::json!("2026-11-16T00:00:00Z");
+        assert!(map_protection(&point, &stale, "s").unwrap()["offsite_until"].is_null());
+        for key in ["ok", "production", "dependency_locks_verified"] {
+            mirror["last_run"][key] = Value::Bool(false);
+            assert!(map_protection(&point, &mirror, "s").unwrap()["offsite_until"].is_null());
+            mirror["last_run"][key] = Value::Bool(true);
+        }
+        mirror["lock"] = serde_json::json!("disabled");
+        assert!(map_protection(&point, &mirror, "s").unwrap()["offsite_until"].is_null());
+        assert!(map_protection(&Value::Null, &mirror, "s").is_none());
     }
 
     #[test]

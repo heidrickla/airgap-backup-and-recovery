@@ -54,6 +54,15 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             crate::act::stream_redacted(&mut options.command(vm)?, log, &sys::cred_values()?)?;
             Ok(format!("engine backup of {vm} finished"))
         }
+        Action::EngineRollup { snapshot, days, .. } => {
+            stream(
+                engine_cmd()?.args(["rollup", snapshot, &days.to_string()]),
+                log,
+            )?;
+            Ok(format!(
+                "Verified {snapshot} locally and retained its full map for at least {days} days from capture. Check the next offsite copy for remote protection."
+            ))
+        }
         Action::EngineVerify { snapshot } => {
             stream(engine_cmd()?.args(["check-restore", snapshot]), log)?;
             Ok(format!(

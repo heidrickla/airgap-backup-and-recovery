@@ -10,6 +10,14 @@ fn workstation_rollup_uses_retention_approval_and_preserves_existing_categories(
     let after = "20261214-013000-0123abcd";
     assert_eq!(category(&operation(Task::Backup {})), None);
     assert_eq!(
+        category(&Action::EngineRollup {
+            snapshot: "20261116-005413_Demo".into(),
+            days: 30,
+            confirm: "20261116-005413_Demo".into()
+        }),
+        Some(Category::Retention)
+    );
+    assert_eq!(
         category(&operation(Task::Full {
             after: after.into(),
             confirmation: after.into()
