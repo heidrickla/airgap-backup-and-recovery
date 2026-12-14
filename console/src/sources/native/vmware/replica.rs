@@ -358,6 +358,7 @@ struct Vm {
     annotation: Option<String>,
     fenced: bool,
     running: bool,
+    clean_power_off: Option<bool>,
     nic: Option<Nic>,
     disks: usize,
 }
@@ -417,6 +418,7 @@ fn inspect_vm(
         "parent",
         "resourcePool",
         "runtime.host",
+        "runtime.cleanPowerOff",
         "runtime.dasVmProtection",
         "parentVApp",
         "config.managedBy",
@@ -497,6 +499,7 @@ fn inspect_vm(
         annotation: props["config.annotation"].as_str().map(str::to_owned),
         fenced,
         running: ready.state == "poweredOn",
+        clean_power_off: props["runtime.cleanPowerOff"].as_bool(),
         nic,
         disks: ready.disks,
     })
@@ -713,6 +716,17 @@ fn transition(
     if requested != owner {
         return Err("VMware replica control requires the pinned operation owner".into());
     }
+    let fencing = matches!(operation, Operation::Fence { .. });
+    let read = || {
+        let vm = read()?;
+        if (fencing || vm.fenced) && !vm.running && vm.clean_power_off == Some(false) {
+            return Err(format!(
+                "VMware reports an unclean shutdown for {}. Recover the guest and shut it down gracefully before resuming.",
+                vm.name
+            ));
+        }
+        Ok(vm)
+    };
     let mut vm = read()?;
     let reference = format!("VirtualMachine:{}", pin.object);
     match operation {
@@ -748,7 +762,7 @@ fn transition(
             if vm.running || !vm.state().isolated {
                 return Err("VMware did not confirm stopped and isolated state".into());
             }
-            if matches!(operation, Operation::Fence { .. }) && !vm.fenced {
+            if fencing && !vm.fenced {
                 write(&[
                     "vm.change",
                     "-vm",

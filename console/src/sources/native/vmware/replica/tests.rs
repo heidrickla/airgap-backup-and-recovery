@@ -31,6 +31,7 @@ fn fixture() -> (SitePin, Vm) {
         annotation: None,
         fenced: false,
         running: false,
+        clean_power_off: None,
         nic: Some(Nic {
             pin: NicPin {
                 name: "ethernet-0".into(),
@@ -155,6 +156,29 @@ fn vmware_replica_fence_requires_manual_shutdown_and_converges() -> Res<()> {
     );
     assert_eq!(f.run(None, fence())?, state);
     assert_eq!(f.writes.borrow().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn vmware_replica_refuses_a_reported_unclean_shutdown_before_fencing_and_on_resume() -> Res<()> {
+    let (site, mut vm) = fixture();
+    let nic = vm.nic.as_mut().unwrap();
+    nic.link = Link::Service;
+    nic.start = true;
+    vm.clean_power_off = Some(false);
+    let fake = FakeVm::new(vm, site)?;
+
+    let result = fake.run(None, Operation::Fence { owner: None });
+    assert!(matches!(result, Err(error) if error.contains("unclean shutdown")));
+    assert!(fake.writes.borrow().is_empty());
+
+    fake.vm.borrow_mut().clean_power_off = Some(true);
+    let fenced = fake.run(None, Operation::Fence { owner: None })?;
+    assert!(fenced.fenced && fenced.isolated && !fenced.running);
+
+    fake.vm.borrow_mut().clean_power_off = Some(false);
+    let result = fake.run(None, Operation::Inspect { owner: None });
+    assert!(matches!(result, Err(error) if error.contains("unclean shutdown")));
     Ok(())
 }
 
