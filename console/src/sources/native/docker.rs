@@ -65,12 +65,17 @@ pub(super) fn capture(target: &Target, bundle: &Path) -> Res<()> {
     header.matches(target.instance.as_deref(), &target.object)
 }
 
+fn check_new_id(id: &str, original: &str) -> Res<()> {
+    if !container_id(id) || id == original {
+        return Err("Docker did not confirm a distinct restored container ID".into());
+    }
+    Ok(())
+}
+
 pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<String> {
     let (alias, subject) = connection(target)?;
     let id = wire::restore(alias, subject, bundle, destination, None)?;
-    if !container_id(&id) || id == target.identity {
-        return Err("Docker did not confirm a distinct restored container ID".into());
-    }
+    check_new_id(&id, &target.identity)?;
     Ok(format!(
         "Restored {destination} ({}). The container is stopped and has no network.",
         &id[..12]
@@ -748,9 +753,7 @@ fn restore_bundle(
             &config,
             "1m",
         )?;
-        if !container_id(&id) || id == subject.identity {
-            return Err("No distinct Docker container ID returned".into());
-        }
+        check_new_id(&id, &subject.identity)?;
         confirm_clone(&Container::open(&id)?, destination, &header, &volumes)?;
         Ok(id)
     })();
@@ -874,6 +877,10 @@ mod tests {
         let id = format!("sha256:{}", "e".repeat(64));
         let parsed = serde_json::from_value::<Created>(json!({"Id":id,"Warnings":[]})).unwrap();
         assert_eq!(parsed.id, id);
+        let original = "1".repeat(64);
+        assert!(check_new_id(&"a".repeat(64), &original).is_ok());
+        assert!(check_new_id(&original, &original).is_err());
+        assert!(check_new_id("truncated", &original).is_err());
         assert!(serde_json::from_str::<Created>(&format!("warning\\n{id}")).is_err());
         assert!(serde_json::from_value::<Created>(json!({"message":id})).is_err());
     }

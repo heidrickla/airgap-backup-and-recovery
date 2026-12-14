@@ -128,6 +128,62 @@ fn isolated_image_preserves_layers_bundle_boundaries_and_both_engine_id_formats(
 }
 
 #[test]
+fn docker_image_slots_are_bounded_to_the_image_and_metadata_limit() -> Res<()> {
+    let f = fixture(|_, _| {});
+    let mut bytes = vec![b' '; METADATA_LIMIT as usize + 1];
+    bytes[0..2].copy_from_slice(b"{}");
+    f.file.write_all_at(&bytes, 0).unwrap();
+    let slot = Member {
+        offset: 0,
+        size: METADATA_LIMIT,
+    };
+    assert_eq!(slot.read(&f.file, None)?, json!({}));
+    let oversized = Member {
+        size: METADATA_LIMIT + 1,
+        ..slot
+    };
+    assert_eq!(oversized.read(&f.file, None).unwrap_err(), INVALID);
+    let small = Member { size: 2, ..slot };
+    assert!(
+        small
+            .write(&f.file, &json!({"too":"large"}), false)
+            .is_err()
+    );
+    assert_eq!(small.read(&f.file, None)?, json!({}));
+
+    let mut file = f.file;
+    let mut tar = tar::Builder::new(Vec::new());
+    append(&mut tar, "first", &[1; 512]);
+    append(&mut tar, "first", b"y");
+    let bytes = tar.into_inner().unwrap();
+    file.write_all_at(&bytes, 0).unwrap();
+    for (boundary, valid) in [(512, false), (1023, false), (1024, true), (2048, false)] {
+        file.rewind().unwrap();
+        assert_eq!(members(&mut file, boundary).is_ok(), valid, "{boundary}");
+    }
+    let mut many = tar::Builder::new(Vec::new());
+    for n in 0..=4096 {
+        append(&mut many, &n.to_string(), b"");
+    }
+    file.write_all_at(&many.into_inner().unwrap(), 0).unwrap();
+    file.rewind().unwrap();
+    assert_eq!(members(&mut file, 4096 * 512)?.len(), 4096);
+    file.rewind().unwrap();
+    assert!(members(&mut file, 4097 * 512).is_err());
+
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Symlink);
+    link.set_link_name("first").unwrap();
+    link.set_path("second").unwrap();
+    link.set_size(0);
+    link.set_cksum();
+    file.write_all_at(link.as_bytes(), 0).unwrap();
+    file.rewind().unwrap();
+    assert!(members(&mut file, 512).is_err());
+    Ok(())
+}
+
+#[test]
 fn unsafe_image_metadata_is_rejected_before_load() -> Res<()> {
     let cases: &[fn(&mut Value, &mut Value)] = &[
         |i, _| i["manifests"] = json!([]),

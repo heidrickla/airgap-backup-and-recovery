@@ -38,8 +38,7 @@ fn members(file: &mut File, size: u64) -> Res<Members> {
         let at = entry.raw_file_position();
         if !entry.header().entry_type().is_file()
             || entries.len() >= 4096
-            || at > size
-            || entry.size() > size - at
+            || at.checked_add(entry.size()).is_none_or(|end| end > size)
         {
             return Err(INVALID.into());
         }
