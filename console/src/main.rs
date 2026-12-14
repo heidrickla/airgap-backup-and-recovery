@@ -13,6 +13,7 @@ mod workstation_progress;
 
 mod act;
 mod alertmail;
+mod approvals;
 mod b2meta;
 mod browse;
 #[path = "../../shared/cloud.rs"]
@@ -35,6 +36,7 @@ mod progress;
 mod ratio;
 mod reconcile;
 mod recovery;
+mod repo_setup;
 #[path = "../../shared/repository.rs"]
 mod repository;
 mod serve;

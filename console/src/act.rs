@@ -41,6 +41,8 @@ pub struct ActResult {
     pub archive: Option<crate::destinations::recovery::Archive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_operation: Option<crate::destinations::recovery::Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_setup: Option<serde_json::Value>,
     /// Refused at validation (bad input or a mistyped confirmation): shown in the log, never
     /// an alert, since nothing ran.
     #[serde(default)]
@@ -167,6 +169,13 @@ pub fn main(id: Option<&String>) -> ExitCode {
 
     let mut inv: Inventory = match crate::inventory::current() {
         Some(i) => i,
+        None if matches!(
+            req.action,
+            Action::ApprovalDecision { .. } | Action::RepositorySetup { .. }
+        ) =>
+        {
+            Inventory::default()
+        }
         None => {
             res.state = "failed".into();
             res.message = "no inventory yet".into();
@@ -175,60 +184,91 @@ pub fn main(id: Option<&String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = match req.validate_current(&mut inv, Path::new(HA_REPO)) {
-        Ok(point) => {
-            res.recovery_point = point;
-            save(&res);
-            execute(&req, &inv, &mut log, &mut res)
+    let mut effective = std::borrow::Cow::Borrowed(&req);
+    let outcome = (|| {
+        res.refused = true;
+        res.recovery_point = req.validate_current(&mut inv, Path::new(HA_REPO))?;
+        if let Action::ApprovalDecision {
+            request,
+            digest,
+            decision,
+        } = &req.action
+        {
+            let Some(mut reviewed) =
+                crate::approvals::decide(&req, request, digest, *decision, now())?
+            else {
+                res.refused = false;
+                return Ok("Request rejected.".into());
+            };
+            reviewed.id.clone_from(&req.id);
+            res.kind = reviewed.action.kind().into();
+            res.summary = reviewed.action.summary();
+            res.archive_operation = reviewed.action.archive_operation();
+            res.recovery_point = reviewed.validate_current(&mut inv, Path::new(HA_REPO))?;
+            log.line(&format!(
+                "Executing reviewed request {request} after approval from {}",
+                req.requested_by
+            ));
+            effective = std::borrow::Cow::Owned(reviewed);
+        } else if crate::approvals::queue(&req, now())? {
+            res.state = "pending-approval".into();
+            res.refused = false;
+            return Ok("Awaiting a different administrator in Configuration > Approvals.".into());
         }
-        Err(e) => {
-            res.refused = true;
-            Err(format!("refused: {e}"))
-        }
-    };
+        res.refused = false;
+        save(&res);
+        execute(&effective, &inv, &mut log, &mut res)
+    })();
     res.finished = Some(now());
     match outcome {
         Ok(msg) => {
-            res.state = "ok".into();
+            if res.state != "pending-approval" {
+                res.state = "ok".into();
+            }
             res.message = msg;
             log.line(&format!("done: {}", res.message));
         }
         Err(e) => {
             res.state = "failed".into();
-            res.message = e;
+            res.message = if res.refused {
+                format!("refused: {e}")
+            } else {
+                e
+            };
             log.line(&format!("failed: {}", res.message));
         }
     }
     save(&res);
     let _ = std::fs::remove_file(format!("{REQUESTS}/{id}.json"));
     // Actions that change what exists are followed by a fresh inventory, so the page shows it.
-    if (res.stage.is_some()
-        || matches!(
-            req.action,
-            Action::Run { .. }
-                | Action::StageVm { .. }
-                | Action::StageVcenter { .. }
-                | Action::Discard { .. }
-                | Action::DeployVm { .. }
-                | Action::Media { .. }
-                | Action::InventoryBackup { .. }
-                | Action::EngineBackup { .. }
-                | Action::EngineMount { .. }
-                | Action::EngineUnmount { .. }
-                | Action::WorkerTest { .. }
-                | Action::EnableCbt { .. }
-                | Action::EngineRestore { .. }
-                | Action::EngineInstant { .. }
-                | Action::EngineInstantKeep { .. }
-                | Action::EngineInstantStop { .. }
-        ))
+    if !res.refused
+        && (res.stage.is_some()
+            || matches!(
+                effective.action,
+                Action::Run { .. }
+                    | Action::StageVm { .. }
+                    | Action::StageVcenter { .. }
+                    | Action::Discard { .. }
+                    | Action::DeployVm { .. }
+                    | Action::Media { .. }
+                    | Action::InventoryBackup { .. }
+                    | Action::EngineBackup { .. }
+                    | Action::EngineMount { .. }
+                    | Action::EngineUnmount { .. }
+                    | Action::WorkerTest { .. }
+                    | Action::EnableCbt { .. }
+                    | Action::EngineRestore { .. }
+                    | Action::EngineInstant { .. }
+                    | Action::EngineInstantKeep { .. }
+                    | Action::EngineInstantStop { .. }
+            ))
         && let Ok(mut c) = cmd("systemctl")
     {
         let _ = c
             .args(["start", "--no-block", "airgap-inventory.service"])
             .status();
     }
-    if res.state == "ok" {
+    if matches!(res.state.as_str(), "ok" | "pending-approval") {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -580,6 +620,23 @@ fn execute(
 ) -> Result<String, String> {
     let id = req.id.as_str();
     match &req.action {
+        Action::ApprovalDecision { .. } => {
+            Err("An approval cannot be executed as an operation.".into())
+        }
+        Action::RepositorySetup {
+            target,
+            prepare,
+            review,
+        } => {
+            let report = crate::repo_setup::run(target, *prepare, review.as_deref())?;
+            res.repository_setup = Some(report);
+            Ok(if *prepare {
+                "Isolated repository prepared and verified."
+            } else {
+                "Read-only repository checks completed."
+            }
+            .into())
+        }
         Action::Protection { task } => task.execute(&req.id, log),
         Action::Destination { task } => task.execute(id, res),
         Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),
@@ -1410,6 +1467,7 @@ mod tests {
         let request = |confirm: &str| Request {
             id: "20250304T235959-a1b2c3".into(),
             requested_by: "t".into(),
+            actor: None,
             requested_at: at,
             action: Action::PushForge {
                 mirror: mirror.into(),

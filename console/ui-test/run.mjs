@@ -24,6 +24,7 @@ import { captureDocs } from "./docs.mjs";
 import { testStagedVm } from "./staged-vm.mjs";
 import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
 import { configurePortable, testPortable, portableRequest } from "./portable.mjs";
+import { repositoryFixture, testRepositorySetup } from "./repo-setup.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -37,11 +38,12 @@ if (!fixture) {
 const assets = assetsArg || path.join(import.meta.dirname, "..", "assets");
 let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
+const repoFixture = repositoryFixture();
 const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("portable.js"), read("workspace.js")].join("\n");
+const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -57,6 +59,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname.startsWith("/api/portable/")) return portableRequest(req, res, url, send);
+  if (url.pathname === "/api/approvals") return send(200, "application/json", JSON.stringify(repoFixture.queue()));
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if (url.pathname === "/api/ha/files" && url.searchParams.has("rev")) {
     return send(200, "application/json", JSON.stringify(["configuration.yaml","automations.yaml"]));
@@ -67,12 +70,16 @@ const server = http.createServer((req, res) => {
     req.on("end",()=>{
       const { action } = JSON.parse(payload);
       posted.push(action);
+      const repositoryAction = repoFixture.action(action);
+      if (repositoryAction) return send(200,"application/json",JSON.stringify({id:repositoryAction,summary:"Repository fixture action"}));
       const id = action.kind === "inventory-probe" ? PROBE_ACTION :
         action.kind === "archive-recovery" ? STAGE_ACTION : "20261117T020000-aaaaaa";
       send(200,"application/json",JSON.stringify({id,summary:"Fixture request"}));
     });
     return;
   }
+  const repositoryResult = url.pathname.startsWith("/api/actions/") && repoFixture.result(url.pathname.split("/")[3]);
+  if (repositoryResult) return send(200,"application/json",JSON.stringify(repositoryResult));
   if(url.pathname==="/api/actions/20261117T020000-aaaaaa") return send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",state:"ok",message:"Imported"}));
   if (url.pathname===`/api/actions/${STAGE_ACTION}`) {
     const op=posted.findLast(a=>a.kind==="archive-recovery").task.op;
@@ -862,6 +869,7 @@ async function main() {
   await testArchive(controls,serve);
   await testWorkspaceAccess(controls);
   await testPortable(controls);
+  await testRepositorySetup(controls,serve,repoFixture);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

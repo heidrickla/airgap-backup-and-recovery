@@ -141,6 +141,7 @@ mod tests {
                 "fixture".into(),
                 Session {
                     user: "operator".into(),
+                    actor: "a".repeat(64),
                     expires: now() + 100,
                 },
             )])),

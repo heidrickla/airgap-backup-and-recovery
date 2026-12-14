@@ -20,6 +20,7 @@ const PENDING_S: i64 = 600;
 #[derive(Clone, Debug)]
 pub struct Session {
     pub user: String,
+    pub actor: String,
     pub expires: i64,
 }
 
@@ -124,11 +125,15 @@ pub fn callback_for<'a>(callbacks: &'a [(String, String)], headers: &HeaderMap) 
 
 /// The signed-in user for this request, if any.
 pub fn user(state: &Shared, headers: &HeaderMap) -> Option<String> {
+    session(state, headers).map(|session| session.user)
+}
+
+pub(super) fn session(state: &Shared, headers: &HeaderMap) -> Option<Session> {
     let id = cookie(headers, SESSION_COOKIE)?;
     let mut s = state.sessions.lock().ok()?;
     let t = now();
     s.retain(|_, v| v.expires > t);
-    s.get(&id).map(|v| v.user.clone())
+    s.get(&id).cloned()
 }
 
 /// curl to the identity provider, its certificate checked against the CA bundle `ca`.
@@ -498,6 +503,13 @@ pub async fn callback(
     let user = info
         .preferred_username
         .or(info.email)
+        .map(|name| {
+            name.chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "unknown".into());
     let sid = random_hex(32);
     if let Ok(mut s) = state.sessions.lock() {
@@ -505,6 +517,10 @@ pub async fn callback(
             sid.clone(),
             Session {
                 user: user.clone(),
+                actor: crate::repository::checksum(
+                    &serde_json::to_vec(&(&state.cfg.issuer, &sub))
+                        .expect("issuer and subject serialize"),
+                ),
                 expires: now() + SESSION_S,
             },
         );

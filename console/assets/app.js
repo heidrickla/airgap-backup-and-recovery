@@ -91,7 +91,7 @@ async function act(action, title, body, expect, labels) {
     }
     if (kind === "protection") jobConfirmCurrent(task);
     const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
-    toast("Started: " + r.summary);
+    toast(r.approval_required ? "Sent for second approval. Open Configuration to review." : "Started: " + r.summary);
     OPEN.add("act:" + r.id);
     load();
   } catch (e) {
@@ -962,7 +962,7 @@ async function runAndWait(action, {active, onStart, location="Archive activity"}
     await sleep(i < 5 ? 800 : 1500);
     if (active && !active()) return null;
     const res = await api(`/api/actions/${encodeURIComponent(r.id)}`);
-    if (res.state === "ok" || res.state === "failed") return res;
+    if (["ok", "failed", "pending-approval"].includes(res.state)) return res;
   }
   throw new Error(onStart ? `Still running. Follow request ${r.id} in ${location}.` : "Still running. See the action log.");
 }

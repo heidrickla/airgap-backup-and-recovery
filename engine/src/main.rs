@@ -38,6 +38,7 @@ mod readiness;
 mod readyfix;
 mod recovery;
 mod remote;
+mod repo_setup;
 #[path = "../../shared/repository.rs"]
 mod repository;
 mod restore;
@@ -63,7 +64,8 @@ airgap-engine init                        create the store key (if absent) and t
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
-airgap-engine archive <test|copy|list|recent|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
+airgap-engine repository-setup keygen KEY | inspect WORKSPACE KEY | prepare WORKSPACE KEY REVIEW | verify WORKSPACE KEY
+airgap-engine archive <test|audit|copy|list|recent|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
 airgap-engine recovery list <stage-id> <offset>
 airgap-engine recovery files <stage-id> <snapshot> <offset>
 airgap-engine recovery verify <stage-id> <snapshot>
@@ -315,6 +317,10 @@ fn dispatch(args: &[String]) -> Res<bool> {
             let result =
                 destinations::command(op, id, rest.first().copied(), rest.get(1).map(Path::new))?;
             println!("{result}");
+            Ok(true)
+        }
+        ("repository-setup", args) => {
+            println!("{}", repo_setup::run(args)?);
             Ok(true)
         }
         ("primary", ["targets"]) => {

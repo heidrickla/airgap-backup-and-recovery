@@ -432,6 +432,7 @@ mod tests {
             id: queued_id.into(),
             requested_at: T - 600,
             requested_by: "fixture-admin".into(),
+            actor: None,
             action: Action::EngineVerify {
                 snapshot: "20261115-100005_Example".into(),
             },

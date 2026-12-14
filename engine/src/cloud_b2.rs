@@ -137,21 +137,26 @@ pub fn run(
     let profile = Profile::read(profile)?;
     if !matches!(
         operation,
-        "test" | "copy" | "list" | "recent" | "status" | "stage"
+        "test" | "audit" | "copy" | "list" | "recent" | "status" | "stage"
     ) || set.is_some_and(|id| !valid_set(id))
         || (matches!(operation, "status" | "stage") && set.is_none())
         || (operation == "stage") != destination.is_some()
-        || (matches!(operation, "test" | "list" | "recent") && set.is_some())
+        || (matches!(operation, "test" | "audit" | "list" | "recent") && set.is_some())
     {
         return Err("invalid B2 archive operation, set or destination".into());
     }
-    let archive = Archive::open(&profile, operation == "copy")?;
+    let archive = Archive::open(
+        &profile,
+        matches!(operation, "copy" | "audit"),
+        operation == "audit",
+    )?;
     match operation {
         "test" => {
             archive.require_lock()?;
             archive.markers(None)?;
             Ok(json!({"status":"available"}))
         }
+        "audit" => archive.audit(),
         "copy" => archive.copy(set),
         "list" | "recent" => Ok(list_reply(archive.markers(None)?, operation == "recent")),
         "status" | "stage" => {
@@ -187,7 +192,7 @@ fn list_reply(markers: BTreeMap<String, Marker>, recent: bool) -> Value {
 }
 
 impl Archive {
-    fn open(profile: &Profile, write: bool) -> Res<Self> {
+    fn open(profile: &Profile, write: bool, audit: bool) -> Res<Self> {
         let vars = util::read_env_file(crate::paths::CREDS_ENV)?;
         let get = |suffix| {
             let name = format!("{}_{suffix}", profile.credential);
@@ -211,6 +216,9 @@ impl Archive {
         let prefix = format!("{}archive-v1/", profile.prefix);
         let account = client.authorize_account()?;
         check_authority(&account, bucket, &prefix, write)?;
+        if audit && !hardened_writer(&account, &profile.prefix, &prefix) {
+            return Err("Use a B2 writer key bound to the archive prefix with only backup and readback capabilities.".into());
+        }
         let identity = sha256_hex(format!("{endpoint}\0{bucket}\0{prefix}").as_bytes());
         Ok(Self {
             client: client.with_pooled_reads(),
@@ -225,6 +233,27 @@ impl Archive {
         } else {
             Err("B2 archive requires an Object Lock bucket with readable lock configuration".into())
         }
+    }
+
+    fn audit(&self) -> Res<Value> {
+        self.require_lock()?;
+        let check = self.client.send(
+            "GET",
+            "",
+            &[
+                ("list-type", "2"),
+                ("prefix", &self.prefix),
+                ("max-keys", "1"),
+            ],
+            &[],
+            Body::Empty,
+        )?;
+        require_status(&check, 200, "read archive prefix")?;
+        Ok(json!({
+            "object_lock_enabled": true, "restricted_writer_credential": true, "read_access": true,
+            "configured_mode": "COMPLIANCE", "minimum_retention_days": COMMIT_DAYS,
+            "target_retention_days": OBJECT_DAYS, "object_retention_verified": false,
+        }))
     }
 
     fn key(&self, sha256: &str) -> String {
@@ -678,11 +707,42 @@ fn compliance(until: u64) -> [(String, String); 2] {
     ]
 }
 
-fn check_authority(account: &Value, bucket: &str, prefix: &str, write: bool) -> Res<()> {
-    let allowed = account
+fn allowed(account: &Value) -> &Value {
+    account
         .pointer("/apiInfo/storageApi/allowed")
-        .filter(|v| v.is_object())
-        .unwrap_or(&account["allowed"]);
+        .filter(|value| value.is_object())
+        .unwrap_or(&account["allowed"])
+}
+
+fn hardened_writer(account: &Value, profile_prefix: &str, archive_prefix: &str) -> bool {
+    const WRITER_CAPABILITIES: &[&str] = &[
+        "listBuckets",
+        "listAllBucketNames",
+        "readBuckets",
+        "readBucketEncryption",
+        "readBucketRetentions",
+        "listFiles",
+        "readFiles",
+        "writeFiles",
+        "readFileRetentions",
+        "writeFileRetentions",
+    ];
+    let scope = allowed(account);
+    if !scope["capabilities"].as_array().is_some_and(|caps| {
+        caps.iter().all(|cap| {
+            cap.as_str()
+                .is_some_and(|cap| WRITER_CAPABILITIES.contains(&cap))
+        })
+    }) {
+        return false;
+    }
+    allowed(account)["namePrefix"]
+        .as_str()
+        .is_some_and(|bound| bound.starts_with(profile_prefix) && archive_prefix.starts_with(bound))
+}
+
+fn check_authority(account: &Value, bucket: &str, prefix: &str, write: bool) -> Res<()> {
+    let allowed = allowed(account);
     let buckets = allowed["buckets"]
         .as_array()
         .ok_or("B2 archive credential has no restricted bucket list")?;
@@ -1163,13 +1223,78 @@ mod tests {
             "capabilities":["readFiles","listFiles","readFileRetentions","writeFiles","writeFileRetentions"]
         }}}});
         assert!(check_authority(&reply, "fixture", "archive/archive-v1/", true).is_ok());
+        assert!(hardened_writer(&reply, "archive/", "archive/archive-v1/"));
         assert!(check_authority(&reply, "elsewhere", "archive/archive-v1/", true).is_err());
         assert!(check_authority(&reply, "fixture", "outside/archive-v1/", true).is_err());
+        assert!(!hardened_writer(
+            &reply,
+            "archive/tenant/",
+            "archive/tenant/archive-v1/"
+        ));
         reply["apiInfo"]["storageApi"]["allowed"]["capabilities"]
             .as_array_mut()
             .unwrap()
             .push(json!("deleteFiles"));
         assert!(check_authority(&reply, "fixture", "archive/archive-v1/", false).is_err());
+        assert!(!hardened_writer(&reply, "archive/", "archive/archive-v1/"));
+    }
+
+    #[test]
+    fn retention_audit_only_reads_bucket_lock_and_one_prefix_page() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (query, body) in [
+                (
+                    "object-lock=",
+                    "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+                ),
+                (
+                    "max-keys=1",
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut request = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET ") && line.contains(query), "{line}");
+                if query == "max-keys=1" {
+                    assert!(line.contains("prefix=fixture%2Farchive-v1%2F"), "{line}");
+                }
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let archive = Archive {
+            client: Client::new(&endpoint, "fixture-bucket", "fixture-key", "fixture-secret")
+                .unwrap(),
+            prefix: "fixture/archive-v1/".into(),
+            cache: PathBuf::new(),
+        };
+        let report = archive.audit().unwrap();
+        server.join().unwrap();
+        assert_eq!(report["object_lock_enabled"], true);
+        assert_eq!(report["object_retention_verified"], false);
+        assert_eq!(report["minimum_retention_days"], COMMIT_DAYS);
     }
 
     #[test]

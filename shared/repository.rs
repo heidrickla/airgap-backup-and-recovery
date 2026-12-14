@@ -162,7 +162,13 @@ fn unescape(s: &str) -> Option<String> {
     (!out.chars().any(char::is_control)).then_some(out)
 }
 
-fn parse_targets(text: &str) -> Vec<Target> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Purpose {
+    Primary,
+    Setup,
+}
+
+fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
     let mut targets = Vec::new();
     for line in text.lines() {
         let Some((info, fs)) = line.split_once(" - ") else {
@@ -196,6 +202,14 @@ fn parse_targets(text: &str) -> Vec<Target> {
         {
             let id = checksum(format!("{kind}\0{source}\0{}", target.display()).as_bytes());
             (id, target.join("airgap-store"))
+        } else if purpose == Purpose::Setup
+            && (target.starts_with("/mnt") || target.starts_with("/srv"))
+            && target != Path::new("/mnt")
+            && target != Path::new("/srv")
+            && matches!(kind, "ext4" | "xfs" | "btrfs" | "zfs")
+        {
+            let id = checksum(format!("setup\0{kind}\0{source}\0{}", target.display()).as_bytes());
+            (id, target.join("airgap-repository-setup"))
         } else {
             continue;
         };
@@ -211,13 +225,13 @@ fn parse_targets(text: &str) -> Vec<Target> {
     targets
 }
 
-fn mounts() -> Result<Vec<Target>> {
+fn mounts(purpose: Purpose) -> Result<Vec<Target>> {
     let content =
         fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("read mount table: {e}"))?;
-    Ok(parse_targets(&content))
+    Ok(parse_targets(&content, purpose))
 }
 
-fn mount_id(fd: i32) -> Result<String> {
+pub(crate) fn mount_id(fd: i32) -> Result<String> {
     fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
         .map_err(|e| e.to_string())?
         .lines()
@@ -248,6 +262,10 @@ impl Target {
         if !self.writable {
             return Err("the primary target is mounted read-only".into());
         }
+        self.pin_for_inspection()
+    }
+
+    pub fn pin_for_inspection(&self) -> Result<Pinned> {
         let file = open_directory(&self.mount, &self.mount, Some(&self.mount_id))?;
         Ok(Pinned {
             file: Some(file),
@@ -258,13 +276,17 @@ impl Target {
 }
 
 pub(crate) fn find(id: &str) -> Result<Target> {
-    let found = mounts()?;
+    find_for(id, Purpose::Primary)
+}
+
+pub(crate) fn find_for(id: &str, purpose: Purpose) -> Result<Target> {
+    let found = mounts(purpose)?;
     let mut matching = found.into_iter().filter(|item| item.id == id);
     let target = matching
         .next()
-        .ok_or("the selected primary target is not mounted")?;
+        .ok_or("the selected storage target is not mounted")?;
     if matching.next().is_some() {
-        return Err("the selected primary target has overlapping mounts".into());
+        return Err("the selected storage target has overlapping mounts".into());
     }
     Ok(target)
 }
@@ -313,7 +335,7 @@ pub fn root() -> Result<PathBuf> {
 pub fn choices() -> Result<Value> {
     let selection = selection()?;
     let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
-    let candidates = mounts()?;
+    let candidates = mounts(Purpose::Primary)?;
     let active = pin_active();
     let mut targets = vec![];
     for target in &candidates {
@@ -335,7 +357,20 @@ pub fn choices() -> Result<Value> {
     {
         targets.push(json!({"id": s.id, "label": "Selected network storage", "path": configured_path()?, "kind": "network", "available": false}));
     }
-    Ok(json!({"current": current, "targets": targets, "error": active.err()}))
+    let setup_targets: Vec<_> = mounts(Purpose::Setup)?
+        .into_iter()
+        .map(|target| {
+            let label = format!(
+                "{} at {}",
+                target.kind.to_uppercase(),
+                target.mount.display()
+            );
+            json!({"id":target.id, "label":label, "writable":target.writable})
+        })
+        .collect();
+    Ok(
+        json!({"current": current, "targets": targets, "setup_targets": setup_targets, "error": active.err()}),
+    )
 }
 
 #[cfg(test)]
@@ -347,16 +382,25 @@ mod tests {
         let nfs = "31 12 0:45 / /mnt/My\\040Backup rw - nfs4 vault.example:/export rw,vers=4.2";
         let smb = "40 12 0:47 / /mnt/smb rw - cifs //remote/data rw,username=very-secret";
         let other = "50 12 8:7 / /mnt/usb rw - ext4 /dev/sdd rw";
-        let first = parse_targets(&format!("{nfs}\n{smb}\n{other}"));
+        let parts = format!("{nfs}\n{smb}\n{other}");
+        let first = parse_targets(&parts, Purpose::Primary);
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].base, Path::new("/mnt/My Backup/airgap-store"));
         assert_eq!(
             first[0].id,
-            parse_targets(&nfs.replace("31 12", "99 12"))[0].id
+            parse_targets(&nfs.replace("31 12", "99 12"), Purpose::Primary)[0].id
         );
         assert_ne!(
             first[0].id,
-            parse_targets(&nfs.replace("vault.example", "another.example"))[0].id
+            parse_targets(
+                &nfs.replace("vault.example", "another.example"),
+                Purpose::Primary
+            )[0]
+            .id
         );
+        let setup = parse_targets(&parts, Purpose::Setup);
+        assert_eq!(setup.len(), 3);
+        assert_eq!(setup[2].mount, Path::new("/mnt/usb"));
+        assert_eq!(setup[2].base, Path::new("/mnt/usb/airgap-repository-setup"));
     }
 }

@@ -687,7 +687,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 <section id="v-jobs" class="infra" aria-label="Backup jobs" hidden><div id="jobs-root"></div></section>
 <section id="v-configuration" class="infra" aria-labelledby="portable-heading" hidden>
   <div class="infra-top">
-    <div><h1 id="portable-heading">Configuration</h1><p>Move site settings, inventory, backup jobs and schedules to another server.</p></div>
+    <div><h1 id="portable-heading">Configuration</h1><p>Set up repository storage, review approvals and move settings between servers.</p></div>
   </div>
   <div class="portable-layout">
     <section class="ir-panel portable-panel" aria-labelledby="portable-export-heading">
@@ -728,6 +728,37 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
         </details>
         <button type="button" id="portable-prepare">Prepare recovery files</button>
       </section>
+    </section>
+  </div>
+  <div class="portable-layout repo-setup-layout">
+    <section class="ir-panel portable-panel" aria-labelledby="repo-setup-heading">
+      <h2 id="repo-setup-heading">Repository setup</h2>
+      <p>Inspect a mounted workspace or audit a registered B2 archive. Preparing a workspace creates a separate repository for verification.</p>
+      <details>
+        <summary>Before inspecting a mounted workspace</summary>
+        <p>Use the dedicated <code>airgap-repo</code> account and a private <code>airgap-repository-setup</code> directory on the selected mount. Install its recovery key at <code>/var/lib/airgap-repo/setup.key</code> on a different filesystem.</p>
+      </details>
+      <form id="repo-setup-form" aria-labelledby="repo-setup-heading" method="post" action="/api/actions">
+        <fieldset>
+          <legend class="portable-visually-hidden">Repository target</legend>
+          <label for="repo-setup-target">Storage target</label>
+          <select id="repo-setup-target" name="target" required><option value="">Choose storage</option></select>
+          <button type="submit" class="g">Inspect storage</button>
+        </fieldset>
+      </form>
+      <p id="repo-setup-status" role="status"></p>
+      <section id="repo-setup-report" aria-labelledby="repo-setup-report-heading" hidden>
+        <h3 id="repo-setup-report-heading" tabindex="-1">Setup checks</h3>
+        <dl id="repo-setup-facts"></dl>
+        <button type="button" id="repo-setup-prepare" hidden>Prepare isolated repository</button>
+      </section>
+    </section>
+    <section class="ir-panel portable-panel" aria-labelledby="approval-heading">
+      <h2 id="approval-heading">Approvals</h2>
+      <p id="approval-policy"></p>
+      <button type="button" class="g" id="approval-refresh">Refresh requests</button>
+      <p id="approval-status" role="status"></p>
+      <div id="approval-requests"></div>
     </section>
   </div>
 </section>

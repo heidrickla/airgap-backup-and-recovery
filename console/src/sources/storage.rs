@@ -175,6 +175,10 @@ impl Change {
             self.source
         )
     }
+    pub(crate) fn changes_identity(&self) -> bool {
+        !self.expected.is_empty()
+    }
+
     fn intent(&self, s: &Source) -> Res<Target> {
         let o = s.objects.first().ok_or("No storage object")?;
         let active = s.storage.as_ref().ok_or("Expected a registered volume")?;

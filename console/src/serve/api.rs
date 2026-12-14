@@ -970,6 +970,7 @@ pub async fn actions(State(state): State<Shared>, headers: HeaderMap) -> Respons
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewAction {
     action: Action,
 }
@@ -1018,6 +1019,7 @@ pub async fn create_action(
         id: new_id(t),
         requested_by: who,
         requested_at: t,
+        actor: auth::session(&state, &headers).map(|session| session.actor),
         action: n.action,
     };
     let req = match blocking_read(move || {
@@ -1029,6 +1031,10 @@ pub async fn create_action(
     {
         Ok(req) => req,
         Err(e) => return bad(e),
+    };
+    let approval_required = match crate::approvals::required(&req.action) {
+        Ok(required) => required,
+        Err(error) => return bad(error),
     };
     let path = format!("{REQUESTS}/{}.json", req.id);
     let write = std::fs::OpenOptions::new()
@@ -1060,7 +1066,17 @@ pub async fn create_action(
         req.action.summary(),
         req.requested_by
     );
-    Json(json!({"id": req.id, "summary": req.action.summary()})).into_response()
+    Json(json!({"id": req.id, "summary": req.action.summary(), "approval_required": approval_required})).into_response()
+}
+
+pub async fn approvals(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some(session) = auth::session(&state, &headers) else {
+        return unauthorized();
+    };
+    match blocking_read(move || crate::approvals::list(&session.actor, now())).await {
+        Ok(queue) => Json(queue).into_response(),
+        Err(error) => bad(error),
+    }
 }
 
 pub async fn refresh(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -1090,7 +1106,7 @@ pub async fn action_result(
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ActResult>(&bytes).ok())
-        .filter(|r| r.id == id && matches!(r.state.as_str(), "ok" | "failed"));
+        .filter(|r| r.id == id && matches!(r.state.as_str(), "ok" | "failed" | "pending-approval"));
     let result = match completed {
         Some(r) => Some(r),
         None => settled_actions().await.into_iter().find(|r| r.id == id),

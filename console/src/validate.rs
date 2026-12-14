@@ -68,6 +68,16 @@ pub const RUNNABLE_JOBS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
+    ApprovalDecision {
+        request: String,
+        digest: String,
+        decision: crate::approvals::Decision,
+    },
+    RepositorySetup {
+        target: String,
+        prepare: bool,
+        review: Option<String>,
+    },
     ArchiveRecovery {
         stage: String,
         task: crate::destinations::recovery::Task,
@@ -273,6 +283,8 @@ pub struct Request {
     pub id: String,
     pub requested_by: String,
     pub requested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     pub action: Action,
 }
 
@@ -358,6 +370,8 @@ impl Action {
 
     pub fn kind(&self) -> &'static str {
         match self {
+            Action::ApprovalDecision { .. } => "approval-decision",
+            Action::RepositorySetup { .. } => "repository-setup",
             Action::ArchiveRecovery { .. } => "archive-recovery",
             Action::Destination { .. } => "destination",
             Action::Protection { .. } => "protection",
@@ -421,6 +435,17 @@ impl Action {
     /// A short line for the action log.
     pub fn summary(&self) -> String {
         match self {
+            Action::ApprovalDecision {
+                request, decision, ..
+            } => format!("{decision:?} request {request}"),
+            Action::RepositorySetup {
+                target, prepare, ..
+            } => {
+                format!(
+                    "{} isolated repository on {target}",
+                    if *prepare { "prepare" } else { "inspect" }
+                )
+            }
             Action::ArchiveRecovery { stage, task } => task.summary(stage),
             Action::Destination { task } => task.summary(),
             Action::Protection { task } => task.summary(),
@@ -752,6 +777,24 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Ok(())
     };
     match &r.action {
+        Action::ApprovalDecision {
+            request, digest, ..
+        } => {
+            if !id_ok(request) || !crate::approvals::digest_ok(digest) {
+                return Err("Invalid approval target or digest.".into());
+            }
+            Ok(())
+        }
+        Action::RepositorySetup {
+            target,
+            prepare,
+            review,
+        } => {
+            if !crate::repo_setup::valid(target, *prepare, review.as_deref()) {
+                return Err("Select a repository target and review it before preparing.".into());
+            }
+            Ok(())
+        }
         Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
         Action::Protection { task } => task.validate(),
@@ -1025,6 +1068,7 @@ mod tests {
         Request {
             id: "20261115T231500-a1b2c3".into(),
             requested_by: "t".into(),
+            actor: None,
             requested_at: crate::timefmt::now(),
             action: a,
         }

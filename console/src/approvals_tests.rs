@@ -1,0 +1,316 @@
+use super::*;
+use crate::{destinations, maintenance, testdir::TempDir};
+use std::{
+    os::unix::fs::{PermissionsExt, symlink},
+    sync::{Arc, Barrier},
+};
+
+const ORIGINAL: &str = "20261214T120100-abcdef";
+const SECOND: &str = "20261214T120200-abcdee";
+const THIRD: &str = "20261214T120300-abcddd";
+const NOW: i64 = 1_800_000;
+
+fn policy() -> Policy {
+    Policy {
+        require: BTreeSet::from([Category::Repository]),
+        window_minutes: 30,
+    }
+}
+
+fn stage() -> Action {
+    Action::RepositorySetup {
+        target: "local".into(),
+        prepare: true,
+        review: Some("c".repeat(64)),
+    }
+}
+
+fn request(id: &str, actor: char, action: Action) -> Request {
+    Request {
+        id: id.into(),
+        requested_by: "Test administrator".into(),
+        requested_at: NOW,
+        actor: Some(actor.to_string().repeat(64)),
+        action,
+    }
+}
+
+fn ledger(root: &Path) -> Store {
+    Store {
+        path: root.join("ledger"),
+        owner: unsafe { libc::geteuid() },
+        group: None,
+    }
+}
+
+fn review(id: &str, actor: char, digest: &str) -> Request {
+    request(
+        id,
+        actor,
+        Action::ApprovalDecision {
+            request: ORIGINAL.into(),
+            digest: digest.into(),
+            decision: Decision::Approve,
+        },
+    )
+}
+
+#[test]
+fn review_uses_verified_subject_and_exact_request_and_survives_reopening() {
+    let root = TempDir::new("approvals-durable");
+    let original = request(ORIGINAL, 'a', stage());
+    let expected = fingerprint(&original).unwrap();
+    ledger(&root).queue(&original, &policy(), NOW).unwrap();
+    let reopened = ledger(&root);
+    let mut renamed = review(SECOND, 'a', &expected);
+    renamed.requested_by = "Renamed test account".into();
+    assert!(
+        reopened
+            .decide(
+                &policy(),
+                &renamed,
+                ORIGINAL,
+                &expected,
+                Decision::Approve,
+                NOW + 1
+            )
+            .err()
+            .unwrap()
+            .contains("different administrator")
+    );
+    let independent = review(SECOND, 'b', &expected);
+    assert!(
+        reopened
+            .decide(
+                &policy(),
+                &independent,
+                ORIGINAL,
+                &"e".repeat(64),
+                Decision::Approve,
+                NOW + 2
+            )
+            .err()
+            .unwrap()
+            .contains("request changed")
+    );
+    let approved = reopened
+        .decide(
+            &policy(),
+            &independent,
+            ORIGINAL,
+            &expected,
+            Decision::Approve,
+            NOW + 3,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(approved.action, original.action);
+    assert_eq!(approved.requested_at, original.requested_at);
+    let record = ledger(&root).record(ORIGINAL).unwrap().unwrap();
+    assert_eq!(record.status(NOW + 4), Status::Approved);
+    assert_eq!(record.decision.unwrap().receipt, SECOND);
+    assert!(
+        ledger(&root)
+            .decide(
+                &policy(),
+                &independent,
+                ORIGINAL,
+                &expected,
+                Decision::Approve,
+                NOW + 5
+            )
+            .is_err()
+    );
+    assert!(ledger(&root).queue(&original, &policy(), NOW + 5).is_err());
+}
+
+#[test]
+fn unavailable_subject_expiry_policy_changes_and_rejection_fail_closed() {
+    let root = TempDir::new("approvals-refused");
+    let store = ledger(&root);
+    let mut original = request(ORIGINAL, 'a', stage());
+    original.actor = None;
+    assert!(store.queue(&original, &policy(), NOW).is_err());
+    original.actor = Some("a".repeat(64));
+    let digest = fingerprint(&original).unwrap();
+    store.queue(&original, &policy(), NOW).unwrap();
+    let independent = review(SECOND, 'b', &digest);
+    assert!(
+        store
+            .decide(
+                &policy(),
+                &independent,
+                ORIGINAL,
+                &digest,
+                Decision::Approve,
+                NOW - 1
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .decide(
+                &policy(),
+                &independent,
+                ORIGINAL,
+                &digest,
+                Decision::Approve,
+                NOW + 1800
+            )
+            .is_err()
+    );
+    let changed_policy = Policy {
+        window_minutes: 15,
+        ..policy()
+    };
+    assert!(
+        store
+            .decide(
+                &changed_policy,
+                &independent,
+                ORIGINAL,
+                &digest,
+                Decision::Approve,
+                NOW + 1
+            )
+            .err()
+            .unwrap()
+            .contains("policy changed")
+    );
+    assert!(
+        store
+            .decide(
+                &changed_policy,
+                &independent,
+                ORIGINAL,
+                &digest,
+                Decision::Reject,
+                NOW + 2
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .decide(
+                &policy(),
+                &independent,
+                ORIGINAL,
+                &digest,
+                Decision::Approve,
+                NOW + 3
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store.record(ORIGINAL).unwrap().unwrap().status(NOW + 3),
+        Status::Rejected
+    );
+}
+
+#[test]
+fn concurrent_approvers_consume_once_and_changed_records_are_refused() {
+    let root = TempDir::new("approvals-race");
+    let store = ledger(&root);
+    let original = request(ORIGINAL, 'a', stage());
+    let digest = fingerprint(&original).unwrap();
+    store.queue(&original, &policy(), NOW).unwrap();
+    let ready = Arc::new(Barrier::new(2));
+    let successes = std::thread::scope(|group| {
+        let handles: Vec<_> = [(SECOND, 'b'), (THIRD, 'd')]
+            .into_iter()
+            .map(|(id, actor)| {
+                let ready = ready.clone();
+                let digest = &digest;
+                let store = &store;
+                group.spawn(move || {
+                    ready.wait();
+                    store
+                        .decide(
+                            &policy(),
+                            &review(id, actor, digest),
+                            ORIGINAL,
+                            digest,
+                            Decision::Approve,
+                            NOW + 1,
+                        )
+                        .is_ok_and(|released| released.is_some())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|released| *released)
+            .count()
+    });
+    assert_eq!(successes, 1);
+    let path = store.path.join(format!("{ORIGINAL}.json"));
+    let mut changed: Record = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    changed.request.action = Action::Maintenance {
+        task: maintenance::Task::StoreInit {},
+        confirm: String::new(),
+    };
+    fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(store.record(ORIGINAL).is_err());
+    let policy_path = root.join("policy.json");
+    fs::write(&policy_path, "{}").unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(read::<Policy>(&policy_path, store.owner).is_err());
+    let alias = root.join("policy-alias.json");
+    symlink(&policy_path, &alias).unwrap();
+    assert!(read::<Policy>(&alias, store.owner).is_err());
+}
+
+#[test]
+fn protected_alternatives_share_policy_and_probes_are_read_only() {
+    let action: Action = serde_json::from_value(serde_json::json!({
+        "kind":"storage-change", "change":{"source":ORIGINAL,"revision":"r","target":"volume2"}
+    }))
+    .unwrap();
+    assert_eq!(category(&action), None);
+    let requested_change: Action = serde_json::from_value(serde_json::json!({
+        "kind":"storage-change", "change":{"source":ORIGINAL,"revision":"r","target":"volume2","expected":"v","confirm":"Volume"}
+    })).unwrap();
+    assert_eq!(category(&requested_change), Some(Category::Repository));
+    assert_eq!(category(&stage()), Some(Category::Repository));
+    assert_eq!(
+        category(&Action::Destination {
+            task: destinations::Task::Primary {
+                revision: "revision".into(),
+                id: "local".into(),
+                confirm: "Local".into()
+            }
+        }),
+        Some(Category::Repository)
+    );
+    assert_eq!(
+        category(&Action::Maintenance {
+            task: maintenance::Task::StoreInit {},
+            confirm: String::new()
+        }),
+        Some(Category::Repository)
+    );
+    assert_eq!(
+        category(&Action::Maintenance {
+            task: maintenance::Task::StoreGc {},
+            confirm: String::new()
+        }),
+        Some(Category::Retention)
+    );
+    assert_eq!(
+        category(&Action::Maintenance {
+            task: maintenance::Task::StoreVerify {},
+            confirm: String::new()
+        }),
+        None
+    );
+    assert_eq!(
+        category(&Action::RepositorySetup {
+            target: "local".into(),
+            prepare: false,
+            review: None
+        }),
+        None
+    );
+}

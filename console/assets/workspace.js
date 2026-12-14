@@ -54,7 +54,9 @@ function currentRoute() {
 function setView(v, panel="summary") {
   dismissRowActionMenu();
   closeNavigation();
+  const previous = W.view;
   W.view = v;
+  if (v === "configuration" && previous !== v) refreshApprovalQueue();
   document.body.dataset.view = v;
   const home = v === "home";
   $("dashboard").hidden = !home;
@@ -173,6 +175,7 @@ function renderWorkspace(d) {
   else if (W.view === "restore") renderRestore(d);
   else if (W.view === "backblaze") renderBackblaze(d);
   else if (W.view === "points") renderPoints(d);
+  else if (W.view === "configuration") renderRepositoryTargets(d);
 }
 
 const CBT_HELP = "Changed block tracking (CBT) tracks disk changes for incremental backups. Quiescing asks the guest to flush writes before a snapshot.";

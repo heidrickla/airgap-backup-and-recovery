@@ -616,6 +616,7 @@ mod tests {
                 id: ID.into(),
                 action,
                 requested_by: "test".into(),
+                actor: None,
                 requested_at: 1,
             }
         };

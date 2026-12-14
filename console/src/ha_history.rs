@@ -252,6 +252,7 @@ mod tests {
         let request = |rev: &str, path: &str, confirm: &str| Request {
             id: "20261213T010000-000001".into(),
             requested_by: "local-test".into(),
+            actor: None,
             requested_at: 1,
             action: Action::HaRollback {
                 rev: rev.into(),

@@ -53,3 +53,31 @@
 #portable-preview details {
   margin-bottom: 1rem;
 }
+
+.repo-setup-layout {
+  margin-top: 1rem;
+}
+
+#repo-setup-facts {
+  display: grid;
+  grid-template-columns: minmax(0, 11rem) 1fr;
+  gap: .45rem .8rem;
+}
+
+#repo-setup-facts dd {
+  margin: 0;
+}
+
+#approval-requests details {
+  border-top: 1px solid var(--line);
+  margin-top: .7rem;
+  padding-top: .7rem;
+}
+
+#approval-requests details p {
+  margin-block: .4rem;
+}
+
+#approval-requests button + button {
+  margin-inline-start: .5rem;
+}

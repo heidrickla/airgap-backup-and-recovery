@@ -172,7 +172,7 @@ function renderOperationTasks(anchor) {
 
 function opActionState(action) {
   if (action.state==="ok") return /queued|requested|submitted/i.test(action.message) ? "Accepted" : "Completed";
-  return ({queued:"Queued",running:"Running",failed:"Failed"})[action.state] || action.state;
+  return ({queued:"Queued",running:"Running",failed:"Failed","pending-approval":"Awaiting approval"})[action.state] || action.state;
 }
 
 async function operationLog(details) {
