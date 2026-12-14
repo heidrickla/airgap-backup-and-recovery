@@ -444,6 +444,40 @@ mod tests {
     }
 
     #[test]
+    fn upload_trial_accepts_the_exact_minimum_verified_rate() {
+        let mut run = Timeline::new();
+        assert_eq!(
+            run.window(20),
+            Some("measuring additional upload concurrency")
+        );
+        assert_eq!(run.workers(), 3);
+        // Each batch takes two seconds, making the baseline 10 MiB/s and the trial 11 MiB/s.
+        assert_eq!(run.window(22), None);
+        assert_eq!(run.workers(), 3);
+    }
+
+    #[test]
+    fn falling_throughput_cannot_remove_the_last_upload_worker() {
+        let mut run = Timeline::new();
+        assert_eq!(
+            run.sample(2, 16, true, CLEAN),
+            Some("storage request retried")
+        );
+        assert_eq!(run.workers(), 1);
+        let busy = Load {
+            cpu_busy: Some(80.0),
+            ..CLEAN
+        };
+        // The first window establishes 8 MiB/s after cooldown. The second falls to 2 MiB/s.
+        for mib in [80, 20] {
+            for _ in 0..PROBE_BATCHES {
+                assert_eq!(run.sample(10, mib, false, busy), None);
+            }
+            assert_eq!(run.workers(), 1);
+        }
+    }
+
+    #[test]
     fn upload_limits_apply_at_once_and_fixed_jobs_still_bypass_autotuning() {
         for (load, retried, reason) in [
             (CLEAN, true, "storage request retried"),
