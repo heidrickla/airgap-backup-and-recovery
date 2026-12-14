@@ -2,7 +2,7 @@
 
 This guide compares administrator workflows in Airgap with [Veeam Backup & Replication 13](https://helpcenter.veeam.com/docs/vbr/userguide/workloads.html) and [NAKIVO Backup & Replication](https://helpcenter.nakivo.com/User-Guide/Content/Deployment/System-Requirements/Supported-Platforms.htm). The vendor links describe supported configurations. Availability varies with the platform, product version and license. Airgap runs independently of both products.
 
-“Coming soon” identifies planned Airgap work. These entries have no release date. Base a deployment on the capabilities listed as available today.
+The source build includes changes newer than the published package. Verify your installed build and the prerequisites for each workflow.
 
 ## Day-to-day administration
 
@@ -50,10 +50,11 @@ These workflows are available in this checkout. The v0.1.1 package predates them
 | [Coordinated VM snapshots](PROXMOX-STORAGE.md) | On Proxmox VE, capture a QEMU VM’s configuration and supported Ceph RBD, LVM-thin and ZFS disks together. A running guest needs the guest agent for freeze and thaw. | Backup from storage snapshots in [Veeam](https://helpcenter.veeam.com/docs/vbr/userguide/backup_from_storage_snapshots.html) and [NAKIVO](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Backup-from-Storage-Snapshots.htm) |
 | [Placement and capacity](REPOSITORY-CAPACITY.md) | Add up to 16 extra filesystems to one working repository. Place new packs by free space after reserves, pause writes and forecast backup days from measured growth. | [Veeam scale-out](https://helpcenter.veeam.com/docs/vbr/userguide/backup_repository_sobr.html) and [NAKIVO federated repositories](https://helpcenter.nakivo.com/User-Guide/Content/Deployment/Architecture/Federated-Repository.htm) |
 | [Application recovery](APPLICATION-RECOVERY.md) | Open a SQLite database and its matching write-ahead log from one recovery point. Export selected rows to a verified, separate database. | [Veeam Explorers](https://helpcenter.veeam.com/docs/vbr/userguide/restore_veeam_explorers.html) and [NAKIVO Exchange objects](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Granular-Recovery/Object-Recovery-for-Microsoft-Exchange/Object-Recovery-for-Microsoft-Exchange.htm) |
-| [Replication and failback](REPLICATION.md) | Prepare a full Proxmox VE QEMU replica, drill offline, cut over with the origin stopped and bring changes back to a fresh VMID. Both sites must be reachable. | VMware failback in [Veeam](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) and [NAKIVO](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
+| [Synthetic fulls](SYNTHETIC-FULLS.md) | Each point contains a complete recovery map. Extend existing VM or workstation protection without another source read. | [Veeam synthetic full backups](https://helpcenter.veeam.com/docs/vbr/userguide/synthetic_full_hiw.html) |
+| [Replication and failback](REPLICATION.md) | Prepare a Proxmox VE QEMU or supported VMware replica, drill in isolation, perform a planned cutover and return changes to a fresh VM. Both sites must be reachable. | VMware failback in [Veeam](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) and [NAKIVO](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
 
-## Coming soon
+## Scope and deployment
 
-VMware replica failback remains planned. Proxmox replication currently uses full copies and operator-approved cutovers. Application recovery currently covers SQLite exports. Check the linked guides for storage, guest and receiver prerequisites before enabling a job.
+Replica cutover and return use full copies and coordinated guest shutdowns. The VMware path supports two separately enrolled standalone hosts, either direct or managed by vCenter outside a cluster. See [VMware prerequisites and test scope](REPLICATION.md#vmware-vsphere). Application recovery covers SQLite exports. Check the guides for storage, guest and receiver prerequisites before enabling a job.
 
 Keep a recoverable copy of your repository key, site configuration and service definitions separate from the backup server. The [setup guide](SETUP.md) lists the files and dependencies.

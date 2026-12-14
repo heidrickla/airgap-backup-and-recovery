@@ -72,8 +72,8 @@ In the source build, [add backup volumes and forecast capacity](docs/REPOSITORY-
 | Start a VM from backup | [Isolated instant recovery](docs/ENGINE.md#instant-recovery) | [Instant Recovery](https://helpcenter.veeam.com/docs/vbr/userguide/instant_recovery.html) | [Flash Boot](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Instant-VM-Recovery-Flash-Boot.htm) |
 | Proxmox VE | [Native VM and container recovery](docs/NATIVE.md) in source. | [Native VM backup](https://helpcenter.veeam.com/docs/vbr/userguide/proxmox_ve.html) | [Native VM backup](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Proxmox-VE-Backup.htm) |
 | Enroll new VMs by rule | [Preview vCenter folders, clusters and tags](docs/MEMBERSHIP.md) in source. | [Folders, clusters and tags](https://helpcenter.veeam.com/docs/vbr/userguide/backup_job_vms_vm.html) | [Policy rules](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Policy-Based-Data-Protection.htm) |
-| Replica failback | [Planned cutover and return on Proxmox VE](docs/REPLICATION.md) in source. Coming soon for VMware. | [Failback](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) | [VMware failback](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
+| Replica failback | [Planned cutover and return with changes](docs/REPLICATION.md) for Proxmox VE and supported VMware guests in source. | [Failback](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) | [VMware failback](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
 
-“Coming soon” means planned, with no release date. [Compare backup and recovery workflows and provider requirements](docs/COMPARISON.md).
+[Compare backup and recovery workflows and provider requirements](docs/COMPARISON.md).
 
 [Console tour](docs/INVENTORY.md) · [Engine](docs/ENGINE.md) · [Console design](docs/DESIGN.md) · [Contributing](docs/SETUP.md#contributing) · [MIT license](LICENSE) · [Credits](engine/NOTICE)
