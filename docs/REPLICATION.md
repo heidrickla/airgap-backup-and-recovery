@@ -1,8 +1,12 @@
-# Cross-site Proxmox VE replication
+# Cross-site replication
+
+Airgap prepares stopped replicas from verified native recovery points. Keep both sites reachable for preparation, isolated drills, planned cutover, and return with changes.
+
+## Proxmox VE
 
 Airgap prepares a stopped QEMU VM on a second, independently enrolled Proxmox VE site from an authenticated native recovery point. The console can boot a separate copy with no virtual NIC, perform a planned cutover, and return the workload with changes made at the recovery site. Each prepared copy uses a fresh VMID. The console retains original, previous, drill, and failed partial copies for inspection.
 
-## Configure both sites
+### Configure both sites
 
 Use two distinct Proxmox VE 9.3 or later instances with reachable management connections. Follow the [native Proxmox setup](NATIVE.md#proxmox-ve) on both. The origin VM must be on the origin site's configured restore node. A replica plan pins the enrolled sources, Proxmox instance identities, nodes, and connection profiles. Moving the VM to another node or changing a pinned profile pauses the operation until site access and state have been reconciled.
 
@@ -25,19 +29,73 @@ restrict,command="/usr/bin/airgap-console native-request proxmox /srv/airgap-spo
 
 Use an ordinary QEMU VM with one bridged, untagged NIC at `net0`, no pending Proxmox configuration, no Proxmox HA membership, and Start at boot disabled. Keep the guest on its pinned node during the workflow. Include all application disks in the native backup and keep dependencies such as application credentials and networking available at both sites. Airgap refuses external or omitted disks, host device access, VirtioFS, and external cloud-init fragments. Provision service routing, DNS and DHCP for the newly assigned MAC and identity before moving traffic. Airgap verifies the Proxmox VM state and configured link. Verify guest and application health separately. [Proxmox QEMU guest settings](https://github.com/proxmox/qemu-server/blob/master/src/PVE/QemuServer/Network.pm), [Proxmox network configuration](https://github.com/proxmox/pve-docs/blob/master/pve-network.adoc)
 
-## Prepare and cut over
+### Prepare and cut over
 
 1. In Inventory, open Replication and save a plan with the origin VM and recovery site. Airgap checks both sites directly.
 2. Prepare a replica with an unused recovery-site VMID. Capture a fresh point or choose an exact native point for the currently serving origin VM. Configure a regular native backup job to keep source points available. Repeat Prepare replica with a fresh VMID to refresh the stopped copy. Airgap reads every byte back from the repository before importing the VM. It inspects the archive for disabled autostart before import and verifies the clone's distinct Proxmox UID, stopped state and disconnected link.
 3. Run an isolated drill with a different unused recovery-site VMID. Airgap removes the drill VM's NIC before starting it and confirms the VM is running. Use the Proxmox console for guest checks. Stop drill requests a graceful shutdown and retains the drill VM and the untouched prepared replica.
 4. For a planned cutover, coordinate the write freeze, gracefully shut down the origin VM, and check the timestamp of the prepared replica. To include the latest writes, prepare a new replica while the origin VM is stopped. Select Cut over and type the confirmation shown. Airgap checks that the exact origin VM is stopped, disconnects its NIC, sets the Proxmox configuration lock `migrate`, verifies the fence, maps the replica's NIC to the configured recovery bridge, and confirms the replica is running. The original stays stopped and fenced. [Proxmox backup and restore](https://github.com/proxmox/pve-docs/blob/master/vzdump.adoc), [Proxmox VM start and lock implementation](https://github.com/proxmox/qemu-server/blob/master/src/PVE/QemuServer.pm)
 
-## Return with changes
+### Return with changes
 
 Open the plan, select Return with changes, enter a fresh origin-site VMID, and type the requested confirmation. Airgap disconnects the recovery VM's link, requests a graceful shutdown, and captures and verifies its final powered-off point. Airgap fences the recovery VM and restores the final point as a fresh VM at the origin site. It checks the recovery and previous fences before starting the returned copy and verifies the new serving state. The old origin and recovery VMs remain stopped and fenced. Later replication uses the UID of the returned VM and fresh recovery-site VMIDs.
 
-## Recovery from interruptions
+### Recovery from interruptions
 
 Use the plan's pending operation and the console action log to see the last verified state. Resume reuses the durable operation, any verified final point and the pinned identities. It rechecks site identity and fencing before resuming activation. If import did not confirm ownership and the slot is occupied, inspect it in Proxmox and use an unused VMID on Resume. Airgap preserves the uncertain slot and any earlier copies. If a runtime change succeeded but its reply was lost, Resume reconciles the observed state before taking another action.
 
 This is full-copy, operator-driven replication for planned recovery with both sites reachable. Data at cutover is current through the selected prepared point. Return includes the verified final stopped capture. Allow time and storage for full native backup and restore on both paths. PVE configuration locking, network isolation and disabled autostart fence a stopped guest during normal management. Keep root overrides, direct VM starts, manual changes, and external VM orchestration outside the workflow. If either site, an identity or a required fence is unverifiable, Airgap blocks promotion. Recover site access and check both VMs before resuming.
+
+## VMware vSphere
+
+### Configure VMware sites
+
+Enroll two [secondary VMware connections](NATIVE.md#additional-vcenter-and-standalone-esxi) with distinct management instances and physical hosts. Use direct ESXi, vCenter-managed standalone hosts outside clusters, or one of each. On each site, use a connected host outside maintenance mode, its root resource pool, and a datastore accessible from that host. Use exact paths from the endpoint's inventory. With `govc` connected to that endpoint, the command `govc find -i -l -type HostSystem /` lists host paths.
+
+Configure `restore.network` as an isolated standard port group on a switch without physical uplinks or host adapters. Set `replica_network` to the service port group on a separate standard switch. Use port groups without VLAN trunking. Keep the origin VM on the enrolled host with its NIC on that site's service port group.
+
+```json
+{
+  "platform": "vcenter",
+  "address": "vcenter-west.example.test",
+  "credential": "VMWARE_WEST",
+  "ca_bundle": "/etc/airgap/vmware-west-ca.pem",
+  "native": {
+    "vmware": {
+      "quiesce": true,
+      "replica_network": "/RecoveryDC/network/Service",
+      "restore": {
+        "datacenter": "/RecoveryDC",
+        "datastore": "/RecoveryDC/datastore/Recovery disks",
+        "folder": "/RecoveryDC/vm/Imported copies",
+        "pool": "/RecoveryDC/host/esxi-west.example.test/Resources",
+        "host": "/RecoveryDC/host/esxi-west.example.test/esxi-west.example.test",
+        "network": "/RecoveryDC/network/Isolated recovery"
+      }
+    }
+  }
+}
+```
+
+For a direct host, use `"platform": "esxi"` and replace the placement paths with those from that endpoint. In addition to native backup and import permissions, grant the account read access to host networking and AutoStart, permission to edit and remove VM adapters, permission to change VM annotations and advanced settings, and permission to power on imported VMs.
+
+Use an ordinary BIOS VM with persistent VMDKs and one E1000, E1000e, or VMXNET3 adapter on a standard port group. Disable VM AutoStart. Keep templates, HA, Fault Tolerance, externally managed guests, and hardware outside the native OVF backup boundary on separate protection workflows. Plan service routing, DNS, DHCP and licensing for the fresh identity and MAC at each site.
+
+### Prepare, drill and cut over
+
+1. In Inventory, open Replication and save a plan. Select Prepare replica and enter an unused name in the recovery folder. Capture a fresh point or select an exact native point for the serving VM. Airgap reads the bundle back from the repository and verifies the OVF checksums. After import, it checks disk count, VM identity and placement, and confirms that the VM is powered off with its NIC isolated.
+2. Select Start isolated drill with another unused name. Airgap imports a separate copy, removes its NIC and confirms it is running. Use the VMware console to check guest boot and application data offline. Shut down the drill from inside the guest, then select Stop isolated drill to verify its stopped state. Airgap retains the drill and the prepared replica.
+3. Coordinate the write freeze and shut down the origin from inside the guest. To carry the latest writes, prepare a fresh replica after shutdown. Cut over uses the selected prepared point. Check its timestamp before confirming.
+4. Select Cut over and enter the confirmation shown. Airgap verifies the stopped origin, disconnects its NIC, moves it to the isolated port group and records a fence against its VM UUID. It checks the fence before connecting and starting the prepared copy on the recovery service port group. Verify guest health and application access from the intended service network before resuming traffic and writes.
+
+### Return VMware changes
+
+Coordinate another write freeze and shut down the serving recovery VM from inside the guest. Select Return with changes, enter an unused name in the origin folder, and type the confirmation shown. Airgap fences the recovery VM before capturing its final powered-off OVF point. It verifies and imports that point as a fresh origin VM, checks the existing fences, and starts the return copy on the origin service port group. Verify application health and the expected recovery-site writes before resuming service. Airgap retains the former serving VMs stopped and isolated. Future preparations use the returned VM's identity.
+
+For either move, an explicit VMware report of an unclean shutdown blocks the fence. Recover the affected guest and shut it down gracefully before resuming. When VMware omits shutdown cleanliness, the operator's graceful shutdown remains the prerequisite.
+
+### Resume a VMware operation
+
+Check the pending operation and action log for the last verified step, then use Resume operation. Airgap rechecks both sites, the exact VMs and the required fences. It reuses the verified final point and completed import when available. If an import left an occupied name without confirming ownership, inspect that VM in VMware and choose a fresh name on Resume. Airgap retains partial and previous copies.
+
+Allow time and storage for a full export, repository verification and import during return. A failure after a planned shutdown can extend the service interruption until Resume completes. During retries, preserve the source's stopped state. The VMware fence relies on verified network isolation, disabled AutoStart and an identity marker. Leave fenced VMs stopped and isolated, and keep manual power and network overrides and external VM orchestration outside the workflow.
