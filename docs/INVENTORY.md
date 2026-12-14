@@ -124,7 +124,7 @@ Host inventory-docker
 |---|---|---|
 | Docker | The Docker CLI lists running and stopped containers. The collection account needs access to the Docker daemon. | Full container ID in lowercase |
 | Proxmox VE | Perl with `JSON::PP` and `/usr/bin/pvesh` read `/cluster/status` and `/cluster/resources` for nodes, QEMU VMs, and LXC containers. | `qemu:100` or `lxc:101`. Backup also requires a reported guest UID. Proxmox VE 9.3 assigns one when a guest is created or when an upgraded node first writes an existing guest's configuration. |
-| Hyper-V | Windows PowerShell runs `Get-VM` on a Windows host with the Hyper-V module. | VM GUID in lowercase |
+| Hyper-V | Windows PowerShell runs `Get-VM` on a Windows host with the Hyper-V module. [Native backup and recovery](HYPERV.md) uses the enrolled host and VM GUIDs. | VM GUID in lowercase |
 | Physical server | A shell runs `hostname` and `uname -sr`. | `server` |
 
 On the backup server, the read-only CLI probe prints counts by object kind for a configured connection. Run it in the backup service context when the connection requires service credentials.

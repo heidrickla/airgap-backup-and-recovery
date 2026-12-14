@@ -679,8 +679,9 @@ function ivNativeRecovery(points, selected) {
 
 function ivNativeRestore(p) {
   const pve=p.platform==="proxmox";
+  const hyperv=p.platform==="hyperv";
   const field=pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
-  const limit=pve?9:p.platform==="docker"?128:80;
+  const limit=pve?9:hyperv?64:p.platform==="docker"?128:80;
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
      <p>Airgap verifies the point before creating a stopped, isolated copy.</p>
@@ -688,8 +689,9 @@ function ivNativeRestore(p) {
     "Review restore",()=>{
       const destination=$("iv-native-destination").value.trim();
       const valid=pve ? /^[1-9][0-9]{2,8}$/.test(destination) && !p.object.endsWith(":"+destination)
-        : destination.length<=limit && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination);
-      if (!valid) throw new Error(`Enter a valid ${field.toLowerCase()} for the copy.`);
+        : destination.length<=limit && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination) &&
+          (!hyperv || destination.toLowerCase()!==p.name.toLowerCase());
+      if (!valid) throw new Error(hyperv ? "Enter a new VM name up to 64 characters that differs from the original." : `Enter a valid ${field.toLowerCase()} for the copy.`);
       const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
       return ()=>act({kind:"native-recovery",task},"Restore stopped copy",
         `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.`,destination,{ok:"Restore copy"});

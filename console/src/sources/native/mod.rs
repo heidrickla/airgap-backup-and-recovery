@@ -1,5 +1,6 @@
 //! Native workload protection uses a provisioned provider and the encrypted engine store.
 mod docker;
+pub(super) mod hyperv;
 mod proxmox;
 mod vmware;
 mod wire;
@@ -16,11 +17,14 @@ pub(super) struct Settings {
     pub(super) restore_node: Option<String>,
     pub(super) restore_storage: Option<String>,
     vmware: Option<vmware::Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hyperv: Option<hyperv::Settings>,
 }
 
 impl Settings {
     pub(super) fn check(&self, platform: Platform) -> Res<()> {
-        if self.nodes.len() > MAX_SOURCES
+        if self.hyperv.is_some() != (platform == Platform::Hyperv)
+            || self.nodes.len() > MAX_SOURCES
             || self
                 .nodes
                 .iter()
@@ -42,7 +46,7 @@ impl Settings {
                         _ => false,
                     }
             }
-            Platform::Docker => {
+            Platform::Docker | Platform::Hyperv => {
                 self.ssh.is_some()
                     && self.nodes.is_empty()
                     && node_settings
@@ -96,6 +100,14 @@ impl Target {
             {
                 object.id.clone()
             }
+            Platform::Hyperv
+                if object.kind == "vm"
+                    && s.instance.as_deref().is_some_and(hyperv::guid)
+                    && object.identity.as_deref() == Some(&object.id)
+                    && hyperv::guid(&object.id) =>
+            {
+                object.id.clone()
+            }
             Platform::Proxmox
                 if matches!(object.kind.as_str(), "vm" | "container")
                     && s.instance.is_some()
@@ -145,6 +157,7 @@ impl Target {
             Platform::Proxmox => "Proxmox VE native backup",
             Platform::Docker => "Docker native backup",
             Platform::Vcenter | Platform::Esxi => "VMware native backup",
+            Platform::Hyperv => "Hyper-V native backup",
             _ => "Native workload backup",
         }
     }
@@ -170,6 +183,7 @@ impl Target {
             Platform::Proxmox => proxmox::preflight(self),
             Platform::Docker => docker::preflight(self),
             Platform::Vcenter | Platform::Esxi => vmware::preflight(self),
+            Platform::Hyperv => hyperv::preflight(self),
             _ => Err("No native adapter is available for this platform".into()),
         }
     }
@@ -185,6 +199,9 @@ impl Target {
             }
             Platform::Docker => docker::capture(self, &bundle).map(|()| Consistency::PoweredOff),
             Platform::Vcenter | Platform::Esxi => vmware::capture(self, &bundle),
+            Platform::Hyperv => {
+                hyperv::capture(self, &bundle).map(|()| Consistency::ProviderSnapshot)
+            }
             _ => Err("No native adapter is available for this platform".into()),
         }?;
         let mut workload = self.workload();
@@ -327,6 +344,9 @@ fn restore_label(target: &Target) -> Option<String> {
         )),
         Platform::Docker => Some(target.label.clone()),
         Platform::Vcenter | Platform::Esxi => vmware::restore_label(target),
+        Platform::Hyperv if settings.hyperv.as_ref().is_some_and(|s| s.restore) => {
+            Some(target.label.clone())
+        }
         _ => None,
     }
 }
@@ -399,6 +419,7 @@ impl Task {
             }
             Platform::Docker => docker::valid_destination(destination),
             Platform::Vcenter | Platform::Esxi => vmware::valid_destination(destination),
+            Platform::Hyperv => hyperv::valid_destination(destination, &target.name),
             _ => false,
         };
         if !valid || restore_label(&target).is_none() {
@@ -446,6 +467,7 @@ impl Task {
             Platform::Proxmox => proxmox::restore(&target, &bundle, &destination),
             Platform::Docker => docker::restore(&target, &bundle, &destination),
             Platform::Vcenter | Platform::Esxi => vmware::restore(&target, &bundle, &destination),
+            Platform::Hyperv => hyperv::restore(&target, &bundle, &destination),
             _ => Err("No native restore adapter is available for this platform".into()),
         }
     }

@@ -18,6 +18,7 @@ import { withDestinations, testDestinations } from "./destinations.mjs";
 import { testRefreshFocus } from "./refresh-focus.mjs";
 import { testMenus } from "./menus.mjs";
 import { testNative } from "./native.mjs";
+import { testHyperv } from "./hyperv.mjs";
 import { withArchive, testArchive } from "./archive.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
@@ -867,6 +868,7 @@ async function main() {
   await testJobs(controls,serve);
   await testJobRules(controls,serve);
   await testNative(controls,serve);
+  await testHyperv(controls,serve);
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testRefreshFocus(controls);

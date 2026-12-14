@@ -56,6 +56,20 @@ const HYPERV_COMMAND: &str = concat!(
     "(Get-Variable InventoryOutput -ValueOnly).Dispose()\"",
 );
 
+const HYPERV_NATIVE_COMMAND: &str = concat!(
+    "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"",
+    "Set-Variable ErrorActionPreference Stop; ",
+    "Set-Variable HostIdentity ([string](Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID); ",
+    "Set-Variable VmRows @(Get-VM | Select-Object ",
+    "@{Name='Id';Expression={[string]((Get-Variable _ -ValueOnly).Id)}},",
+    "Name,@{Name='State';Expression={[string]((Get-Variable _ -ValueOnly).State)}},",
+    "ProcessorCount,MemoryStartup); ",
+    "Set-Variable InventoryOutput ([IO.StreamWriter]::new([Console]::OpenStandardOutput())); ",
+    "(Get-Variable InventoryOutput -ValueOnly).Write((ConvertTo-Json -Depth 5 -Compress -InputObject ",
+    "@{Instance=(Get-Variable HostIdentity -ValueOnly); Machines=(Get-Variable VmRows -ValueOnly)})); ",
+    "(Get-Variable InventoryOutput -ValueOnly).Dispose()\"",
+);
+
 pub(super) fn collect(
     kind: Platform,
     run: impl FnOnce(&str) -> Result<String, String>,
@@ -260,23 +274,44 @@ struct HypervVm {
     memory_startup: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HypervInventory {
+    instance: String,
+    machines: Vec<HypervVm>,
+}
+
+pub(super) fn hyperv_with_identity(
+    run: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<super::collect::Scan, String> {
+    let output = run(HYPERV_NATIVE_COMMAND)?;
+    let inventory: HypervInventory =
+        serde_json::from_str(&output).map_err(|_| "invalid Hyper-V native inventory document")?;
+    let instance = inventory.instance.to_ascii_lowercase();
+    if !super::native::hyperv::guid(&instance) {
+        return Err("The Hyper-V host does not report a usable SMBIOS UUID".into());
+    }
+    Ok(super::collect::Scan {
+        instance: Some(instance),
+        objects: hyperv_rows(inventory.machines)?,
+    })
+}
+
 fn parse_hyperv(output: &str) -> Result<Vec<Object>, String> {
-    let rows: Vec<HypervVm> =
-        serde_json::from_str(output).map_err(|_| "invalid Hyper-V inventory document")?;
+    let rows = serde_json::from_str(output).map_err(|_| "invalid Hyper-V inventory document")?;
+    hyperv_rows(rows)
+}
+
+fn hyperv_rows(rows: Vec<HypervVm>) -> Result<Vec<Object>, String> {
     rows.into_iter()
         .map(|row| {
-            let guid = row.id.as_bytes();
-            if guid.len() != 36
-                || !guid.iter().enumerate().all(|(index, byte)| match index {
-                    8 | 13 | 18 | 23 => *byte == b'-',
-                    _ => byte.is_ascii_hexdigit(),
-                })
+            let id = row.id.to_ascii_lowercase();
+            if !super::native::hyperv::guid(&id)
                 || row.name.trim().is_empty()
                 || row.state.trim().is_empty()
             {
                 return Err("invalid Hyper-V VM ID, name or state".into());
             }
-            let id = row.id.to_ascii_lowercase();
             Ok(Object {
                 id: id.clone(),
                 kind: "vm".into(),
