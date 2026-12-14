@@ -81,10 +81,17 @@ fn metadata_dir(parent: &Pinned, name: &str) -> Res<Pinned> {
 
 fn check_metadata_dir(dir: &Pinned) -> Res<()> {
     let metadata = fs::metadata(dir.io_path()).map_err(io_error)?;
-    let mode = metadata.mode();
-    let readable =
-        mode & 0o005 == 0o005 || (mode & 0o050 == 0o050 && airgap_gid()? == metadata.gid());
-    if mode & 0o022 != 0 || !readable {
+    check_metadata_access(metadata.mode(), metadata.gid(), airgap_gid().ok())
+}
+
+fn check_metadata_access(mode: u32, group: u32, console: Option<u32>) -> Res<()> {
+    // Unix selects the group bits for group members even if others have more access.
+    let read_and_search = match console {
+        Some(gid) if gid == group => 0o050,
+        Some(_) => 0o005,
+        None => 0o055,
+    };
+    if mode & 0o022 != 0 || mode & read_and_search != read_and_search {
         return Err("repository metadata directories require Console read access without group or public writes".into());
     }
     Ok(())

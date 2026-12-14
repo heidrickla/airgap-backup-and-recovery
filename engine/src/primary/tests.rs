@@ -419,6 +419,27 @@ fn pooled_retry_requires_its_original_source_and_destination_and_keeps_the_activ
 }
 
 #[test]
+fn metadata_permissions_follow_the_console_group_and_reject_shared_writes() {
+    for (mode, group, other, unknown) in [
+        (0o755, true, true, true),
+        (0o750, true, false, false),
+        (0o705, false, true, false),
+        (0o745, false, true, false),
+        (0o751, true, false, false),
+        (0o775, false, false, false),
+        (0o757, false, false, false),
+    ] {
+        for (gid, allowed) in [(Some(7), group), (Some(9), other), (None, unknown)] {
+            assert_eq!(
+                check_metadata_access(mode, 7, gid).is_ok(),
+                allowed,
+                "{mode:o} {gid:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn migrated_metadata_is_visible_to_the_console_and_existing_permissions_are_preserved() {
     let scratch = TempDir::new("primary-group-access");
     let base = repository::pin_test(&scratch).unwrap();
