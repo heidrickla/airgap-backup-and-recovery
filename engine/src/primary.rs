@@ -73,7 +73,7 @@ fn metadata_dir(parent: &Pinned, name: &str) -> Res<Pinned> {
     let dir = match fs::symlink_metadata(parent.io_path().join(name)) {
         Ok(_) => parent.directory(name)?,
         Err(e) if e.kind() == ErrorKind::NotFound => public_directory(parent, name)?,
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(format!("cannot inspect repository directory {name}: {e}")),
     };
     check_metadata_dir(&dir)?;
     Ok(dir)

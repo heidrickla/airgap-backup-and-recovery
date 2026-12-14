@@ -286,6 +286,15 @@ fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volume
         0o600
     );
     for (name, contents) in names.iter().zip(data) {
+        let manifest = PathBuf::from(format!("snapshots/{name}.snap"));
+        assert!(files[&manifest].hold.is_none());
+        assert_eq!(
+            fs::metadata(destination.root.path.join(manifest))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o644
+        );
         let snapshot = restored.load_snapshot(name).unwrap();
         let mut output = vec![];
         restored
@@ -443,6 +452,10 @@ fn metadata_permissions_follow_the_console_group_and_reject_shared_writes() {
 fn migrated_metadata_is_visible_to_the_console_and_existing_permissions_are_preserved() {
     let scratch = TempDir::new("primary-group-access");
     let base = repository::pin_test(&scratch).unwrap();
+    let too_long = "a".repeat(300);
+    let error = metadata_dir(&base, &too_long).err().unwrap();
+    assert!(error.starts_with("cannot inspect repository directory"));
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
     let generation = "d".repeat(32);
     let dest = prepare_generation(&base, &generation, None).unwrap();
     for child in ["", "packs", "snapshots", "tmp"] {
