@@ -1,7 +1,7 @@
 //! Root-owned cloud archive profiles and primary destination selection.
 
 mod cache;
-mod capacity;
+pub(crate) mod capacity;
 pub(crate) mod recovery;
 
 pub use capacity::Operation as CapacityOperation;
@@ -366,6 +366,10 @@ struct State {
 
 impl State {
     fn read() -> Res<Self> {
+        Self::read_with_network(repository::choices)
+    }
+
+    fn read_with_network(network: impl FnOnce() -> Res<Value>) -> Res<Self> {
         let registry = Registry::load()?;
         if registry.profiles.len() > MAX_PROFILES
             || registry.profiles.keys().any(|id| !profile_id(id))
@@ -376,7 +380,7 @@ impl State {
             );
         }
         let connections = cloud::connections(&site::value("console")?)?;
-        let network = repository::choices()?;
+        let network = network()?;
         let timers: BTreeMap<_, _> = registry
             .profiles
             .keys()
@@ -469,8 +473,8 @@ fn primary_receipt(profile: &str, bytes: &[u8]) -> Option<Value> {
         "committed":v["committed"].as_bool()?}))
 }
 
-pub fn view() -> Value {
-    let state = match State::read() {
+pub fn view(network: Res<Value>) -> Value {
+    let state = match State::read_with_network(|| network) {
         Ok(state) => state,
         Err(error) => return json!({"error":error,"primary":null,"connections":[],"profiles":[]}),
     };

@@ -17,7 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::os::unix::fs::OpenOptionsExt;
 
 const DAY: i64 = 86_400;
@@ -712,6 +712,7 @@ pub struct Gathered {
     pub engine_units: Vec<UnitInfo>,
     pub extra_backup_units: Vec<UnitInfo>,
     pub ev: engine::EngineView,
+    network: Result<Value, String>,
     pub assets: Vec<Asset>,
     pub actions: Vec<ActResult>,
     pub archive_actions: Vec<ActResult>,
@@ -725,10 +726,16 @@ pub struct Gathered {
 }
 
 pub async fn gather() -> Gathered {
+    let network = tokio::task::spawn_blocking(crate::repository::choices);
     let inv = load_inventory().unwrap_or_default();
     let (units, engine_units, extra_backup_units) = units().await;
     let t = now();
-    let ev = engine_view(&inv).await;
+    let mut ev = engine_view(&inv).await;
+    let network = network
+        .await
+        .unwrap_or_else(|_| Err("Cannot load working repository capacity.".into()));
+    ev.health
+        .apply_capacity(network.as_ref().map_err(String::as_str));
     let mut assets = assets(&inv, &units, t, &out_of_scope());
     engine::merge_assets(&mut assets, &ev, t);
     let (actions, archive_actions) = action_views(settled_actions().await, t);
@@ -756,6 +763,7 @@ pub async fn gather() -> Gathered {
         engine_units,
         extra_backup_units,
         ev,
+        network,
         assets,
         actions,
         archive_actions,
@@ -781,8 +789,9 @@ pub async fn status(headers: HeaderMap) -> Response {
     if !status_reader(&headers, expected.trim()) {
         return unauthorized();
     }
-    let mut doc = status_doc(&gather().await);
-    let (_, jobs, storage) = super::protection::views().await;
+    let g = gather().await;
+    let mut doc = status_doc(&g);
+    let (_, jobs, storage) = super::protection::views(g.network).await;
     doc["protection"] = super::protection::summary(&jobs, &storage);
     Json(doc).into_response()
 }
@@ -841,12 +850,12 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     let g = gather().await;
     let mut doc = overview_doc(&g, who);
     doc["backup_progress"] = json!(backup_progress(&g, CONSOLE_CONFIG, BACKUP_PROGRESS));
-    let (infrastructure, protection, destinations) = super::protection::views().await;
+    doc["maintenance"] = crate::maintenance::menu(&g.inv);
+    doc["media"] = crate::media::menu(&g.inv);
+    let (infrastructure, protection, destinations) = super::protection::views(g.network).await;
     doc["infrastructure"] = infrastructure;
     doc["protection"] = protection;
     doc["destinations"] = destinations;
-    doc["maintenance"] = crate::maintenance::menu(&g.inv);
-    doc["media"] = crate::media::menu(&g.inv);
     doc
 }
 
@@ -1903,6 +1912,7 @@ mod tests {
             engine_units,
             extra_backup_units: vec![],
             ev,
+            network: Ok(Value::Null),
             assets,
             actions,
             archive_actions: vec![],

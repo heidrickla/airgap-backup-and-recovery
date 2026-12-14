@@ -59,11 +59,14 @@ enum Role {
 }
 
 #[derive(Deserialize)]
-struct Volume {
+pub(crate) struct Volume {
     id: String,
     role: Role,
     available: bool,
-    free_bytes: Option<u64>,
+    pub(crate) free_bytes: Option<u64>,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) reserve_bytes: Option<u64>,
+    usable_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -81,8 +84,11 @@ impl View {
     }
 
     fn check_pool(&self, network: &Value) -> Res<()> {
-        if self.error.is_some() || !digest_ok(&self.revision) {
-            return Err("Resolve the repository capacity error before changing the pool.".into());
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !digest_ok(&self.revision) {
+            return Err("The repository capacity revision is unavailable.".into());
         }
         let working = network["current"]
             .as_str()
@@ -98,7 +104,8 @@ impl View {
             }
             if !volume.available && !matches!(volume.role, Role::Candidate) {
                 return Err(
-                    "Bring every working repository volume online before changing the pool.".into(),
+                    "Every enrolled repository volume must be available, including paused volumes."
+                        .into(),
                 );
             }
             if matches!(volume.role, Role::Primary) && primary.replace(volume.id.as_str()).is_some()
@@ -111,6 +118,67 @@ impl View {
         }
         Ok(())
     }
+}
+
+pub(crate) struct Pool {
+    pub(crate) primary: Option<Volume>,
+    pub(crate) primary_path: Option<String>,
+    /// A configured pack size when every enabled volume lacks room, or why capacity is unavailable.
+    pub(crate) blocked: Res<Option<u64>>,
+}
+
+pub(crate) fn pool(network: &Value) -> Res<Option<Pool>> {
+    if network["capacity"].is_null() {
+        return Ok(None);
+    }
+    let view = View::read(network)?;
+    if !view
+        .volumes
+        .iter()
+        .any(|v| matches!(v.role, Role::Active | Role::Paused))
+    {
+        return Ok(None);
+    }
+    let blocked = view.check_pool(network).and_then(|()| {
+        if view
+            .volumes
+            .iter()
+            .any(|v| !matches!(v.role, Role::Candidate) && v.free_bytes.is_none())
+        {
+            return Err("An enrolled volume's free space is unavailable.".into());
+        }
+        let pack = view
+            .pack_bytes
+            .filter(|n| *n > 0)
+            .ok_or("The pack size is unavailable.")?;
+        let enabled = view
+            .volumes
+            .iter()
+            .filter(|v| matches!(v.role, Role::Primary | Role::Active));
+        let mut fits = false;
+        for v in enabled {
+            let usable = v
+                .usable_bytes
+                .ok_or("A writable volume's capacity is unavailable.")?;
+            fits |= usable >= pack;
+        }
+        Ok((!fits).then_some(pack))
+    });
+    let current = &network["current"];
+    let primary = view
+        .volumes
+        .into_iter()
+        .find(|v| matches!(v.role, Role::Primary) && *current == v.id && v.available);
+    let primary_path = network["targets"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|v| v["id"] == *current))
+        .and_then(|target| target["path"].as_str())
+        .map(str::to_owned);
+    Ok(Some(Pool {
+        primary,
+        primary_path,
+        blocked,
+    }))
 }
 
 pub(super) fn check_working_switch(network: &Value) -> Res<()> {

@@ -2,11 +2,11 @@
 //! Project the needed fields explicitly so profile settings, errors and member identities stay private.
 use serde_json::{Value, json};
 
-pub(super) async fn views() -> (Value, Value, Value) {
-    tokio::task::spawn_blocking(|| {
+pub(super) async fn views(network: Result<Value, String>) -> (Value, Value, Value) {
+    tokio::task::spawn_blocking(move || {
         let inventory = crate::sources::view();
         let protection = crate::jobs::view(&inventory);
-        (inventory, protection, crate::destinations::view())
+        (inventory, protection, crate::destinations::view(network))
     })
     .await
     .unwrap_or_else(|_| {

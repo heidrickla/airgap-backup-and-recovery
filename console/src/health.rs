@@ -5,6 +5,7 @@
 //! from the engine's current state, so it clears when its cause does; an absent field is unknown,
 //! never ok.
 
+use crate::destinations::capacity;
 use crate::engine::{Files, b, s, time, u};
 use crate::model::{Alert, Inventory};
 use crate::paths::{BACKUP_DISK, ENGINE_SCRATCH};
@@ -86,11 +87,11 @@ pub struct Space {
     pub path: String,
     pub free: Option<u64>,
     pub size: Option<u64>,
-    /// The engine refuses bulk writes below `floor` (full) and calls the disk low below `warn`.
+    /// Space reserved on this disk. For a standalone disk, bulk writes respect this floor.
     pub floor: u64,
     pub warn: u64,
     pub mounted: Option<bool>,
-    /// inventory (the console's own df, the freshest) or engine (backups.json `health.space`).
+    /// inventory (the console's df), engine (backups.json `health.space`), or capacity (live pool).
     pub source: String,
     /// The engine could not read the disk's free space.
     pub error: Option<String>,
@@ -148,11 +149,79 @@ pub struct Health {
     pub damaged: Option<Vec<String>>,
     pub unreadable_snapshots: Option<Vec<String>>,
     pub space: Vec<Space>,
+    #[serde(skip)]
+    pool_alerts: Option<Vec<Alert>>,
     pub keeping: Vec<Keeping>,
     pub leftovers: Vec<Leftover>,
     pub refused: Option<Refused>,
     /// VMs failed runs left owed that are no longer configured.
     pub not_owed: Vec<NotOwed>,
+}
+
+impl Health {
+    pub(crate) fn apply_capacity(&mut self, network: Result<&Value, &str>) {
+        let pool = match network.map_err(str::to_owned).and_then(capacity::pool) {
+            Ok(Some(pool)) => pool,
+            Ok(None) => return,
+            Err(error) => {
+                self.pool_alerts = Some(vec![alert(
+                    "warn",
+                    "Working repository capacity unavailable".into(),
+                    error,
+                    None,
+                    "space:repository-pool".into(),
+                )]);
+                return;
+            }
+        };
+        let warn = self
+            .space
+            .iter()
+            .find(|sp| sp.name == "store")
+            .map_or(DISKS[0].3, |sp| sp.warn);
+        self.space.retain(|sp| sp.name != "store");
+        let mut alerts = Vec::new();
+        if let Some(primary) = pool.primary {
+            if let Some(free) = primary.free_bytes.filter(|free| *free < warn) {
+                alerts.push(alert(
+                    "warn",
+                    format!("Working primary low on space for repository metadata ({} free)", gb(free)),
+                    format!("The working primary holds repository metadata. Its free-space warning threshold is {}.", gb(warn)),
+                    None,
+                    "space:working-primary".into(),
+                ));
+            }
+            self.space.push(Space {
+                name: "store".into(),
+                path: pool.primary_path.unwrap_or_default(),
+                free: primary.free_bytes,
+                size: primary.total_bytes,
+                floor: primary.reserve_bytes.unwrap_or(DISKS[0].2),
+                warn,
+                mounted: Some(true),
+                source: "capacity".into(),
+                error: None,
+            });
+        }
+        let detail = match pool.blocked {
+            Ok(Some(pack)) => Some(format!(
+                "No enabled volume has room for a {} pack above its reserve. Paused volumes cannot receive new packs.",
+                gb(pack),
+            )),
+            Err(error) => Some(error),
+            Ok(None) => None,
+        };
+        if let Some(detail) = detail {
+            alerts.push(alert(
+                "bad",
+                "Working repository pool cannot accept new packs".into(),
+                detail,
+                None,
+                "space:repository-pool".into(),
+            ));
+        }
+        self.pool_alerts = Some(alerts);
+    }
 }
 
 /// A backup run's line: no `kind` or `kind: "backup"`; offsite and reconcile lines share the file.
@@ -510,16 +579,18 @@ fn list(names: &[String]) -> String {
         .join(", ")
 }
 
+fn alert(level: &str, title: String, detail: String, time: Option<i64>, key: String) -> Alert {
+    Alert {
+        level: level.into(),
+        title,
+        detail,
+        time,
+        key,
+    }
+}
+
 pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
     let mut out = Vec::new();
-    let alert =
-        |level: &str, title: String, detail: String, time: Option<i64>, key: String| Alert {
-            level: level.into(),
-            title,
-            detail,
-            time,
-            key,
-        };
     for v in h.vms.iter().filter(|v| v.ok == Some(false)) {
         out.push(alert(
             "bad",
@@ -650,7 +721,11 @@ pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
             ));
         }
     }
+    out.extend(h.pool_alerts.iter().flatten().cloned());
     for sp in &h.space {
+        if sp.name == "store" && h.pool_alerts.is_some() {
+            continue;
+        }
         let label = match sp.name.as_str() {
             "store" => "store disk",
             "root" => "root disk",
@@ -1275,6 +1350,144 @@ mod tests {
             !al.iter().any(|a| a.key == "space:store"),
             "no reading, no verdict"
         );
+    }
+
+    #[test]
+    fn a_healthy_secondary_accepts_packs_when_primary_metadata_space_is_low() {
+        let report = pooled_capacity();
+        let mut inventory = inv();
+        inventory.disk.filesystems.push(Filesystem {
+            mount: BACKUP_DISK.into(),
+            total: 300 * GB,
+            avail: GB,
+            mounted: Some(true),
+        });
+        let mut engine = view(&files(), &inventory, "", vec![]);
+        engine.health.apply_capacity(Ok(&report));
+        let store = engine
+            .health
+            .space
+            .iter()
+            .find(|sp| sp.name == "store")
+            .unwrap();
+        assert_eq!(store.free, Some(12 * GB));
+        assert_eq!(store.path, "/pool/airgap-store");
+        assert_eq!(store.source, "capacity");
+        let al = crate::engine::alerts(&engine, T);
+        assert!(
+            !al.iter()
+                .any(|a| ["space:store", "space:repository-pool"].contains(&a.key.as_str()))
+        );
+        let metadata = al
+            .iter()
+            .find(|a| a.key == "space:working-primary")
+            .unwrap();
+        assert_eq!(metadata.level, "warn");
+        assert!(metadata.title.contains("repository metadata"));
+        assert!(!metadata.detail.contains("refuses"));
+    }
+
+    #[test]
+    fn a_pool_needs_one_pack_on_an_enabled_member_and_every_enrolled_member_online() {
+        let baseline = pooled_capacity();
+        for (path, value, detail) in [
+            (
+                "/capacity/volumes/1/role",
+                serde_json::json!("paused"),
+                "No enabled volume",
+            ),
+            (
+                "/capacity/volumes/1/usable_bytes",
+                serde_json::json!(GB - 1),
+                "No enabled volume",
+            ),
+            (
+                "/capacity/volumes/1/available",
+                serde_json::json!(false),
+                "Every enrolled",
+            ),
+            (
+                "/capacity/volumes/2/available",
+                serde_json::json!(false),
+                "Every enrolled",
+            ),
+            (
+                "/capacity/volumes/1/free_bytes",
+                Value::Null,
+                "free space is unavailable",
+            ),
+            (
+                "/capacity/revision",
+                serde_json::json!("incomplete"),
+                "revision is unavailable",
+            ),
+            (
+                "/capacity/error",
+                serde_json::json!("Missing volume: wrong repository generation"),
+                "wrong repository generation",
+            ),
+            (
+                "/capacity/pack_bytes",
+                Value::Null,
+                "pack size is unavailable",
+            ),
+        ] {
+            let mut report = baseline.clone();
+            *report.pointer_mut(path).unwrap() = value;
+            let mut health = build(&files(), &inv());
+            health.apply_capacity(Ok(&report));
+            let al = alerts(&health, T);
+            let pool = al
+                .iter()
+                .find(|a| a.key == "space:repository-pool")
+                .unwrap();
+            assert_eq!(pool.level, "bad", "{path}");
+            assert!(pool.detail.contains(detail), "{path}: {}", pool.detail);
+            assert!(!al.iter().any(|a| a.key == "space:store"), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_single_volume_report_keeps_legacy_thresholds() {
+        let mut report = pooled_capacity();
+        report["capacity"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .drain(1..3);
+        let mut inventory = inv();
+        inventory.disk.filesystems.push(Filesystem {
+            mount: BACKUP_DISK.into(),
+            total: 300 * GB,
+            avail: GB,
+            mounted: Some(true),
+        });
+        let mut health = build(&files(), &inventory);
+        health.apply_capacity(Ok(&report));
+        let al = alerts(&health, T);
+        let store = al.iter().find(|a| a.key == "space:store").unwrap();
+        assert_eq!(store.level, "bad");
+        assert!(!al.iter().any(|a| a.key == "space:repository-pool"));
+    }
+
+    fn pooled_capacity() -> Value {
+        let working = "d".repeat(64);
+        serde_json::json!({
+            "current": working,
+            "targets": [{"id": working, "path": "/pool/airgap-store"}],
+            "capacity": {
+                "revision": "a".repeat(64), "pack_bytes": GB, "error": null, "usable_bytes": GB,
+                "volumes": [
+                    {"id": working, "role": "primary", "available": true, "free_bytes": 12 * GB,
+                        "total_bytes": 100 * GB, "reserve_bytes": 15 * GB, "usable_bytes": 0},
+                    {"id": "b".repeat(64), "role": "active", "available": true, "free_bytes": 17 * GB,
+                        "total_bytes": 100 * GB, "reserve_bytes": 16 * GB, "usable_bytes": GB},
+                    {"id": "c".repeat(64), "role": "paused", "available": true, "free_bytes": 70 * GB,
+                        "total_bytes": 100 * GB, "reserve_bytes": 16 * GB, "usable_bytes": 0},
+                    {"id": "e".repeat(64), "role": "candidate", "available": true, "free_bytes": 70 * GB,
+                        "total_bytes": 100 * GB, "reserve_bytes": 16 * GB, "usable_bytes": 0}
+                ],
+            }
+        })
     }
 
     #[test]
