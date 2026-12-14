@@ -140,6 +140,10 @@ fn review_uses_verified_subject_and_exact_request_and_survives_reopening() {
     let expected = fingerprint(&original).unwrap();
     ledger(&root).queue(&original, &policy(), NOW).unwrap();
     let reopened = ledger(&root);
+    let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+    assert_eq!(mode(&reopened.path), 0o750);
+    assert_eq!(mode(&reopened.path.join(format!("{ORIGINAL}.json"))), 0o640);
+    assert_eq!(mode(&reopened.path.join(".lock")), 0o600);
     let mut renamed = review(SECOND, 'a', &expected);
     renamed.requested_by = "Renamed test account".into();
     assert!(
@@ -284,6 +288,24 @@ fn unavailable_subject_expiry_policy_changes_and_rejection_fail_closed() {
         store.record(ORIGINAL).unwrap().unwrap().status(NOW + 3),
         Status::Rejected
     );
+}
+
+#[test]
+fn ledger_refuses_a_link_and_leaves_existing_permissions_alone() {
+    let root = TempDir::new("approval-directory");
+    let store = ledger(&root);
+    let target = root.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&target, &store.path).unwrap();
+    assert!(store.lock().is_err());
+    assert!(!target.join(".lock").exists());
+    let direct = Store {
+        path: target,
+        ..store
+    };
+    let _guard = direct.lock().unwrap();
+    assert_eq!(fs::metadata(direct.path).unwrap().mode() & 0o777, 0o700);
 }
 
 #[test]

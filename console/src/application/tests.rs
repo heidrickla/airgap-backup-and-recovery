@@ -39,6 +39,32 @@ fn storage(root: &Path) -> Storage {
     }
 }
 
+#[test]
+fn new_workspace_grants_group_access_and_keeps_lock_private() {
+    let root = TempDir::new("sqlite-permissions");
+    let s = storage(&root.join("workspace"));
+    let _guard = s.lock(true, true).unwrap();
+    assert_eq!(fs::metadata(&s.dir).unwrap().mode() & 0o777, 0o750);
+    assert_eq!(
+        fs::metadata(s.dir.join(".lock")).unwrap().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn workspace_refuses_a_link_and_leaves_existing_permissions_alone() {
+    let root = TempDir::new("sqlite-private");
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+    assert!(storage(&alias).lock(true, true).is_err());
+    assert!(!workspace.join(".lock").exists());
+    let _guard = storage(&workspace).lock(true, true).unwrap();
+    assert_eq!(fs::metadata(workspace).unwrap().mode() & 0o777, 0o700);
+}
+
 fn rows(page: &Value) -> &[Value] {
     page["rows"].as_array().unwrap()
 }

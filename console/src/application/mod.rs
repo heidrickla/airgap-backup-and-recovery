@@ -394,9 +394,12 @@ impl Storage {
 
     fn lock(&self, exclusive: bool, create: bool) -> Res<File> {
         if create {
-            match fs::DirBuilder::new().mode(0o750).create(&self.dir) {
+            match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
                 Ok(()) => chown(&self.dir, Some(self.owner), self.group)
-                    .map_err(|_| "Cannot set SQLite storage ownership.")?,
+                    .and_then(|()| {
+                        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o750))
+                    })
+                    .map_err(|_| "Cannot set SQLite storage ownership and permissions.")?,
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(_) => return Err("Cannot prepare SQLite staging storage.".into()),
             }

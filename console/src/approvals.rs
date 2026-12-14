@@ -10,7 +10,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, chown},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
 };
 
@@ -311,9 +311,10 @@ impl Store {
 
     fn lock(&self) -> Res<File> {
         use std::os::unix::fs::DirBuilderExt;
-        match fs::DirBuilder::new().mode(0o750).create(&self.path) {
+        match fs::DirBuilder::new().mode(0o700).create(&self.path) {
             Ok(()) => chown(&self.path, Some(self.owner), self.group)
-                .map_err(|_| "Cannot assign approval directory ownership.")?,
+                .and_then(|()| fs::set_permissions(&self.path, fs::Permissions::from_mode(0o750)))
+                .map_err(|_| "Cannot set approval directory ownership and permissions.")?,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return Err("Cannot create the approval directory.".into()),
         }
@@ -383,13 +384,14 @@ impl Store {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o640)
+            .mode(0o600)
             .open(&temp)
             .map_err(|_| "Cannot reserve a new approval record.")?;
         let result = (|| {
             chown(&temp, Some(self.owner), self.group)?;
             let record = serde_json::to_vec(record)?;
             file.write_all(&record)?;
+            file.set_permissions(fs::Permissions::from_mode(0o640))?;
             file.sync_all()?;
             fs::rename(&temp, &path)?;
             File::open(&self.path)?.sync_all()
