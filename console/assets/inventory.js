@@ -400,7 +400,8 @@ function ivDetails(r) {
   <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${j.timer.enabled?"Scheduled":j.timer.installed?"Paused":"Manual"}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
-  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
+  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
+    '<div class="infra-tools" id="iv-recover"></div><div id="iv-point-info"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   const {buttons,note}=ivActions(r);
   const original=r.displayName===o.name?"":`<p>Original name</p><p><code id="iv-original-name">${esc(o.name)}</code></p>
@@ -418,7 +419,10 @@ function ivRecoveryButtons(r,p,latest=false) {
   if (p.kind==="native") return `<button data-iv="native-recover">${latest?"Latest recovery options":"Recovery options"}</button>`;
   if (p.kind==="tree") {
     const ready=r.src.control && r.src.status?.fresh && !r.src.status.busy;
-    return `<button data-iv="tree-restore"${ready?"":" disabled"}>${latest?"Restore files from latest point":"Restore files"}</button>`;
+    const restore=`<button data-iv="tree-restore"${ready?"":" disabled"}>${latest?"Restore files from latest point":"Restore files"}</button>`;
+    if (latest) return restore;
+    const blocked=workstationRollupUnavailable(r.src,p.run);
+    return restore+`<button type="button" class="g" data-iv="tree-rollup"${blocked?' disabled aria-describedby="iv-rollup-unavailable"':""}>Roll up</button>`;
   }
   return `<button data-iv="recover">${latest?"Latest recovery options":"Recovery options"}</button>`+
     (p.kind==="engine"?`<button class="g" data-iv="verify">${latest?"Verify latest point":"Verify"}</button>
@@ -430,7 +434,12 @@ function ivRecovery() {
   const p=r?.history.find(p=>p.key===IV.point);
   if (!p || !$("iv-recover")) return;
   $("iv-point").value=IV.point;
-  $("iv-recover").innerHTML=ivRecoveryButtons(r,p)+(p.kind==="tree"?`<small>${esc(p.key)}</small>`:"");
+  $("iv-recover").innerHTML=ivRecoveryButtons(r,p);
+  const unavailable=p.kind==="tree" && workstationRollupUnavailable(r.src,p.run);
+  $("iv-point-info").innerHTML=p.kind==="tree" ? (
+    ivFacts([["Run",p.run],...workstationRollupFacts(p)])+
+    (unavailable ? `<p id="iv-rollup-unavailable">${esc(unavailable)}</p>` : "")
+  ) : "";
 }
 
 function ivPreferredRow(rows) {
@@ -588,8 +597,91 @@ function workstationFullReady(source,after) {
     typeof after === "string" && /^\d{8}-\d{6}-[0-9a-f]{8}$/.test(after) && status.full_after === after);
 }
 
+const WORKSTATION_ROLLUP_DAYS=[30,90,365];
+const workstationUtc=new Intl.DateTimeFormat("en-US",{
+  timeZone:"UTC",year:"numeric",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23",timeZoneName:"short"
+});
+const workstationRollupDate=seconds=>workstationUtc.format(seconds*1000);
+
+function workstationRunTime(run) {
+  const match=/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-[0-9a-f]{8}$/.exec(run);
+  if (!match) return null;
+  const [,year,month,day,hour,minute,second]=match;
+  const iso=`${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
+  const date=new Date(iso);
+  return Number.isFinite(date.getTime()) && date.toISOString()===iso ? date.getTime()/1000 : null;
+}
+
+function workstationRollupFacts(point) {
+  const proof=point.rollup;
+  if (!proof) return [["Roll-up","No verified roll-up reported"]];
+  const count=(n)=>`${n.toLocaleString()} pack${n===1?"":"s"}`;
+  const inherited=[
+    proof.inherited!=null ? count(proof.inherited) : null,
+    proof.inherited_bytes!=null ? gb(proof.inherited_bytes) : null
+  ].filter(Boolean);
+  const capture=workstationRunTime(point.run);
+  const days=capture===null ? null : (proof.until-capture)/DAY;
+  const duration=Number.isInteger(days) && days>0 ? ` · ${days} days from capture` : "";
+  return [
+    ["Roll-up","Verified"],
+    ["Referenced packs",`${count(proof.packs)} · ${gb(proof.bytes)}`],
+    ["Inherited from earlier points",inherited.join(" · ") || "Unreported"],
+    ["Point locked through",workstationRollupDate(proof.until)+duration],
+    ["Packs locked through",workstationRollupDate(proof.pack_until)]
+  ];
+}
+
+function workstationRollupOptions(run) {
+  const capture=workstationRunTime(run);
+  const now=D?.now;
+  if (capture===null || !Number.isFinite(now)) return [];
+  return WORKSTATION_ROLLUP_DAYS.map(days=>({days,until:capture+days*DAY})).filter(option=>option.until>now);
+}
+
+function workstationRollupUnavailable(source,run,days) {
+  const status=source?.status;
+  if (!source?.control) return "Enroll a workstation control channel to request a roll-up.";
+  if (status?.fresh!==true || status.busy!==false) return "Wait for a current, idle workstation report to request a roll-up.";
+  if (status.rollup_requests!==true) return "Upgrade the workstation receiver and engine to enable roll-up requests.";
+  if (workstationRunTime(run)===null || !status.points?.some(point=>point.run===run)) return "This recovery point is unavailable for roll-up.";
+  const options=workstationRollupOptions(run);
+  if (!options.length) return "The available roll-up periods have elapsed for this capture.";
+  if (days!==undefined && !options.some(option=>option.days===days)) return "Choose a roll-up period that still extends past today.";
+  return "";
+}
+
+function workstationRollupReady(source,run,days) {
+  return !workstationRollupUnavailable(source,run,days);
+}
+
+function workstationRollup(source,run) {
+  const unavailable=workstationRollupUnavailable(source,run);
+  if (unavailable) return toast(unavailable,true);
+  const options=workstationRollupOptions(run);
+  const title="Roll up recovery point on "+source.label;
+  const warning="Longer existing locks are kept. A roll-up cannot be undone and may increase storage costs.";
+  irDialog(title,
+    ivFacts([["Recovery point",run],["Original capture",workstationRollupDate(workstationRunTime(run))]])+
+    irField("iv-rollup-days","Retention from original capture",options.map(({days,until})=>[days,`${days} days · ${workstationRollupDate(until)}`]))+
+    `<p>${warning}</p>`,
+    "Review roll-up",()=>{
+      const days=Number($("iv-rollup-days").value);
+      const option=options.find(option=>option.days===days);
+      const current=D.infrastructure?.sources?.find(s=>s.id===source.id);
+      const unavailable=workstationRollupUnavailable(current,run,days);
+      if (unavailable) throw new Error(unavailable);
+      const action={kind:"workstation",source:source.id,task:{op:"rollup",run,days}};
+      return ()=>act(action,title,
+        `Keep recovery point ${run} on ${current.label} for ${days} days from capture, through ${workstationRollupDate(option.until)}. ${warning}`,
+        run,{ok:"Queue roll-up"});
+    });
+  $("iv-rollup-days").focus();
+}
+
 function workstationAction(s,op,point) {
   const action={kind:"workstation",source:s.id,task:{op}};
+  if (op==="rollup") return workstationRollup(s,point?.run);
   if (op === "full") {
     const after = s.status?.full_after;
     if (!workstationFullReady(s,after)) return toast("Wait for a current, idle workstation report with a committed point.",true);

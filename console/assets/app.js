@@ -85,10 +85,12 @@ async function act(action, title, body, expect, labels) {
   const typed = await ask(title, body, expect, labels);
   if (typed == null) return;
   const {kind,task} = action;
+  const rollup = kind === "workstation" && task.op === "rollup";
   try {
-    if (kind === "workstation" && task.op === "full") {
+    if (kind === "workstation" && (task.op === "full" || rollup)) {
       const source = D?.infrastructure?.sources?.find(s=>s.id===action.source);
-      if (!workstationFullReady(source,task.after)) {
+      const ready = rollup ? workstationRollupReady(source,task.run,task.days) : workstationFullReady(source,task.after);
+      if (!ready) {
         throw new Error("The workstation report changed. Review the current backup point again.");
       }
       task.confirmation = typed;
@@ -101,7 +103,8 @@ async function act(action, title, body, expect, labels) {
     if (kind === "destination" && task.op === "capacity") storageCapacityCheck(task,D?.destinations);
     if (kind === "protection") jobConfirmCurrent(task);
     const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
-    toast(r.approval_required ? "Sent for second approval. Open Configuration to review." : "Started: " + r.summary);
+    toast(r.approval_required ? "Sent for second approval. Open Configuration to review." :
+      rollup ? "Roll-up request queued. Verification is pending." : "Started: " + r.summary);
     OPEN.add("act:" + r.id);
     load();
   } catch (e) {

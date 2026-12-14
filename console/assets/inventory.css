@@ -37,6 +37,22 @@
   margin-inline-end: 6px;
 }
 
+#iv-point-info {
+  overflow-wrap: anywhere;
+}
+
+#iv-point-info dt {
+  text-wrap: pretty;
+}
+
+#ir-dialog:modal:has(#iv-rollup-days) {
+  overscroll-behavior: contain;
+}
+
+#ir-dialog:modal:has(#iv-rollup-days)::backdrop {
+  overscroll-behavior: contain;
+}
+
 @media (max-width: 1210px) {
   .iv-shell:not([data-detail]) > .iv-detail,
   .iv-shell[data-detail] > .iv-main {
@@ -73,6 +89,9 @@
   #iv-page button,
   #iv-detail .ir-back,
   #iv-detail [data-iv="copy-name"],
+  #iv-detail [data-iv="tree-rollup"],
+  #iv-point,
+  #iv-rollup-days,
   #iv-scope-select,
   .iv-toolbar input,
   .iv-toolbar select {

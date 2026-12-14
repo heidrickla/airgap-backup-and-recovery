@@ -220,6 +220,142 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
       a.task.paths.length===2 && a.task.paths[0]==="home/owner/One file",JSON.stringify(a));
   });
 
+  const rollupPoint="20261001-013500-6000e756";
+  const openRollupFixture=()=>evaluate(`(()=>{
+    const source=D.infrastructure.sources[2];
+    const seconds=iso=>Date.parse(iso)/1000;
+    const [latest]=source.status.points;
+    source.status.points=[
+      latest,
+      {run:${JSON.stringify(rollupPoint)},time:D.now-5000,rollup:{
+        packs:12,bytes:3_500_000,inherited:4,inherited_bytes:1_000_000,
+        until:seconds("2026-12-30T01:35:00Z"),pack_until:seconds("2027-01-29T01:35:00Z")
+      }},
+      {run:"20260927-034551-6000e757",time:D.now-6000,rollup:{
+        packs:9,bytes:2_500_000,until:seconds("2026-12-26T03:45:51Z"),pack_until:seconds("2026-12-26T03:45:51Z")
+      }},
+      {run:"20241117-000000-6000e758",time:D.now-6900}
+    ];
+    source.status.rollup_requests=true;
+    go("inventory");
+    ivNavigate(source.id);
+    if ($("iv-open-detail").getClientRects().length) $("iv-open-detail").click();
+    return source.id;
+  })()`);
+  const selectPoint=run=>evaluate(`(()=>{
+    const picker=$("iv-point");
+    picker.value=${JSON.stringify(run)};
+    picker.dispatchEvent(new Event("change",{bubbles:true}));
+  })()`);
+
+  await check("workstation roll-up evidence belongs to the selected point and labels older reports",async()=>{
+    try {
+      await openRollupFixture();
+      const unknown=await evaluate('$("iv-point-info").innerText');
+      expect(unknown.includes("No verified roll-up reported"),unknown);
+      await selectPoint(rollupPoint);
+      const verified=await evaluate('$("iv-point-info").innerText');
+      expect(verified.includes(rollupPoint) && verified.includes("Verified") && verified.includes("4 packs") &&
+        verified.includes("1.0 MB") && verified.includes("90 days from capture") &&
+        verified.includes("Jan 29, 2027") && verified.includes("UTC"),verified);
+      await selectPoint("20260927-034551-6000e757");
+      const legacy=await evaluate('$("iv-point-info").innerText');
+      expect(legacy.includes("Verified") && legacy.includes("Unreported") &&
+        !legacy.includes("4 packs"),legacy);
+      await selectPoint("20241117-000000-6000e758");
+      const elapsed=await js(()=>({
+        disabled:document.querySelector('[data-iv="tree-rollup"]').disabled,
+        reason:$("iv-rollup-unavailable").textContent
+      }));
+      expect(elapsed.disabled && elapsed.reason.includes("elapsed"),JSON.stringify(elapsed));
+      await selectPoint(rollupPoint);
+      const states=await js(()=>{
+        const source=D.infrastructure.sources[2];
+        const unavailable=()=>document.querySelector('[data-iv="tree-rollup"]').disabled;
+        source.status.rollup_requests=false;
+        renderInventory(D);
+        const legacy=unavailable() && $("iv-rollup-unavailable").textContent.includes("Upgrade");
+        source.status.rollup_requests=true;
+        source.status.busy=true;
+        renderInventory(D);
+        const busy=unavailable() && $("iv-rollup-unavailable").textContent.includes("idle");
+        source.status.busy=false;
+        source.status.fresh=false;
+        renderInventory(D);
+        const stale=unavailable();
+        source.status.fresh=true;
+        source.control=false;
+        renderInventory(D);
+        const passive=unavailable() && $("iv-rollup-unavailable").textContent.includes("Enroll");
+        return {legacy,busy,stale,passive};
+      });
+      expect(Object.values(states).every(Boolean),JSON.stringify(states));
+    } finally {
+      await evaluate('load().then(()=>go("inventory"))');
+    }
+  });
+
+  for (const width of [1400,390]) {
+    await check(`workstation roll-up sends an exact, unexpired retention request at ${width}px`,async()=>{
+      const before=posted.length;
+      await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+      await s("Emulation.setTouchEmulationEnabled",{enabled:width===390});
+      try {
+        const source=await openRollupFixture();
+        await selectPoint(rollupPoint);
+        const review=async()=>js(()=>{
+          const button=document.querySelector('[data-iv="tree-rollup"]');
+          button.focus();
+          const height=button.getBoundingClientRect().height;
+          button.click();
+          const days=$("iv-rollup-days");
+          const dialog=$("ir-dialog");
+          const result={days:[...days.options].map(o=>o.value),label:days.labels[0].textContent.trim(),
+            retention:days.options[0].textContent,focus:document.activeElement.id,touch:height,fit:dialog.scrollWidth<=dialog.clientWidth};
+          $("ir-ok").click();
+          return {...result,typed:$("dlg-w").textContent,body:$("dlg-b").textContent,
+            title:$("dlg-t").textContent,confirmFocus:document.activeElement.id,locked:$("dlg-ok").disabled};
+        });
+        const first=await review();
+        expect(first.fit && (width!==390 || first.touch>=44) && first.focus==="iv-rollup-days" &&
+          first.confirmFocus==="dlg-in" && first.label.startsWith("Retention from original capture") &&
+          JSON.stringify(first.days)===JSON.stringify(["90","365"]) && first.retention.includes("Dec 30, 2026") &&
+          first.typed===rollupPoint && first.title.includes("Design workstation") && first.locked &&
+          first.body.includes("storage costs") && first.body.includes("cannot be undone") &&
+          first.body.includes("Longer existing locks are kept"),JSON.stringify(first));
+        const typed=run=>evaluate(`(()=>{
+          $("dlg-in").value=${JSON.stringify(run)};
+          $("dlg-in").dispatchEvent(new Event("input"));
+          return !$("dlg-ok").disabled;
+        })()`);
+        expect(!(await typed("20261117-013008-6000e755")),"another reported point enabled confirmation");
+        expect(await typed(rollupPoint),"the exact run did not enable confirmation");
+        await js(()=>{
+          D.infrastructure.sources[2].status.busy=true;
+          $("dlg-ok").click();
+        });
+        await sleep(100);
+        expect(posted.length===before && await evaluate('$("toast").textContent.includes("report changed")'),
+          "a workstation that became busy before confirmation received a request");
+        await js(()=>{D.infrastructure.sources[2].status.busy=false;});
+        await review();
+        expect(await typed(rollupPoint),"retry did not accept the exact run");
+        await evaluate('$("dlg-ok").click()');
+        await sleep(180);
+        const action=posted[before];
+        expect(posted.length===before+1 && action?.kind==="workstation" && action.source===source &&
+          JSON.stringify(action.task)===JSON.stringify({op:"rollup",run:rollupPoint,days:90,confirmation:rollupPoint}) &&
+          !("confirm" in action) && await evaluate('$("toast").textContent.includes("Verification is pending")'),
+          JSON.stringify(action));
+      } finally {
+        await evaluate('document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close())');
+        await s("Emulation.setTouchEmulationEnabled",{enabled:false});
+        await s("Emulation.clearDeviceMetricsOverride");
+        await evaluate('load().then(()=>go("inventory"))');
+      }
+    });
+  }
+
   await check("media and VMware recovery stay distinct and pick the requested destination host",async()=>{
     const n=posted.length;
     const r=await js(()=>{
