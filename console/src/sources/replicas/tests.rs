@@ -14,7 +14,14 @@ struct Vm {
     payload: String,
 }
 
+enum ReportFault {
+    Off,
+    WrongNetwork,
+    Fenced,
+}
+
 struct Sites {
+    readback: Option<ReportFault>,
     vms: BTreeMap<(String, String), Vm>,
     archives: BTreeMap<String, (Point, String)>,
     disconnected: Option<String>,
@@ -53,6 +60,7 @@ impl Backend for Sites {
     }
 
     fn control(&mut self, site: &Site, guest: &Guest, command: Command) -> Res<State> {
+        let reports_boot = matches!(command, Command::Drill { .. } | Command::Promote { .. });
         let serving = self
             .vms
             .values()
@@ -102,7 +110,16 @@ impl Backend for Sites {
             }
             _ => unreachable!(),
         }
-        Ok(self.vm(site, guest).state.clone())
+        let mut reported = self.vm(site, guest).state.clone();
+        if reports_boot {
+            match self.readback.take() {
+                Some(ReportFault::Off) => reported.running = false,
+                Some(ReportFault::WrongNetwork) => reported.isolated = !reported.isolated,
+                Some(ReportFault::Fenced) => reported.fenced = true,
+                None => {}
+            }
+        }
+        Ok(reported)
     }
 
     fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<Materialized>> {
@@ -227,6 +244,7 @@ fn setup() -> (Plan, Sites) {
         pending: None,
     };
     let sites = Sites {
+        readback: None,
         vms: [(
             select(&plan.origin, &guest),
             Vm {
@@ -249,6 +267,143 @@ fn setup() -> (Plan, Sites) {
         boots: 0,
     };
     (plan, sites)
+}
+
+#[test]
+fn replica_sites_must_pin_distinct_controllers_and_hosts() -> Res<()> {
+    let (mut plan, _) = setup();
+    assert!(!plan.origin.same_instance(&plan.recovery));
+    let mut alias = plan.origin.clone();
+    alias.instance.make_ascii_uppercase();
+    assert!(alias.same_instance(&plan.origin));
+    let network = json!({"reference":"n","name":"net","group":"group","switch":"vswitch"});
+    let pin: vmware_replica::SitePin = serde_json::from_value(json!({
+        "dc":"dc", "datastore":"ds", "folder":"folder", "pool":"pool", "host":"host",
+        "host_uuid":"first", "isolated":network, "service":network
+    }))
+    .map_err(|e| e.to_string())?;
+    plan.origin.vmware = Some(pin.clone());
+    plan.recovery.vmware = Some(pin);
+    assert!(plan.origin.same_instance(&plan.recovery));
+    plan.recovery.vmware.as_mut().unwrap().host_uuid = "second".into();
+    assert!(!plan.origin.same_instance(&plan.recovery));
+    Ok(())
+}
+
+#[test]
+fn replicas_refuse_a_resume_with_a_reused_identity_or_an_unsafe_target() -> Res<()> {
+    let (mut plan, mut sites) = setup();
+    let mut save = |_: &Plan| Ok(());
+    begin(
+        &mut plan,
+        PREPARE,
+        Step::Replicate {
+            vmid: "210".into(),
+            snapshot: None,
+        },
+        &mut save,
+    )?;
+    sites.lose_import_reply = true;
+    assert!(run(&mut plan, &mut sites, &mut save).is_err());
+    let key = (plan.recovery.instance.clone(), "210".to_owned());
+    let stored = sites.vms[&key].state.clone();
+    for changed in [
+        State {
+            identity: plan.active.guest.uid.clone(),
+            ..stored.clone()
+        },
+        State {
+            running: true,
+            ..stored.clone()
+        },
+        State {
+            isolated: false,
+            ..stored.clone()
+        },
+        State {
+            fenced: true,
+            ..stored.clone()
+        },
+    ] {
+        sites.vms.get_mut(&key).unwrap().state = changed;
+        assert!(
+            run(&mut plan, &mut sites, &mut save)
+                .unwrap_err()
+                .contains("distinct")
+        );
+        assert!(plan.pending.as_ref().unwrap().materialized.is_none());
+        assert!(plan.copies.is_empty());
+    }
+    sites.vms.get_mut(&key).unwrap().state = stored;
+    run(&mut plan, &mut sites, &mut save)?;
+    assert_eq!(sites.imports, 1);
+    assert_eq!(sites.boots, 0);
+    Ok(())
+}
+
+#[test]
+fn replicas_refuse_partial_drill_and_activation_reports() -> Res<()> {
+    let (mut plan, mut sites) = setup();
+    let mut save = |_: &Plan| Ok(());
+    begin(
+        &mut plan,
+        PREPARE,
+        Step::Replicate {
+            vmid: "210".into(),
+            snapshot: None,
+        },
+        &mut save,
+    )?;
+    run(&mut plan, &mut sites, &mut save)?;
+    begin(
+        &mut plan,
+        DRILL,
+        Step::Drill {
+            vmid: "211".into(),
+            replica: PREPARE.into(),
+        },
+        &mut save,
+    )?;
+    for fault in [
+        ReportFault::Off,
+        ReportFault::WrongNetwork,
+        ReportFault::Fenced,
+    ] {
+        sites.readback = Some(fault);
+        assert!(
+            run(&mut plan, &mut sites, &mut save)
+                .unwrap_err()
+                .contains("isolated drill boot")
+        );
+        assert!(plan.drills.is_empty());
+    }
+    run(&mut plan, &mut sites, &mut save)?;
+    sites.vm(&plan.origin, &plan.active.guest).state.running = false;
+    begin(
+        &mut plan,
+        CUTOVER,
+        Step::Cutover {
+            replica: PREPARE.into(),
+        },
+        &mut save,
+    )?;
+    for fault in [
+        ReportFault::Off,
+        ReportFault::WrongNetwork,
+        ReportFault::Fenced,
+    ] {
+        sites.readback = Some(fault);
+        assert!(
+            run(&mut plan, &mut sites, &mut save)
+                .unwrap_err()
+                .contains("service link")
+        );
+        assert_eq!(plan.active.side, Side::Origin);
+    }
+    run(&mut plan, &mut sites, &mut save)?;
+    assert_eq!(plan.active.side, Side::Recovery);
+    assert_eq!(sites.boots, 1);
+    Ok(())
 }
 
 #[test]
