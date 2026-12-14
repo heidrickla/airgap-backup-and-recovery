@@ -16,7 +16,7 @@ use crate::util::{Res, stamp};
 const DAY: u64 = 86_400;
 const ALLOWED_DAYS: [u64; 3] = [30, 90, 365];
 const VERIFY_SCOPE: &str = "manifest and pack indexes";
-const MAX_RECORD: u64 = 4096;
+pub(crate) const MAX_RECORD: u64 = 4096;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -544,6 +544,7 @@ mod tests {
         let report = json!(repo.collect_guarded(&[], &[], Some(policy)).unwrap());
         assert_eq!(report["deleted"], json!([name]));
         assert_eq!(repo.list_snapshots().unwrap(), [newer.name()]);
+        assert!(repo.verify().errors.is_empty());
         let report = json!(repo.collect_guarded(&[], &[], Some(policy)).unwrap());
         assert!(report["gc"]["blocked"].is_null());
     }
@@ -567,6 +568,12 @@ mod tests {
                 .contains("manifest is missing")
         );
         assert!(pack.is_file());
+        assert!(
+            repo.verify()
+                .errors
+                .iter()
+                .any(|e| e.contains("manifest is missing"))
+        );
     }
 
     #[test]
@@ -593,6 +600,13 @@ mod tests {
                 }
             }
             assert!(repo.rollup_until(&name).is_err(), "{case}");
+            assert!(
+                repo.verify()
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("rollup hold")),
+                "{case}"
+            );
             assert!(repo.promote_rollup(&name, 90, now).is_err(), "{case}");
             assert!(repo.delete_snapshot(&name).is_err(), "{case}");
             let policy = super::super::retention::Policy {

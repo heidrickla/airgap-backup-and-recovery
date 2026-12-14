@@ -43,7 +43,7 @@ impl Attempt {
             hash.update(name.as_os_str().as_encoded_bytes());
             hash.update(b"\0");
             hash.update(&(file.volume as u64).to_le_bytes());
-            hash.update(&file.bytes.to_le_bytes());
+            file.hash_into(&mut hash);
         }
         Ok(Self {
             key: hash.finalize().to_hex().to_string(),

@@ -1,7 +1,7 @@
 //! Stage and validate capacity before changing the active topology.
 use super::{
     active_id, checked_file, commit, confirm_selection, io_error, migrate, open_new, probe,
-    quiescent, random_name, same_roots, source_roots, sync_dir, topology_locks,
+    public_directory, quiescent, random_name, same_roots, source_roots, sync_dir, topology_locks,
 };
 use crate::{
     repository::{self, DEFAULT_ROOT, LOCAL_ID, Pinned, Purpose, Selection, capacity::Extent},
@@ -10,9 +10,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, DirBuilder},
-    io::{ErrorKind, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -190,34 +190,8 @@ fn require_pack(free: u64, reserve_gib: u32, pack: u64) -> Res<()> {
     crate::space::require("capacity volume", free, pack, reserve)
 }
 
-fn public_directory(parent: &Pinned, name: &str) -> Res<Pinned> {
-    DirBuilder::new()
-        .mode(0o755)
-        .create(parent.io_path().join(name))
-        .map_err(io_error)?;
-    let directory = parent.directory(name)?;
-    // Override the umask on the pinned directory so the Console can read its public marker.
-    fs::File::open(directory.io_path())
-        .and_then(|file| file.set_permissions(fs::Permissions::from_mode(0o755)))
-        .map_err(io_error)?;
-    Ok(directory)
-}
-
 fn prepare_extent(mount: &Pinned, extent: &Extent, digest: &str) -> Res<Pinned> {
-    let base_path = mount.io_path().join(DIRECTORY);
-    let base = match fs::symlink_metadata(&base_path) {
-        Ok(metadata) if metadata.is_dir() => mount.directory(DIRECTORY)?,
-        Ok(_) => return Err("the dedicated capacity directory is unsafe".into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => public_directory(mount, DIRECTORY)?,
-        Err(e) => return Err(e.to_string()),
-    };
-    let metadata = fs::metadata(base.io_path()).map_err(io_error)?;
-    let mode = metadata.mode();
-    let console_can_read =
-        mode & 0o005 == 0o005 || (mode & 0o050 == 0o050 && super::airgap_gid()? == metadata.gid());
-    if mode & 0o022 != 0 || !console_can_read {
-        return Err("the dedicated capacity directory must allow Console read access without group or public writes".into());
-    }
+    let base = super::metadata_dir(mount, DIRECTORY)?;
     let generation = public_directory(&base, &extent.generation)?;
     let path = generation.io_path();
     for child in ["tmp", "packs"] {

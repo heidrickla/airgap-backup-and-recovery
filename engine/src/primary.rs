@@ -51,6 +51,45 @@ fn checked_file(path: &Path) -> Res<File> {
     Ok(file)
 }
 
+fn public_directory(parent: &Pinned, name: &str) -> Res<Pinned> {
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(parent.io_path().join(name))
+        .map_err(io_error)?;
+    let directory = parent.directory(name)?;
+    publish_directory(&directory)?;
+    Ok(directory)
+}
+
+fn publish_directory(directory: &Pinned) -> Res<()> {
+    File::open(directory.io_path())
+        .and_then(|file| file.set_permissions(fs::Permissions::from_mode(0o755)))
+        .map_err(io_error)
+}
+
+// The Console opens these directories to verify the selected volume. A resumed
+// copy must preserve any access restrictions set by the operator.
+fn metadata_dir(parent: &Pinned, name: &str) -> Res<Pinned> {
+    let dir = match fs::symlink_metadata(parent.io_path().join(name)) {
+        Ok(_) => parent.directory(name)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => public_directory(parent, name)?,
+        Err(e) => return Err(e.to_string()),
+    };
+    check_metadata_dir(&dir)?;
+    Ok(dir)
+}
+
+fn check_metadata_dir(dir: &Pinned) -> Res<()> {
+    let metadata = fs::metadata(dir.io_path()).map_err(io_error)?;
+    let mode = metadata.mode();
+    let readable =
+        mode & 0o005 == 0o005 || (mode & 0o050 == 0o050 && airgap_gid()? == metadata.gid());
+    if mode & 0o022 != 0 || !readable {
+        return Err("repository metadata directories require Console read access without group or public writes".into());
+    }
+    Ok(())
+}
+
 fn make_dir(path: &Path) -> Res<()> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
@@ -159,11 +198,8 @@ fn directory_identity(root: &Pinned) -> Res<(u64, u64)> {
 
 fn verified_config(repo: Repo) -> Res<Config> {
     let report = repo.verify();
-    if !report.errors.is_empty() {
-        return Err(format!(
-            "repository verification found {} errors",
-            report.errors.len()
-        ));
+    if let Some(first) = report.errors.first() {
+        return Err(format!("repository verification failed: {first}"));
     }
     Ok(repo.cfg)
 }
@@ -236,8 +272,7 @@ fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or("invalid primary target path")?;
-    make_dir(&mount.io_path().join(base_name))?;
-    let base = mount.directory(base_name)?;
+    let base = metadata_dir(&mount, base_name)?;
     let attempt = if sources.len() > 1 {
         Some(retry::Attempt::new(
             selection,
@@ -252,7 +287,7 @@ fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
     };
     let destination = prepare_generation(
         &base,
-        &generation_id(&config_digest, &sizes(&files)),
+        &generation_id(&config_digest, &files),
         attempt.as_ref(),
     )?;
     let copied_bytes = copy_verified(
@@ -284,6 +319,7 @@ fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
     {
         return Err("the source repository changed during verification".into());
     }
+    check_holds(&verified, &files)?;
     let selected_path = verified.path.clone();
     // Expire the old primary's retry marker before it can become a retained generation.
     retry::retire(source)?;
@@ -314,13 +350,13 @@ fn is_hex(name: &str, n: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn generation_id(config: &str, entries: &BTreeMap<PathBuf, u64>) -> String {
+fn generation_id(config: &str, entries: &SourceFiles) -> String {
     let mut h = blake3::Hasher::new();
     h.update(config.as_bytes());
-    for (name, size) in entries {
+    for (name, file) in entries {
         h.update(name.as_os_str().as_encoded_bytes());
         h.update(b"\0");
-        h.update(&size.to_le_bytes());
+        file.hash_into(&mut h);
     }
     h.finalize().to_hex()[..32].to_string()
 }
@@ -375,6 +411,10 @@ fn prepare_generation(
         }
     }
     if let Some(resumable) = resumable {
+        check_metadata_dir(&resumable.root)?;
+        for child in ["packs", "snapshots", "tmp"] {
+            check_metadata_dir(&resumable.root.directory(child)?)?;
+        }
         return Ok(resumable);
     }
     let name = attempt.map_or_else(|| legacy_name.to_owned(), |_| random_name());
@@ -382,6 +422,7 @@ fn prepare_generation(
     match fs::create_dir(&path) {
         Ok(()) => {
             let dir = base.directory(&name)?;
+            publish_directory(&dir)?;
             let dir_path = dir.io_path();
             let mut marker = open_new(&dir_path.join(OWNER))?;
             marker
@@ -399,9 +440,9 @@ fn prepare_generation(
     }
     let pinned = base.directory(&name)?;
     owned(&pinned.io_path())?;
+    check_metadata_dir(&pinned)?;
     for child in ["packs", "snapshots", "tmp"] {
-        make_dir(&pinned.io_path().join(child))?;
-        pinned.directory(child)?;
+        metadata_dir(&pinned, child)?;
     }
     let staging = attempt
         .map(|attempt| attempt.remember(&pinned))
@@ -424,6 +465,42 @@ enum Contents {
 struct InputFile {
     volume: usize,
     bytes: u64,
+    hold: Option<blake3::Hash>,
+}
+
+impl InputFile {
+    fn hash_into(&self, hash: &mut blake3::Hasher) {
+        hash.update(&self.bytes.to_le_bytes());
+        // A longer deadline may replace a hold without changing its size.
+        if let Some(value) = self.hold {
+            hash.update(value.as_bytes());
+        }
+    }
+}
+
+fn is_hold(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "rollup")
+}
+
+fn hold_digest(root: &Pinned, name: &Path) -> Res<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    let limit = crate::store::rollup::MAX_RECORD;
+    if io::copy(&mut source_file(root, name)?.take(limit + 1), &mut hash).map_err(io_error)? > limit
+    {
+        return Err("oversized rollup hold in repository".into());
+    }
+    Ok(hash.finalize())
+}
+
+fn check_holds(root: &Pinned, files: &SourceFiles) -> Res<()> {
+    for (name, file) in files {
+        if let Some(expected) = file.hold
+            && hold_digest(root, name)? != expected
+        {
+            return Err("a rollup hold changed during the repository copy".into());
+        }
+    }
+    Ok(())
 }
 
 type SourceFiles = BTreeMap<PathBuf, InputFile>;
@@ -437,7 +514,20 @@ fn source_files(roots: &[Pinned]) -> Res<SourceFiles> {
             Contents::Capacity
         };
         for (name, bytes) in inventory(root, contents)? {
-            if merged.insert(name, InputFile { volume, bytes }).is_some() {
+            let hold = is_hold(&name)
+                .then(|| hold_digest(root, &name))
+                .transpose()?;
+            if merged
+                .insert(
+                    name,
+                    InputFile {
+                        volume,
+                        bytes,
+                        hold,
+                    },
+                )
+                .is_some()
+            {
                 return Err(
                     "the same logical repository file exists on more than one volume".into(),
                 );
@@ -514,6 +604,7 @@ fn copy_verified(
     if inventory(&destination.root, Contents::Destination)? != wanted {
         return Err("the copied repository inventory does not match the selected source".into());
     }
+    check_holds(&destination.root, files)?;
     if verified_config(Repo::open(&target, key)?)? != *config
         || repository::config_digest(&target)? != config_digest
     {
@@ -562,6 +653,7 @@ fn inventory(root: &Pinned, contents: Contents) -> Res<BTreeMap<PathBuf, u64>> {
                 let dir = root.directory(name)?;
                 inventory_files(&dir, Path::new(name), &mut result, |f| {
                     f.strip_suffix(".snap")
+                        .or_else(|| f.strip_suffix(".rollup"))
                         .and_then(crate::store::snapshot::split_name)
                         .is_some()
                 })?;
@@ -664,8 +756,10 @@ fn transfer(
             .unwrap_or_else(|| tmp.io_path().join(format!("primary-{}", random_name())));
         let mut out = open_new(&temp)?;
         let result = (|| {
-            out.set_permissions(fs::Permissions::from_mode(0o644))
-                .map_err(io_error)?;
+            if !is_hold(name) {
+                out.set_permissions(fs::Permissions::from_mode(0o644))
+                    .map_err(io_error)?;
+            }
             let copied = io::copy(&mut source(name)?, &mut out).map_err(io_error)?;
             out.sync_all().map_err(io_error)?;
             if copied != *bytes || digest(source(name)?)? != digest(checked_file(&temp)?)? {

@@ -117,6 +117,8 @@ fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volume
         b"main repository data".as_slice(),
         b"data on capacity volume".as_slice(),
     ];
+    let now = crate::util::unix_now();
+    let capture = now - 600;
     let mut names = Vec::new();
     for (i, contents) in data.into_iter().enumerate() {
         let mut writer = repo.writer();
@@ -125,14 +127,17 @@ fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volume
             .unwrap();
         let snapshot = Snapshot {
             vm: format!("fixture-{i}"),
-            run: "20261214-001200".into(),
-            time: "2026-12-14T00:12:00Z".into(),
-            meta: json!({}),
+            run: crate::util::stamp(capture),
+            time: crate::util::rfc3339(capture + 25),
+            meta: json!({"source_host":"lab", "source_datastore":"disk",
+                "hardware":{"disks":[{"part":"disk0","capacity":contents.len()}]}}),
             files: vec![file],
         };
         writer.commit(&snapshot).unwrap();
         names.push(snapshot.name());
     }
+    let hold = PathBuf::from(format!("snapshots/{}.rollup", names[0]));
+    repo.promote_rollup(&names[0], 30, now).unwrap();
     let config = repo.cfg.clone();
     drop(repo);
 
@@ -259,6 +264,27 @@ fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volume
     assert_eq!(copied, remaining);
     assert_eq!(config_path.metadata().unwrap().ino(), original.ino());
     let restored = Repo::open(&destination.root.io_path(), &key).unwrap();
+    assert_eq!(
+        restored.rollup_until(&names[0]).unwrap(),
+        Some(capture + 30 * 86400)
+    );
+    assert!(
+        restored
+            .delete_snapshot(&names[0])
+            .unwrap_err()
+            .contains("protected")
+    );
+    assert_eq!(
+        fs::read(primary.join(&hold)).unwrap(),
+        fs::read(destination.root.path.join(&hold)).unwrap()
+    );
+    assert_eq!(
+        fs::metadata(destination.root.path.join(&hold))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
     for (name, contents) in names.iter().zip(data) {
         let snapshot = restored.load_snapshot(name).unwrap();
         let mut output = vec![];
@@ -290,6 +316,13 @@ fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volume
     assert_eq!(
         inventory(&destination.root, Contents::Destination).unwrap(),
         first_inventory
+    );
+    fs::write(destination.root.path.join(&hold), b"bad copy").unwrap();
+    assert!(
+        verified_config(restored)
+            .err()
+            .unwrap()
+            .contains(&format!("rollup hold for {}", names[0]))
     );
     fs::copy(extra.join(second_pack), primary.join(second_pack)).unwrap();
     assert_eq!(
@@ -383,6 +416,69 @@ fn pooled_retry_requires_its_original_source_and_destination_and_keeps_the_activ
     assert!(prepare_generation(&target, "", Some(&changed)).is_err());
     assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
     assert!(previous.root.path.join(marker).is_file());
+}
+
+#[test]
+fn migrated_metadata_is_visible_to_the_console_and_existing_permissions_are_preserved() {
+    let scratch = TempDir::new("primary-group-access");
+    let base = repository::pin_test(&scratch).unwrap();
+    let generation = "d".repeat(32);
+    let dest = prepare_generation(&base, &generation, None).unwrap();
+    for child in ["", "packs", "snapshots", "tmp"] {
+        assert_eq!(
+            fs::metadata(dest.root.path.join(child)).unwrap().mode() & 0o777,
+            0o755
+        );
+    }
+    fs::set_permissions(
+        dest.root.path.join("snapshots"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(prepare_generation(&base, &generation, None).is_err());
+    assert_eq!(
+        fs::metadata(dest.root.path.join("snapshots"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn same_size_renewal_invalidates_both_generation_and_retry_identity() {
+    let source = TempDir::new("hold-source");
+    let base = TempDir::new("hold-target");
+    let dir = source.join("snapshots");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("20261214-001200_sample.rollup");
+    fs::write(&path, b"first").unwrap();
+    let roots = [repository::pin_test(&source).unwrap()];
+    let target = repository::pin_test(&base).unwrap();
+    let before = source_files(&roots).unwrap();
+    let attempt =
+        |files| retry::Attempt::new(None, LOCAL_ID, &target, &roots, files, "cfg").unwrap();
+    let copy = prepare_generation(&target, "", Some(&attempt(&before))).unwrap();
+    check_holds(&roots[0], &before).unwrap();
+    fs::write(&path, b"later").unwrap();
+    let after = source_files(&roots).unwrap();
+    assert!(check_holds(&roots[0], &before).is_err());
+    assert_ne!(generation_id("cfg", &after), generation_id("cfg", &before));
+    assert!(attempt(&after).resume(&copy.root).unwrap().is_none());
+    assert!(attempt(&before).resume(&copy.root).unwrap().is_some());
+    fs::write(&path, vec![1; crate::store::rollup::MAX_RECORD as usize]).unwrap();
+    assert!(source_files(&roots).is_ok());
+    fs::write(
+        &path,
+        vec![1; crate::store::rollup::MAX_RECORD as usize + 1],
+    )
+    .unwrap();
+    assert!(source_files(&roots).is_err());
+    fs::rename(&path, dir.join("bad.rollup")).unwrap();
+    assert!(inventory(&roots[0], Contents::Primary).is_err());
+    fs::remove_file(dir.join("bad.rollup")).unwrap();
+    std::os::unix::fs::symlink(source.join("elsewhere"), path).unwrap();
+    assert!(source_files(&roots).is_err());
 }
 
 #[test]

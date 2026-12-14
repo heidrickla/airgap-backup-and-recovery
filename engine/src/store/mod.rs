@@ -7,6 +7,7 @@
 //!   chunk's ID as associated data), followed by the pack's own sealed index and a footer.
 //! - `snapshots/<run>_<vm>.snap`: one sealed manifest per VM per run: the files (each disk
 //!   image, the hardware manifest, the .vmx and .nvram) and each file's ordered chunk list.
+//! - `snapshots/<run>_<vm>.rollup`: optional authenticated retention hold for a VM manifest.
 //! - `tmp/`: packs and manifests being written; never read. GC sweeps files older than a day.
 //! - `quarantine/`: packs that failed to load, moved aside by GC with a `<name>.json` record.
 //!
@@ -696,8 +697,23 @@ impl Repo {
         // A snapshot committed after this repository was opened names chunks in packs it has not
         // loaded; those packs are read before any chunk is called missing.
         let mut later: Option<HashSet<Id>> = None;
-        match self.list_snapshots() {
-            Ok(names) => {
+        match self.list_snapshot_entries() {
+            Ok((names, holds)) => {
+                let now = unix_now();
+                for name in holds {
+                    let result = if names.binary_search(&name).is_ok() {
+                        self.rollup_until(&name).and_then(|deadline| {
+                            deadline.map(|_| ()).ok_or_else(|| {
+                                format!("rollup hold for {name} disappeared during verification")
+                            })
+                        })
+                    } else {
+                        self.check_orphan_rollup(&name, now)
+                    };
+                    if let Err(error) = result {
+                        r.errors.push(error);
+                    }
+                }
                 for n in names {
                     match self.load_snapshot(&n) {
                         Ok(s) => {
