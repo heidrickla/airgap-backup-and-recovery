@@ -61,16 +61,18 @@ Import vCenter, standalone ESXi, Proxmox VE, Hyper-V, Docker and individual serv
 
 ## How Airgap compares
 
-Airgap backs up the primary vCenter directly. Additional vCenters, standalone ESXi, Docker, Hyper-V and Proxmox VE use [backup services you configure](docs/INVENTORY.md#site-connections).
+The v0.1.1 package supports the primary vCenter directly and uses [mapped services](docs/INVENTORY.md#site-connections) for additional providers. The source build adds [native backup and isolated recovery](docs/NATIVE.md) for additional vCenters, standalone ESXi, Proxmox VE and stopped Docker containers, plus a [Hyper-V receiver](docs/HYPERV.md).
+
+In the source build, open Configuration to [export encrypted settings](docs/PORTABLE.md), [check storage and require a second administrator](docs/REPOSITORY-SETUP.md).
 
 | Workflow | Airgap | Veeam Backup & Replication | NAKIVO Backup & Replication |
 |---|---|---|---|
 | VMware incremental backups | [vSphere CBT](docs/ENGINE.md#the-daily-backup-vadp) | [CBT](https://helpcenter.veeam.com/docs/vbr/userguide/changed_block_tracking.html) | [Changed blocks](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Virtual-Machine-Backup.htm) |
 | Start a VM from backup | [Isolated instant recovery](docs/ENGINE.md#instant-recovery) | [Instant Recovery](https://helpcenter.veeam.com/docs/vbr/userguide/instant_recovery.html) | [Flash Boot](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Instant-VM-Recovery-Flash-Boot.htm) |
-| Proxmox VE | [Mapped jobs](docs/COMPARISON.md#platforms-and-storage) today. Native backups coming soon. | [Native VM backup](https://helpcenter.veeam.com/docs/vbr/userguide/proxmox_ve.html) | [Native VM backup](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Proxmox-VE-Backup.htm) |
-| Enroll new VMs by rule | Coming soon | [Folders, clusters and tags](https://helpcenter.veeam.com/docs/vbr/userguide/backup_job_vms_vm.html) | [Policy rules](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Policy-Based-Data-Protection.htm) |
+| Proxmox VE | [Native VM and container recovery](docs/NATIVE.md) in source. | [Native VM backup](https://helpcenter.veeam.com/docs/vbr/userguide/proxmox_ve.html) | [Native VM backup](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Proxmox-VE-Backup.htm) |
+| Enroll new VMs by rule | [Preview vCenter folders, clusters and tags](docs/MEMBERSHIP.md) in source. | [Folders, clusters and tags](https://helpcenter.veeam.com/docs/vbr/userguide/backup_job_vms_vm.html) | [Policy rules](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Policy-Based-Data-Protection.htm) |
 | Replica failback | Coming soon | [Failback](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) | [VMware failback](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
 
-“Coming soon” means planned, with no release date. [Compare backup and recovery workflows and see which systems need a backup service](docs/COMPARISON.md).
+“Coming soon” means planned, with no release date. [Compare backup and recovery workflows and provider requirements](docs/COMPARISON.md).
 
 [Console tour](docs/INVENTORY.md) · [Engine](docs/ENGINE.md) · [Console design](docs/DESIGN.md) · [Contributing](docs/SETUP.md#contributing) · [MIT license](LICENSE) · [Credits](engine/NOTICE)

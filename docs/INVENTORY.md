@@ -210,7 +210,7 @@ Use `Replace source` when moving the same backup name and job memberships to a d
 
 ## Schedule and run a backup job
 
-Open `Jobs` and select `New backup job`. Enter a name and select one or more eligible systems. A managed job can combine primary-vCenter VMs, mapped backup services, controlled workstations, and native storage sources. Choose an optional schedule and review the changes. A job without a schedule runs on demand. Use [automatic membership](MEMBERSHIP.md) to include VMs by vCenter cluster, folder or tag and review exclusions before saving.
+Open `Jobs` and select `New backup job`. Enter a name and select one or more eligible systems. A managed job can combine primary-vCenter VMs, [native workloads](NATIVE.md), [Hyper-V guests](HYPERV.md), mapped backup services, controlled workstations and native storage sources. Choose an optional schedule and review the changes. A job without a schedule runs on demand. Use [automatic membership](MEMBERSHIP.md) to include VMs by vCenter cluster, folder or tag and review exclusions before saving.
 
 Use `Edit` to change an existing job. A schedule specifies days, time, time zone, and optional repetition. Managed and engine jobs offer VMware transport, virtual-disk reader, and whole-disk hash settings. VMware image export jobs take eligible VMware members. Installed service jobs take their workload and destination settings from the service and expose schedule controls. `Run now` starts a fresh run. Use `Pause` or `Resume` to change the schedule. `Clone` starts a managed job with its schedule paused. Removing a system or job keeps its recovery points.
 

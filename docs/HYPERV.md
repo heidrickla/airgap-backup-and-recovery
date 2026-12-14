@@ -6,7 +6,7 @@ Airgap captures a Hyper-V VM through `Export-VM`. A running VM uses the producti
 
 Use a Windows Hyper-V host with Windows PowerShell, the Hyper-V module, OpenSSH Server and a valid SMBIOS UUID. Give the dedicated SSH receiver account Hyper-V management access. Keep the script and SSH configuration writable only by host administrators. Give that account and Hyper-V write access to dedicated, private staging and recovery directories on local storage. Use separate directories and leave room for the export, and for both the extracted bundle and the copied VM during recovery.
 
-Install [hyperv-native.ps1](../tools/hyperv-native.ps1) as `C:\ProgramData\Airgap\hyperv-native.ps1`. Restrict the dedicated account to public-key authentication and the following forced command. Grant that account's key access from the backup host. Use a separate SSH profile for the existing `Get-VM` inventory connection. [OpenSSH server configuration](https://learn.microsoft.com/windows-server/administration/OpenSSH/openssh-server-configuration)
+Install [hyperv-native.ps1](../tools/hyperv-native.ps1) from the source tree or `/usr/share/airgap/hyperv-native.ps1` from a package that includes the receiver. Save it as `C:\ProgramData\Airgap\hyperv-native.ps1`. Restrict the dedicated account to public-key authentication and the following forced command. Grant that account's key access from the backup host. Use a separate SSH profile for the existing `Get-VM` inventory connection. [OpenSSH server configuration](https://learn.microsoft.com/windows-server/administration/OpenSSH/openssh-server-configuration)
 
 ```text
 Match User airgap-native

@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 1
+revision := 2
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -48,6 +48,7 @@ deb:
 		install -m644 "$$unit" "$$dest/"
 	done
 	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
+	install -m644 tools/hyperv-native.ps1 "$$share/"
 	install -m644 docs/*.md engine/NOTICE "$$doc/"
 	install -m644 packaging/README.Debian "$$doc/"
 	# Carry the license terms of the locked crates used by both static builds.
@@ -86,6 +87,7 @@ check: deb
 	test -f "$$units/airgap-console.service"
 	test -f "$$units/airgap-engine-backup.service"
 	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
+	cmp tools/hyperv-native.ps1 "$$dir/usr/share/airgap/hyperv-native.ps1"
 	if grep -rl '/usr/local/bin/airgap-' "$$dir/usr/lib" "$$dir/usr/share/airgap"; then exit 1; fi
 	for unit in etc/systemd/system/airgap-*.{service,timer}; do
 		file=$$(basename "$$unit")
