@@ -15,6 +15,7 @@ import { testOperationsUx } from "./operations-ux.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
 import { membershipPreview, testJobRules } from "./job-rules.mjs";
 import { withDestinations, testDestinations } from "./destinations.mjs";
+import { testCapacity } from "./capacity.mjs";
 import { testRefreshFocus } from "./refresh-focus.mjs";
 import { testMenus } from "./menus.mjs";
 import { testNative } from "./native.mjs";
@@ -89,7 +90,8 @@ const server = http.createServer((req, res) => {
       if (repositoryAction) return send(200,"application/json",JSON.stringify({id:repositoryAction,summary:"Repository fixture action"}));
       const id = action.kind === "inventory-probe" ? PROBE_ACTION :
         action.kind === "archive-recovery" ? STAGE_ACTION : "20261117T020000-aaaaaa";
-      send(200,"application/json",JSON.stringify({id,summary:"Fixture request"}));
+      const approval_required=action.kind==="destination" && action.task.op==="capacity";
+      send(200,"application/json",JSON.stringify({id,summary:"Fixture request",approval_required}));
     });
     return;
   }
@@ -894,6 +896,7 @@ async function main() {
   await testReplication(controls,serve);
   overview=withDestinations(overview);
   await testDestinations(controls);
+  await testCapacity(controls,serve);
   await testRefreshFocus(controls);
   // Serve the same points to both the initial and periodic overview requests.
   const restoreMenus = serve(d => {

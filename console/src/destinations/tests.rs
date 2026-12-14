@@ -103,6 +103,133 @@ fn selection_requires_fresh_revision_confirmation_and_supported_destination() {
 }
 
 #[test]
+fn capacity_validates_both_revisions_volume_roles_reserve_and_health() {
+    let mut state = state();
+    let capacity_revision = "a".repeat(64);
+    let candidate = "b".repeat(64);
+    let active = "c".repeat(64);
+    let paused = "d".repeat(64);
+    let pack = 256 << 20;
+    let free = (15_u64 << 30) + pack;
+    state.registry.primary = Some(B2.into());
+    state.network["capacity"] = json!({
+        "revision":capacity_revision,"pack_bytes":pack,"error":null,"volumes":[
+            {"id":"local","role":"primary","available":true},
+            {"id":active,"role":"active","available":true,"free_bytes":0},
+            {"id":paused,"role":"paused","available":true,"free_bytes":0},
+            {"id":candidate,"role":"candidate","available":true,"free_bytes":free}
+        ]
+    });
+    let task = |op, id: &str, reserve| Task::Capacity {
+        revision: "current".into(),
+        capacity_revision: capacity_revision.clone(),
+        id: id.into(),
+        operation: op,
+        reserve_gib: reserve,
+        confirm: id.into(),
+    };
+    assert!(
+        task(CapacityOperation::Add, &candidate, 15)
+            .check(&state)
+            .is_ok()
+    );
+    assert!(
+        task(CapacityOperation::Pause, &active, 0)
+            .check(&state)
+            .is_ok()
+    );
+    assert!(
+        task(CapacityOperation::Resume, &paused, 0)
+            .check(&state)
+            .is_ok()
+    );
+    assert!(
+        task(CapacityOperation::Consolidate, "local", 0)
+            .check(&state)
+            .is_ok()
+    );
+
+    for invalid in [
+        task(CapacityOperation::Add, &candidate, 14),
+        task(CapacityOperation::Add, &candidate, 16),
+        task(CapacityOperation::Add, &candidate, 65_537),
+        task(CapacityOperation::Add, &active, 15),
+        task(CapacityOperation::Pause, &active, 15),
+        task(CapacityOperation::Pause, &paused, 0),
+        task(CapacityOperation::Resume, &active, 0),
+        task(CapacityOperation::Consolidate, &active, 0),
+        task(CapacityOperation::Consolidate, B2, 0),
+        task(CapacityOperation::Consolidate, "local/elsewhere", 0),
+    ] {
+        assert!(invalid.check(&state).is_err(), "{invalid:?}");
+    }
+
+    let mut action = serde_json::to_value(task(CapacityOperation::Add, &candidate, 15)).unwrap();
+    for (key, value) in [
+        ("confirm", json!("different")),
+        ("capacity_revision", json!("f".repeat(64))),
+        ("revision", json!("stale")),
+    ] {
+        let mut changed = action.clone();
+        changed[key] = value;
+        assert!(
+            serde_json::from_value::<Task>(changed)
+                .unwrap()
+                .check(&state)
+                .is_err()
+        );
+    }
+    action["reserve_gib"] = json!(15.5);
+    assert!(serde_json::from_value::<Task>(action).is_err());
+
+    state.network["capacity"]["volumes"][3]["free_bytes"] = json!(free - 1);
+    assert!(
+        task(CapacityOperation::Add, &candidate, 15)
+            .check(&state)
+            .is_err()
+    );
+    state.network["capacity"]["volumes"][3]["free_bytes"] = Value::Null;
+    assert!(
+        task(CapacityOperation::Add, &candidate, 15)
+            .check(&state)
+            .is_err()
+    );
+    let switch = Task::Primary {
+        revision: "current".into(),
+        id: "nas".into(),
+        confirm: "nas".into(),
+    };
+    assert!(switch.check(&state).is_ok());
+    state.network["capacity"]["volumes"][2]["available"] = json!(false);
+    assert!(switch.check(&state).is_err());
+    assert!(
+        task(CapacityOperation::Pause, &active, 0)
+            .check(&state)
+            .is_err()
+    );
+    assert!(
+        task(CapacityOperation::Consolidate, "local", 0)
+            .check(&state)
+            .is_err()
+    );
+    state.network["capacity"] = Value::Null;
+    assert!(
+        task(CapacityOperation::Consolidate, "local", 0)
+            .check(&state)
+            .is_err()
+    );
+    assert!(
+        Task::Primary {
+            revision: "current".into(),
+            id: "nas".into(),
+            confirm: "nas".into()
+        }
+        .check(&state)
+        .is_ok()
+    );
+}
+
+#[test]
 fn profile_enrollment_excludes_existing_store_and_overlapping_prefixes() {
     let state = state();
     assert!(new_profile(&state, "Separate", "azure", "archive/other/").is_ok());

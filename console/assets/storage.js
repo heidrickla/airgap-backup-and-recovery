@@ -14,9 +14,9 @@ const storageDate = value => {
   return typeof value==="string" && value!=="n/a" ? value : "";
 };
 
-function storageButton(op, label, id = "", {set = "", disabled = false, primary = false} = {}) {
+function storageButton(op, label, id = "", {set = "", disabled = false, primary = false, name = ""} = {}) {
   const key = storageKey(op,id,set), pending = STORAGE_UI.pending.has(key);
-  return `<button type="button" class="${primary ? "ir-primary" : "g"}" data-st-op="${op}" data-st-id="${esc(id)}" data-st-set="${esc(set)}" data-st-focus="${esc(key)}"${disabled ? " disabled" : ""}${pending ? ' aria-disabled="true"' : ""}>${esc(pending ? "Working…" : label)}</button>`;
+  return `<button type="button" class="${primary ? "ir-primary" : "g"}" data-st-op="${op}" data-st-id="${esc(id)}" data-st-set="${esc(set)}" data-st-focus="${esc(key)}"${name ? ' aria-label="' + esc(name) + '"' : ""}${disabled ? " disabled" : ""}${pending ? ' aria-disabled="true"' : ""}>${esc(pending ? "Working…" : label)}</button>`;
 }
 
 function storageFacts(values) {
@@ -33,21 +33,176 @@ function storageCommit(receipt) {
 
 function storageNetwork(view, primary) {
   const rows = (view.network?.targets || []).filter(target => target.id !== "local");
+  const blockWorkingSwitch = view.network?.capacity != null && !storageCapacityState(view.network).ready;
   const local = (view.network?.targets || []).find(target => target.id === "local") ||
     {id:"local",label:"Local backup disk",kind:"local",available:!view.network?.error};
   return `<section class="ir-panel st-panel" aria-labelledby="st-network-heading">
     <h2 id="st-network-heading">Local and network targets</h2>
-    <p>Mount NFS or SMB on the backup server before using it here.</p>
+    <p>Mount storage on the backup server before using it here.</p>
     ${view.network?.error ? `<p class="ir-warn">${esc(view.network.error)}</p>` : ""}
     <ul class="st-network-list">${[local,...rows].map(target => {
       const active = target.id === primary;
       const type = target.id === "local" ? "Local disk" : String(target.kind || "Network mount").toUpperCase();
       return `<li><div><h3>${esc(target.label)}</h3><small>${esc([type,target.path].filter(Boolean).join(" · "))}</small>
         <p class="${target.available ? "ir-good" : "ir-warn"}">${active ? target.available ? "Primary target" : "Primary target unavailable" : target.available ? "Available" : "Unavailable"}</p></div>
-        <div class="infra-tools">${storageButton("test","Test",target.id)}${storageButton("primary","Use as primary",target.id,{disabled:active || !target.available})}</div></li>`;
+        <div class="infra-tools">${storageButton("test","Test",target.id)}${storageButton("primary","Use as primary",target.id,{disabled:active || !target.available || (target.id !== view.network?.current && blockWorkingSwitch)})}</div></li>`;
     }).join("")}</ul>
     ${rows.length ? "" : '<p class="st-note">No network mounts are registered.</p>'}
   </section>`;
+}
+
+const CAPACITY_GIB = 2 ** 30;
+const CAPACITY_ROLES = {primary:"Working primary",active:"Writes enabled",paused:"Writes paused",candidate:"Candidate"};
+const capacityId = id => id === "local" || (typeof id === "string" && /^[a-f0-9]{64}$/.test(id));
+const capacityBytes = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const capacitySize = value => !capacityBytes(value) ? "Unknown" : value === 0 ? "0 GB" : gb(value);
+
+function storageCapacityState(network) {
+  const report = network?.capacity;
+  const rows = Array.isArray(report?.volumes) ? report.volumes : [];
+  const volumes = rows.filter(v => capacityId(v?.id) && Object.hasOwn(CAPACITY_ROLES,v.role));
+  const members = volumes.filter(v => v.role !== "candidate");
+  const primary = members.filter(v => v.role === "primary");
+  const ready = typeof report?.revision === "string" && /^[a-f0-9]{64}$/.test(report.revision)
+    && report.error == null && primary.length === 1 && primary[0].id === network.current
+    && volumes.length === rows.length && new Set(volumes.map(v => v.id)).size === volumes.length
+    && members.every(v => v.available === true);
+  return {report,volumes,members,ready};
+}
+
+function storageCapacityForecast(d, usable) {
+  const unknown = ["Unknown","Needs newly stored bytes from at least three successful backup days in the past 14 complete UTC days."];
+  if (!capacityBytes(usable)) return ["Unknown","Needs a complete capacity reading."];
+  if (!capacityBytes(d?.now) || !Array.isArray(d?.engine?.runs)) return unknown;
+  const today = Math.floor(d.now / 86400), observed = new Map(), seen = new Set();
+  for (const r of d.engine.runs) {
+    const day = Math.floor(r?.started / 86400);
+    if (r?.ok !== true || !capacityBytes(r.started) || !capacityBytes(r.stored_bytes)
+        || typeof r.run !== "string" || seen.has(r.run) || day < today - 14 || day >= today) continue;
+    seen.add(r.run);
+    observed.set(day,(observed.get(day) || 0) + r.stored_bytes);
+  }
+  const rate = [...observed.values()].reduce((a,b) => a + b,0) / observed.size;
+  if (observed.size < 3 || !Number.isFinite(rate) || rate <= 0) return unknown;
+  const days = Math.floor(usable / rate);
+  return [
+    usable === 0 ? "No usable capacity" : days === 0 ? "Less than one backup day"
+      : `About ${days.toLocaleString()} backup ${days === 1 ? "day" : "days"}`,
+    `Based on ${capacitySize(rate)} newly stored per observed backup day across ${observed.size} days in the past 14 complete UTC days. Future reclamation is excluded.`
+  ];
+}
+
+function storageCapacityPanel(view,d,open) {
+  if (!Object.hasOwn(view.network || {},"capacity")) return "";
+  const {report,volumes,members,ready} = storageCapacityState(view.network);
+  const usable = ready ? report.usable_bytes : null;
+  const [forecast,basis] = storageCapacityForecast(d,usable);
+  const row = v => {
+    const registered = v.role !== "candidate";
+    const name = v.label || "Repository volume";
+    const status = v.available !== true ? "Unavailable" : CAPACITY_ROLES[v.role];
+    const operation = {candidate:"add",active:"pause",paused:"resume"}[v.role];
+    const button = {candidate:"Add capacity",active:"Pause writes",paused:"Resume writes"}[v.role];
+    const canAdd = registered || (capacityBytes(v.free_bytes) && capacityBytes(report?.pack_bytes)
+      && report.pack_bytes > 0 && v.free_bytes - 15 * CAPACITY_GIB >= report.pack_bytes);
+    return `<li><div>
+      <h3>${esc(name)}</h3><p class="${v.available === true ? "" : "ir-warn"}">${esc(status)}${v.available !== true && registered ? " · " + esc(CAPACITY_ROLES[v.role]) : ""}</p>
+      ${v.reason ? `<p class="st-note">${esc(v.reason)}</p>` : ""}
+      ${!registered && v.available === true && !canAdd ? '<p class="st-note">Needs measured space for one pack after the minimum 15 GiB reserve.</p>' : ""}
+      ${storageFacts([
+        ["Free",capacitySize(v.free_bytes)],["Volume size",capacitySize(v.total_bytes)],
+        ["Reserve",capacitySize(v.reserve_bytes)],["Usable",v.available === true ? capacitySize(v.usable_bytes) : "Unknown"]
+      ])}</div>
+      ${operation ? `<div class="infra-tools">${storageButton("capacity-" + operation,button,v.id,
+        {name:button + " on " + name,disabled:!ready || v.available !== true || !canAdd})}</div>` : ""}
+    </li>`;
+  };
+  const candidates = volumes.filter(v => v.role === "candidate");
+  return `<section id="st-capacity" class="ir-panel st-panel" aria-labelledby="st-capacity-heading">
+    <h2 id="st-capacity-heading">Working repository capacity</h2>
+    ${storageFacts([["Usable now",capacitySize(usable)],["Capacity forecast",forecast]])}
+    ${!ready ? `<p class="ir-warn st-note" role="status">${esc(report?.error ||
+      (report ? "Capacity is incomplete. All working repository volumes must be online to make changes." : "Capacity information is unavailable."))}</p>` : ""}
+    <details id="st-capacity-volumes"${open ? " open" : ""}><summary data-st-focus="capacity-volumes">Capacity volumes</summary>
+      <p class="st-note">${esc(basis)}</p>
+      <p class="st-note">New packs go to the writable volume with the most free space after its reserve. Keep every enrolled volume mounted for reads, including paused volumes.</p>
+      ${members.length ? `<ul class="st-network-list st-capacity-list">${members.map(row).join("")}</ul>` : ""}
+      ${candidates.length ? `<h3 class="st-capacity-candidates">Additional capacity options</h3>
+        <ul class="st-network-list st-capacity-list">${candidates.map(row).join("")}</ul>` : ""}
+      ${ready && !candidates.length ? '<p class="st-note">There are no additional mounted volumes.</p>' : ""}
+      ${members.length > 1 ? `<div class="infra-tools st-capacity-actions">${storageButton("capacity-consolidate","Consolidate to working primary",
+        view.network.current,{disabled:!ready})}</div>` : ""}
+    </details>
+  </section>`;
+}
+
+function storageCapacityCheck(task,view) {
+  const {report,volumes,members,ready} = storageCapacityState(view?.network);
+  if (!view?.revision || view.revision !== task.revision || report?.revision !== task.capacity_revision) {
+    throw new Error("Repository capacity changed. Review the current volumes before continuing.");
+  }
+  if (!ready) throw new Error("Bring every working repository volume online before changing capacity.");
+  const v = volumes.find(v => v.id === task.id && v.available === true);
+  const roles = {add:"candidate",pause:"active",resume:"paused",consolidate:"primary"};
+  if (!v || v.role !== roles[task.operation] || (task.operation === "consolidate" && members.length < 2)) {
+    throw new Error("This volume is unavailable for the selected operation.");
+  }
+  if (task.operation === "add") {
+    const reserve = task.reserve_gib;
+    if (!Number.isInteger(reserve) || reserve < 15 || reserve > 65536) throw new Error("Enter a reserve from 15 to 65536 GiB.");
+    if (!capacityBytes(v.free_bytes) || !capacityBytes(report.pack_bytes) || report.pack_bytes <= 0
+        || v.free_bytes - reserve * CAPACITY_GIB < report.pack_bytes) {
+      throw new Error("Leave room for at least one configured pack after the reserve.");
+    }
+  }
+}
+
+function storageCapacityOpen(operation,id,view) {
+  const {report,volumes} = storageCapacityState(view.network);
+  const v = volumes.find(item => item.id === id);
+  if (!v) return toast("The selected capacity volume is unavailable.",true);
+  const name = v.label || "Repository volume";
+  const build = reserve_gib => {
+    const action = storageTask(view.revision,"capacity",{id,confirm:id,operation,reserve_gib,capacity_revision:report.revision});
+    storageCapacityCheck(action.task,STORAGE_UI.data?.destinations);
+    return action;
+  };
+  try {
+    if (operation === "add") {
+      build(15);
+      irDialog("Add repository capacity",`<div class="st-form">
+        <p>${esc(name)} has ${esc(capacitySize(v.free_bytes))} free.</p>
+        <label for="st-capacity-reserve">Keep free on this volume (GiB)</label>
+        <input id="st-capacity-reserve" type="number" inputmode="numeric" min="15" max="65536" step="1" value="15" required autofocus
+          aria-describedby="st-capacity-reserve-help">
+        <p id="st-capacity-reserve-help">Leave at least ${esc(capacitySize(report.pack_bytes))} for a new pack after reserving space.</p>
+        <p id="st-capacity-projection" role="status"></p></div>`,
+        "Review capacity", () => {
+          const reserve = $("st-capacity-reserve").valueAsNumber, action = build(reserve);
+          return () => storageConfirm(action,"Confirm additional capacity",
+            `Add ${name} to the working repository and reserve ${reserve} GiB. Future packs may be written there. Keep the volume mounted for reads.`,
+            "Add capacity",name);
+        });
+      const input = $("st-capacity-reserve");
+      const update = () => {
+        const reserve = input.valueAsNumber;
+        $("st-capacity-projection").textContent = Number.isFinite(reserve)
+          ? `Estimated usable after reserve: ${capacitySize(Math.max(0,v.free_bytes - reserve * CAPACITY_GIB))}` : "";
+      };
+      input.oninput = update;
+      update();
+      return;
+    }
+    const action = build(0);
+    const review = {
+      pause:["Pause writes to volume",`Stop writing new packs to ${name}. Keep it mounted so existing recovery points remain readable.`,"Pause writes"],
+      resume:["Resume writes to volume",`Allow new working repository packs on ${name} again. Its reserve still applies.`,"Resume writes"],
+      consolidate:["Consolidate working repository",`Copy all data to a fresh generation on ${name} and verify it before switching. Keep every source volume mounted during the copy. The existing copies stay in place.`,"Consolidate"]
+    }[operation];
+    return storageConfirm(action,...review,name);
+  } catch (error) {
+    toast(error.message,true);
+  }
 }
 
 function storageScheduleLabel(profile) {
@@ -291,6 +446,8 @@ function renderStorage(d) {
   const active = document.activeElement;
   const focus = root.contains(active) ? active?.dataset.stFocus : null;
   const help = root.querySelector(".st-help")?.open;
+  const capacityOpen = root.querySelector("#st-capacity-volumes")?.open;
+  const focusInCapacity = active?.closest("#st-capacity") != null;
   root.classList.add("st-root");
   root.innerHTML = `<div class="infra-top"><div><h1>Storage</h1><p>Choose a primary backup destination and schedule independent archive copies.</p></div>
     <div class="infra-tools"><a class="st-archive-link" data-st-focus="b2-browser" href="#/backblaze">Browse B2 archive</a>
@@ -309,6 +466,7 @@ function renderStorage(d) {
           ${cloud ? storageCommit(view.primary_receipt) : ""}
           <p>VM image exports and workstation backup paths are managed separately.</p>
         </section>
+        ${storageCapacityPanel(view,d,capacityOpen)}
         ${storageNetwork(view,primary)}
       </div>
       <section class="st-archives" aria-labelledby="st-archives-heading">
@@ -340,7 +498,8 @@ function renderStorage(d) {
   };
   if (focus) {
     const buttons = [...root.querySelectorAll("[data-st-focus]")];
-    const next = buttons.find(node => node.dataset.stFocus === focus && !node.disabled) ||
+    const next = buttons.find(node => node.dataset.stFocus === focus && !node.disabled && node.getClientRects().length) ||
+      (focusInCapacity && root.querySelector("#st-capacity-volumes > summary")) ||
       buttons.find(node => !node.disabled);
     next?.focus({preventScroll:true});
   }
@@ -439,6 +598,7 @@ function storageClick(op, id, setId) {
   }
   const view = STORAGE_UI.data?.destinations;
   if (!view?.revision) return toast("Storage configuration is unavailable.",true);
+  if (op.startsWith("capacity-")) return storageCapacityOpen(op.slice(9),id,view);
   const profile = view.profiles?.find(entry => entry.id === id);
   const target = view.network?.targets?.find(entry => entry.id === id);
   const name = profile?.name || target?.label || "Local backup disk";
@@ -451,7 +611,10 @@ function storageClick(op, id, setId) {
   if (op === "list" && profile) return storageRead(action({id}),"Archive sets refreshed.");
   if (op === "status" && point) return storageRead(action({id,set:setId}),"Archive set status refreshed.");
   if (op === "primary" && storagePrimary(view) !== id && (profile?.provider === "b2" || target?.available || id === "local")) {
-    const copy = `Airgap copies and verifies the full store before switching to ${name}. The existing copy stays in place.`;
+    const workingSwitch = !profile && id !== view.network?.current && storageCapacityState(view.network).members.length > 1;
+    const copy = workingSwitch
+      ? `Airgap consolidates the pool into a fresh repository on ${name} and verifies it before switching. All existing copies stay in place.`
+      : `Airgap copies and verifies the full store before switching to ${name}. The existing copy stays in place.`;
     const b2 = profile ? " Engine backups require a verified B2 commit, with a full working copy kept on local or network storage." : "";
     return storageConfirm(action({id,confirm:id}),"Change primary backup destination",copy + b2,"Use as primary",name);
   }

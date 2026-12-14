@@ -325,6 +325,27 @@ fn concurrent_approvers_consume_once_and_changed_records_are_refused() {
 }
 
 #[test]
+fn capacity_topology_changes_use_repository_approval_and_fingerprint_the_review() {
+    for (op, reserve_gib) in [("add", 15), ("pause", 0), ("resume", 0), ("consolidate", 0)] {
+        let id = "a".repeat(64);
+        let task = serde_json::json!({
+            "op":"capacity","operation":op,"revision":"storage","capacity_revision":"b".repeat(64),
+            "id":id,"reserve_gib":reserve_gib,"confirm":id
+        });
+        let action: Action =
+            serde_json::from_value(serde_json::json!({"kind":"destination","task":task})).unwrap();
+        assert_eq!(category(&action), Some(Category::Repository));
+        let mut changed = serde_json::to_value(&action).unwrap();
+        changed["task"]["capacity_revision"] = serde_json::json!("c".repeat(64));
+        let changed: Action = serde_json::from_value(changed).unwrap();
+        assert_ne!(
+            fingerprint(&action).unwrap(),
+            fingerprint(&changed).unwrap()
+        );
+    }
+}
+
+#[test]
 fn protected_alternatives_share_policy_and_probes_are_read_only() {
     let action: Action = serde_json::from_value(serde_json::json!({
         "kind":"storage-change", "change":{"source":ORIGINAL,"revision":"r","target":"volume2"}

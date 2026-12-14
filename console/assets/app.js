@@ -98,6 +98,7 @@ async function act(action, title, body, expect, labels) {
     if (kind === "destination" && task.revision !== D?.destinations?.revision) {
       throw new Error("Storage settings changed. Review the current settings before continuing.");
     }
+    if (kind === "destination" && task.op === "capacity") storageCapacityCheck(task,D?.destinations);
     if (kind === "protection") jobConfirmCurrent(task);
     const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
     toast(r.approval_required ? "Sent for second approval. Open Configuration to review." : "Started: " + r.summary);

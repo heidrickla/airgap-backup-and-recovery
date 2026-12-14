@@ -66,7 +66,11 @@ fn category(action: &Action) -> Option<Category> {
     use crate::{destinations::Task as Storage, jobs::Task as Job, maintenance::Task as Maintain};
     Some(match action {
         Action::Destination {
-            task: Storage::Add { .. } | Storage::Primary { .. } | Storage::Remove { .. },
+            task:
+                Storage::Add { .. }
+                | Storage::Primary { .. }
+                | Storage::Capacity { .. }
+                | Storage::Remove { .. },
         }
         | Action::StorageAdd { .. }
         | Action::Maintenance {

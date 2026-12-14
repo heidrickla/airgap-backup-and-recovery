@@ -38,6 +38,11 @@
 .st-set-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--readable); }
 .st-set-picker select { width: auto; max-width: 100%; }
 .st-help { margin: 16px 0 0; }
+#st-capacity-volumes { margin-top: 12px; }
+#st-capacity-volumes > summary { min-height: 28px; padding-block: 5px; cursor: pointer; color: var(--readable); }
+.st-capacity-list { margin-top: 10px; }
+.st-capacity-list li > div { min-width: 0; overflow-wrap: anywhere; }
+.st-capacity-candidates, .st-capacity-actions { margin-top: 14px; }
 .st-help .st-facts { max-width: 680px; }
 .st-form { display: grid; gap: 11px; }
 @media (max-width: 815px) {

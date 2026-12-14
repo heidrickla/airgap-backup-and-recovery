@@ -1,0 +1,19 @@
+# Working repository capacity
+
+The working repository keeps one verified set of recovery points. Extra volumes hold new packs under `.airgap-capacity` on the mount. The engine chooses the volume with the most free space after its reserve each time it starts a new pack. Existing packs stay where they were written until consolidation. Every enrolled volume must stay mounted for reads, including volumes with writes paused.
+
+## Add capacity
+
+1. Mount a supported local filesystem or network target on the backup server. Prepare or register the target with the server's repository setup procedure. Storage lists candidates that the engine can use as writable devices separate from the volumes already enrolled.
+2. Open Storage, then Working repository capacity and Capacity volumes. Choose Add capacity for the candidate. Set a reserve in whole GiB. The default is 15 GiB and the permitted range is 15 to 65,536 GiB. Leave room for at least one configured pack after the reserve. The working primary keeps its existing 15 GB reserve.
+3. Review the effect and type the displayed volume label. If the repository category requires a second approver, another authorized operator approves the request from Configuration. Reopen a review if the working topology has changed since you opened it.
+
+The capacity panel shows free space, reserve, usable space and the state of each volume. The forecast uses newly stored bytes reported by successful engine backup runs across at least three observed days in the past 14 complete UTC days. It estimates how many backup days the current usable space could cover at that recorded rate. Reclaimed space and future changes in backup size are outside the estimate. Missing readings or insufficient history show Unknown.
+
+## Pause, resume, or consolidate
+
+- Pause writes stops new packs from going to that volume. Keep the volume online so existing points that use its packs remain readable. Resume writes makes the volume eligible again with its existing reserve.
+- Consolidate to working primary copies all data into a fresh, verified single-volume generation on the current local or mounted working primary. Keep every enrolled volume online and leave room for the fresh generation. Airgap switches only after verification and retains the source copies.
+- Choosing a different mounted working primary also consolidates and verifies the working copy before switching. A Backblaze B2 primary can still use a pooled working copy. The capacity controls apply to that working copy, and the cloud primary keeps its existing verification and archive behavior.
+
+If any enrolled volume is unavailable, restore its mount before changing the pool. The request carries both the storage settings revision and the working capacity revision, and the engine checks space and volume availability at execution.

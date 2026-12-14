@@ -1,7 +1,10 @@
 //! Root-owned cloud archive profiles and primary destination selection.
 
 mod cache;
+mod capacity;
 pub(crate) mod recovery;
+
+pub use capacity::Operation as CapacityOperation;
 
 use crate::{
     cloud::{self, Connection, Profile, Registry},
@@ -39,6 +42,14 @@ pub enum Task {
     Primary {
         revision: String,
         id: String,
+        confirm: String,
+    },
+    Capacity {
+        revision: String,
+        capacity_revision: String,
+        id: String,
+        operation: CapacityOperation,
+        reserve_gib: u32,
         confirm: String,
     },
     Schedule {
@@ -81,6 +92,12 @@ impl Task {
     pub fn summary(&self) -> String {
         match self {
             Self::Add { name, .. } => format!("add archive profile {name}"),
+            Self::Capacity {
+                operation: CapacityOperation::Add,
+                id,
+                reserve_gib,
+                ..
+            } => format!("add repository capacity {id} with a {reserve_gib} GiB reserve"),
             _ => format!("{} {}", self.label(), self.id().unwrap_or("destination")),
         }
     }
@@ -94,6 +111,7 @@ impl Task {
             Self::Add { .. } => "add archive profile",
             Self::Test { .. } => "test destination",
             Self::Primary { .. } => "switch primary destination",
+            Self::Capacity { operation, .. } => operation.label(),
             Self::Schedule { .. } => "edit archive schedule",
             Self::Copy { .. } => "copy archive",
             Self::List { .. } => "list archive sets",
@@ -109,6 +127,7 @@ impl Task {
             Self::Add { .. } => None,
             Self::Test { id, .. }
             | Self::Primary { id, .. }
+            | Self::Capacity { id, .. }
             | Self::Schedule { id, .. }
             | Self::Copy { id, .. }
             | Self::List { id, .. }
@@ -124,6 +143,7 @@ impl Task {
             Self::Add { revision, .. }
             | Self::Test { revision, .. }
             | Self::Primary { revision, .. }
+            | Self::Capacity { revision, .. }
             | Self::Schedule { revision, .. }
             | Self::Copy { revision, .. }
             | Self::List { revision, .. }
@@ -149,7 +169,11 @@ impl Task {
     fn changes_settings(&self) -> bool {
         matches!(
             self,
-            Self::Add { .. } | Self::Primary { .. } | Self::Schedule { .. } | Self::Remove { .. }
+            Self::Add { .. }
+                | Self::Primary { .. }
+                | Self::Capacity { .. }
+                | Self::Schedule { .. }
+                | Self::Remove { .. }
         )
     }
 
@@ -172,6 +196,20 @@ impl Task {
                 ..
             } => new_profile(state, name, connection, prefix).map(|_| ()),
             Self::Test { .. } if state.network_target(id).is_some() => Ok(()),
+            Self::Capacity {
+                operation,
+                capacity_revision,
+                reserve_gib,
+                confirm,
+                ..
+            } => capacity::check(
+                &state.network,
+                *operation,
+                id,
+                confirm,
+                capacity_revision,
+                *reserve_gib,
+            ),
             Self::Primary { confirm, .. } => {
                 if confirm != id {
                     return Err("Confirm the exact primary destination.".into());
@@ -180,11 +218,13 @@ impl Task {
                     return Err("This destination is already primary.".into());
                 }
                 if let Some(target) = state.network_target(id) {
-                    return if target["available"] == true {
-                        Ok(())
-                    } else {
-                        Err("The selected working storage is unavailable.".into())
-                    };
+                    if target["available"] != true {
+                        return Err("The selected working storage is unavailable.".into());
+                    }
+                    if id != state.working() {
+                        capacity::check_working_switch(&state.network)?;
+                    }
+                    return Ok(());
                 }
                 if !state.bound(id)?.is_b2() {
                     return Err("Only local, mounted network storage or B2 can be primary.".into());
@@ -257,6 +297,12 @@ impl Task {
                 Ok(format!("Added archive profile {name}."))
             }
             Self::Primary { .. } => switch_primary(&mut state, id),
+            Self::Capacity {
+                operation,
+                capacity_revision,
+                reserve_gib,
+                ..
+            } => capacity::execute(ENGINE_BIN, *operation, id, capacity_revision, *reserve_gib),
             Self::Schedule {
                 schedule, enabled, ..
             } => {
@@ -337,6 +383,12 @@ impl State {
             .map(|id| (id.clone(), timers::view(&timer_id(id))))
             .collect();
         let revision = revision(&registry, &connections, &repository::selection()?, &timers)?;
+        let revision = match capacity::revision(&network) {
+            Some(capacity_revision) => {
+                repository::checksum(format!("{revision}/{capacity_revision}").as_bytes())
+            }
+            None => revision,
+        };
         Ok(Self {
             registry,
             connections,
