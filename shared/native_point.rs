@@ -41,6 +41,17 @@ pub struct Workload {
     pub lineage: Lineage,
     pub name: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<Consistency>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Consistency {
+    PoweredOff,
+    Quiesced,
+    CrashConsistent,
+    ProviderSnapshot,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -66,6 +66,38 @@ Stop the container and all Docker workloads sharing its volumes for the duration
 
 Restore enters a new container name on the enrolled daemon and creates new volumes for its copied data. The copy keeps the image configuration, environment, command, mount destinations, and supported limits. It starts with no network, published ports, restart policy, host device mappings, or orchestration labels. Use the retained source configuration when commissioning a copy into a production network. [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.46/)
 
+## Additional vCenter and standalone ESXi
+
+Install a [govc release with snapshot export](https://github.com/vmware/govmomi/releases/tag/v0.56.2) on the backup server. Configure a secondary VMware connection with a dedicated account and a CA bundle. Airgap uses that server's inventory identity, VM managed-object reference, and VM UUID. The provider account needs to read the VM and snapshot properties, export the VM, and create and remove its backup snapshot. Restore also needs rights to import into the configured folder, resource pool, and datastore, use the isolated port group, and disconnect the new VM's virtual adapters.
+
+```json
+{
+  "platform": "vcenter",
+  "address": "secondary-vcenter.example.test",
+  "credential": "VCENTER_SECONDARY",
+  "ca_bundle": "/etc/airgap/secondary-vcenter-ca.pem",
+  "native": {
+    "vmware": {
+      "quiesce": true,
+      "restore": {
+        "datacenter": "/RecoveryDC",
+        "datastore": "/RecoveryDC/datastore/Recovery disks",
+        "folder": "/RecoveryDC/vm/Imported copies",
+        "pool": "/RecoveryDC/host/Recovery cluster/Resources",
+        "host": "/RecoveryDC/host/Recovery cluster/recovery-host.example.test",
+        "network": "/RecoveryDC/network/Isolated recovery"
+      }
+    }
+  }
+}
+```
+
+For a direct host connection, set `platform` to `esxi` and use its inventory paths. The host's managed-object and hardware UUID evidence come from that endpoint. Omit `restore` for a capture-only connection. Use a port group with no production uplinks for restored copies.
+
+For a running VM, Airgap creates a disk-only snapshot, exports its disks through VMware's NFC lease, and removes the temporary snapshot. The VM stays running. If the site enables quiescing and VMware Tools is running, Airgap requests guest quiescing. A point is labeled Guest-quiesced only when the provider confirms it. Other running points are Crash-consistent. A powered-off source is exported directly. [VMware snapshot export API](https://developer.broadcom.com/xapis/vsphere-web-services-api/latest/vim.vm.Snapshot.html), [VMware OVF manager](https://developer.broadcom.com/xapis/vsphere-web-services-api/latest/vim.OvfManager.html)
+
+Use this path for ordinary BIOS guests with persistent VMDKs. Keep EFI or vTPM guests, encrypted VMs, passthrough hardware, raw or shared disks, and workloads with custom OVF guest properties on a protection path that supports their additional state. Airgap checks the exported descriptor against the disk and adapter inventory, verifies each SHA-256 member, and imports a new VM with power off. It maps the adapters to the isolated port group and verifies that they are disconnected and disabled at power on. Allow space for both the exported files and the verified bundle during staging.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -73,3 +105,4 @@ Restore enters a new container name on the enrolled daemon and creates new volum
 | Native access is unavailable | Rescan the source. Confirm the original daemon or cluster, a configured node alias, and the provisioned forced command. For Docker, confirm the container and its volume users are stopped. |
 | Backup staging failed | Check the backup mount, free capacity, and the private spool on the provider. Native capture requires space for a complete bundle. |
 | Restore was not confirmed | Inspect the entered VMID or name with the provider. A stopped partial copy may reserve the destination. Use a distinct unused destination or resolve the partial copy before retrying. |
+| VMware snapshot cleanup was not confirmed | Find the specific snapshot named in the job result on the stated VM. Verify that it belongs to that attempt before removing it. |

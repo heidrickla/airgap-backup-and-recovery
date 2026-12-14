@@ -183,6 +183,7 @@ mod tests {
             },
             name: name.into(),
             label: "PVE site".into(),
+            consistency: None,
         }
     }
 

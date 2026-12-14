@@ -650,9 +650,12 @@ function ivNativeRecovery(points, selected) {
   const point=()=>points.find(p=>p.key===selector?.value) || points[0];
   const repaint=()=>{
     const p=point();
+    const consistency={"powered-off":"Powered off","quiesced":"Guest-quiesced",
+      "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot"}[p.consistency];
     $("iv-native-details").innerHTML=ivFacts([
       ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
       ["Object ID",p.object],["Captured",when(p.time)],["Bundle size",gb(p.bytes)],
+      ["Consistency",consistency],
       ["Restore destination",p.restore?.label]
     ]);
     $("iv-native-restore").hidden=!p.restore;
@@ -677,14 +680,15 @@ function ivNativeRecovery(points, selected) {
 function ivNativeRestore(p) {
   const pve=p.platform==="proxmox";
   const field=pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
+  const limit=pve?9:p.platform==="docker"?128:80;
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
      <p>Airgap verifies the point before creating a stopped, isolated copy.</p>
-     <label>${field}<input id="iv-native-destination" required autofocus maxlength="${pve?9:128}" inputmode="${pve?"numeric":"text"}"></label>`,
+     <label>${field}<input id="iv-native-destination" required autofocus maxlength="${limit}" inputmode="${pve?"numeric":"text"}"></label>`,
     "Review restore",()=>{
       const destination=$("iv-native-destination").value.trim();
       const valid=pve ? /^[1-9][0-9]{2,8}$/.test(destination) && !p.object.endsWith(":"+destination)
-        : /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(destination);
+        : destination.length<=limit && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination);
       if (!valid) throw new Error(`Enter a valid ${field.toLowerCase()} for the copy.`);
       const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
       return ()=>act({kind:"native-recovery",task},"Restore stopped copy",

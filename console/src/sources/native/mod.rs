@@ -1,10 +1,11 @@
 //! Native workload protection uses a provisioned provider and the encrypted engine store.
 mod docker;
 mod proxmox;
+mod vmware;
 mod wire;
 
 use super::*;
-use crate::native_point::{BUNDLE, Lineage, Point, Workload};
+use crate::native_point::{BUNDLE, Consistency, Lineage, Point, Workload};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -14,6 +15,7 @@ pub(super) struct Settings {
     pub(super) nodes: BTreeMap<String, String>,
     pub(super) restore_node: Option<String>,
     pub(super) restore_storage: Option<String>,
+    vmware: Option<vmware::Settings>,
 }
 
 impl Settings {
@@ -32,6 +34,7 @@ impl Settings {
         let ready = match platform {
             Platform::Proxmox => {
                 self.ssh.is_none()
+                    && self.vmware.is_none()
                     && !self.nodes.is_empty()
                     && match (&self.restore_node, &self.restore_storage) {
                         (Some(node), Some(_)) => self.nodes.contains_key(node),
@@ -39,7 +42,18 @@ impl Settings {
                         _ => false,
                     }
             }
-            Platform::Docker => self.ssh.is_some() && self.nodes.is_empty() && node_settings,
+            Platform::Docker => {
+                self.ssh.is_some()
+                    && self.nodes.is_empty()
+                    && node_settings
+                    && self.vmware.is_none()
+            }
+            Platform::Vcenter | Platform::Esxi => {
+                self.ssh.is_none()
+                    && self.nodes.is_empty()
+                    && node_settings
+                    && self.vmware.as_ref().is_some_and(vmware::Settings::check)
+            }
             _ => false,
         };
         if ready {
@@ -94,6 +108,15 @@ impl Target {
                     .filter(|v| proxmox::valid_uid(v))?
                     .clone()
             }
+            Platform::Vcenter | Platform::Esxi
+                if !profile.primary && object.kind == "vm" && s.instance.is_some() =>
+            {
+                object
+                    .identity
+                    .as_ref()
+                    .filter(|v| vmware::valid_uuid(v))?
+                    .clone()
+            }
             _ => return None,
         };
         Some(Self {
@@ -120,6 +143,7 @@ impl Target {
         match self.profile.platform {
             Platform::Proxmox => "Proxmox VE native backup",
             Platform::Docker => "Docker native backup",
+            Platform::Vcenter | Platform::Esxi => "VMware native backup",
             _ => "Native workload backup",
         }
     }
@@ -136,6 +160,7 @@ impl Target {
             },
             name: self.name.clone(),
             label: self.label.clone(),
+            consistency: None,
         }
     }
 
@@ -143,6 +168,7 @@ impl Target {
         match self.profile.platform {
             Platform::Proxmox => proxmox::preflight(self),
             Platform::Docker => docker::preflight(self),
+            Platform::Vcenter | Platform::Esxi => vmware::preflight(self),
             _ => Err("No native adapter is available for this platform".into()),
         }
     }
@@ -152,20 +178,25 @@ impl Target {
         let stage = wire::Stage::new(Path::new(RESTORE))?;
         let bundle = stage.path().join(BUNDLE);
         log.line(&format!("Collect {} from {}", self.name, self.label));
-        match self.profile.platform {
-            Platform::Proxmox => proxmox::capture(self, &bundle),
-            Platform::Docker => docker::capture(self, &bundle),
+        let consistency = match self.profile.platform {
+            Platform::Proxmox => {
+                proxmox::capture(self, &bundle).map(|()| Consistency::ProviderSnapshot)
+            }
+            Platform::Docker => docker::capture(self, &bundle).map(|()| Consistency::PoweredOff),
+            Platform::Vcenter | Platform::Esxi => vmware::capture(self, &bundle),
             _ => Err("No native adapter is available for this platform".into()),
         }?;
+        let mut workload = self.workload();
+        workload.consistency = Some(consistency);
         let descriptor = stage.path().join("workload.json");
         fs::write(
             &descriptor,
-            serde_json::to_vec(&self.workload()).map_err(|e| e.to_string())?,
+            serde_json::to_vec(&workload).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         log.line("Write the native bundle to the repository and read back every byte");
         let point = engine(&["native-backup"], &[&descriptor, &bundle])?;
-        if point.workload != self.workload() {
+        if point.workload != workload {
             return Err("Repository returned a different native workload".into());
         }
         Ok(point)
@@ -253,7 +284,7 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                 "name":point.workload.name,"source":lineage.source,"object":lineage.object,
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
-                "platform":lineage.platform,
+                "platform":lineage.platform,"consistency":point.workload.consistency,
                 "restore":restore
             })
         })
@@ -294,6 +325,7 @@ fn restore_label(target: &Target) -> Option<String> {
             settings.restore_node.as_ref()?
         )),
         Platform::Docker => Some(target.label.clone()),
+        Platform::Vcenter | Platform::Esxi => vmware::restore_label(target),
         _ => None,
     }
 }
@@ -365,6 +397,7 @@ impl Task {
                     && !target.object.ends_with(&format!(":{destination}"))
             }
             Platform::Docker => docker::valid_destination(destination),
+            Platform::Vcenter | Platform::Esxi => vmware::valid_destination(destination),
             _ => false,
         };
         if !valid || restore_label(&target).is_none() {
@@ -411,6 +444,7 @@ impl Task {
         match target.profile.platform {
             Platform::Proxmox => proxmox::restore(&target, &bundle, &destination),
             Platform::Docker => docker::restore(&target, &bundle, &destination),
+            Platform::Vcenter | Platform::Esxi => vmware::restore(&target, &bundle, &destination),
             _ => Err("No native restore adapter is available for this platform".into()),
         }
     }
