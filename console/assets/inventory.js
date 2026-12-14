@@ -253,12 +253,14 @@ function ivIndex(d) {
     tree.set(src.id,parent);
     for (const o of src.objects) {
       const key=src.id+"|"+o.id, workload=WORKLOADS.has(o.kind);
-      const ordinary = src.report ? (src.status?.points || []).map(pt=>({...pt,key:pt.run,kind:"tree"}))
+      // The reporter timestamps the commit. Recovery and retention use the original capture.
+      const ordinary = src.report ? (src.status?.points || [])
+        .map(pt=>({...pt,key:pt.run,kind:"tree",time:workstationRunTime(pt.run)})).sort(newestPointFirst)
         : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
         : o.engine_vm && points.get(o.engine_vm) || [];
       const identity=o.identity || (src.platform==="docker" ? o.id : null);
       const nativeHistory=(native.get(jobKey(src.id,o.id)) || []).filter(p=>p.identity===identity && p.instance===(src.instance ?? null));
-      const history=nativeHistory.length ? ordinary.concat(nativeHistory).toSorted((a,b)=>b.time-a.time) : ordinary;
+      const history=nativeHistory.length ? ordinary.concat(nativeHistory).sort(newestPointFirst) : ordinary;
       const displayName=(src.platform==="vcenter" && ivPlaceholderName(o)) || o.name;
       const row={key,obj:o,src,kind:o.kind,name:o.name,displayName,history,workload,state:ivState(src,o),children:[],count:0};
       tree.set(key,row);
@@ -331,6 +333,10 @@ function ivSearchRows() {
   });
 }
 
+function ivPointTime(point) {
+  return point.time===null ? "Capture time unknown" : when(point.time);
+}
+
 function ivTableRow(r) {
   const current=IV.selected===r.key;
   const good=["Powered on","Running","Idle","Connected","Backing up"].includes(r.state);
@@ -343,7 +349,7 @@ function ivTableRow(r) {
     <button class="${current?"current":""}" data-row="${esc(r.key)}" aria-pressed="${current}">
     <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.displayName)}</b><small>${esc(OBJECTS[r.kind])}</small></span></span>
     <span>${esc(location)}</span><span class="ir-state ${tone}">${esc(r.state)}</span>
-    <span>${recent?`${esc(when(recent.time))}<small>${r.history.length} point${r.history.length===1?"":"s"}</small>`
+    <span>${recent?`${esc(ivPointTime(recent))}<small>${r.history.length} point${r.history.length===1?"":"s"}</small>`
       : !r.workload ? `${r.count} workloads` : '<small class="ir-amber">No known point</small>'}</span>
     </button>${menu}</div>`;
 }
@@ -397,10 +403,10 @@ function ivDetails(r) {
     ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],["OS",o.os]]);
   const memberships=(D.protection?.jobs||[]).filter(j=>jobEffective(j).some(m=>m.source===s.id&&m.object===o.id));
   const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
-  <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${j.timer.enabled?"Scheduled":j.timer.installed?"Paused":"Manual"}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
+  <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${esc(jobState(j)[0])}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
-  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
+  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,ivPointTime(p)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
     '<div class="infra-tools" id="iv-recover"></div><div id="iv-point-info"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   const {buttons,note}=ivActions(r);

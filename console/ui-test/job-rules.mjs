@@ -53,6 +53,23 @@ export async function testJobRules({check,expect,evaluate,s,sleep,posted}, serve
   const restore = serve(jobRulesFixture);
   try {
     await evaluate('load().then(()=>go("jobs"))');
+    await check("membership preview names inaccessible vCenter registrations without merging lookalikes",async () => {
+      const labels=await js(()=>{
+        const source=D.infrastructure.sources.find(s=>s.platform==="vcenter");
+        const name=encodeURIComponent("/vmfs/volumes/old/Build runner/Build runner.vmx");
+        const object={id:"vm-141",name,state:"inaccessible",kind:"vm"};
+        source.objects.push(object);
+        try {
+          const system={source:source.id,object:object.id,label:source.label,name};
+          const unavailable=[system,{...system,object:"vm-142"}].map(system=>({system,reason:"VM identity is unavailable"}));
+          const panel=document.createElement("div");
+          panel.innerHTML=jobRuleReview({baseline:"New job",added:[],removed:[],members:[],excluded:[],unavailable});
+          return [...panel.querySelectorAll("li")].map(li=>li.textContent);
+        } finally { source.objects.pop(); }
+      });
+      expect(labels[0].startsWith("Build runner (vm-141)") && labels[0].includes("VM identity is unavailable") &&
+        labels[1].startsWith("%2Fvmfs"),JSON.stringify(labels));
+    });
     await check("a job previews automatic folder, cluster and tag selection with a VM exclusion before save", async () => {
       try {
         const n = posted.length;

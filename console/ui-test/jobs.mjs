@@ -131,6 +131,27 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     await checkAction(n,{op:"access",source:EDGE,object:"vm-1",selection:"select-edge-netbox",revision:"access-select-edge-netbox",profile:"edge-alternate"});
   });
 
+  await check("Inventory job membership tracks the same live state as Jobs",async () => {
+    await inventory(PRIMARY,"vm-2");
+    const labels = await js(() => {
+      const job = D.protection.jobs.find(j=>j.id==="nightly");
+      const previous = {...job};
+      const read = () => {
+        renderInventory(D);
+        return document.querySelector('[data-iv="job-open"][data-job-id="nightly"]').textContent;
+      };
+      try {
+        job.running=true;
+        const running=read();
+        job.running=false;
+        const scheduled=read();
+        job.timer={...job.timer,enabled:false};
+        return [running,scheduled,read()];
+      } finally { Object.assign(job,previous);renderInventory(D); }
+    });
+    expect(labels.join("/")==="Nightly workloads · Running/Nightly workloads · Scheduled/Nightly workloads · Paused",JSON.stringify(labels));
+  });
+
   await check("changing a selection while access is open requires reselecting before a test",async () => {
     await evaluate('go("jobs")');
     await inventory(PRIMARY,"vm-2");

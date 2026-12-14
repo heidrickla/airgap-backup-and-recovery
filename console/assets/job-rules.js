@@ -36,10 +36,14 @@ function jobRulesFields() {
 }
 
 function jobRuleReview(plan) {
+  const systems = jobSystems();
   const section = (label, rows, open = false) => rows.length ? `<details${open ? " open" : ""}>
     <summary>${label} (${rows.length})</summary><ul>${rows.map(row => {
       const system = row.system || row;
-      return `<li>${esc(system.name)} <small>${esc(system.label)}${row.reason ? " · " + esc(row.reason) : ""}</small></li>`;
+      const match = systems.get(jobKey(system.source,system.object));
+      const alias = match?.source.platform === "vcenter" && match.object.name === system.name && ivPlaceholderName(match.object);
+      const label = alias ? `${alias} (${system.object})` : system.name;
+      return `<li>${esc(label)} <small>${esc(system.label)}${row.reason ? " · " + esc(row.reason) : ""}</small></li>`;
     }).join("")}</ul></details>` : "";
   return `<p>Compared with ${esc(plan.baseline.toLowerCase())}. Existing recovery points stay available.</p>
     ${plan.members.length ? "" : '<p class="jb-warning">No systems currently match. An empty run starts no backups.</p>'}
