@@ -135,29 +135,54 @@ pub(super) fn ensure_directory(root: &File, relative: &Path) -> Res<File> {
 }
 
 pub(super) fn rename_new(from_dir: &File, from: &Path, to_dir: &File, to: &Path) -> Res<()> {
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // Both names are relative to held directories. A cross-mount rename cannot succeed.
+    let src = CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let dst = CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: the directories and both NUL-terminated names live through the syscall.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
             from_dir.as_raw_fd(),
-            from.as_ptr(),
+            src.as_ptr(),
             to_dir.as_raw_fd(),
-            to.as_ptr(),
+            dst.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
-    if result != 0 {
-        return Err(format!(
-            "rename repository file: {}",
-            io::Error::last_os_error()
-        ));
+    let error = (result != 0).then(io::Error::last_os_error);
+    finish_move(from_dir, from, to_dir, to, error)
+}
+
+fn finish_move(
+    from_dir: &File,
+    from: &Path,
+    to_dir: &File,
+    to: &Path,
+    error: Option<io::Error>,
+) -> Res<()> {
+    let mut unlink = None;
+    if let Some(e) = error {
+        // Some filesystems implement the enrollment probe's exclusive hard links
+        // but cannot rename with flags. Never fall back on collision or I/O errors.
+        match e.raw_os_error() {
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {}
+            _ => return Err(format!("rename repository file: {e}")),
+        }
+        let source = fd_path(from_dir).join(from);
+        fs::hard_link(&source, fd_path(to_dir).join(to))
+            .map_err(|e| format!("publish repository file: {e}"))?;
+        unlink = Some(source);
     }
+    // A crash during fallback may leave a second link. Make the destination
+    // durable before removing the source, including during quarantine.
     to_dir
         .sync_all()
-        .and_then(|()| from_dir.sync_all())
-        .map_err(|e| format!("sync repository directory: {e}"))
+        .map_err(|e| format!("sync destination directory: {e}"))?;
+    if let Some(path) = unlink {
+        fs::remove_file(path).map_err(|e| format!("unlink repository source: {e}"))?;
+    }
+    from_dir
+        .sync_all()
+        .map_err(|e| format!("sync source directory: {e}"))
 }
 
 impl Repo {

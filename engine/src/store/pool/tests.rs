@@ -40,6 +40,48 @@ fn set(free: &FreeSpace, path: &Path, bytes: u64) {
 }
 
 #[test]
+fn publication_supports_exclusive_links_and_keeps_collisions_intact() {
+    let root = TempDir::new("publish-unsupported");
+    let from = root.join("tmp");
+    let to = root.join("packs");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    let tmp = directory(&from).unwrap();
+    let packs = directory(&to).unwrap();
+    let source = Path::new("source");
+    let name = Path::new("dest");
+    let failed = |code| {
+        finish_move(
+            &tmp,
+            source,
+            &packs,
+            name,
+            Some(io::Error::from_raw_os_error(code)),
+        )
+    };
+    fs::write(from.join(source), b"first").unwrap();
+    for code in [libc::EIO, libc::EACCES, libc::EXDEV, libc::EEXIST] {
+        assert!(failed(code).is_err());
+        assert!(!to.join(name).exists());
+        assert_eq!(fs::read(from.join(source)).unwrap(), b"first");
+    }
+    for code in [libc::EOPNOTSUPP, libc::ENOSYS, libc::EINVAL] {
+        fs::write(from.join(source), b"first").unwrap();
+        failed(code).unwrap();
+        assert!(!from.join(source).exists());
+        fs::write(from.join(source), b"second").unwrap();
+        assert!(failed(code).is_err());
+        assert!(rename_new(&tmp, source, &packs, name).is_err());
+        assert_eq!(fs::read(to.join(name)).unwrap(), b"first");
+        assert_eq!(fs::read(from.join(source)).unwrap(), b"second");
+        fs::remove_file(to.join(name)).unwrap();
+    }
+    rename_new(&tmp, source, &packs, name).unwrap();
+    assert!(!from.join(source).exists());
+    assert_eq!(fs::read(to.join(name)).unwrap(), b"second");
+}
+
+#[test]
 fn pack_opens_require_one_real_filename_inside_its_volume() {
     let root = TempDir::new("pool-basename");
     let repo = small_repo(&root);
