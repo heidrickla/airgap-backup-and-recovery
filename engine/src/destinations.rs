@@ -49,7 +49,12 @@ pub(crate) fn job_request() -> Option<String> {
 fn requires_primary(cmd: &str) -> bool {
     matches!(
         cmd,
-        "backup" | "image-backup" | "image-online" | "cephfs-backup" | "storage-backup"
+        "backup"
+            | "image-backup"
+            | "image-online"
+            | "cephfs-backup"
+            | "storage-backup"
+            | "native-backup"
     )
 }
 

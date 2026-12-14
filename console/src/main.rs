@@ -29,6 +29,8 @@ mod maintenance;
 mod measure;
 mod media;
 mod model;
+#[path = "../../shared/native_point.rs"]
+mod native_point;
 mod parse;
 mod paths;
 mod portable;
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
         Some("retry-job") if args.len() == 3 => jobs::retry(&args[2]),
         Some("retry-jobs") if args.len() == 2 => jobs::dispatch(),
         Some("workstation-request") if args.len() == 2 => workstation_ops::receive(),
+        Some("native-request") => sources::native::receive(&args[2..]),
         Some("inventory-probe") if args.len() == 3 => match sources::probe(&args[2]) {
             Ok(msg) => {
                 println!("{msg}");

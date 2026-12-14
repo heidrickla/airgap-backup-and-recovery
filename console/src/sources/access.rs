@@ -41,6 +41,7 @@ pub(crate) enum Route {
     Service(String),
     Workstation(String, String),
     Volume(storage::Target, String),
+    Native(Box<native::Target>),
 }
 impl Route {
     fn kind(&self) -> &'static str {
@@ -49,6 +50,7 @@ impl Route {
             Self::Service(_) => "job",
             Self::Workstation(..) => "workstation",
             Self::Volume(..) => "storage",
+            Self::Native(_) => "native",
         }
     }
 
@@ -70,6 +72,13 @@ impl Route {
             }
             Self::Service(unit) => crate::maintenance::submit(unit, name),
             Self::Volume(target, identity) => target.capture(identity, log),
+            Self::Native(target) => {
+                let point = target.capture_point(log)?;
+                Ok(format!(
+                    "Verified native backup of {name} ({})",
+                    point.snapshot
+                ))
+            }
             Self::Workstation(alias, _) => {
                 workstation_ops::send(alias, id, &workstation_ops::Task::Backup {})
             }
@@ -143,6 +152,15 @@ impl<'a> Access<'a> {
                 "The backup host uses the local storage driver and its configured access.",
                 Route::Volume(target.clone(), identity.clone()),
                 identity,
+            ));
+        }
+        if let Some(target) = native::Target::new(s, o, p) {
+            let label = target.platform_label();
+            let fingerprint = target.fingerprint();
+            choices.push(Choice::new(
+                "native", label,
+                "Capture provider configuration and data together in the encrypted repository. Restore to a new stopped workload.",
+                Route::Native(Box::new(target)), &fingerprint,
             ));
         }
         Self {
@@ -654,6 +672,11 @@ fn check(
         Route::Volume(..) => {
             checks.push(json!({"name":"Source metadata","ok":true,"message":"The native driver opened the registered storage object."}));
             checks.push(json!({"name":"Snapshot creation","ok":null,"message":"A backup run is required to verify snapshot creation and cleanup."}));
+        }
+        Route::Native(target) => {
+            target.preflight()?;
+            checks.push(json!({"name":"Native provider","ok":true,"message":"The native adapter matched the selected workload."}));
+            checks.push(json!({"name":"Capture and readback","ok":null,"message":"A backup run checks provider capture and repository readback."}));
         }
     }
     Ok(format!(

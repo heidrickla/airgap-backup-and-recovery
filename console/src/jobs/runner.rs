@@ -280,6 +280,13 @@ fn perform(row: &mut Entry, route: &Route, log: &mut Log) {
             });
             row.complete(result);
         }
+        Route::Native(target) => {
+            let result = target.capture_point(log).map(|point| {
+                row.point = Some(Point::Native { id: point.snapshot });
+                format!("Verified native backup of {}", row.member.name)
+            });
+            row.complete(result);
+        }
         Route::Engine => unreachable!("Engine members use the grouped backup"),
     }
 }
@@ -466,7 +473,7 @@ fn process(
         publish(id, b, &misses)?;
     }
     // Queue independent services first, then perform local volume and VM transfers.
-    others.sort_by_key(|(_, r)| matches!(r, Route::Engine | Route::Volume(..)));
+    others.sort_by_key(|(_, r)| matches!(r, Route::Engine | Route::Volume(..) | Route::Native(_)));
     for (i, route) in others {
         if retry && !b.in_window(now()) {
             return Ok(());

@@ -94,6 +94,11 @@ pub enum Action {
     StorageAdd {
         target: crate::sources::storage::Target,
     },
+    NativeRecovery {
+        task: crate::sources::native::Task,
+        #[serde(default)]
+        confirm: String,
+    },
     Maintenance {
         task: crate::maintenance::Task,
         #[serde(default)]
@@ -377,6 +382,7 @@ impl Action {
             Action::Protection { .. } => "protection",
             Action::StorageChange { .. } => "storage-change",
             Action::StorageAdd { .. } => "storage-add",
+            Action::NativeRecovery { .. } => "native-recovery",
             Action::Maintenance {
                 task: crate::maintenance::Task::TestAlertDelivery {},
                 ..
@@ -451,6 +457,7 @@ impl Action {
             Action::Protection { task } => task.summary(),
             Action::StorageChange { change } => change.summary(),
             Action::StorageAdd { target } => format!("add storage volume {}", target.name),
+            Action::NativeRecovery { task, .. } => task.summary(),
             Action::Maintenance { task, .. } => task.summary(),
             Action::Media { task, .. } => task.summary(),
             Action::Workstation { source, task } => {
@@ -596,6 +603,7 @@ pub fn expected_confirmation_at(a: &Action, at: i64) -> Option<String> {
     match a {
         Action::Maintenance { task, .. } => task.confirmation(),
         Action::Media { task, .. } => task.confirmation(),
+        Action::NativeRecovery { task, .. } => task.confirmation(),
         Action::DeployVm { vm, point, .. } => Some(restored_name(vm, point)),
         Action::HaRollback { path, .. } => Some(path.clone()),
         Action::PushForge { mirror, .. } => Some(forge_target(mirror, at)),
@@ -613,6 +621,7 @@ fn confirmation_ok_at(a: &Action, at: i64) -> bool {
     let given = match a {
         Action::Maintenance { confirm, .. }
         | Action::Media { confirm, .. }
+        | Action::NativeRecovery { confirm, .. }
         | Action::DeployVm { confirm, .. }
         | Action::HaRollback { confirm, .. }
         | Action::PushForge { confirm, .. }
@@ -800,6 +809,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Action::Protection { task } => task.validate(),
         Action::StorageChange { change } => change.validate(),
         Action::StorageAdd { target } => target.validate(),
+        Action::NativeRecovery { task, .. } => task.validate(),
         Action::Maintenance { task, .. } => task.validate(inv),
         Action::Media { task, .. } => task.validate(inv),
         Action::Workstation { source, task } => {

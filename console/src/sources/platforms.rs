@@ -73,6 +73,34 @@ struct DockerRow {
     state: String,
 }
 
+pub(super) fn docker_with_identity(
+    run: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<super::collect::Scan, String> {
+    let command = format!("{DOCKER_COMMAND} && docker info --format '{{{{json .ID}}}}'");
+    let output = run(&command)?;
+    let (list, instance) = output
+        .trim_end_matches('\n')
+        .rsplit_once('\n')
+        .ok_or("Docker did not report a daemon ID")?;
+    let instance: String =
+        serde_json::from_str(instance).map_err(|_| "Invalid Docker daemon ID")?;
+    if !docker_daemon_id(&instance) {
+        return Err("Invalid Docker daemon ID".into());
+    }
+    Ok(super::collect::Scan {
+        instance: Some(instance),
+        objects: parse_docker(list)?,
+    })
+}
+
+pub(super) fn docker_daemon_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
+}
+
 fn parse_docker(output: &str) -> Result<Vec<Object>, String> {
     let mut rows = output.lines();
     if rows.next_back() != Some(DOCKER_END) {

@@ -26,6 +26,9 @@ pub(super) enum Point {
     Media {
         id: String,
     },
+    Native {
+        id: String,
+    },
     Tree {
         id: String,
     },

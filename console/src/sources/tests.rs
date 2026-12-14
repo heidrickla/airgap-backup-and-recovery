@@ -12,6 +12,7 @@ fn home() -> Profile {
         ssh: None,
         report: None,
         jobs: BTreeMap::new(),
+        native: None,
         storage: None,
     }
 }

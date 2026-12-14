@@ -27,12 +27,12 @@ impl Scan {
 
 const LIMIT: u64 = 32 * 1024 * 1024;
 
-fn tool(program: &str) -> Res<Command> {
+fn tool(program: &str, timeout: &str) -> Res<Command> {
     let mut cmd = sys::cmd("timeout")?;
     cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").ok_or("No tool path")?)
         .env("HOME", "/")
-        .args(["--kill-after=3s", "25s", program]);
+        .args(["--kill-after=3s", timeout, program]);
     Ok(cmd)
 }
 
@@ -69,7 +69,11 @@ fn output(c: &mut Command) -> Res<String> {
 }
 
 pub(super) fn govc(p: &Profile, args: &[&str]) -> Res<String> {
-    let mut c = tool("govc")?;
+    output(govc_command(p, "25s")?.args(args))
+}
+
+pub(super) fn govc_command(p: &Profile, timeout: &str) -> Res<Command> {
+    let mut c = tool("govc", timeout)?;
     let family = if p.primary {
         if std::env::var("VCENTER_FQDN")
             .is_ok_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&p.address))
@@ -94,12 +98,20 @@ pub(super) fn govc(p: &Profile, args: &[&str]) -> Res<String> {
     if let Some(ca) = &p.ca_bundle {
         c.env("GOVC_TLS_CA_CERTS", ca);
     }
-    output(c.args(args))
+    Ok(c)
 }
 
 fn ssh(p: &Profile, command: &str) -> Res<String> {
     let alias = p.ssh.as_deref().ok_or("Missing SSH connection")?;
-    output(tool("ssh")?.args([
+    output(&mut ssh_command(alias, "25s", command)?)
+}
+
+pub(super) fn ssh_command(alias: &str, timeout: &str, command: &str) -> Res<Command> {
+    if !super::key(alias) {
+        return Err("Invalid configured SSH alias".into());
+    }
+    let mut ssh = tool("ssh", timeout)?;
+    ssh.args([
         "-F",
         "/etc/airgap/inventory_ssh_config",
         "-o",
@@ -112,10 +124,15 @@ fn ssh(p: &Profile, command: &str) -> Res<String> {
         "ClearAllForwardings=yes",
         "-o",
         "ForwardAgent=no",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
         "-T",
         alias,
         command,
-    ]))
+    ]);
+    Ok(ssh)
 }
 
 pub(super) fn scan(p: &Profile) -> Res<Scan> {
@@ -153,6 +170,9 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
                 address: Some(p.address.clone()),
                 ..Object::default()
             }]
+        }
+        Platform::Docker if p.native.is_some() => {
+            return platforms::docker_with_identity(|cmd| ssh(p, cmd));
         }
         other => return platforms::collect(other, |cmd| ssh(p, cmd)),
     };

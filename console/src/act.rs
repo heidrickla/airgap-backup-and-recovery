@@ -252,6 +252,10 @@ pub fn main(id: Option<&String>) -> ExitCode {
                     | Action::DeployVm { .. }
                     | Action::Media { .. }
                     | Action::InventoryBackup { .. }
+                    | Action::NativeRecovery {
+                        task: crate::sources::native::Task::Restore { .. },
+                        ..
+                    }
                     | Action::EngineBackup { .. }
                     | Action::EngineMount { .. }
                     | Action::EngineUnmount { .. }
@@ -642,6 +646,7 @@ fn execute(
         Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),
         Action::StorageChange { change } => change.execute(),
         Action::StorageAdd { target } => crate::sources::storage::enroll(&req.id, target),
+        Action::NativeRecovery { task, .. } => task.execute(log),
         Action::Maintenance { task, .. } => task.execute(log),
         Action::Media { task, .. } => task.execute(id, log, res),
         Action::Workstation { source, task } => {

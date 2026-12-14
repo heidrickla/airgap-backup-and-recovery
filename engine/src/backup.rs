@@ -487,6 +487,7 @@ pub fn gc_record(prev: Option<Value>, r: &Res<Value>, mounted: &[String], now: u
 pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
     let path = Path::new(STATE_DIR).join("backups.json");
     let mut vms: serde_json::Map<String, Value> = Default::default();
+    let mut native = Vec::new();
     let mut names = repo.list_snapshots()?;
     names.reverse();
     for n in names {
@@ -501,6 +502,12 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
                 continue;
             }
         };
+        if s.meta["source_kind"] == "native" {
+            if let Some(point) = crate::native::point(&s) {
+                native.push(point);
+            }
+            continue;
+        }
         let (consistency, transport) = labels(&s.meta);
         let row = json!({
             "consistency": consistency,
@@ -548,6 +555,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
             "store": store_state(repo, unix_now()),
             "last_run": last,
             "vms": vms,
+            "native": native,
             "health": health,
             "leftovers": leftovers,
             // A VM a failed run left owed stops being owed once it is not configured.

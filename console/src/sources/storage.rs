@@ -39,6 +39,7 @@ impl Target {
             ca_bundle: None,
             ssh: None,
             jobs: BTreeMap::new(),
+            native: None,
             report: None,
             primary: false,
             storage: Some(self.clone()),

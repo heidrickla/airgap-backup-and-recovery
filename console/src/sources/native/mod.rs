@@ -1,0 +1,434 @@
+//! Native workload protection uses a provisioned provider and the encrypted engine store.
+mod docker;
+mod proxmox;
+mod wire;
+
+use super::*;
+use crate::native_point::{BUNDLE, Lineage, Point, Workload};
+use std::{path::PathBuf, process::ExitCode};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Settings {
+    pub(super) ssh: Option<String>,
+    pub(super) nodes: BTreeMap<String, String>,
+    pub(super) restore_node: Option<String>,
+    pub(super) restore_storage: Option<String>,
+}
+
+impl Settings {
+    pub(super) fn check(&self, platform: Platform) -> Res<()> {
+        if self.nodes.len() > MAX_SOURCES
+            || self
+                .nodes
+                .iter()
+                .any(|(node, alias)| !key(node) || !key(alias))
+            || self.ssh.as_deref().is_some_and(|v| !key(v))
+            || self.restore_storage.as_deref().is_some_and(|v| !key(v))
+        {
+            return Err("Invalid native provider connection settings".into());
+        }
+        let node_settings = self.restore_node.is_none() && self.restore_storage.is_none();
+        let ready = match platform {
+            Platform::Proxmox => {
+                self.ssh.is_none()
+                    && !self.nodes.is_empty()
+                    && match (&self.restore_node, &self.restore_storage) {
+                        (Some(node), Some(_)) => self.nodes.contains_key(node),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            Platform::Docker => self.ssh.is_some() && self.nodes.is_empty() && node_settings,
+            _ => false,
+        };
+        if ready {
+            Ok(())
+        } else {
+            Err("Native connection settings do not match this provider".into())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Target {
+    profile: Profile,
+    source: String,
+    instance: Option<String>,
+    object: String,
+    identity: String,
+    name: String,
+    node: Option<String>,
+    label: String,
+}
+
+impl Target {
+    pub(super) fn new(s: &Source, object: &Object, profile: &Profile) -> Option<Self> {
+        let settings = profile.native.as_ref()?;
+        let node = object
+            .parent
+            .as_deref()
+            .and_then(|parent| {
+                s.objects
+                    .iter()
+                    .find(|row| row.id == parent && row.kind == "node")
+            })
+            .map(|row| row.name.clone());
+        let identity = match s.platform {
+            Platform::Docker
+                if object.kind == "container"
+                    && docker::container_id(&object.id)
+                    && s.instance.is_some() =>
+            {
+                object.id.clone()
+            }
+            Platform::Proxmox
+                if matches!(object.kind.as_str(), "vm" | "container")
+                    && node
+                        .as_ref()
+                        .is_some_and(|n| settings.nodes.contains_key(n)) =>
+            {
+                object
+                    .identity
+                    .as_ref()
+                    .filter(|v| proxmox::valid_uid(v))?
+                    .clone()
+            }
+            _ => return None,
+        };
+        Some(Self {
+            profile: profile.clone(),
+            source: s.id.clone(),
+            instance: s.instance.clone(),
+            object: object.id.clone(),
+            identity,
+            name: object.name.clone(),
+            label: s.label.clone(),
+            node,
+        })
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        // Retest when the provisioned connection changes. Moving a Proxmox guest
+        // among already enrolled nodes keeps its scheduled job binding.
+        let p = &self.profile;
+        let data = json!([p.address, p.credential, p.ca_bundle, p.ssh, p.native]);
+        crate::repository::checksum(data.to_string().as_bytes())
+    }
+
+    pub(super) fn platform_label(&self) -> &'static str {
+        match self.profile.platform {
+            Platform::Proxmox => "Proxmox VE native backup",
+            Platform::Docker => "Docker native backup",
+            _ => "Native workload backup",
+        }
+    }
+
+    fn workload(&self) -> Workload {
+        let platform = serde_json::to_value(self.profile.platform).expect("platform serializes");
+        Workload {
+            lineage: Lineage {
+                platform: platform.as_str().expect("platform string").into(),
+                source: self.source.clone(),
+                instance: self.instance.clone(),
+                object: self.object.clone(),
+                identity: self.identity.clone(),
+            },
+            name: self.name.clone(),
+            label: self.label.clone(),
+        }
+    }
+
+    pub(super) fn preflight(&self) -> Res<()> {
+        match self.profile.platform {
+            Platform::Proxmox => proxmox::preflight(self),
+            Platform::Docker => docker::preflight(self),
+            _ => Err("No native adapter is available for this platform".into()),
+        }
+    }
+
+    pub(crate) fn capture_point(&self, log: &mut Log) -> Res<Point> {
+        let _lock = local_lock()?;
+        let stage = wire::Stage::new(Path::new(RESTORE))?;
+        let bundle = stage.path().join(BUNDLE);
+        log.line(&format!("Collect {} from {}", self.name, self.label));
+        match self.profile.platform {
+            Platform::Proxmox => proxmox::capture(self, &bundle),
+            Platform::Docker => docker::capture(self, &bundle),
+            _ => Err("No native adapter is available for this platform".into()),
+        }?;
+        let descriptor = stage.path().join("workload.json");
+        fs::write(
+            &descriptor,
+            serde_json::to_vec(&self.workload()).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        log.line("Write the native bundle to the repository and read back every byte");
+        let point = engine(&["native-backup"], &[&descriptor, &bundle])?;
+        if point.workload != self.workload() {
+            return Err("Repository returned a different native workload".into());
+        }
+        Ok(point)
+    }
+}
+
+fn local_lock() -> Res<fs::File> {
+    crate::media::check_stage_root(Path::new(RESTORE))?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|_| "Cannot check the backup disk mount")?;
+    if !crate::engine::is_mount_point(&mountinfo, BACKUP_DISK) {
+        return Err("Mount the backup disk before staging a native workload".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(RESTORE).join(".media.lock"))
+        .map_err(|_| "Cannot open the backup disk staging lock")?;
+    lock.try_lock()
+        .map_err(|_| "The backup disk is staging another operation")?;
+    Ok(lock)
+}
+
+fn engine(args: &[&str], paths: &[&Path]) -> Res<Point> {
+    let mut command = sys::cmd(adapter_engine())?;
+    command.args(args).args(paths);
+    let output = command
+        .output()
+        .map_err(|_| "Cannot start the repository adapter")?;
+    if !output.status.success() {
+        return Err("The repository rejected, could not verify, or could not replicate this native workload point".into());
+    }
+    let mut points = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Point>(line).ok());
+    let point = points
+        .next()
+        .filter(valid_point)
+        .ok_or("No verified native workload receipt")?;
+    if points.next().is_some() {
+        return Err("The repository returned more than one native point".into());
+    }
+    Ok(point)
+}
+
+fn valid_point(point: &Point) -> bool {
+    validate::snapshot_ok(&point.snapshot)
+        && crate::engine::split_snapshot(&point.snapshot)
+            .is_some_and(|(_, vm)| point.workload.lineage.slot().as_deref() == Ok(vm))
+        && point.bytes > 0
+}
+
+fn points_at(state: &Path) -> Vec<Point> {
+    let points = fs::read(state)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    points
+        .as_ref()
+        .and_then(|state| state["native"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| serde_json::from_value::<Point>(value.clone()).ok())
+        .filter(valid_point)
+        .collect()
+}
+
+fn points() -> Vec<Point> {
+    points_at(&Path::new(ENGINE_STATE).join("backups.json"))
+}
+
+pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
+    points()
+        .into_iter()
+        .map(|point| {
+            let lineage = &point.workload.lineage;
+            let current = catalog.get(&lineage.source).ok();
+            let target = current.and_then(|s| historic(&point, s, profiles).ok());
+            let restore = target.and_then(|t| {
+                restore_label(&t).map(|label| json!({"label":label,"revision":t.fingerprint()}))
+            });
+            json!({
+                "snapshot":point.snapshot,"time":point.time,"bytes":point.bytes,
+                "name":point.workload.name,"source":lineage.source,"object":lineage.object,
+                "identity":lineage.identity,"instance":lineage.instance,
+                "source_label":current.map_or(&point.workload.label, |s| &s.label),
+                "platform":lineage.platform,
+                "restore":restore
+            })
+        })
+        .collect()
+}
+
+fn historic(point: &Point, source: &Source, profiles: &Profiles) -> Res<Target> {
+    let lineage = &point.workload.lineage;
+    let profile = source.profile(profiles)?;
+    if profile.native.is_none()
+        || source.instance != lineage.instance
+        || source.id != lineage.source
+    {
+        return Err("The point's original native source is not enrolled".into());
+    }
+    let target = Target {
+        profile: profile.clone(),
+        source: source.id.clone(),
+        instance: source.instance.clone(),
+        object: lineage.object.clone(),
+        identity: lineage.identity.clone(),
+        name: point.workload.name.clone(),
+        node: None,
+        label: source.label.clone(),
+    };
+    if target.workload().lineage != *lineage {
+        return Err("The point does not belong to this native source".into());
+    }
+    Ok(target)
+}
+
+fn restore_label(target: &Target) -> Option<String> {
+    let settings = target.profile.native.as_ref()?;
+    match target.profile.platform {
+        Platform::Proxmox => Some(format!(
+            "{} on {}",
+            settings.restore_storage.as_ref()?,
+            settings.restore_node.as_ref()?
+        )),
+        Platform::Docker => Some(target.label.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Task {
+    Verify {
+        snapshot: String,
+    },
+    Restore {
+        snapshot: String,
+        destination: String,
+        revision: String,
+    },
+}
+
+impl Task {
+    pub fn confirmation(&self) -> Option<String> {
+        match self {
+            Self::Restore { destination, .. } => Some(destination.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Verify { snapshot } => format!("verify native workload point {snapshot}"),
+            Self::Restore {
+                snapshot,
+                destination,
+                ..
+            } => format!("restore native workload point {snapshot} as {destination}"),
+        }
+    }
+
+    fn point(&self) -> Res<Point> {
+        let (Self::Verify { snapshot } | Self::Restore { snapshot, .. }) = self;
+        if !validate::snapshot_ok(snapshot) {
+            return Err("Choose an exact native recovery point".into());
+        }
+        points()
+            .into_iter()
+            .find(|p| p.snapshot == *snapshot)
+            .ok_or_else(|| "Native recovery point is not in the working repository".into())
+    }
+
+    fn destination(&self, point: &Point) -> Res<Option<(Target, String)>> {
+        let Self::Restore {
+            destination,
+            revision,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        let catalog = load(Path::new(CATALOG))?;
+        let profiles = connections(&catalog)?;
+        let source = catalog.get(&point.workload.lineage.source)?;
+        let target = historic(point, source, &profiles)?;
+        if target.fingerprint() != *revision {
+            return Err(
+                "The native restore destination changed. Reopen the recovery point.".into(),
+            );
+        }
+        let valid = match target.profile.platform {
+            Platform::Proxmox => {
+                proxmox::valid_destination(destination)
+                    && !target.object.ends_with(&format!(":{destination}"))
+            }
+            Platform::Docker => docker::valid_destination(destination),
+            _ => false,
+        };
+        if !valid || restore_label(&target).is_none() {
+            return Err(
+                "Choose a new destination and check the original source's restore settings".into(),
+            );
+        }
+        Ok(Some((target, destination.clone())))
+    }
+
+    pub fn validate(&self) -> Res<()> {
+        self.destination(&self.point()?).map(|_| ())
+    }
+
+    pub fn execute(&self, log: &mut Log) -> Res<String> {
+        let point = self.point()?;
+        let destination = self.destination(&point)?;
+        log.line(&format!(
+            "Read and verify the exact point for {}",
+            point.workload.name
+        ));
+        let Some((target, destination)) = destination else {
+            let read = engine(&["native-read", &point.snapshot], &[])?;
+            if read != point {
+                return Err("Repository returned a different native workload".into());
+            }
+            return Ok(format!(
+                "Verified {} bytes for {}",
+                point.bytes, point.workload.name
+            ));
+        };
+        let _lock = local_lock()?;
+        let stage = wire::Stage::new(Path::new(RESTORE))?;
+        stage.require(point.bytes)?;
+        let bundle = stage.path().join(BUNDLE);
+        let read = engine(&["native-read", &point.snapshot], &[&bundle])?;
+        if read != point {
+            return Err("Repository returned a different native workload".into());
+        }
+        log.line(&format!(
+            "Restore a stopped copy to {}",
+            restore_label(&target).unwrap_or_default()
+        ));
+        match target.profile.platform {
+            Platform::Proxmox => proxmox::restore(&target, &bundle, &destination),
+            Platform::Docker => docker::restore(&target, &bundle, &destination),
+            _ => Err("No native restore adapter is available for this platform".into()),
+        }
+    }
+}
+
+pub(crate) fn receive(args: &[String]) -> ExitCode {
+    let status = (|| {
+        let [provider, spool, extra @ ..] = args else {
+            return Err("Invalid native provider arguments".into());
+        };
+        let spool = PathBuf::from(spool);
+        wire::receive(provider, &spool, extra)
+    })();
+    match status {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("airgap native: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}

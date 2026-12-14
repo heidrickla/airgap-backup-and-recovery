@@ -1,0 +1,576 @@
+//! PVE snapshots and restore commands operate on native VMIDs and verified guest UIDs.
+use super::{
+    Res, Target,
+    wire::{self, Operation, Reply, Stage, Subject},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{io::Read, path::Path, process::Stdio};
+
+const PVESH: &str = "/usr/bin/pvesh";
+const VZDUMP: &str = "/usr/bin/vzdump";
+const QMRESTORE: &str = "/usr/sbin/qmrestore";
+const QM: &str = "/usr/sbin/qm";
+const PCT: &str = "/usr/sbin/pct";
+const ZSTD: &str = "/usr/bin/zstd";
+const METADATA_LIMIT: u64 = 32 << 20;
+
+pub(super) fn valid_uid(v: &str) -> bool {
+    v.len() == 20
+        && v.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+pub(super) fn valid_destination(v: &str) -> bool {
+    !v.starts_with('0')
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && v.parse::<u32>()
+            .is_ok_and(|n| (100..=999_999_999).contains(&n))
+}
+
+fn source(target: &Target) -> Res<(&str, Subject)> {
+    let config = target
+        .profile
+        .native
+        .as_ref()
+        .ok_or("No native Proxmox connection")?;
+    let node = target.node.as_ref().ok_or("Unknown Proxmox guest node")?;
+    let alias = config
+        .nodes
+        .get(node)
+        .ok_or("The current Proxmox node has no native connection")?;
+    Ok((alias, Subject::new(target, Some(node.clone()))))
+}
+
+pub(super) fn preflight(target: &Target) -> Res<()> {
+    let (alias, subject) = source(target)?;
+    wire::check(alias, subject)
+}
+
+pub(super) fn capture(target: &Target, bundle: &Path) -> Res<()> {
+    let (alias, subject) = source(target)?;
+    wire::capture(alias, subject, bundle)?;
+    wire::run(
+        wire::provider_command(ZSTD, "4h")
+            .args(["-q", "-t"])
+            .arg(bundle),
+    )
+    .map_err(|_| "Proxmox backup did not return a valid Zstandard stream".into())
+}
+
+pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<String> {
+    let settings = target
+        .profile
+        .native
+        .as_ref()
+        .ok_or("No native Proxmox connection")?;
+    let node = settings
+        .restore_node
+        .as_ref()
+        .ok_or("No Proxmox restore node")?;
+    let alias = settings
+        .nodes
+        .get(node)
+        .ok_or("No Proxmox restore connection")?;
+    let storage = settings
+        .restore_storage
+        .clone()
+        .ok_or("No Proxmox restore storage")?;
+    let subject = Subject::new(target, Some(node.clone()));
+    let uid = wire::restore(alias, subject, bundle, destination, Some(storage))?;
+    if !valid_uid(&uid) || uid == target.identity {
+        return Err("Proxmox did not confirm a distinct restored guest UID".into());
+    }
+    Ok(format!(
+        "Restored guest {destination} on {node}. It is stopped with network links down."
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Qemu,
+    Lxc,
+}
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Qemu => "qemu",
+            Self::Lxc => "lxc",
+        }
+    }
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Qemu => QM,
+            Self::Lxc => PCT,
+        }
+    }
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Qemu => "vma.zst",
+            Self::Lxc => "tar.zst",
+        }
+    }
+}
+
+struct Guest<'a> {
+    kind: Kind,
+    id: &'a str,
+    node: &'a str,
+}
+
+impl<'a> Guest<'a> {
+    fn read(subject: &'a Subject) -> Res<Self> {
+        let node = subject
+            .node
+            .as_deref()
+            .filter(|n| super::super::key(n))
+            .ok_or("Invalid Proxmox node")?;
+        let (kind, id) = subject
+            .object
+            .split_once(':')
+            .ok_or("Invalid Proxmox object ID")?;
+        let kind = match kind {
+            "qemu" => Kind::Qemu,
+            "lxc" => Kind::Lxc,
+            _ => return Err("The Proxmox target is not a guest".into()),
+        };
+        if !valid_destination(id) || !valid_uid(&subject.identity) {
+            return Err("Invalid Proxmox guest identity".into());
+        }
+        Ok(Self { kind, id, node })
+    }
+
+    fn path(&self, subpath: &str) -> String {
+        format!(
+            "/nodes/{}/{}/{}/{subpath}",
+            self.node,
+            self.kind.name(),
+            self.id
+        )
+    }
+
+    fn config(&self, get: &impl Fn(&str, &[&str]) -> Res<Value>) -> Res<Value> {
+        get(&self.path("config"), &[])
+    }
+
+    fn check(&self, uid: &str, get: &impl Fn(&str, &[&str]) -> Res<Value>) -> Res<()> {
+        let status = get(&self.path("status/current"), &[])?;
+        if status["uid"].as_str() != Some(uid)
+            || !matches!(status["status"].as_str(), Some("running" | "stopped"))
+        {
+            return Err("The Proxmox guest UID or state changed".into());
+        }
+        protection(self.kind, &self.config(get)?)
+    }
+
+    fn backup_args(&self) -> Vec<&str> {
+        let mut args = vec![
+            self.id,
+            "--mode",
+            "snapshot",
+            "--stdout",
+            "--compress",
+            "zstd",
+        ];
+        if self.kind == Kind::Lxc {
+            args.extend(["--stdexcludes", "0"]);
+        }
+        args
+    }
+
+    fn restore_args<'b>(
+        &'b self,
+        archive: &'b str,
+        storage: &'b str,
+    ) -> (&'static str, Vec<&'b str>) {
+        match self.kind {
+            Kind::Qemu => (
+                QMRESTORE,
+                vec![
+                    archive,
+                    self.id,
+                    "--storage",
+                    storage,
+                    "--unique",
+                    "1",
+                    "--force",
+                    "0",
+                    "--live-restore",
+                    "0",
+                ],
+            ),
+            Kind::Lxc => (
+                PCT,
+                vec![
+                    "restore",
+                    self.id,
+                    archive,
+                    "--storage",
+                    storage,
+                    "--unique",
+                    "1",
+                    "--force",
+                    "0",
+                    "--onboot",
+                    "0",
+                ],
+            ),
+        }
+    }
+}
+
+fn numbered(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn option(config: &str, key: &str, value: &str) -> bool {
+    config
+        .split(',')
+        .any(|part| part.split_once('=') == Some((key, value)))
+}
+
+fn protection(kind: Kind, config: &Value) -> Res<()> {
+    let rows = config.as_object().ok_or("Invalid Proxmox configuration")?;
+    if rows.is_empty()
+        || config["template"] == true
+        || config["template"].as_u64() == Some(1)
+        || rows.contains_key("lock")
+    {
+        return Err("The Proxmox guest is locked, a template, or has no configuration".into());
+    }
+    for (key, value) in rows {
+        let key = key.as_str();
+        if matches!(key, "args" | "hookscript")
+            || ["hostpci", "usb", "unused", "dev"]
+                .iter()
+                .any(|p| numbered(key, p))
+            || key.starts_with("lxc.")
+        {
+            return Err(
+                "The Proxmox guest uses external hardware, custom host settings or detached disks"
+                    .into(),
+            );
+        }
+        let qemu = ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
+            .iter()
+            .any(|p| numbered(key, p));
+        let volume = kind == Kind::Qemu && qemu
+            || kind == Kind::Lxc && (key == "rootfs" || numbered(key, "mp"));
+        if !volume {
+            continue;
+        }
+        let value = value
+            .as_str()
+            .ok_or("Invalid Proxmox disk or mount point")?;
+        let media = value.split(',').next().ok_or("Missing Proxmox volume")?;
+        if kind == Kind::Qemu
+            && option(value, "media", "cdrom")
+            && (media == "none" || media.ends_with(":cloudinit"))
+        {
+            continue;
+        }
+        if !media.contains(':')
+            || media.starts_with('/')
+            || option(value, "backup", "0")
+            || (kind == Kind::Lxc && key != "rootfs" && !option(value, "backup", "1"))
+            || option(value, "media", "cdrom")
+        {
+            return Err("The Proxmox guest has an excluded or external disk or mount point".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ClusterStatus {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "cluster-id")]
+    cluster_id: Option<String>,
+}
+
+fn cluster(get: &impl Fn(&str, &[&str]) -> Res<Value>) -> Res<Option<String>> {
+    let status: Vec<ClusterStatus> = serde_json::from_value(get("/cluster/status", &[])?)
+        .map_err(|_| "Invalid Proxmox cluster identity")?;
+    let mut ids = status
+        .into_iter()
+        .filter(|v| v.kind == "cluster")
+        .map(|v| v.cluster_id);
+    let first = ids.next().flatten();
+    if ids.next().is_some() {
+        return Err("Ambiguous Proxmox cluster identity".into());
+    }
+    Ok(first)
+}
+
+fn local_node() -> Res<String> {
+    let node = wire::text(
+        wire::provider_command("/usr/bin/hostname", "10s").arg("-s"),
+        256,
+    )?;
+    String::from_utf8(node)
+        .map(|v| v.trim().into())
+        .map_err(|_| "Invalid Proxmox node".into())
+}
+
+fn get(path: &str, args: &[&str]) -> Res<Value> {
+    let output = wire::text(
+        wire::provider_command(PVESH, "30s")
+            .args(["get", path, "--output-format", "json"])
+            .args(args),
+        METADATA_LIMIT,
+    )?;
+    serde_json::from_slice(&output).map_err(|_| "Invalid Proxmox API response".into())
+}
+
+fn bind<'a>(
+    subject: &'a Subject,
+    node: &str,
+    get: &impl Fn(&str, &[&str]) -> Res<Value>,
+) -> Res<Guest<'a>> {
+    let guest = Guest::read(subject)?;
+    if guest.node != node || cluster(get)? != subject.instance {
+        return Err("The native Proxmox connection reported a different node or cluster".into());
+    }
+    Ok(guest)
+}
+
+fn free_guest_id(guest: &Guest<'_>, get: &impl Fn(&str, &[&str]) -> Res<Value>) -> Res<()> {
+    let next = get("/cluster/nextid", &["--vmid", guest.id])?;
+    if next.as_str() != Some(guest.id)
+        && next.as_u64().map(|v| v.to_string()).as_deref() != Some(guest.id)
+    {
+        return Err("The cluster did not confirm that the restore VMID is free".into());
+    }
+    Ok(())
+}
+
+fn isolate(guest: &Guest<'_>, original_uid: &str) -> Res<String> {
+    let status = get(&guest.path("status/current"), &[])?;
+    let uid = status["uid"]
+        .as_str()
+        .filter(|uid| valid_uid(uid) && *uid != original_uid)
+        .ok_or("Proxmox did not create a distinct guest UID")?;
+    if status["status"] != "stopped" {
+        return Err("Proxmox did not leave the restored guest stopped".into());
+    }
+    let config = guest.config(&get)?;
+    let arguments = isolated_config(&config)?;
+    let mut command = wire::provider_command(guest.kind.tool(), "1m");
+    wire::run(command.args(["set", guest.id]).args(arguments))?;
+    let after = guest.config(&get)?;
+    let status = get(&guest.path("status/current"), &[])?;
+    if status["uid"].as_str() != Some(uid)
+        || status["status"] != "stopped"
+        || !matches!(after["onboot"], Value::Bool(false)) && after["onboot"].as_u64() != Some(0)
+        || after.as_object().is_none_or(|rows| {
+            rows.iter().any(|(key, v)| {
+                numbered(key, "net") && v.as_str().is_none_or(|v| !option(v, "link_down", "1"))
+            })
+        })
+    {
+        return Err("Could not confirm that the new Proxmox guest is stopped and isolated".into());
+    }
+    Ok(uid.into())
+}
+
+fn isolated_config(config: &Value) -> Res<Vec<String>> {
+    let mut arguments = vec!["--onboot".into(), "0".into()];
+    for (key, value) in config
+        .as_object()
+        .ok_or("Invalid Proxmox clone configuration")?
+    {
+        if numbered(key, "net") {
+            let value = value
+                .as_str()
+                .ok_or("Invalid Proxmox network configuration")?;
+            let mut fields: Vec<_> = value
+                .split(',')
+                .filter(|part| !part.starts_with("link_down="))
+                .collect();
+            fields.push("link_down=1");
+            arguments.extend([format!("--{key}"), fields.join(",")]);
+        }
+    }
+    Ok(arguments)
+}
+
+pub(super) fn receive(
+    spool: &Path,
+    allowed_storage: Option<&str>,
+    op: Operation,
+    input: &mut dyn Read,
+) -> Res<Option<Reply>> {
+    let node = local_node()?;
+    match op {
+        Operation::Check { subject } => {
+            wire::no_extra(input)?;
+            let guest = bind(&subject, &node, &get)?;
+            guest.check(&subject.identity, &get)?;
+            if !Path::new(VZDUMP).is_file() {
+                return Err("Proxmox vzdump is unavailable".into());
+            }
+            Ok(Some(Reply::Ready))
+        }
+        Operation::Capture { subject } => {
+            wire::no_extra(input)?;
+            let guest = bind(&subject, &node, &get)?;
+            guest.check(&subject.identity, &get)?;
+            wire::run(
+                wire::provider_command(VZDUMP, "4h")
+                    .args(guest.backup_args())
+                    .stdout(Stdio::inherit()),
+            )?;
+            bind(&subject, &node, &get)?.check(&subject.identity, &get)?;
+            Ok(None)
+        }
+        Operation::Restore {
+            subject,
+            destination,
+            storage,
+            bytes,
+        } => {
+            let original = bind(&subject, &node, &get)?;
+            let storage = storage
+                .as_deref()
+                .filter(|s| Some(*s) == allowed_storage && super::super::key(s))
+                .ok_or("This native key cannot restore to the requested Proxmox storage")?;
+            if !valid_destination(&destination) || destination == original.id {
+                return Err("Choose a different, free Proxmox VMID".into());
+            }
+            let stamp = crate::timefmt::stamp(crate::timefmt::now());
+            let archive = format!(
+                "vzdump-{}-{}-{}_{}_{}-{}_{}_{}.{}",
+                original.kind.name(),
+                original.id,
+                &stamp[..4],
+                &stamp[4..6],
+                &stamp[6..8],
+                &stamp[9..11],
+                &stamp[11..13],
+                &stamp[13..],
+                original.kind.extension(),
+            );
+            let target = Guest {
+                id: &destination,
+                ..original
+            };
+            free_guest_id(&target, &get)?;
+            let stage = Stage::new(spool)?;
+            let path = stage.path().join(archive);
+            wire::accept_bundle(&stage, &path, bytes, input)?;
+            free_guest_id(&target, &get)?;
+            let (tool, args) =
+                target.restore_args(path.to_str().ok_or("Invalid archive path")?, storage);
+            wire::run(wire::provider_command(tool, "4h").args(args))?;
+            let identity = isolate(&target, &subject.identity)?;
+            Ok(Some(Reply::Restored { identity }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn guest(object: &str) -> Subject {
+        Subject {
+            instance: Some("cluster-a".into()),
+            object: object.into(),
+            identity: "w5qczgiem26qnwzwsoil".into(),
+            node: Some("node-a".into()),
+        }
+    }
+
+    #[test]
+    fn pve_guests_are_bound_to_node_cluster_and_current_uid() {
+        let qemu = guest("qemu:310");
+        let response = |path: &str, _: &[&str]| match path {
+            "/cluster/status" => Ok(json!([{"type": "cluster", "cluster-id": "cluster-a"}])),
+            "/nodes/node-a/qemu/310/status/current" => {
+                Ok(json!({"status":"running","uid":qemu.identity}))
+            }
+            "/nodes/node-a/qemu/310/config" => Ok(
+                json!({"scsi0":"data:vm-310-disk-0,iothread=1","net0":"virtio=F2:8E:49:2D:7C:11,bridge=vmbr0"}),
+            ),
+            _ => Err("unexpected API path".into()),
+        };
+        assert!(bind(&qemu, "node-b", &response).is_err());
+        let target = bind(&qemu, "node-a", &response).unwrap();
+        assert!(target.check(&qemu.identity, &response).is_ok());
+        assert!(target.check("aaaaaaaaaaaaaaaaaaaa", &response).is_err());
+        assert_eq!(
+            target.backup_args(),
+            [
+                "310",
+                "--mode",
+                "snapshot",
+                "--stdout",
+                "--compress",
+                "zstd"
+            ]
+        );
+    }
+
+    #[test]
+    fn pve_restore_is_unique_no_force_and_disables_every_network_link() {
+        let ct = guest("lxc:440");
+        let target = Guest::read(&ct).unwrap();
+        let (tool, args) = target.restore_args("/archive.tar.zst", "fast-storage");
+        assert_eq!(tool, PCT);
+        assert_eq!(
+            args,
+            [
+                "restore",
+                "440",
+                "/archive.tar.zst",
+                "--storage",
+                "fast-storage",
+                "--unique",
+                "1",
+                "--force",
+                "0",
+                "--onboot",
+                "0"
+            ]
+        );
+        assert!(free_guest_id(&target, &|_, _| Ok(json!("440"))).is_ok());
+        assert!(free_guest_id(&target, &|_, _| Ok(json!("439"))).is_err());
+        assert_eq!(
+            isolated_config(
+                &json!({"net0":"bridge=vmbr0,link_down=0,ip=dhcp","net9":"bridge=vmbr1"})
+            )
+            .unwrap(),
+            [
+                "--onboot",
+                "0",
+                "--net0",
+                "bridge=vmbr0,ip=dhcp,link_down=1",
+                "--net9",
+                "bridge=vmbr1,link_down=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn pve_rejects_partial_capture_and_host_access() {
+        assert!(
+            protection(
+                Kind::Qemu,
+                &json!({"scsi0":"fast:vm-102-disk-0","scsi1":"fast:vm-102-disk-1,backup=0"})
+            )
+            .is_err()
+        );
+        assert!(
+            protection(
+                Kind::Lxc,
+                &json!({"rootfs":"fast:subvol-303-disk-0,size=8G","mp0":"/host,mp=/data"})
+            )
+            .is_err()
+        );
+        assert!(protection(Kind::Lxc, &json!({"rootfs":"fast:subvol-303-disk-0,size=8G","mp0":"fast:subvol-303-disk-1,mp=/data"})).is_err());
+        assert!(protection(Kind::Lxc, &json!({"rootfs":"fast:subvol-303-disk-0,size=8G","mp0":"fast:subvol-303-disk-1,mp=/data,backup=1"})).is_ok());
+    }
+}

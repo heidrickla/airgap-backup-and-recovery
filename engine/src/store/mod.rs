@@ -1208,7 +1208,15 @@ impl Writer<'_> {
     }
 
     /// Seals the open pack and writes the snapshot manifest; the snapshot exists from here on.
-    pub fn commit(mut self, s: &Snapshot) -> Res<()> {
+    pub fn commit(self, s: &Snapshot) -> Res<()> {
+        self.commit_checked(s, |_, _| Ok(()))
+    }
+
+    pub fn commit_checked(
+        mut self,
+        s: &Snapshot,
+        check: impl FnOnce(&Repo, &Snapshot) -> Res<()>,
+    ) -> Res<()> {
         self.seal_open()?;
         for f in &s.files {
             for (id, _) in &f.chunks {
@@ -1217,6 +1225,7 @@ impl Writer<'_> {
                 }
             }
         }
+        check(self.repo, s)?;
         self.repo.save_snapshot(s)
     }
 

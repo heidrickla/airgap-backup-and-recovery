@@ -609,7 +609,7 @@ fn limited_file_command(limit: u64) -> Result<Command, String> {
     Ok(command)
 }
 
-fn check_stage_root(root: &Path) -> Result<(), String> {
+pub(crate) fn check_stage_root(root: &Path) -> Result<(), String> {
     let metadata =
         fs::symlink_metadata(root).map_err(|error| format!("recovery staging: {error}"))?;
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {

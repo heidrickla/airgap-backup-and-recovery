@@ -3,6 +3,7 @@
 pub(crate) mod access;
 mod collect;
 pub(crate) mod membership;
+pub(crate) mod native;
 mod platforms;
 pub(crate) mod portable;
 mod privileges;
@@ -55,7 +56,7 @@ pub struct Object {
 
 // A site administrator binds each credential and backup job to a specific endpoint.
 // The browser sees only a non-secret choice, never an executable or credential name.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     platform: Platform,
@@ -68,6 +69,8 @@ struct Profile {
     ssh: Option<String>,
     #[serde(default)]
     jobs: BTreeMap<String, String>,
+    #[serde(default)]
+    native: Option<native::Settings>,
     #[serde(skip)]
     report: Option<String>,
     #[serde(skip)]
@@ -244,6 +247,9 @@ impl Profile {
                     .into(),
             );
         }
+        if let Some(native) = &self.native {
+            native.check(self.platform)?;
+        }
         Ok(())
     }
 }
@@ -288,6 +294,7 @@ fn profiles() -> Res<Profiles> {
                 ssh: None,
                 report: None,
                 jobs: BTreeMap::new(),
+                native: None,
                 ca_bundle: site["ca_bundle"].as_str().map(String::from),
             },
         );
@@ -318,6 +325,7 @@ fn profiles() -> Res<Profiles> {
                         ca_bundle: None,
                         report: Some(label.into()),
                         jobs: BTreeMap::new(),
+                        native: None,
                     },
                 );
             }
@@ -585,6 +593,8 @@ fn enrollment_hint(p: &Profile) -> &'static str {
         "Supported virtual machines can use the primary vCenter backup engine."
     } else if p.report.is_some() {
         "Backup requires an enrolled workstation control channel."
+    } else if p.native.is_some() {
+        "Test native backup access on an eligible workload after import."
     } else if p.jobs.is_empty() {
         "Register a backup service for each workload you want to protect."
     } else {
@@ -602,9 +612,14 @@ pub fn view() -> Value {
     let c = load(Path::new(CATALOG));
     let p = c.as_ref().map_err(Clone::clone).and_then(connections);
     match (c, p) {
-        (Ok(c), Ok(p)) => document(&c, &p, now()),
+        (Ok(c), Ok(p)) => {
+            let mut v = document(&c, &p, now());
+            v["native_points"] = json!(native::history(&c, &p));
+            v
+        }
         (Ok(c), Err(e)) => {
             let mut v = document(&c, &Profiles::new(), now());
+            v["native_points"] = json!(native::history(&c, &Profiles::new()));
             v["error"] = json!(e);
             v
         }

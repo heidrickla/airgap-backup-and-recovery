@@ -232,6 +232,12 @@ function ivPlaceholderName(object) {
 
 function ivIndex(d) {
   const tree=new Map(), rows=[], points=new Map();
+  const native=new Map();
+  for (const p of ivNativePoints(d)) {
+    const key=jobKey(p.source,p.object);
+    if (!native.has(key)) native.set(key,[]);
+    native.get(key).push(p);
+  }
   for (const [kind, entries] of [["engine",pointsOf(d,"engine")],["vm",pointsOf(d,"vm")]]) {
     for (const point of entries) {
       if (kind==="vm" && !point.raw.complete) continue;
@@ -247,9 +253,12 @@ function ivIndex(d) {
     tree.set(src.id,parent);
     for (const o of src.objects) {
       const key=src.id+"|"+o.id, workload=WORKLOADS.has(o.kind);
-      const history = src.report ? (src.status?.points || []).map(pt=>({...pt,key:pt.run,kind:"tree"}))
+      const ordinary = src.report ? (src.status?.points || []).map(pt=>({...pt,key:pt.run,kind:"tree"}))
         : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
         : o.engine_vm && points.get(o.engine_vm) || [];
+      const identity=o.identity || (src.platform==="docker" ? o.id : null);
+      const nativeHistory=(native.get(jobKey(src.id,o.id)) || []).filter(p=>p.identity===identity && p.instance===(src.instance ?? null));
+      const history=nativeHistory.length ? ordinary.concat(nativeHistory).toSorted((a,b)=>b.time-a.time) : ordinary;
       const displayName=(src.platform==="vcenter" && ivPlaceholderName(o)) || o.name;
       const row={key,obj:o,src,kind:o.kind,name:o.name,displayName,history,workload,state:ivState(src,o),children:[],count:0};
       tree.set(key,row);
@@ -387,7 +396,7 @@ function ivDetails(r) {
   <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${j.timer.enabled?"Scheduled":j.timer.installed?"Paused":"Manual"}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
-  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot"})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
+  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,when(p.time)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+'<div class="infra-tools" id="iv-recover"></div>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   const {buttons,note}=ivActions(r);
   const original=r.displayName===o.name?"":`<p>Original name</p><p><code id="iv-original-name">${esc(o.name)}</code></p>
@@ -402,6 +411,7 @@ function ivDetails(r) {
 
 function ivRecoveryButtons(r,p,latest=false) {
   if (!p) return "";
+  if (p.kind==="native") return `<button data-iv="native-recover">${latest?"Latest recovery options":"Recovery options"}</button>`;
   if (p.kind==="tree") {
     const ready=r.src.control && r.src.status?.fresh && !r.src.status.busy;
     return `<button data-iv="tree-restore"${ready?"":" disabled"}>${latest?"Restore files from latest point":"Restore files"}</button>`;
@@ -540,6 +550,7 @@ function paintInventory(d) {
   tree.parentElement.scrollTop=scroll;
   $("iv-source").innerHTML=ivSource(IV.tree.get(IV.scope),sources);
   $("iv-export").disabled=!IV.rows.length;
+  $("iv-native").hidden=!ivNativePoints(d).length;
   ivRefreshTable();
 }
 
@@ -622,7 +633,67 @@ async function replaceVolume(source,object,target) {
     await inventoryChange({kind:"storage-change",change:{...change,expected:res.message,confirm}});
   }catch(e){ivNotice(e.message,true);}
 }
+function ivNativePoints(d) {
+  return (d?.infrastructure?.native_points || []).map(p=>({
+    ...p,key:p.snapshot,kind:"native",time:Date.parse(p.time)/1000
+  }));
+}
+
+function ivNativeRecovery(points, selected) {
+  if (!points.length) return;
+  const labels=points.map(p=>[p.key,`${p.name} · ${p.source_label} · ${when(p.time)}`]);
+  irDialog("Native recovery points",
+    (labels.length>1 ? irField("iv-native-point","Recovery point",labels) : "") +
+    '<div id="iv-native-details"></div><div class="infra-tools"><button type="button" class="g" id="iv-native-verify">Verify point</button><button type="button" id="iv-native-restore" hidden>Restore as copy</button></div>');
+  const selector=$("iv-native-point");
+  if (selector && selected) selector.value=selected;
+  const point=()=>points.find(p=>p.key===selector?.value) || points[0];
+  const repaint=()=>{
+    const p=point();
+    $("iv-native-details").innerHTML=ivFacts([
+      ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
+      ["Object ID",p.object],["Captured",when(p.time)],["Bundle size",gb(p.bytes)],
+      ["Restore destination",p.restore?.label]
+    ]);
+    $("iv-native-restore").hidden=!p.restore;
+  };
+  if (selector) selector.onchange=repaint;
+  $("iv-native-verify").onclick=()=>{
+    const p=point();
+    $("ir-dialog").close();
+    act({kind:"native-recovery",task:{op:"verify",snapshot:p.key}},
+      "Verify native recovery point",`Read and verify the complete bundle for ${p.name}, captured ${when(p.time)}.`,null,{ok:"Verify"});
+  };
+  $("iv-native-restore").onclick=()=>{
+    const p=point();
+    if (!p.restore) return;
+    $("ir-dialog").close();
+    ivNativeRestore(p);
+  };
+  repaint();
+  (selector || $("iv-native-verify")).focus();
+}
+
+function ivNativeRestore(p) {
+  const pve=p.platform==="proxmox";
+  const field=pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
+  irDialog("Restore " + p.name,
+    `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
+     <p>Airgap verifies the point before creating a stopped, isolated copy.</p>
+     <label>${field}<input id="iv-native-destination" required autofocus maxlength="${pve?9:128}" inputmode="${pve?"numeric":"text"}"></label>`,
+    "Review restore",()=>{
+      const destination=$("iv-native-destination").value.trim();
+      const valid=pve ? /^[1-9][0-9]{2,8}$/.test(destination) && !p.object.endsWith(":"+destination)
+        : /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(destination);
+      if (!valid) throw new Error(`Enter a valid ${field.toLowerCase()} for the copy.`);
+      const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
+      return ()=>act({kind:"native-recovery",task},"Restore stopped copy",
+        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.`,destination,{ok:"Restore copy"});
+    });
+}
+
 $("iv-storage").onclick=()=>storageDialog();
+$("iv-native").onclick=()=>ivNativeRecovery(ivNativePoints(D));
 $("iv-export").onclick=ivExport;
 $("iv-list").before($("iv-page"));
 $("iv-page").innerHTML=`
@@ -687,10 +758,12 @@ $("v-inventory").addEventListener("click",ev=>{
   if(iv==="backup" && o.backup_token) {
     const action={kind:"inventory-backup",source:s.id,object:o.id,selection:o.backup_token};
     if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to the primary repository, verify the point and clean up the temporary snapshot.`);
+    if(o.backup_type==="native") return act(action,"Back up native workload",`Capture the configuration and data of ${o.name} on ${s.label}, then verify the recovery point.`,null,{ok:"Start backup"});
     return o.backup_type==="engine" ? manualVmBackup(vm,action,s.label) :
       act(action,"Run backup job",`Rescan ${s.label} and request the configured job for ${o.name} once. Check the job history for its result.`,null,{ok:"Run job"});
   }
   if(iv.startsWith("tree-")) return workstationAction(s,iv.slice(5),point);
+  if(iv==="native-recover" && point) return ivNativeRecovery(r.history.filter(p=>p.kind==="native"),point.key);
   if(iv==="recover" || iv==="files") {
     if(!point) return;
     pick(iv==="files"?"files":point.kind,point.key,vm);

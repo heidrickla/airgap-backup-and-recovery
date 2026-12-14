@@ -28,6 +28,9 @@ mod isolation;
 mod journal;
 mod kvm;
 mod mount;
+mod native;
+#[path = "../../shared/native_point.rs"]
+mod native_point;
 mod nfc;
 mod offsite;
 mod paths;
@@ -72,6 +75,8 @@ airgap-engine recovery verify <stage-id> <snapshot>
 airgap-engine recovery restore <stage-id> <snapshot> <index> <new-file>
 airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
 airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
+  airgap-engine native-backup <descriptor> <bundle>
+  airgap-engine native-read <snapshot> [<new-file>]
 airgap-engine cephfs-backup <name> <snapshot-subtree>
 airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
@@ -329,6 +334,22 @@ fn dispatch(args: &[String]) -> Res<bool> {
         }
         ("primary", [op, target, current]) => {
             println!("{}", primary::run(op, target, current)?);
+            Ok(true)
+        }
+        ("native-backup", [description, bundle]) => {
+            println!(
+                "{}",
+                serde_json::to_string(&native::capture(Path::new(description), Path::new(bundle))?)
+                    .map_err(|e| e.to_string())?
+            );
+            Ok(true)
+        }
+        ("native-read", [snapshot, output @ ..]) if output.len() <= 1 => {
+            println!(
+                "{}",
+                serde_json::to_string(&native::restore(snapshot, output.first().map(Path::new))?)
+                    .map_err(|e| e.to_string())?
+            );
             Ok(true)
         }
         ("storage-probe", [kind @ ("rbd" | "cephfs" | "lvm" | "zfs"), target]) => {

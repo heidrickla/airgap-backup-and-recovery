@@ -25,7 +25,7 @@ function jobSystems() {
 
 function jobAllows(kind, row, retained = false) {
   return !!row?.object.selection && (retained || row.object.job_available !== false) &&
-    (kind === "image" ? row.object.job_type === "engine" : ["engine","job","workstation","storage"].includes(row.object.job_type));
+    (kind === "image" ? row.object.job_type === "engine" : ["engine","job","workstation","storage","native"].includes(row.object.job_type));
 }
 
 function jobSystemType(object) {
@@ -93,7 +93,8 @@ function jobOutcome(entry) {
   const kind = marker?.kind === "workstation" ? "tree" : marker?.kind;
   const pointId = kind === "tree" ? entry.member.source + "|" + marker.id :
     kind === "vm" ? entry.member.name + "|" + marker.id : marker?.id;
-  const point = marker && pointsOf(D || JOBS_UI.data,kind).find(p => p.key === pointId &&
+  const d = D || JOBS_UI.data;
+  const point = marker && (kind==="native" ? ivNativePoints(d) : pointsOf(d,kind)).find(p => p.key === pointId &&
     (kind !== "vm" || (entry.state === "done" && p.raw.complete === true && !p.raw.export_status)));
   const receipt = /^\d{8}T\d{6}-[a-f0-9]{6}$/.test(entry.retry_action || "") ? entry.retry_action : null;
   return `${point ? `<button type="button" class="g" data-jb-point="${esc(JSON.stringify([kind,point.key]))}">${marker.kind==="tree" ? "Observed recovery point" : "Recovery point"} <span class="jb-sr">${esc(entry.member.name)}</span></button>` : ""}
@@ -192,6 +193,10 @@ function renderJobs(d) {
       }
       if (button.dataset.jbPoint) {
         const [kind,key] = JSON.parse(button.dataset.jbPoint);
+          if (kind==="native") {
+            const point=ivNativePoints(D || JOBS_UI.data).find(p=>p.key===key);
+            return point ? ivNativeRecovery([point],key) : toast("The recovery point is unavailable. Refresh the job result.",true);
+          }
         const point = pointsOf(D || JOBS_UI.data,kind).find(p => p.key === key);
         if (!point) return toast("The recovery point is unavailable. Refresh the job result.",true);
         pick(kind,key,point.vm);
