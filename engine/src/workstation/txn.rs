@@ -338,7 +338,7 @@ impl Checkpoint {
     }
 }
 
-fn valid_run(run: &str) -> bool {
+pub(super) fn valid_run(run: &str) -> bool {
     run.rsplit_once('-').is_some_and(|(stamp, suffix)| {
         crate::util::valid_stamp(stamp)
             && suffix.len() == 8
@@ -1586,15 +1586,7 @@ pub(super) fn previous(
         return Ok(None);
     };
     let (record, _) = commit_point::read(publisher, repository, &run)?;
-    let rel = format!("runs/{run}/tree.manifest");
-    let receipt = publisher.verify(
-        &rel,
-        &record.manifest.version,
-        record.manifest.size,
-        &record.manifest.sha256,
-        &record.deadline,
-    )?;
-    let tree = commit_point::read_manifest(publisher, &receipt, keys, repository, &run)?;
+    let tree = commit_point::read_restore_manifest(publisher, &record, keys)?;
     if tree.packs != record.packs {
         return Err("previous point pack identity differs from manifest".into());
     }
@@ -1790,6 +1782,9 @@ pub fn backup(
             cp.terminal.is_some(),
         )?;
     }
+    // Only a prior generation counts as inherited. If publication succeeded but
+    // its acknowledgement was lost, its own map cannot establish that split.
+    let same_run = previous.as_ref().is_some_and(|prev| prev.run == cp.run);
     if let Some(mut prev) = previous {
         if needs_source_scan {
             cp.previous_sources = prev
@@ -1833,6 +1828,7 @@ pub fn backup(
             }
         }
     }
+    let inherited = (!same_run).then(|| packs.clone());
     let mut pack_receipts = 0;
     cp.visit_receipts(stage, |rec| {
         pack_receipts += 1;
@@ -2057,13 +2053,18 @@ pub fn backup(
         publisher.put(&intent.rel, &sealed, &cp.deadline)?;
         super::fault::hit("commit_after")?;
     }
-    commit_point::read(publisher, &cfg.repository, &cp.run)?;
+    let (published, _) = commit_point::read(publisher, &cfg.repository, &cp.run)?;
+    if published.packs != manifest.packs || published.deadline != cp.deadline {
+        return Err("published workstation dependencies differ from the verified set".into());
+    }
+    let rollup = super::rollup::Report::new(&published, inherited.as_ref(), &cp.deadline)?;
     let terminal_sha256 = fresh_run.then(|| intent.sha256.clone());
     cp.phase = "done".into();
     cp.save(stage)?;
     finish_snapshots(zfs, cfg, cp)?;
     cp.cleanup(stage)?;
     meter.report(Phase::Committed);
+    rollup.publish()?;
     Ok((cp.run.clone(), terminal_sha256))
 }
 

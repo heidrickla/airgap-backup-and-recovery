@@ -144,6 +144,7 @@ impl Rollup {
         self.run.as_deref().is_none_or(|reported| reported == run)
             && self.until > 0
             && self.pack_until >= self.until
+            && self.inherited.is_some() == self.inherited_bytes.is_some()
             && self.inherited.is_none_or(|count| count <= self.packs)
             && self.inherited_bytes.is_none_or(|bytes| bytes <= self.bytes)
     }
@@ -568,10 +569,24 @@ fn journal_rollup(line: &str, services: &[String], requests: bool, t: i64) -> Op
 
 fn attach_rollups(points: &mut [CommittedPoint], latest_first: impl Iterator<Item = Rollup>) {
     for mut proof in latest_first {
-        if let Some(point) = points.iter_mut().find(|point| {
-            point.rollup.is_none() && proof.run.as_deref() == Some(point.run.as_str())
-        }) {
-            proof.run = None;
+        let Some(point) = points
+            .iter_mut()
+            .find(|point| proof.run.as_deref() == Some(&point.run))
+        else {
+            continue;
+        };
+        proof.run = None;
+        if let Some(latest) = &mut point.rollup {
+            // The retention extension has no source parent. Keep the original
+            // inheritance counts only for this exact immutable map.
+            if latest.inherited.is_none()
+                && latest.packs == proof.packs
+                && latest.bytes == proof.bytes
+            {
+                latest.inherited = proof.inherited;
+                latest.inherited_bytes = proof.inherited_bytes;
+            }
+        } else {
             point.rollup = Some(proof);
         }
     }
@@ -1201,7 +1216,28 @@ mod tests {
             [
                 proof("20261214-025718-9a99f06d", 1799290000),
                 proof(run, 1799290000),
-                proof(run, 1798890000),
+                Rollup {
+                    packs: 9,
+                    inherited: Some(8),
+                    inherited_bytes: Some(89),
+                    ..proof(run, 1798990000)
+                },
+                Rollup {
+                    bytes: 99,
+                    inherited: Some(7),
+                    inherited_bytes: Some(80),
+                    ..proof(run, 1798980000)
+                },
+                Rollup {
+                    inherited: Some(3),
+                    inherited_bytes: Some(41),
+                    ..proof(run, 1798890000)
+                },
+                Rollup {
+                    inherited: Some(2),
+                    inherited_bytes: Some(24),
+                    ..proof(run, 1798790000)
+                },
             ]
             .into_iter(),
         );
@@ -1217,7 +1253,8 @@ mod tests {
         assert_eq!(status["points"][1]["time"], capture);
         assert_eq!(status["points"][1]["rollup"]["until"], 1799290000u64);
         assert!(status["points"][1]["rollup"].get("run").is_none());
-        assert!(status["points"][1]["rollup"].get("inherited").is_none());
+        assert_eq!(status["points"][1]["rollup"]["inherited"], 3);
+        assert_eq!(status["points"][1]["rollup"]["inherited_bytes"], 41);
 
         let expired = host_report(
             read_report(encoded.as_bytes()).unwrap(),

@@ -195,8 +195,10 @@ impl Publisher {
                     keys.insert(rel.to_string());
                 }
             }
-            if xml_tag(&body, "IsTruncated") != Some("true") {
-                return Ok(keys.into_iter().collect());
+            match xml_tag(&body, "IsTruncated") {
+                Some("false") => return Ok(keys.into_iter().collect()),
+                Some("true") => (),
+                _ => return Err("incomplete object key list".into()),
             }
             let next = (
                 xml_unescape(xml_tag(&body, "NextKeyMarker").ok_or("list lacks key cursor")?),
@@ -228,8 +230,10 @@ impl Publisher {
             )?;
             let body = r.text();
             versions.extend(versions_on_page(&body, &key)?);
-            if xml_tag(&body, "IsTruncated") != Some("true") {
-                return Ok(versions);
+            match xml_tag(&body, "IsTruncated") {
+                Some("false") => return Ok(versions),
+                Some("true") => (),
+                _ => return Err("incomplete version list".into()),
             }
             let next = (
                 xml_unescape(
@@ -344,7 +348,11 @@ impl Publisher {
         let rel = format!("packs/{}.pack", p.name);
         // The footer and typical encrypted index fit in one bounded range.
         let tail_size = p.size.min(16 << 10);
-        let tail = self.read_range(&rel, &p.version, p.size - tail_size, tail_size as usize)?;
+        let (tail, size) =
+            self.read_range_with_length(&rel, &p.version, p.size - tail_size, tail_size as usize)?;
+        if size != p.size {
+            return Err("exact pack version has the wrong size".into());
+        }
         let mut reader = RangeReader {
             publisher: self,
             rel,
@@ -631,10 +639,13 @@ impl Read for RangeReader<'_> {
             let start = (self.pos - tail_start) as usize;
             buf[..n].copy_from_slice(&self.tail[start..start + n]);
         } else {
-            let bytes = self
+            let (bytes, size) = self
                 .publisher
-                .read_range(&self.rel, self.version, self.pos, n)
+                .read_range_with_length(&self.rel, self.version, self.pos, n)
                 .map_err(std::io::Error::other)?;
+            if size != self.size {
+                return Err(std::io::Error::other("exact version has the wrong size"));
+            }
             buf[..n].copy_from_slice(&bytes);
         }
         self.pos += n as u64;
@@ -712,6 +723,8 @@ mod tests {
     struct State {
         puts: usize,
         pack_body_gets: usize,
+        retention_writes: Vec<String>,
+        ignore_extension: Option<String>,
         pack_ranges: Vec<(usize, usize)>,
         objects: Vec<(String, String, Vec<u8>, String)>,
         auth_caps: Option<Vec<String>>,
@@ -884,6 +897,8 @@ mod tests {
         } else if method == "PUT" && q.iter().any(|(k, _)| k == "retention") {
             let xml = String::from_utf8_lossy(&body);
             let target = crate::offsite::s3::xml_tag(&xml, "RetainUntilDate").unwrap_or("");
+            st.retention_writes.push(key.clone());
+            let ignore = st.ignore_extension.as_ref() == Some(&key);
             let obj = st
                 .objects
                 .iter_mut()
@@ -892,7 +907,9 @@ mod tests {
                 if target < obj.3.as_str() {
                     (403, vec![], vec![], false)
                 } else {
-                    obj.3 = target.to_string();
+                    if !ignore {
+                        obj.3 = target.to_string();
+                    }
                     (200, vec![], vec![], false)
                 }
             } else {
@@ -1811,6 +1828,16 @@ esac
             assert_eq!(cp["run"], new_run);
             assert!(stage.checkpoint_bytes().unwrap().is_none());
             let (fresh, _) = commit_point::read(&publisher, "fixture", &new_run).unwrap();
+            let baseline =
+                crate::workstation::audit::inspect(&publisher, &key.keys(), "fixture", &new_run)
+                    .unwrap();
+            assert_eq!(baseline["points"][1]["shared_with_earlier"], 0);
+            assert_eq!(baseline["points"][1]["exclusive"], fresh.packs.len());
+            assert_eq!(baseline["points"][0]["shared_with_later"], 0);
+            assert_eq!(
+                baseline["distinct_pack_versions"],
+                point.packs.len() + fresh.packs.len()
+            );
             if source_mib >= 256 {
                 assert_eq!(fresh.packs.len(), 2);
                 let largest = fresh.packs.iter().map(|p| p.size).max().unwrap();
@@ -2068,6 +2095,139 @@ esac
         );
     }
 
+    fn check_rollup(
+        server: &Server,
+        publisher: &Publisher,
+        keys: &crate::store::crypto::Keys,
+        previous: &crate::workstation::commit_point::Record,
+        point: &crate::workstation::commit_point::Record,
+        shared: &PackRef,
+    ) {
+        use crate::util::{rfc3339, unix_now};
+        use crate::workstation::{fault, rollup, txn};
+
+        let id = &point.run;
+        let previous = previous
+            .packs
+            .iter()
+            .map(|p| (p.name.clone(), p.clone()))
+            .collect();
+        let summary = rollup::Report::new(point, Some(&previous), &point.deadline).unwrap();
+        let doc = serde_json::to_value(summary).unwrap();
+        assert_eq!(doc["run"], *id);
+        let reused: Vec<_> = point
+            .packs
+            .iter()
+            .filter(|p| previous.get(&p.name) == Some(*p))
+            .collect();
+        assert_eq!(doc["inherited"], reused.len());
+        assert_eq!(
+            doc["inherited_bytes"],
+            reused.iter().map(|p| p.size).sum::<u64>()
+        );
+        assert_eq!(
+            doc["bytes"],
+            point.packs.iter().map(|p| p.size).sum::<u64>()
+        );
+        let wanted = rollup::target(id, "90", unix_now()).unwrap();
+        let until = rfc3339(wanted);
+        let pack_until = txn::pack_deadline(&until).unwrap();
+        let protect = |until| rollup::protect(publisher, keys, &point.repository, id, until);
+        let terminal = format!("prefix/runs/{id}/success.json");
+        let tree = format!("prefix/runs/{id}/tree.manifest");
+        let pack = format!("prefix/packs/{}.pack", shared.name);
+        let before = {
+            let mut state = server.state.lock().unwrap();
+            state.retention_writes.clear();
+            state.pack_ranges.clear();
+            let (_, _, body, _) = state.objects.iter_mut().find(|(k, ..)| k == &pack).unwrap();
+            let len = body.len();
+            body[len - 21] ^= 1;
+            state.puts
+        };
+        // A corrupt authenticated index must not lengthen the commit or its dependencies.
+        assert!(protect(wanted).is_err());
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(state.retention_writes.is_empty());
+            let (_, _, body, _) = state.objects.iter_mut().find(|(k, ..)| k == &pack).unwrap();
+            let len = body.len();
+            body[len - 21] ^= 1;
+            state.ignore_extension = Some(pack.clone());
+        }
+        assert!(protect(wanted).unwrap_err().contains("read-back is short"));
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(!state.retention_writes.contains(&tree));
+            assert!(!state.retention_writes.contains(&terminal));
+            state.ignore_extension = None;
+        }
+
+        // Interrupt before terminal extension and immediately after the storage acknowledgment.
+        fault::arm(Some(("rollup_before_terminal", 1)));
+        assert!(
+            protect(wanted)
+                .unwrap_err()
+                .contains("rollup_before_terminal")
+        );
+        {
+            let state = server.state.lock().unwrap();
+            assert!(!state.retention_writes.contains(&terminal));
+            assert_eq!(
+                state
+                    .objects
+                    .iter()
+                    .find(|(k, ..)| k == &terminal)
+                    .unwrap()
+                    .3,
+                point.deadline
+            );
+            for p in &point.packs {
+                let key = format!("prefix/packs/{}.pack", p.name);
+                let (_, _, _, held) = state
+                    .objects
+                    .iter()
+                    .find(|(k, v, ..)| k == &key && v == &p.version)
+                    .unwrap();
+                assert_eq!(held, &pack_until);
+            }
+        }
+        fault::arm(Some(("rollup_after_terminal", 1)));
+        assert!(
+            protect(wanted)
+                .unwrap_err()
+                .contains("rollup_after_terminal")
+        );
+        fault::arm(None);
+        let changes = {
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.retention_writes.last(), Some(&terminal));
+            assert!(state.retention_writes.contains(&tree));
+            assert!(state.retention_writes.iter().all(|key| {
+                key == "prefix/repository.json"
+                    || key == &tree
+                    || key == &terminal
+                    || point
+                        .packs
+                        .iter()
+                        .any(|p| key == &format!("prefix/packs/{}.pack", p.name))
+            }));
+            state.retention_writes.len()
+        };
+        protect(wanted).unwrap();
+        protect(rollup::target(id, "30", unix_now()).unwrap()).unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.puts, before, "roll-up uploaded a new backup object");
+        assert_eq!(state.retention_writes.len(), changes);
+        for name in ["prefix/repository.json", &tree, &terminal] {
+            assert_eq!(
+                state.objects.iter().find(|(k, ..)| k == name).unwrap().3,
+                until
+            );
+        }
+        assert!(state.pack_ranges.iter().all(|(a, b)| b - a < 16 << 10));
+    }
+
     #[test]
     fn latest_tree_restores_with_only_its_exact_pack_versions() {
         use crate::util::stamp;
@@ -2164,6 +2324,61 @@ esac
         assert!(last.packs.iter().any(|p| !second.packs.contains(p)));
         assert!(second.packs.iter().any(|p| !last.packs.contains(p)));
 
+        check_rollup(&server, &publisher, &key.keys(), &second, &last, shared);
+        let audit = || {
+            crate::workstation::audit::inspect(&publisher, &key.keys(), &cfg.repository, &last.run)
+        };
+        let report = audit().unwrap();
+        assert_eq!(report["points"].as_array().unwrap().len(), 3);
+        assert_eq!(report["points"][2]["run"], last.run);
+        assert_eq!(
+            report["points"][2]["shared_with_earlier"],
+            last.packs
+                .iter()
+                .filter(|p| second.packs.contains(p) || first.packs.contains(p))
+                .count()
+        );
+        assert_eq!(
+            report["points"][0]["shared_with_later"],
+            first
+                .packs
+                .iter()
+                .filter(|p| second.packs.contains(p) || last.packs.contains(p))
+                .count()
+        );
+        assert!(report["points"][2]["max_index_bytes"].as_u64().unwrap() > 0);
+        assert!(
+            report["points"][2]["last_pack_until"].as_str().unwrap()
+                > report["points"][2]["terminal_until"].as_str().unwrap()
+        );
+        assert!(
+            crate::workstation::audit::inspect(&publisher, &key.keys(), &cfg.repository, "absent")
+                .is_err()
+        );
+        {
+            let mut state = server.state.lock().unwrap();
+            let pack = state
+                .objects
+                .iter_mut()
+                .find(|(k, v, ..)| {
+                    k == &format!("prefix/packs/{}.pack", shared.name) && v == &shared.version
+                })
+                .unwrap();
+            let saved = std::mem::replace(&mut pack.3, "2001-01-01T00:00:00Z".into());
+            let writes = state.retention_writes.len();
+            drop(state);
+            assert!(audit().unwrap_err().contains("short retention"));
+            let mut state = server.state.lock().unwrap();
+            assert_eq!(writes, state.retention_writes.len());
+            state
+                .objects
+                .iter_mut()
+                .find(|(k, v, ..)| {
+                    k == &format!("prefix/packs/{}.pack", shared.name) && v == &shared.version
+                })
+                .unwrap()
+                .3 = saved;
+        }
         let manifest_name = format!("runs/{}/tree.manifest", last.run);
         let terminal_name = format!("runs/{}/success.json", last.run);
         let mut needed = BTreeSet::from([
@@ -2222,6 +2437,9 @@ esac
             publisher.list_keys("runs/").unwrap(),
             [terminal_name, manifest_name]
         );
+        let remaining = audit().unwrap();
+        assert_eq!(remaining["points"][0]["exclusive"], last.packs.len());
+        assert_eq!(remaining["points"][0]["shared_with_earlier"], 0);
         let dest = t.join("restored");
         restore_last(&dest).unwrap();
         let paths = fs::read_dir(&dest)
@@ -2254,6 +2472,17 @@ esac
             .unwrap()
             .objects
             .retain(|(k, v, _, _)| (k, v) != (&shared_key, &shared.version));
+        let requested =
+            crate::workstation::rollup::target(&last.run, "365", crate::util::unix_now()).unwrap();
+        let error = crate::workstation::rollup::protect(
+            &publisher,
+            &keys,
+            &cfg.repository,
+            &last.run,
+            requested,
+        )
+        .unwrap_err();
+        assert!(error.contains("HTTP 404"), "{error}");
         let incomplete = t.join("incomplete");
         let error = restore_last(&incomplete).unwrap_err();
         assert!(error.contains("read retention: HTTP 404"), "{error}");

@@ -1,3 +1,4 @@
+mod audit;
 mod b2;
 mod commit_point;
 mod key;
@@ -5,6 +6,7 @@ mod manifest;
 mod pack_storage;
 mod progress;
 mod restore;
+mod rollup;
 mod staging;
 mod tuning;
 mod txn;
@@ -76,6 +78,34 @@ use std::path::{Path, PathBuf};
 use crate::util::Res;
 
 const CONFIG: &str = "/etc/airgap-engine/workstation.json";
+
+pub fn audit(run: &str) -> Res<()> {
+    if !txn::valid_run(run) {
+        return Err("tree-audit requires an exact workstation run ID".into());
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("tree-audit requires root".into());
+    }
+    let cfg = txn::Config::load(Path::new(CONFIG))?;
+    let key = cfg.store_key()?;
+    let publisher = cfg.publisher(b2::Access::Restore)?;
+    println!(
+        "{}",
+        audit::inspect(&publisher, &key.keys(), &cfg.repository, run)?
+    );
+    Ok(())
+}
+
+pub fn rollup(run: &str, days: &str) -> Res<()> {
+    let until = rollup::target(run, days, crate::util::unix_now())?;
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("tree-rollup requires root".into());
+    }
+    let cfg = txn::Config::load(Path::new(CONFIG))?;
+    let key = cfg.store_key()?;
+    let publisher = cfg.publisher(b2::Access::Backup)?;
+    rollup::protect(&publisher, &key.keys(), &cfg.repository, run, until)
+}
 
 pub fn scrub() -> Res<()> {
     if unsafe { libc::geteuid() } != 0 {
@@ -176,6 +206,8 @@ fn staging_and_b2_requests_have_single_call_sites() {
         include_str!("txn.rs"),
         include_str!("commit_point.rs"),
         include_str!("restore.rs"),
+        include_str!("rollup.rs"),
+        include_str!("audit.rs"),
         include_str!("manifest.rs"),
         include_str!("key.rs"),
         include_str!("zfs.rs"),

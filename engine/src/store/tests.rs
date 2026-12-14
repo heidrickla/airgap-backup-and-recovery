@@ -484,7 +484,7 @@ fn gc_blocks_on_a_missing_chunk_and_keeps_unrelated_packs() {
     fs::remove_file(pack_of(&repo, &a)).unwrap();
     let mut repo = Repo::open(&t.0, &KEY).unwrap();
     repo.delete_snapshot("20261115-070000_other").unwrap();
-    let before: Vec<_> = repo.packs.iter().map(|p| (&p.path).clone()).collect();
+    let before: Vec<_> = repo.packs.iter().map(|p| p.path.clone()).collect();
     let r = repo.gc().unwrap();
     let blocked = r.blocked.unwrap();
     assert_eq!(blocked.snapshot, a.name());

@@ -127,6 +127,8 @@ airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-sub
                                           lock them when the bucket has Object Lock; never deletes
 airgap-engine tree-backup [--full-after LAST_RUN] [--jobs 1-12] [--upload-jobs auto|1-4] [--backend cpu|gpu] [--adapter NAME]
                                          back up configured ZFS trees to the workstation B2 prefix
+airgap-engine tree-audit <run>           read-only pack identity, retention and shared reference checks
+airgap-engine tree-rollup <run> <days>   verify a stored point and keep it for 30, 90 or 365 days from capture
 airgap-engine tree-restore <run> <path> <new-dir> [<path> <new-dir> ...]
                                          restore paths using one verified recovery point
 <snapshot> is <run>_<vm>, e.g. 20261116-070000_CertStore.";
@@ -293,6 +295,12 @@ fn dispatch(args: &[String]) -> Res<bool> {
         println!("{USAGE}");
         return Ok(false);
     };
+    if cmd == "tree-rollup" {
+        let [_, run, days] = args else {
+            return Err("tree-rollup requires an exact run ID and 30, 90 or 365 days".into());
+        };
+        return workstation::rollup(run, days).map(|_| true);
+    }
     if cmd == "recovery" {
         let args: Vec<_> = args[1..].iter().map(String::as_str).collect();
         println!("{}", recovery::run(&args)?);
@@ -381,6 +389,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
             changed::cephfs::backup(name, Path::new(path)).map(|_| true)
         }
         ("tree-scrub", []) => workstation::scrub().map(|_| true),
+        ("tree-audit", [run]) => workstation::audit(run).map(|_| true),
         ("tree-backup", []) => workstation::backup(
             a.opt("--full-after"),
             a.opt("--jobs"),

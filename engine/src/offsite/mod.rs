@@ -124,7 +124,17 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+    let t = u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()?;
+    // A retention date must be a real UTC instant. Never normalize a bogus
+    // month or day into a different, potentially much longer lock.
+    let fraction = b.get(19..b.len() - 1)?;
+    if !fraction.is_empty() {
+        let digits = fraction.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    (rfc3339(t).strip_suffix('Z')? == b.get(..19)?).then_some(t)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -995,7 +1005,20 @@ mod tests {
             parse_rfc3339("2026-11-15T00:00:00.000Z"),
             Some(1_794_700_800)
         );
-        assert_eq!(parse_rfc3339("2026-11-15"), None);
+        for date in [
+            "2026-11-15",
+            "2026-02-29T00:00:00Z",
+            "2026-13-14T10:10:10Z",
+            "2026-12-31T24:00:00Z",
+            "2026-12-31T23:60:00Z",
+            "2026-12-31T00:00:60Z",
+            "2026-12-31T00:00:00.Z",
+            "2026-12-31T00:00:00.0xZ",
+            "2026-12-31T00:00:00xZ",
+            "2026/12/31 00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(date), None, "{date}");
+        }
     }
 
     #[test]

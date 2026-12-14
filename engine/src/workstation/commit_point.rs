@@ -76,7 +76,19 @@ pub(super) fn read_restore_manifest(
 ) -> Res<Manifest> {
     let object = &record.manifest;
     let rel = format!("runs/{}/tree.manifest", record.run);
-    publisher.ensure_retention(&rel, &object.version, &record.deadline)?;
+    let actual = publisher.retention(&rel, &object.version)?;
+    if parse_rfc3339(&actual).ok_or("invalid manifest retention")?
+        < parse_rfc3339(&record.deadline).ok_or("invalid manifest deadline")?
+    {
+        return Err("manifest version retention is short".into());
+    }
+    open_manifest(publisher, record, keys)
+}
+
+/// The roll-up can repair short locks, but only after it has checked the data.
+pub(super) fn open_manifest(publisher: &Publisher, record: &Record, keys: &Keys) -> Res<Manifest> {
+    let object = &record.manifest;
+    let rel = format!("runs/{}/tree.manifest", record.run);
     let input = publisher.object_reader(rel, &object.version, object.size);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut size = 0;
@@ -127,6 +139,17 @@ pub(super) fn proofs(m: &Manifest) -> Res<BTreeMap<String, [u8; 32]>> {
     extent_proofs(m)
 }
 pub(super) fn extent_proofs(m: &Manifest) -> Res<BTreeMap<String, [u8; 32]>> {
+    let mut needed = extents(m);
+    let mut result = BTreeMap::new();
+    for p in &m.packs {
+        if let Some(chunks) = needed.remove(p.name.as_str()) {
+            result.insert(p.name.clone(), proof(p, &chunks)?);
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn extents(m: &Manifest) -> BTreeMap<&str, Vec<&Chunk>> {
     let mut needed: BTreeMap<&str, Vec<&Chunk>> = BTreeMap::new();
     for e in &m.entries {
         if let Kind::File { chunks, .. } = &e.kind {
@@ -135,13 +158,28 @@ pub(super) fn extent_proofs(m: &Manifest) -> Res<BTreeMap<String, [u8; 32]>> {
             }
         }
     }
-    let mut result = BTreeMap::new();
-    for p in &m.packs {
-        if let Some(chunks) = needed.remove(p.name.as_str()) {
-            result.insert(p.name.clone(), proof(p, &chunks)?);
+    needed
+}
+
+pub(super) fn check_extents(
+    publisher: &Publisher,
+    keys: &Keys,
+    p: &PackRef,
+    chunks: &[&Chunk],
+) -> Res<usize> {
+    let entries = publisher.read_index(p, keys)?;
+    let bytes = crate::store::pack::index_bytes(entries.len());
+    let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
+    for c in chunks {
+        let entry = index
+            .get(&c.id)
+            .ok_or("chunk absent from authenticated pack index")?;
+        if entry.offset != c.offset || entry.sealed_len != c.sealed_len || entry.plain_len != c.len
+        {
+            return Err("manifest extent differs from authenticated pack index".into());
         }
     }
-    Ok(result)
+    Ok(bytes)
 }
 
 pub struct Evidence<'a> {
@@ -215,14 +253,7 @@ pub fn build(
         return Err("commit manifest differs from verified exact version".into());
     }
     drop(opened);
-    let mut needed: BTreeMap<&str, Vec<&Chunk>> = BTreeMap::new();
-    for e in &m.entries {
-        if let Kind::File { chunks, .. } = &e.kind {
-            for chunk in chunks {
-                needed.entry(&chunk.pack).or_default().push(chunk);
-            }
-        }
-    }
+    let mut needed = extents(m);
     let mut checks = Vec::with_capacity(m.packs.len());
     for p in &m.packs {
         let admitted = packs
@@ -249,20 +280,7 @@ pub fn build(
         {
             return Ok((verified.retained(), None));
         }
-        let entries = publisher.read_index(p, keys)?;
-        let bytes = crate::store::pack::index_bytes(entries.len());
-        let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
-        for c in chunks {
-            let entry = index
-                .get(&c.id)
-                .ok_or("chunk absent from authenticated pack index")?;
-            if entry.offset != c.offset
-                || entry.sealed_len != c.sealed_len
-                || entry.plain_len != c.len
-            {
-                return Err("manifest extent differs from authenticated pack index".into());
-            }
-        }
+        let bytes = check_extents(publisher, keys, p, chunks)?;
         Ok((verified.retained(), Some(bytes)))
     };
 
@@ -358,6 +376,14 @@ pub fn build(
 }
 
 pub fn read(publisher: &Publisher, repo: &str, run: &str) -> Res<(Record, String)> {
+    read_with_lock(publisher, repo, run).map(|(record, version, _)| (record, version))
+}
+
+pub(super) fn read_with_lock(
+    publisher: &Publisher,
+    repo: &str,
+    run: &str,
+) -> Res<(Record, String, u64)> {
     let rel = format!("runs/{run}/success.json");
     let versions = publisher.list_versions(&rel)?;
     let version = versions.first().ok_or("run has no terminal version")?;
@@ -382,13 +408,21 @@ pub fn read(publisher: &Publisher, repo: &str, run: &str) -> Res<(Record, String
     {
         return Err("terminal pack retention proof is incomplete".into());
     }
-    let actual = publisher.retention(&rel, version)?;
-    if crate::offsite::parse_rfc3339(&actual).ok_or("invalid terminal retention")?
-        < crate::offsite::parse_rfc3339(&r.deadline).ok_or("invalid terminal deadline")?
-    {
+    // Ambiguous retries can produce identical versions. Prefer the longest
+    // verified retention even when a newer identical version is listed first.
+    let mut best = None;
+    for id in versions {
+        let until =
+            parse_rfc3339(&publisher.retention(&rel, &id)?).ok_or("invalid terminal retention")?;
+        if best.as_ref().is_none_or(|(_, t)| *t < until) {
+            best = Some((id, until));
+        }
+    }
+    let (version, actual) = best.ok_or("run has no terminal version")?;
+    if actual < parse_rfc3339(&r.deadline).ok_or("invalid terminal deadline")? {
         return Err("terminal version retention is short".into());
     }
-    Ok((r, version.clone()))
+    Ok((r, version, actual))
 }
 
 pub(super) fn scrub(publisher: &Publisher, keys: &Keys, repository: &str) -> Res<()> {
