@@ -25,7 +25,7 @@ For subsequent package upgrades, use the same idle window. The package leaves ru
 To run the benchmark without installing system services, install Git, Rust 1.100.1 with Cargo and the build tools below. Then run the following command. Cargo installs into `~/.cargo/bin` by default.
 
 ```sh
-cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery airgap-engine airgap-console
+cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery --tag v0.2.0 airgap-engine airgap-console
 ```
 
 To make a package from a checkout, run these commands on an amd64 build host with Rust 1.100.1. The package uses static musl binaries with the CPU backend. Run the build as a regular user.
@@ -107,7 +107,7 @@ The optional `pack_target` sets the target in bytes. New workstation backups def
 
 Start with a small change and a test that exercises the operator workflow. Use sample systems and addresses in documentation. Keep deployment files, live data and credentials out of changes. Include the behavior you verified in your pull request.
 
-From a checkout, install `rustfmt`, Clippy, Node.js 24 and Chromium or Google Chrome. Fetch dependencies before running the offline gates.
+For the test suite, install `rustfmt`, Clippy, Node.js 24, Chromium or Google Chrome and the SQLite CLI. The console and browser tests use `/usr/bin/sqlite3` by default. Set `AIRGAP_TEST_SQLITE` to its absolute path if installed elsewhere. Fetch dependencies before running the offline gates.
 
 ```sh
 cargo fetch --locked --manifest-path engine/Cargo.toml
@@ -122,5 +122,11 @@ bash tools/gate.sh ui-test
 ```
 
 Run `AIRGAP_UI_DOCS="$PWD/docs/images" bash tools/gate.sh ui-test` to refresh the gallery. The browser uses the console’s own assets and fixed sample data. It checks the views before capture and rejects action submissions. Inspect the images at README width. Both CI hosts render the gallery in a temporary directory.
+
+To run the additional engine tests, install `qemu-img`, `qemu-io` and `qemu-nbd`. Allow space for two backup generations on the test host. The Windows script export needs a separate output directory.
+
+```sh
+AIRGAP_PS_DUMP="$(mktemp -d)" cargo test --offline --locked --manifest-path engine/Cargo.toml -- --ignored --test-threads=1
+```
 
 The optional `engine-test-gpu` gate needs a Vulkan device or software driver. The [Windows NTFS helper](../tools/airgap-ntfs/README.md) has its own Cargo manifest and tests.
