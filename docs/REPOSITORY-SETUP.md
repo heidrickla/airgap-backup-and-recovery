@@ -49,7 +49,7 @@ Install `/etc/airgap-console/approvals.json` as `root:airgap` with mode `0640`. 
 | --- | --- |
 | `repository` | Isolated preparation, legacy store initialization, archive profile add and remove, primary switch, native storage enrollment and confirmed replacement |
 | `retention` | Manual store garbage collection, backup job definitions and enablement, archive schedules, inventory enrollment removal |
-| `live-recovery` | VM and KVM deployment, instant recovery changes, live guest readiness fixes, Home Assistant rollback, workstation restore, and Forge push-back |
+| `live-recovery` | VM and KVM deployment, native workload restore, instant recovery changes, live guest readiness fixes, Home Assistant rollback, workstation restore, and Forge push-back |
 
 Submit the operation normally. Under Configuration → Approvals, another signed-in administrator expands the request, checks its exact parameters and chooses Approve or Reject. The requester can withdraw it by rejecting it. A decision applies to the reviewed request and policy. Expired, changed and previously decided requests require a new submission. Approval releases a single execution attempt. Follow the action receipt for its outcome.
 

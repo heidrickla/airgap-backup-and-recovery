@@ -113,6 +113,7 @@ pub(super) fn docker_with_identity(
     Ok(super::collect::Scan {
         instance: Some(instance),
         objects: parse_docker(list)?,
+        rule_inventory: None,
     })
 }
 
@@ -294,6 +295,7 @@ pub(super) fn hyperv_with_identity(
     Ok(super::collect::Scan {
         instance: Some(instance),
         objects: hyperv_rows(inventory.machines)?,
+        rule_inventory: None,
     })
 }
 

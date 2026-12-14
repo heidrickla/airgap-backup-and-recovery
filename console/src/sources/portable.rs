@@ -36,6 +36,7 @@ pub(crate) fn prepare(catalog: &mut Catalog) -> Res<usize> {
             }
         }
         validate_objects(&mut source.objects)?;
+        source.rule_inventory = None;
         source.scanned = 0;
         source.attempted = 0;
         source.error = None;

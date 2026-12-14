@@ -390,6 +390,7 @@ impl Snapshot {
                 jobs: BTreeMap::new(),
                 report: None,
                 storage: None,
+                native: None,
             };
             profiles.insert(connection, profile);
             s["scanned"] = json!(now - s["age_seconds"].as_i64().unwrap_or_default());

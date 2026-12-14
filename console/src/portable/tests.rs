@@ -35,7 +35,7 @@ fn verified_rebuild_preserves_definitions_and_leaves_activation_links_absent() {
         jobs::FILE,
         format!(r#"{{"{JOB}":{{"name":"Lab backup","members":[],"options":{{}}}}}}"#),
     );
-    write(&source, sources::CATALOG, br#"{"sources":[{"id":"20261117T020000-bbbbbb","connection":"primary","platform":"vcenter","address":"vcenter.example.com","label":"Lab vCenter","scanned":45,"attempted":45,"instance":"test-vcenter","error":"old scan message","objects":[{"id":"vm-1","kind":"vm","name":"lab-vm","state":"running","identity":"identity-1"}]}]}"#);
+    write(&source, sources::CATALOG, br#"{"sources":[{"id":"20261117T020000-bbbbbb","connection":"primary","platform":"vcenter","address":"vcenter.example.com","label":"Lab vCenter","scanned":45,"attempted":45,"instance":"test-vcenter","error":"old scan message","rule_inventory":{"folders":{"group-1":{"label":"Test lab","vms":["vm-1"]}}},"objects":[{"id":"vm-1","kind":"vm","name":"lab-vm","state":"running","identity":"identity-1"}]}]}"#);
     write(&source, cloud::CONFIG, br#"{"primary":"1234123412341234","profiles":{"1234123412341234":{"connection":"b2","name":"Lab archive","prefix":"lab/","binding":{"provider":"b2","credential":"B2_LAB"}}},"revision":"revision"}"#);
     write(&source, repository::SELECTION_PATH, json!({"version":1,"id":"local","location":"/repo","generation":"a".repeat(32),"config_digest":"b".repeat(64)}).to_string());
     write(
@@ -106,6 +106,11 @@ fn verified_rebuild_preserves_definitions_and_leaves_activation_links_absent() {
     assert_eq!(
         saved(sources::CATALOG)["sources"][0]["instance"],
         "test-vcenter"
+    );
+    assert!(
+        saved(sources::CATALOG)["sources"][0]
+            .get("rule_inventory")
+            .is_none()
     );
     assert_eq!(saved(sources::CATALOG)["sources"][0]["scanned"], 0);
     assert_eq!(saved(sources::CATALOG)["sources"][0]["error"], Value::Null);

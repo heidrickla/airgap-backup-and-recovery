@@ -90,6 +90,10 @@ fn category(action: &Action) -> Option<Category> {
         | Action::PushForge { .. }
         | Action::HaRollback { .. }
         | Action::EngineRestore { .. }
+        | Action::NativeRecovery {
+            task: crate::sources::native::Task::Restore { .. },
+            ..
+        }
         | Action::EngineInstant { .. }
         | Action::EngineInstantKeep { .. }
         | Action::EngineInstantStop { .. }

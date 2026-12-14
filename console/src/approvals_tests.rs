@@ -10,6 +10,30 @@ const SECOND: &str = "20261214T120200-abcdee";
 const THIRD: &str = "20261214T120300-abcddd";
 const NOW: i64 = 1_800_000;
 
+#[test]
+fn native_restore_needs_live_recovery_approval_but_verification_does_not() {
+    use crate::sources::native::Task;
+    let action = |task| Action::NativeRecovery {
+        task,
+        confirm: "isolated".into(),
+    };
+    let snapshot = String::from("native-point");
+    assert_eq!(
+        category(&action(Task::Verify {
+            snapshot: snapshot.clone()
+        })),
+        None
+    );
+    assert_eq!(
+        category(&action(Task::Restore {
+            snapshot,
+            destination: "isolated".into(),
+            revision: "2".repeat(64),
+        })),
+        Some(Category::LiveRecovery)
+    );
+}
+
 fn policy() -> Policy {
     Policy {
         require: BTreeSet::from([Category::Repository]),
