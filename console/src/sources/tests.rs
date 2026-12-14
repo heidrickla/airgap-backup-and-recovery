@@ -331,9 +331,14 @@ fn vmware_reads_unprotected_vms_and_rejects_partial_or_wrong_kind_responses() {
         if cmd[0] == "about" {
             return Ok(json!({"about":{"apiType":"HostAgent"}}).to_string());
         }
+        if cmd == ["find", "-json", "-i", "/"] {
+            return Ok(
+                json!(["Folder:root", "HostSystem:host-1", "VirtualMachine:vm-2"]).to_string(),
+            );
+        }
         Ok(match cmd[3]{
-            "h"=>json!({"obj":{"type":"HostSystem","value":"host-1"},"changeSet":[{"name":"name","val":"host"},{"name":"hardware.systemInfo.uuid","val":"hardware"}]}).to_string(),
-            "m"=>json!({"obj":{"type":"VirtualMachine","value":"vm-2"},"changeSet":[{"name":"name","val":"new-guest"},{"name":"runtime.host","val":{"value":"host-1"}},{"name":"config.template","val":false},{"name":"config.uuid","val":"UUID"}],"missingSet":if missing{vec![1]}else{vec![]}}).to_string(),
+            "HostSystem"=>json!({"obj":{"type":"HostSystem","value":"host-1"},"changeSet":[{"name":"name","val":"host"},{"name":"hardware.systemInfo.uuid","val":"hardware"}]}).to_string(),
+            "VirtualMachine"=>json!({"obj":{"type":"VirtualMachine","value":"vm-2"},"changeSet":[{"name":"name","val":"new-guest"},{"name":"runtime.host","val":{"value":"host-1"}},{"name":"config.template","val":false},{"name":"config.uuid","val":"UUID"}],"missingSet":if missing{vec![1]}else{vec![]}}).to_string(),
             _=>panic!("wrong collector")
         })
     };
@@ -348,7 +353,7 @@ fn vmware_reads_unprotected_vms_and_rejects_partial_or_wrong_kind_responses() {
     assert!(vmware::discover(Platform::Esxi, |_| Ok("garbage".into())).is_err());
     let restored=vmware::discover(Platform::Esxi,|cmd|{
         let mut raw=driver(false,cmd)?;
-        if cmd[0]!="about"&&cmd[3]=="m"{
+        if cmd[0]=="object.collect"&&cmd[3]=="VirtualMachine"{
             raw.push_str(&json!({"obj":{"type":"VirtualMachine","value":"vm-4"},"changeSet":[{"name":"name","val":"unavailable"}],"missingSet":[{"path":"config.uuid"}]}).to_string());
         }
         Ok(raw)

@@ -1,11 +1,13 @@
 //! Import the entire property view, including VMs with no backup. Never fetch guest
 //! environment, extraConfig, annotations or other unrelated VM properties.
 mod membership;
+#[cfg(test)]
+mod tests;
 
 use super::{Object, Platform, Res, collect::Scan};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 struct Update {
@@ -89,6 +91,30 @@ fn datacenter(mut p: Option<String>, parents: &BTreeMap<String, String>) -> Res<
     Err("Invalid VMware folder hierarchy".into())
 }
 
+// govc object.collect waits for the first update, even on an empty view.
+// One non-waiting reference listing tells us which views are safe to open.
+fn populated_views(raw: &str) -> Res<BTreeSet<&str>> {
+    let refs: Vec<&str> = serde_json::from_str(raw).map_err(|_| "Invalid VMware object list")?;
+    // find includes its root folder. The property collector only sees its descendants.
+    let mut refs = refs.into_iter();
+    let root = refs.next().and_then(|s| s.strip_prefix("Folder:"));
+    if root.is_none_or(str::is_empty) {
+        return Err("Incomplete VMware object list".into());
+    }
+    let mut kinds = BTreeSet::new();
+    for object in refs {
+        let (kind, id) = object.split_once(':').ok_or("Invalid VMware reference")?;
+        if kind.is_empty() || id.is_empty() {
+            return Err("Empty VMware reference".into());
+        }
+        kinds.insert(match kind {
+            "ClusterComputeResource" => "ComputeResource",
+            _ => kind,
+        });
+    }
+    Ok(kinds)
+}
+
 pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>) -> Res<Scan> {
     let about: Value = serde_json::from_str(&run(&["about", "-json"])?)
         .map_err(|_| "Invalid VMware server description")?;
@@ -99,7 +125,12 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         (Platform::Esxi, Some("HostAgent")) => None,
         _ => return Err("The endpoint type does not match the selected VMware connection".into()),
     };
+    let listing = run(&["find", "-json", "-i", "/"])?;
+    let present = populated_views(&listing)?;
     let get = |kind: &str, props: &[&str]| {
+        if !present.contains(kind) {
+            return Ok(vec![]);
+        }
         let mut args = vec!["object.collect", "-json", "-type", kind, "/", "name"];
         args.extend_from_slice(props);
         rows(&run(&args)?)
@@ -108,9 +139,9 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
     let mut parents = BTreeMap::new();
     let vcenter = platform == Platform::Vcenter;
     let (centers, folders, compute) = if vcenter {
-        let centers = get("d", &["vmFolder"])?;
-        let folders = get("f", &["parent"])?;
-        let compute = get("r", &["parent", "resourcePool"])?;
+        let centers = get("Datacenter", &["vmFolder"])?;
+        let folders = get("Folder", &["parent"])?;
+        let compute = get("ComputeResource", &["parent", "resourcePool"])?;
         for (r, v) in &centers {
             objects.push(item(r, v, "datacenter", None)?);
         }
@@ -132,7 +163,7 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         (vec![], vec![], vec![])
     };
     let hosts = get(
-        "h",
+        "HostSystem",
         &[
             "parent",
             "hardware.systemInfo.uuid",
@@ -177,7 +208,7 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
     if vcenter {
         vm_props.extend(["parent", "parentVApp", "resourcePool"]);
     }
-    let vms = get("m", &vm_props)?;
+    let vms = get("VirtualMachine", &vm_props)?;
     for (r, v) in &vms {
         let kind = match v["config.template"].as_bool() {
             Some(false) => "vm",
