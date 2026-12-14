@@ -342,11 +342,8 @@ impl Gpu {
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("airgap-blake3"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
+            ..Default::default()
         }))
         .map_err(|e| format!("gpu: {}: {e}", info.name))?;
         let align = u64::from(device.limits().min_storage_buffer_offset_alignment);
