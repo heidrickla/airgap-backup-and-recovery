@@ -108,7 +108,7 @@ fn listing() -> ExitCode {
     }
 }
 
-fn uid_of(user: &str) -> Option<u32> {
+pub(crate) fn uid_of(user: &str) -> Option<u32> {
     let text = std::fs::read_to_string("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
@@ -995,6 +995,7 @@ fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
 /// Downloads live two hours; action results sixty days.
 fn prune() {
     let t = now();
+    crate::application::cleanup();
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
         && crate::engine::is_mount_point(&mountinfo, BACKUP_DISK)
     {

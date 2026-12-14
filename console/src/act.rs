@@ -171,7 +171,9 @@ pub fn main(id: Option<&String>) -> ExitCode {
         Some(i) => i,
         None if matches!(
             req.action,
-            Action::ApprovalDecision { .. } | Action::RepositorySetup { .. }
+            Action::ApprovalDecision { .. }
+                | Action::RepositorySetup { .. }
+                | Action::ApplicationRecovery { .. }
         ) =>
         {
             Inventory::default()
@@ -641,6 +643,7 @@ fn execute(
             }
             .into())
         }
+        Action::ApplicationRecovery { task } => task.execute(id, log, res),
         Action::Protection { task } => task.execute(&req.id, log),
         Action::Destination { task } => task.execute(id, res),
         Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),

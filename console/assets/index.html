@@ -594,6 +594,33 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <div class="calm" id="gb-status" role="status"></div>
     <div class="row2" id="gb-filter" hidden><input id="gb-search" type="search" aria-label="Filter this directory" placeholder="Filter this directory" autocomplete="off"><span id="gb-count" class="calm" role="status"></span></div>
     <div class="tw"><table id="gb-list" aria-label="Guest directory"></table></div>
+    <section id="application-recovery" class="ar-records" aria-labelledby="application-heading" hidden>
+      <header>
+        <div>
+          <h3 id="application-heading" tabindex="-1">SQLite records</h3>
+          <p id="application-source"></p>
+        </div>
+        <button type="button" class="g" id="application-close">Close workspace</button>
+      </header>
+      <p id="application-status" class="calm" role="status"></p>
+      <form id="application-search" aria-label="Search SQLite records" hidden>
+        <label for="application-table">Table</label>
+        <select id="application-table" name="table"></select>
+        <label for="application-term">Text contains</label>
+        <input id="application-term" name="search" type="search" maxlength="160" autocomplete="off">
+        <button type="submit" class="g">Search</button>
+      </form>
+      <div class="tw" id="application-scroll" tabindex="0" role="region" aria-label="SQLite result table" hidden>
+        <table id="application-rows" aria-label="SQLite records"></table>
+      </div>
+      <footer id="application-controls" hidden>
+        <button type="button" class="g" id="application-prev">Previous</button>
+        <button type="button" class="g" id="application-next">Next</button>
+        <span id="application-selection" role="status"></span>
+        <button type="button" class="g" id="application-clear">Clear selection</button>
+        <button type="button" id="application-export">Export selected records</button>
+      </footer>
+    </section>
   </div>
 
   <div class="card s7" data-card="options">

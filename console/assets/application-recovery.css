@@ -1,0 +1,28 @@
+.ar-records {
+  border-top: 1px solid var(--line);
+  margin-top: 1rem;
+  padding-top: 1rem;
+}
+.ar-records :is(header,form,footer) {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  flex-wrap: wrap;
+  margin-block: .5rem;
+}
+.ar-records :is(form,footer)[hidden] {
+  display: none;
+}
+.ar-records header {
+  justify-content: space-between;
+}
+.ar-records :is(p,td,code) {
+  overflow-wrap: anywhere;
+}
+.ar-records table {
+  min-width: 30rem;
+}
+.ar-records td {
+  max-width: 15rem;
+  white-space: normal;
+}

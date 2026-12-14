@@ -400,12 +400,10 @@ fn self_contained(text: &str, name: &str, capacity: u64) -> bool {
             .all(|key| fields.contains(key))
 }
 
-pub fn execute(
-    id: &str,
+pub(crate) fn with_guest<T>(
     target: Target<'_>,
-    fetch: bool,
-    result: &mut ActResult,
-) -> Result<String, String> {
+    read: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
     let stage = stage_lock(target.stage, false)?;
     let (vm, point) = receipt(target.stage).ok_or("No completed VM export at this stage.")?;
     if vm != target.vm || point != target.point {
@@ -415,8 +413,29 @@ pub fn execute(
         .and_then(|image| image.disk(target.disk))
         .ok_or("This stage has no verified self-contained disk with that name.")?;
     let mount = GuestMount::open(&disk)?;
+    read(&mount.root)
+}
+
+pub fn execute(
+    id: &str,
+    target: Target<'_>,
+    fetch: bool,
+    result: &mut ActResult,
+) -> Result<String, String> {
+    with_guest(target, |root| {
+        execute_in_guest(id, target, fetch, result, root)
+    })
+}
+
+fn execute_in_guest(
+    id: &str,
+    target: Target<'_>,
+    fetch: bool,
+    result: &mut ActResult,
+    root: &Path,
+) -> Result<String, String> {
     if !fetch {
-        let (entries, truncated) = browse::list(&mount.root, target.path)?;
+        let (entries, truncated) = browse::list(root, target.path)?;
         let count = entries.len();
         result.listing = Some(Listing {
             snapshot: target.stage.into(),
@@ -435,7 +454,7 @@ pub fn execute(
     let max = crate::engine_act::FETCH_MAX.min(free.saturating_sub(GIB));
     let filename = format!("{id}.file");
     let dest = format!("{DOWNLOADS}/{filename}");
-    let size = browse::copy_out(&mount.root, target.path, Path::new(&dest), max)?;
+    let size = browse::copy_out(root, target.path, Path::new(&dest), max)?;
     if let Err(error) = act::finish_download(&dest) {
         let _ = fs::remove_file(&dest);
         return Err(error);

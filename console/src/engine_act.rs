@@ -227,7 +227,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
 
 /// The guest root of a snapshot's disk, mounting the snapshot and its guest file system first
 /// when they are not up.
-fn ensure_guest(snapshot: &str, disk: &str, log: &mut Log) -> Result<String, String> {
+pub(crate) fn ensure_guest(snapshot: &str, disk: &str, log: &mut Log) -> Result<String, String> {
     let (run, vm) = engine::split_snapshot(snapshot).ok_or("bad snapshot name")?;
     let dir = guest_dir(vm, run, disk);
     if mounted(&dir) {

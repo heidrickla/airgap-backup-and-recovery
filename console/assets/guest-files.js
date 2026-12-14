@@ -28,6 +28,7 @@ function currentSource(d,key) {
 }
 
 function clearGuestFiles() {
+  clearApplicationRecovery();
   GB.listing=null;
   GB.sequence++;
   for (const id of ["gb-crumb","gb-list","gb-status"]) $(id).replaceChildren();
@@ -104,7 +105,9 @@ function renderListing() {
         : esc(e.name);
       const download=e.kind==="f" && !e.lossy
         ? `<button type="button" class="g" data-gbget="${esc(path)}" aria-label="Download ${esc(e.name)}">Download</button>` : "";
-      return `<tr><td>${name}</td><td class="m">${e.kind==="f"?esc(sz(e.size)):""}</td><td class="m">${e.mtime?esc(when(e.mtime)):""}</td><td>${download}</td></tr>`;
+      const records=download && /\.(?:db|sqlite|sqlite3)$/i.test(e.name)
+        ? ` <button type="button" class="g" data-gb-records="${esc(path)}" aria-label="Recover records from ${esc(e.name)}">Recover records</button>` : "";
+      return `<tr><td>${name}</td><td class="m">${e.kind==="f"?esc(sz(e.size)):""}</td><td class="m">${e.mtime?esc(when(e.mtime)):""}</td><td>${download}${records}</td></tr>`;
     }).join("") || '<tr><td colspan="4" class="calm">'+(term?"No matching names.":"This directory is empty.")+'</td></tr>')+"</tbody>";
 }
 
@@ -180,10 +183,11 @@ document.addEventListener("click",event=>{
 });
 
 document.addEventListener("click",ev=>{
-  const a=ev.target.closest("[data-gb],[data-gbget]");
+  const a=ev.target.closest("[data-gb],[data-gbget],[data-gb-records]");
   if (!a || !GB.listing) return;
   ev.preventDefault();
-  if (a.dataset.gbget) readGuest(a.dataset.gbget,"fetch");
+  if (a.dataset.gbRecords) openApplicationRecovery(a.dataset.gbRecords);
+  else if (a.dataset.gbget) readGuest(a.dataset.gbget,"fetch");
   else readGuest(a.dataset.gb);
 });
 $("gb-search").oninput=renderListing;

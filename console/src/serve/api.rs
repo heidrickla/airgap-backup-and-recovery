@@ -1129,6 +1129,16 @@ pub async fn action_result(
         None => settled_actions().await.into_iter().find(|r| r.id == id),
     };
     match result {
+        Some(r) if r.kind == "application-recovery" && r.state == "ok" && r.id == id => {
+            let mut response = json!(r);
+            if let Some(report) = r
+                .finished
+                .and_then(|finished| crate::application::report(&id, finished, now()))
+            {
+                response["application"] = report;
+            }
+            Json(response).into_response()
+        }
         Some(r) if r.kind == "archive-recovery" && r.state == "ok" && r.id == id => {
             let mut response = json!(r);
             if let Ok(bytes) = tokio::fs::read(crate::destinations::recovery::page_path(&id)).await

@@ -25,6 +25,8 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/guest-files.js"),
     "\n",
+    include_str!("../../assets/application-recovery.js"),
+    "\n",
     include_str!("../../assets/layout.js"),
     "\n",
     include_str!("../../assets/inventory.js"),
@@ -227,7 +229,9 @@ async fn serve(cfg: Config) -> Result<(), String> {
                         "\n",
                         include_str!("../../assets/operations.css"),
                         "\n",
-                        include_str!("../../assets/portable.css")
+                        include_str!("../../assets/portable.css"),
+                        "\n",
+                        include_str!("../../assets/application-recovery.css")
                     ),
                 )
             }),

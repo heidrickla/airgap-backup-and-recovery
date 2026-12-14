@@ -25,6 +25,7 @@ import { testRestoreUx } from "./restore-ux.mjs";
 import { testRestoreHa } from "./restore-ha.mjs";
 import { captureDocs } from "./docs.mjs";
 import { testStagedVm } from "./staged-vm.mjs";
+import { applicationFixtureDownload, testApplicationRecovery } from "./application-recovery.mjs";
 import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
 import { configurePortable, testPortable, portableRequest } from "./portable.mjs";
 import { repositoryFixture, testRepositorySetup } from "./repo-setup.mjs";
@@ -46,7 +47,7 @@ const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("job-rules.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
+const script = [read("app.js"), read("guest-files.js"), read("application-recovery.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("job-rules.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -59,11 +60,15 @@ const server = http.createServer((req, res) => {
   };
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
   if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
-  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname.startsWith("/api/portable/")) return portableRequest(req, res, url, send);
   if (url.pathname === "/api/approvals") return send(200, "application/json", JSON.stringify(repoFixture.queue()));
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  const applicationFixture = process.env.AIRGAP_APPLICATION_UI;
+  if (applicationFixture && url.pathname === "/api/download/" + applicationFixtureDownload) {
+    return send(200, "application/vnd.sqlite3", fs.readFileSync(applicationFixture.replace(/\.json$/, ".sqlite")));
+  }
   if (url.pathname === "/api/ha/files" && url.searchParams.has("rev")) {
     return send(200, "application/json", JSON.stringify(["configuration.yaml","automations.yaml"]));
   }
@@ -893,6 +898,7 @@ async function main() {
   await testRestoreUx(controls);
   await testRestoreHa(controls);
   await testStagedVm(controls);
+  await testApplicationRecovery(controls);
   overview=withArchive(overview);
   await testArchive(controls,serve);
   await testWorkspaceAccess(controls);

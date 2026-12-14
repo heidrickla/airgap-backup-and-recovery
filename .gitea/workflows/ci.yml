@@ -59,6 +59,18 @@ jobs:
           cargo fetch --locked --manifest-path console/Cargo.toml
           cargo fetch --locked --manifest-path tools/airgap-ntfs/Cargo.toml
 
+      - name: SQLite for application recovery tests
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          elevate=()
+          if [ "$(id -u)" != 0 ]; then
+            elevate=(sudo)
+          fi
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          "${elevate[@]}" apt-get "${apt_options[@]}" update -qq
+          "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends sqlite3
+
       - name: Rust and JavaScript gates
         timeout-minutes: 30
         run: |

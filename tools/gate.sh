@@ -32,9 +32,12 @@ case "${1:-}" in
       || { echo "ui-test: Chromium is not installed (apt install chromium); the gate fails without it" >&2; exit 1; }
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" CARGO_TARGET_DIR="$target/console" cargo test --offline ui_fixture)
-    [ -s "$tmp/overview.json" ] || { echo "ui-test: the console wrote no fixture" >&2; exit 1; }
-    AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" node console/ui-test/run.mjs "$tmp/overview.json" ;;
+    (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" AIRGAP_APPLICATION_UI="$tmp/application.json" \
+      CARGO_TARGET_DIR="$target/console" cargo test --offline ui_fixture)
+    for fixture in "$tmp/overview.json" "$tmp/application.json"; do
+      [ -s "$fixture" ] || { echo "ui-test: the console wrote no fixture for $fixture" >&2; exit 1; }
+    done
+    AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
     echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test" >&2
     exit 2 ;;

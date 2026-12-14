@@ -78,6 +78,9 @@ pub enum Action {
         prepare: bool,
         review: Option<String>,
     },
+    ApplicationRecovery {
+        task: crate::application::Task,
+    },
     ArchiveRecovery {
         stage: String,
         task: crate::destinations::recovery::Task,
@@ -329,6 +332,7 @@ impl Request {
 impl Action {
     fn recovery_point(&self) -> Option<RecoveryPoint> {
         let point = match self {
+            Self::ApplicationRecovery { task } => return task.point(),
             Self::VerifyVm { vm, point }
             | Self::StageVm { vm, point }
             | Self::DeployVm { vm, point, .. }
@@ -377,6 +381,7 @@ impl Action {
         match self {
             Action::ApprovalDecision { .. } => "approval-decision",
             Action::RepositorySetup { .. } => "repository-setup",
+            Action::ApplicationRecovery { .. } => "application-recovery",
             Action::ArchiveRecovery { .. } => "archive-recovery",
             Action::Destination { .. } => "destination",
             Action::Protection { .. } => "protection",
@@ -452,6 +457,7 @@ impl Action {
                     if *prepare { "prepare" } else { "inspect" }
                 )
             }
+            Action::ApplicationRecovery { task } => task.summary().into(),
             Action::ArchiveRecovery { stage, task } => task.summary(stage),
             Action::Destination { task } => task.summary(),
             Action::Protection { task } => task.summary(),
@@ -804,6 +810,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             }
             Ok(())
         }
+        Action::ApplicationRecovery { task } => task.validate(r, inv),
         Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
         Action::Protection { task } => task.validate(),

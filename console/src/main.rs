@@ -13,6 +13,7 @@ mod workstation_progress;
 
 mod act;
 mod alertmail;
+mod application;
 mod approvals;
 mod b2meta;
 mod browse;
