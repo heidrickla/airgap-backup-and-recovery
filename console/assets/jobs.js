@@ -331,6 +331,7 @@ function jobScheduleFields(job, clone) {
     ${legacy ? `<p class="jb-warning">Existing schedule: ${esc(timer.calendar)}. Choose whether to replace it.</p>
       <label class="jb-check"><input id="jb-replace" type="checkbox"> Replace the existing schedule</label>` : ""}
     <label class="jb-check"><input id="jb-scheduled" type="checkbox"${!job || timer.schedule || legacy ? " checked" : ""}> Run on a schedule</label>
+    <p id="jb-scheduled-maps" class="jb-help" hidden>Scheduled Engine and workstation backups automatically create full recovery maps and reuse stored blocks.</p>
     <div id="jb-schedule-fields" class="jb-schedule-fields">
       <div class="jb-day-picker" role="group" aria-label="Days of the week">${JOB_DAYS.map((day,index) =>
         `<label><input type="checkbox" value="${index + 1}" data-jb-day${defaults.days.includes(index + 1) ? " checked" : ""}><span aria-hidden="true">${day.slice(0,3)}</span><span class="jb-sr">${day}</span></label>`
@@ -429,6 +430,17 @@ function jobEdit(job = null, {clone = false, member = null, include = true, rule
     const active = $("jb-scheduled").checked;
     $("jb-schedule-fields").hidden = !active;
     $("jb-schedule-fields").querySelectorAll("input,select").forEach(input => input.disabled = !active);
+    syncScheduledMaps();
+  };
+  const syncScheduledMaps = () => {
+    const systems=jobSystems();
+    const usesMaps=row=>["engine","workstation"].includes(row?.object.job_type);
+    const included=new Set(rules.filter(rule=>!rule.exclude).map(rule=>rule.source));
+    const managedMaps=kind==="managed" && (
+      [...selected.keys()].some(key=>usesMaps(systems.get(key))) ||
+      [...systems.values()].some(row=>included.has(row.source.id) && usesMaps(row))
+    );
+    $("jb-scheduled-maps").hidden=!$("jb-scheduled").checked || !(kind==="engine" || managedMaps);
   };
   jobSetValue("jb-timezone",job?.timer?.schedule?.zone || "local");
   $("jb-repeat").value = String(job?.timer?.schedule?.every_hours || 0);
@@ -444,8 +456,11 @@ function jobEdit(job = null, {clone = false, member = null, include = true, rule
     };
     $("jb-transport").onchange();
   }
-  if ($("jb-rules")) ruleEditor = jobRuleEditor(job,clone,rules,readMembers);
-  if (!service) jobPicker(kind,selected,() => ruleEditor?.invalidate());
+  if ($("jb-rules")) ruleEditor = jobRuleEditor(job,clone,rules,readMembers,syncScheduledMaps);
+  if (!service) jobPicker(kind,selected,() => {
+    if (ruleEditor) ruleEditor.invalidate();
+    else syncScheduledMaps();
+  });
   $("jb-name").focus();
 }
 

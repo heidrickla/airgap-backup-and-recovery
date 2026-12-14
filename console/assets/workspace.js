@@ -248,8 +248,20 @@ function pointsOf(d, kind) {
   if (kind === "vm")
     return inv.b2.vms.flatMap((v) => v.points.map((p) => ({ key: v.name + "|" + p.stamp, vm: v.name, time: p.time, title: v.name, sub: when(p.time) + "  " + p.stamp, size: gb(p.bytes), tags: vmTransferLabel(p) ? tag("pending", vmTransferLabel(p)) : p.complete ? tag("t", "complete") : tag("a", p.complete===false?"incomplete":"unknown"), raw: { vm: v.name, point: p.stamp, complete: p.complete, export_status: p.export_status, ratio: p.ratio } })));
   if (kind==="media") return enginePoints(d).filter(p=>p.media).map(p=>({key:p.snapshot,time:p.time,title:p.vm,sub:p.snapshot,size:gb(p.stored_bytes),tags:"",raw:p}));
-  if (kind==="tree") return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(s=>
-    (s.status?.points || []).map(p=>({key:s.id+"|"+p.run,time:p.time,title:s.label,sub:p.run,size:"",tags:"",raw:{source:s,point:p}})));
+  if (kind==="tree") {
+    const merged = new Map(workstationRecoveryPoints(d).map(p=>[JSON.stringify([p.host,p.run]),p]));
+    return (d.infrastructure?.sources || []).filter(s=>s.report).flatMap(source=>
+      (source.status?.points || []).map(p=>{
+        const report=merged.get(JSON.stringify([source.report,p.run]));
+        const rollup=report && report.reason!=="Multiple sources" ? report.rollup : p.rollup;
+        const point={...p,rollup};
+        const time=workstationRunTime(p.run);
+        const capture=time===null ? "Capture time unknown" : retentionDate(time);
+        return {key:source.id+"|"+p.run,time,title:source.label,sub:`${capture} · ${p.run}`,
+          size:rollup?.bytes==null ? "Size unknown" : `${gb(rollup.bytes)} referenced`,tags:"",
+          raw:{source,point}};
+      }));
+  }
   if (kind === "engine" || kind === "files") {
     const local=enginePoints(d).filter((p) => !p.media).map((p) => {
       const consistency = pointConsistency(p);
@@ -476,12 +488,14 @@ function actionsFor(d, kind, p) {
   } else if (kind==="tree") {
     const s=r.source;
     const disabled=!s.control?"A workstation control channel is required.":!s.status?.fresh || s.status.busy?"Wait for a current, idle workstation report.":null;
-    body=actx("Stage files","Restore selected files into a separate private directory on this workstation.",btn("tree","Choose files","",disabled),disabled);
+    const rollup=workstationRollupReady(s,r.point.run) ? btn("tree-rollup","Roll up","g") : "";
+    body=`<div class="actx rollup-facts">${ivFacts(workstationRollupFacts(r.point,d.now))}${rollup}</div>`+
+      actx("Stage files","Restore selected files into a separate private directory on this workstation.",btn("tree","Choose files","",disabled),disabled);
   } else if (kind === "engine") {
     const inst = instantOf(d, r.vm);
     const busy = instantBusy(d, r.vm);
     const rollup = engineRollupActionLabel(r,d.now);
-    const rollupBody = rollup ? `<div class="actx vm-rollup-facts">${ivFacts(engineRollupFacts(r,d.now))}${btn("rollup",rollup,"g")}</div>` : "";
+    const rollupBody = rollup ? `<div class="actx rollup-facts">${ivFacts(engineRollupFacts(r,d.now))}${btn("rollup",rollup,"g")}</div>` : "";
     const instBody = inst
       ? actx("Instant recovery", instantDescription(inst), inst.run===r.run ? instantButtons(d,r.vm) : '<p class="calm">Open that run in Engine to manage its recovery.</p>')
       : actx("Instant recovery", `Run ${r.vm} straight from this snapshot in about half a minute, isolated, while the backup stays read-only. Keep it afterwards to move it onto a host datastore while it runs.`, `<button data-inst="start" data-vm="${esc(r.vm)}" data-snap="${esc(r.snapshot)}"${busy ? " disabled" : ""}>Run from backup</button>`);
@@ -562,6 +576,7 @@ function restoreAction(a) {
   if (a === "everify") return engineClick({ dataset: { eng: "verify", snap: r.snapshot } });
   if (a === "rollup" && W.kind==="engine") return engineRollupDialog(r.snapshot);
   if(a==="tree")return workstationAction(r.source,"restore",r.point);
+  if(a==="tree-rollup" && W.kind==="tree") return workstationRollup(r.source,r.point.run);
   if (a === "erestore") return act({ kind: "engine-restore", snapshot: r.snapshot }, "Restore to ESXi", `Restore ${r.snapshot} as a new VM ${r.vm}-restored-<time>: powered off, its network card on airgap-isolated, beside the original, which is not touched. Every disk is read back against the snapshot.`, null, { ok: "Restore", no: "Cancel" });
   if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm, snap:r.snapshot } });
   if (a === "files") {

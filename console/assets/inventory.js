@@ -442,7 +442,7 @@ function ivRecovery() {
   $("iv-point-info").innerHTML=p.kind==="tree" ? (
     ivFacts([["Run",p.run],...workstationRollupFacts(p)])+
     (unavailable ? `<p id="iv-rollup-unavailable">${esc(unavailable)}</p>` : "")
-  ) : vmRollup.length ? `<div class="vm-rollup-facts">${ivFacts(vmRollup)}</div>` : "";
+  ) : vmRollup.length ? `<div class="rollup-facts">${ivFacts(vmRollup)}</div>` : "";
 }
 
 function ivPreferredRow(rows) {
@@ -607,7 +607,7 @@ function workstationRunTime(run) {
   return match ? backupCaptureTime(match[1]) : null;
 }
 
-function workstationRollupFacts(point) {
+function workstationRollupFacts(point,now=D?.now) {
   const proof=point.rollup;
   if (!proof) return [["Roll-up","No verified roll-up reported"]];
   const count=(n)=>`${n.toLocaleString()} pack${n===1?"":"s"}`;
@@ -618,12 +618,14 @@ function workstationRollupFacts(point) {
   const capture=workstationRunTime(point.run);
   const days=capture===null ? null : (proof.until-capture)/DAY;
   const duration=Number.isInteger(days) && days>0 ? ` · ${days} days from capture` : "";
+  const pointLock=proof.until>now ? "Point locked through" : "Point lock expired";
+  const packLock=proof.pack_until>now ? "Packs locked through" : "Pack lock expired";
   return [
     ["Roll-up","Verified"],
     ["Referenced packs",`${count(proof.packs)} · ${gb(proof.bytes)}`],
     ["Inherited from earlier points",inherited.join(" · ") || "Unreported"],
-    ["Point locked through",workstationRollupDate(proof.until)+duration],
-    ["Packs locked through",workstationRollupDate(proof.pack_until)]
+    [pointLock,workstationRollupDate(proof.until)+duration],
+    [packLock,workstationRollupDate(proof.pack_until)]
   ];
 }
 
@@ -634,9 +636,12 @@ function workstationRollupOptions(run) {
 function workstationRollupUnavailable(source,run,days) {
   const status=source?.status;
   if (!source?.control) return "Enroll a workstation control channel to request a roll-up.";
-  if (status?.fresh!==true || status.busy!==false) return "Wait for a current, idle workstation report to request a roll-up.";
+  if (source.available===false || status?.fresh!==true || status.busy!==false) return "Wait for a current, idle workstation report to request a roll-up.";
   if (status.rollup_requests!==true) return "Upgrade the workstation receiver and engine to enable roll-up requests.";
-  if (workstationRunTime(run)===null || !status.points?.some(point=>point.run===run)) return "This recovery point is unavailable for roll-up.";
+  if (workstationRunTime(run)===null || status.points?.filter(point=>point.run===run).length!==1) return "This recovery point is unavailable for roll-up.";
+  const matching=(D?.infrastructure?.sources || []).filter(item=>item.report && item.report===source.report &&
+    item.status?.points?.some(point=>point.run===run));
+  if (matching.length>1) return "Multiple workstation sources reported this recovery point.";
   const options=workstationRollupOptions(run);
   if (!options.length) return "The available roll-up periods have elapsed for this capture.";
   if (days!==undefined && !options.some(option=>option.days===days)) return "Choose a roll-up period that still extends past today.";

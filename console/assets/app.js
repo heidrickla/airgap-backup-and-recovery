@@ -704,7 +704,7 @@ function engineRollupDialog(snapshot) {
   const explanation = "Airgap holds the full map in the local repository. The next successful production Object Lock mirror extends retention for the required packs, config, and manifest.";
   const warning = "Longer existing locks stay in effect. Offsite lock extensions are irreversible until expiry and may increase storage costs.";
   const captured = backupCaptureTime(point.run);
-  const details = `<div class="vm-rollup-facts">${ivFacts([
+  const details = `<div class="rollup-facts">${ivFacts([
     ["Snapshot",snapshot],["Original capture",captured===null ? null : retentionDate(captured)],...facts
   ])}</div>`;
   if (!options.length) return irDialog("Roll-up status for "+point.vm,details);
@@ -772,9 +772,14 @@ function readBar(read, disk) {
   return `<div class="rb" title="${esc(gb(read))} read of a ${esc(gb(disk))} disk (${((100 * read) / disk).toFixed(2)}%)"><div class="meter"><b style="width:${pct}%"></b></div><span>${esc(gb(read))} / ${esc(gb(disk))}</span></div>`;
 }
 
-function enginePointRows(p, name = "") {
+function enginePointRows(p, name = "", now=D?.now) {
   if (p.workstation) {
-    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${esc(iso(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span></td></tr>`;
+    const summary=p.rollup ? workstationRollupFacts(p,now)
+      .filter(([label])=>label!=="Inherited from earlier points" && label!=="Roll-up")
+      .map(([label,value])=>label==="Referenced packs" ? value+" referenced" : label+" "+value).join(" · ") : "";
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${p.time==null?"Unknown":esc(retentionDate(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span>${
+      summary ? ` <span class="tag t">Verified roll-up</span><small class="workstation-lock-summary">${esc(summary)}</small>` : ""
+    }</td></tr>`;
   }
   if (p.media) {
     const mount=p.mounted?"unmount":"mount";
@@ -784,7 +789,7 @@ function enginePointRows(p, name = "") {
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}" data-menu-row="${esc(p.snapshot)}"><td><div class="row-menu-cell">${menu}${name}</div></td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>`;
   }
   const boot=`<button class="g" data-eng="boot" data-vm="${esc(p.vm)}" data-snap="${esc(p.snapshot)}">Boot check</button>`;
-  const rollup = engineRollupActionLabel(p,D?.now);
+  const rollup = engineRollupActionLabel(p,now);
   const actions=`<button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button>
     <button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse files</button>${boot}
     ${rollup ? `<button class="g" data-eng="rollup" data-snap="${esc(p.snapshot)}">${esc(rollup)}</button>` : ""}
@@ -809,8 +814,8 @@ function renderEnginePoints(d) {
 
 function paintEnginePoints(table,d) {
   const groups = new Map();
-  const workstation = workstationRecoveryPoints(d).map(({host,run,time}) =>
-    ({vm:host, snapshot:run, run, time, workstation:true}));
+  const workstation = workstationRecoveryPoints(d).map(p =>
+    ({...p,vm:p.host,snapshot:p.run,workstation:true}));
   const points = [...enginePoints(d), ...workstation].sort(newestPointFirst);
   for (const point of points) {
     const key = `${point.workstation ? "workstation" : "vm"}:${point.vm}`;
@@ -828,9 +833,9 @@ function paintEnginePoints(table,d) {
           : esc(vm);
         const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : "engine"}</span></span>`;
         const rows = history.length
-          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p)).join("")}</tbody>`
+          ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p,"",d.now)).join("")}</tbody>`
           : "";
-        return `<tbody>${enginePointRows(latest, label)}</tbody>${rows}`;
+        return `<tbody>${enginePointRows(latest,label,d.now)}</tbody>${rows}`;
       }).join("")
     : `<tbody><tr><td class="calm">${d.engine?.present ? "No engine snapshot in the store yet." : "The engine has written no state on this VM."}</td></tr></tbody>`;
 }

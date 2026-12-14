@@ -246,30 +246,34 @@ function ringSvg(rv) {
 function workstationRecoveryPoints(d) {
   const commits = new Map();
   const unavailable = new Set((d.backup_progress?.unavailable || []).map(r => r.host));
-  function include(host, points, source) {
+  function include(host, points, observed, source) {
     if (!host || typeof host !== "string" || !Array.isArray(points)) return;
     for (const p of points) {
       if (!p?.run || typeof p.run !== "string") continue;
       const id = JSON.stringify([host, p.run]);
-      const row = commits.get(id) || {host,run:p.run,time:0,sources:new Set()};
-      if (Number.isFinite(p.time)) row.time = Math.max(row.time,p.time);
+      const row = commits.get(id) || {host,run:p.run,reportedAt:-Infinity,rollup:null,sources:new Set()};
+      const reportTime = Number.isFinite(observed) ? observed : Number.isFinite(p.time) ? p.time : -Infinity;
+      if (reportTime > row.reportedAt || (reportTime === row.reportedAt && !row.rollup)) {
+        row.reportedAt = reportTime;
+        row.rollup = p.rollup ?? null;
+      }
       if (source) row.sources.add(source);
       commits.set(id,row);
     }
   }
-  for (const report of d.backup_progress?.workstation_points || []) include(report.host,report.points);
+  for (const report of d.backup_progress?.workstation_points || []) include(report.host,report.points,report.observed_at);
   for (const source of d.infrastructure?.sources || []) {
-    if (source.platform === "server") include(source.report,source.status?.points,source);
+    if (source.platform === "server") include(source.report,source.status?.points,source.status?.observed_at,source);
   }
-  return [...commits.values()].sort((a,b) => b.time - a.time).map(({host,run,time,sources}) => {
+  return [...commits.values()].map(({host,run,rollup,sources}) => {
     const [source] = sources;
     let reason = "";
     if (sources.size > 1) reason = "Multiple sources";
     else if (unavailable.has(host) || (source && source.status.fresh !== true)) reason = "Report stale";
     else if (!source?.id || source.control !== true || source.available === false) reason = "Report only";
     else if (source.status.busy !== false) reason = "Waiting for idle";
-    return {host,run,time,reason,key:reason ? null : source.id + "|" + run};
-  });
+    return {host,run,time:workstationRunTime(run),rollup,bytes:rollup?.bytes ?? null,reason,key:reason ? null : source.id + "|" + run};
+  }).sort(newestPointFirst);
 }
 
 const renderPoints = (() => {
@@ -300,7 +304,10 @@ const renderPoints = (() => {
     for (const c of inv.ha.commits) out.push({ type: "ha", time: c.time, title: c.rev.slice(0, 8), sub: c.subject, size: "shared", sizeTip: "Versions share one .git.", loc: "/opt/ha-config at " + c.rev.slice(0, 8), done: tag("t", "commit"), pt: { rev: c.rev } });
     for (const c of inv.ca) out.push({ type: "ca", time: c.time || 0, title: c.file, sub: "", size: gb(c.bytes), loc: "/var/backups/ucm/" + c.file, done: tag("t", "file"), pt: { ca: c.file } });
     for (const p of workstations) {
-      out.push({type:"tree", time:p.time, title:p.host, sub:p.run, size:"Unknown", loc:"Offsite",
+      out.push({type:"tree", time:p.time, title:p.host, sub:p.run,
+        size:p.bytes==null ? "Unknown" : `${gb(p.bytes)} referenced`,
+        sizeTip:p.bytes==null ? "" : "Recovery points can reference the same stored packs.",
+        loc:"Offsite",
         done:tag("t","committed"), pt:p.key ? {tree:p.key} : null, reason:p.reason});
     }
     return out.sort((a, b) => b.time - a.time);
@@ -309,7 +316,7 @@ const renderPoints = (() => {
   function capacity(d, workstations) {
     const rv = d.recovery || {types:[], arcs:[]};
     const gaps = [...(rv.left_out || [])];
-    if (workstations.length) gaps.push("Workstations: size unknown. Reports include committed runs from the last 30 days.");
+    if (workstations.length) gaps.push("Workstations: unique stored size unknown. Recovery points can reference the same stored packs.");
     const measured = rv.types.filter(t => t.bytes?.value != null).length;
     const hasBytes = measured && rv.total_bytes != null;
     $("rp-ring").innerHTML = ringSvg(rv);

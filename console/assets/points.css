@@ -97,7 +97,7 @@
   #v-points button, #rp-capacity summary { min-height:44px }
 }
 
-.vm-rollup-facts dl {
+.rollup-facts dl {
   display:grid;
   grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);
   gap:5px 12px;
@@ -106,8 +106,14 @@
   margin:8px 0;
 }
 
-.vm-rollup-facts dd { margin:0 }
-.vm-rollup-facts dt { color:var(--dim) }
+.rollup-facts dd { margin:0 }
+.rollup-facts dt { color:var(--dim) }
+
+.workstation-lock-summary {
+  display:block;
+  color:var(--dim);
+  white-space:normal;
+}
 
 #ir-dialog:modal:has(#vm-rollup-days) { overscroll-behavior:contain }
 #ir-dialog:modal:has(#vm-rollup-days)::backdrop { overscroll-behavior:contain }
@@ -115,6 +121,6 @@
 @media (pointer:coarse) {
   #vm-rollup-days,
   #iv-detail [data-iv="engine-rollup"],
-  #rs-act [data-ra="rollup"],
+  #rs-act :is([data-ra="rollup"],[data-ra="tree-rollup"]),
   [data-eng="rollup"] { min-block-size:44px }
 }

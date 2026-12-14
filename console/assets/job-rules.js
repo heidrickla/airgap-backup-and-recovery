@@ -47,7 +47,7 @@ function jobRuleReview(plan) {
     ${section("Excluded",plan.excluded,true)}${section("Unavailable",plan.unavailable,true)}${section("Matched systems",plan.members)}`;
 }
 
-function jobRuleEditor(job, clone, rules, getMembers) {
+function jobRuleEditor(job, clone, rules, getMembers, changed) {
   const dlg = $("ir-dialog"), list = $("jb-rule-list"), effect = $("jb-rule-effect"), source = $("jb-rule-source");
   const kind = $("jb-rule-kind"), search = $("jb-rule-search"), target = $("jb-rule-target");
   const add = $("jb-add-rule"), preview = $("jb-preview-rules"), status = $("jb-rule-status"), panel = $("jb-rule-preview");
@@ -59,6 +59,7 @@ function jobRuleEditor(job, clone, rules, getMembers) {
     status.classList.remove("jb-warning");
     status.textContent = rules.length || (!clone && job?.rules?.length) ? "Preview membership before reviewing changes." : "";
     preview.disabled = !status.textContent;
+    changed();
   };
   const drawTargets = () => {
     const from = jobRuleSources().find(s => s.id === source.value);

@@ -414,6 +414,49 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     expect(!service.clone && !service.remove && edit.name && !edit.members && !edit.engine,JSON.stringify([service,edit]));
   });
 
+  await check("scheduled Engine and managed workstation jobs describe full recovery maps and block reuse",async()=>{
+    const before=posted.length;
+    const result=await js(()=>{
+      const original=D;
+      try {
+        D=structuredClone(D);
+        go("jobs");
+        const note=()=>$("jb-scheduled-maps");
+        const close=()=>$("ir-dialog").close();
+        jobEdit(D.protection.jobs.find(job=>job.kind==="engine"));
+        const engine=!note().hidden && note().textContent.includes("automatically create full recovery maps") &&
+          note().textContent.includes("reuse stored blocks");
+        close();
+        jobEdit(D.protection.jobs.find(job=>job.id==="nightly"));
+        const managedEngine=!note().hidden;
+        $("jb-scheduled").click();
+        const manual=note().hidden;
+        close();
+        jobEdit(D.protection.jobs.find(job=>job.kind==="service"));
+        const service=note().hidden;
+        close();
+        jobEdit(D.protection.jobs.find(job=>job.kind==="image"));
+        const image=note().hidden;
+        close();
+        const workstation=D.infrastructure.sources.find(s=>s.report==="Design workstation");
+        Object.assign(workstation.objects[0],{selection:"workstation-fixture",job_type:"workstation"});
+        jobEdit();
+        const empty=note().hidden;
+        const pick=$("jb-systems").querySelector('input[data-jb-pick*="'+workstation.id+'"]');
+        pick.click();
+        const managedWorkstation=!note().hidden;
+        $("jb-selected").querySelector("[data-jb-unpick]").click();
+        const removed=note().hidden;
+        return {engine,managedEngine,manual,service,image,empty,managedWorkstation,removed};
+      } finally {
+        if ($("ir-dialog").open) $("ir-dialog").close();
+        D=original;
+        renderJobs(D);
+      }
+    });
+    expect(Object.values(result).every(Boolean) && posted.length===before,JSON.stringify(result));
+  });
+
   await check("Inventory Add storage describes native drivers and posts the registered dataset only",async () => {
     const n = posted.length;
     await evaluate('go("inventory")');

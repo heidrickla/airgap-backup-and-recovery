@@ -1,5 +1,5 @@
 // Uses only the overview fixture. Opening a point must not submit a request.
-export async function testPoints({evaluate,check,expect,s,posted}) {
+export async function testPoints({evaluate,check,expect,s,sleep,posted}) {
   const js = fn => evaluate(`(${fn.toString()})()`);
   const press = async key => {
     const windowsVirtualKeyCode = key === "Enter" ? 13 : 27;
@@ -16,19 +16,37 @@ export async function testPoints({evaluate,check,expect,s,posted}) {
         D = structuredClone(original);
         const host = "Editing station";
         const recent = {run:"20261117-013008-6000e755",time:D.now-60};
-        const older = {run:"20261116-013008-6000e755",time:D.now-86400};
+        const utc=iso=>Date.parse(iso)/1000;
+        const older = {run:"20261016-013008-6000e755",time:D.now-86400,rollup:{
+          packs:12,bytes:3_500_000,inherited:4,inherited_bytes:1_500_000,
+          until:utc("2026-11-15T01:30:08Z"),pack_until:utc("2027-01-14T01:30:08Z")
+        }};
         const unpaired = {run:"20261115-013008-6000e755",time:D.now-172800};
         const server = {id:"workstation-1",report:host,platform:"server",label:"Renamed workstation",control:true,
-          status:{fresh:true,busy:false,points:[recent,older]}};
+          status:{fresh:true,busy:false,observed_at:D.now-15,points:[recent,older]}};
         D.infrastructure = {sources:[server]};
-        D.backup_progress = {workstation_points:[{host,points:[recent,recent,unpaired]},{host:"Other",points:[recent]}]};
+        D.backup_progress = {workstation_points:[{host,observed_at:D.now-90,points:[
+          recent,recent,unpaired,{...older,rollup:{...older.rollup,bytes:99_000_000}}
+        ]},{host:"Other",points:[recent]}]};
         D.recovery.left_out = [];
+        renderPoints({...D,backup_progress:{workstation_points:[]},infrastructure:{sources:[]}});
+        const totalBefore=$("rp-total").textContent;
         renderPoints(D);
         document.querySelector('[data-rpt="tree"]').click();
         const rows = () => [...document.querySelectorAll("#rp-table .rp-point")];
         const links = () => rows().flatMap(r => [...r.querySelectorAll("[data-pt]")]);
         const count = rows().length, targets = links().map(b => JSON.parse(b.dataset.pt).tree);
         const separate = rows().some(r => r.textContent.includes("Other") && !r.querySelector("[data-pt]"));
+        const measured = rows().find(row=>row.textContent.includes(older.run));
+        const sharedSize=measured.textContent.includes("3.5 MB referenced") && !measured.textContent.includes("99.0 MB");
+        const unchangedTotal=$("rp-total").textContent===totalBefore;
+        const captured=workstationRecoveryPoints(D).find(row=>row.run===older.run);
+        const originalTime=captured.time===utc("2026-10-16T01:30:08Z") && captured.bytes===3_500_000;
+        renderEnginePoints(D);
+        const engine=$("eng-points").querySelector('[data-snap="'+older.run+'"]');
+        const compact=engine.textContent.includes("Offsite committed") && engine.textContent.includes("Verified roll-up") &&
+          engine.textContent.includes("Point lock expired") && engine.textContent.includes("Packs locked through") &&
+          engine.textContent.includes("Oct 16, 2026") && !engine.querySelector("[data-eng],[data-menu-trigger]");
         const gaps = $("rp-total-l").title;
         const unavailable = [
           {...server,control:false}, {...server,status:{...server.status,busy:true}},
@@ -45,7 +63,8 @@ export async function testPoints({evaluate,check,expect,s,posted}) {
         const focused = document.activeElement === links()[1];
         links()[1].click();
         const chosen = document.querySelector("#rs-points .prow.on")?.dataset.rp;
-        return {count,targets,separate,gaps,unavailable,ambiguous,focused,chosen,kind:W.kind,view:W.view};
+        return {count,targets,separate,gaps,unavailable,ambiguous,focused,chosen,kind:W.kind,view:W.view,
+          sharedSize,unchangedTotal,originalTime,compact};
       } finally {
         D = original;
         Object.assign(W,selection);
@@ -53,12 +72,79 @@ export async function testPoints({evaluate,check,expect,s,posted}) {
         $("rp-clear").click();
       }
     });
-    const keys = ["workstation-1|20261117-013008-6000e755","workstation-1|20261116-013008-6000e755"];
+    const keys = ["workstation-1|20261117-013008-6000e755","workstation-1|20261016-013008-6000e755"];
     expect(result.count===4 && result.separate && result.gaps.includes("Workstations"),JSON.stringify(result));
     expect(JSON.stringify(result.targets)===JSON.stringify(keys) && result.unavailable.every(([n,k]) => n===4 && !k) && !result.ambiguous,JSON.stringify(result));
     expect(result.focused && result.chosen===keys[1] && result.kind==="tree" && result.view==="restore",JSON.stringify(result));
+    expect(result.sharedSize && result.unchangedTotal && result.originalTime && result.compact,JSON.stringify(result));
     expect(posted.length===before,"Open in Restore submitted a request");
   });
+
+  for (const width of [1400,390]) {
+    await check(`Restore shows workstation roll-up proof and checks its exact source at ${width}px`,async()=>{
+      const before=posted.length, run="20261016-013008-6000e755";
+      await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+      await s("Emulation.setTouchEmulationEnabled",{enabled:width===390});
+      try {
+        const state=await evaluate(`(()=>{
+          D=structuredClone(D);
+          const source=D.infrastructure.sources.find(s=>s.report==="Design workstation");
+          const run=${JSON.stringify(run)};
+          source.status.rollup_requests=true;
+          source.status.points.push({run,time:D.now-100,rollup:{
+            packs:18,bytes:2_000_000,inherited:7,inherited_bytes:1_000_000,
+            until:Date.parse("2026-11-15T01:30:08Z")/1000,pack_until:Date.parse("2027-01-14T01:30:08Z")/1000
+          }});
+          pick("tree",source.id+"|"+run);
+          go("restore");
+          const action=()=>$("rs-act").querySelector('[data-ra="tree-rollup"]');
+          const proof=$("rs-act").innerText, row=$("rs-points").querySelector(".prow.on").innerText;
+          const height=action().getBoundingClientRect().height;
+          source.control=false;
+          renderRestore(D);
+          const noControl=!action();
+          source.control=true;
+          source.status.fresh=false;
+          renderRestore(D);
+          const stale=!action();
+          source.status.fresh=true;
+          renderRestore(D);
+          const staleButton=action();
+          D.infrastructure.sources.push({...source,id:"other-workstation"});
+          staleButton.click();
+          const denied=!$("ir-dialog").open && $("toast").textContent.includes("Multiple workstation sources");
+          renderRestore(D);
+          const ambiguous=!action();
+          D.infrastructure.sources.pop();
+          renderRestore(D);
+          action().click();
+          const modal=$("ir-dialog");
+          const fits=modal.scrollWidth<=modal.clientWidth;
+          $("iv-rollup-days").value="90";
+          $("ir-ok").click();
+          return {id:source.id,proof,row,height,noControl,stale,denied,ambiguous,fits,token:$("dlg-w").textContent};
+        })()`);
+        expect((width!==390 || state.height>=44) && state.fits && state.noControl && state.stale && state.denied &&
+          state.ambiguous && state.token===run && state.proof.includes("7 packs") && state.proof.includes("Point lock expired") &&
+          state.proof.includes("Packs locked through") && state.row.includes("Oct 16, 2026, 01:30 UTC") &&
+          state.row.includes("2.0 MB referenced") && posted.length===before,JSON.stringify(state));
+        await evaluate(`(()=>{
+          $("dlg-in").value=${JSON.stringify(run)};
+          $("dlg-in").dispatchEvent(new Event("input"));
+          $("dlg-ok").click();
+        })()`);
+        await sleep(180);
+        const action=posted[before];
+        expect(posted.length===before+1 && action?.kind==="workstation" && action.source===state.id &&
+          JSON.stringify(action.task)===JSON.stringify({op:"rollup",run,days:90,confirmation:run}),JSON.stringify(action));
+      } finally {
+        await evaluate('document.querySelectorAll("dialog[open]").forEach(d=>d.close())');
+        await s("Emulation.setTouchEmulationEnabled",{enabled:false});
+        await s("Emulation.clearDeviceMetricsOverride");
+        await evaluate('load().then(()=>go("points"))');
+      }
+    });
+  }
 
   await check("filters, folds and focus survive a refresh, Escape clears search on the same page",async () => {
     const search = await js(() => {

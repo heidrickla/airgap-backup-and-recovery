@@ -226,7 +226,7 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
           }
           const root=$(inventory?"iv-detail":"rs-act");
           const button=root.querySelector(inventory?'[data-iv="engine-rollup"]':'[data-ra="rollup"]');
-          const state={height:button.getBoundingClientRect().height,proof:root.querySelector(".vm-rollup-facts").textContent};
+          const state={height:button.getBoundingClientRect().height,proof:root.querySelector(".rollup-facts").textContent};
           button.click();
           const modal=$("ir-dialog");
           const fits=modal.scrollWidth<=modal.clientWidth && modal.getBoundingClientRect().width<=innerWidth;
