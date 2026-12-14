@@ -34,6 +34,19 @@ fn native_restore_needs_live_recovery_approval_but_verification_does_not() {
     );
 }
 
+#[test]
+fn resuming_replication_checks_live_recovery_policy_again() {
+    let action = Action::Replica {
+        task: crate::sources::replicas::Task::Resume {
+            plan: "west".into(),
+            revision: "a".repeat(64),
+            vmid: None,
+        },
+        confirm: "RESUME west".into(),
+    };
+    assert_eq!(category(&action), Some(Category::LiveRecovery));
+}
+
 fn policy() -> Policy {
     Policy {
         require: BTreeSet::from([Category::Repository]),

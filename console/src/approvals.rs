@@ -89,6 +89,7 @@ fn category(action: &Action) -> Option<Category> {
         Action::DeployVm { .. }
         | Action::PushForge { .. }
         | Action::HaRollback { .. }
+        | Action::Replica { .. }
         | Action::EngineRestore { .. }
         | Action::NativeRecovery {
             task: crate::sources::native::Task::Restore { .. },
