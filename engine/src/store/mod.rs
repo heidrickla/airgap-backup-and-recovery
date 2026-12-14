@@ -18,6 +18,7 @@ pub mod pack;
 mod pool;
 pub mod retention;
 pub(crate) mod retention_guard;
+pub(crate) mod rollup;
 pub mod snapshot;
 
 use std::collections::{HashMap, HashSet};
@@ -539,26 +540,42 @@ impl Repo {
     }
 
     pub fn list_snapshots(&self) -> Res<Vec<String>> {
-        let mut v = Vec::new();
+        self.list_snapshot_entries().map(|(snapshots, _)| snapshots)
+    }
+
+    fn list_snapshot_entries(&self) -> Res<(Vec<String>, Vec<String>)> {
+        let mut snapshots = Vec::new();
+        let mut holds = Vec::new();
         let dir = self.snapshot_dir()?;
         for e in fs::read_dir(pool::fd_path(&dir)).map_err(|e| e.to_string())? {
             let p = e.map_err(|e| e.to_string())?.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("snap")
-                && let Some(s) = p.file_stem().and_then(|s| s.to_str())
-            {
-                v.push(s.to_string());
+            let Some(name) = p.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            match p.extension().and_then(|e| e.to_str()) {
+                Some("snap") => snapshots.push(name.to_owned()),
+                Some("rollup") => holds.push(name.to_owned()),
+                _ => {}
             }
         }
-        v.sort();
-        Ok(v)
+        snapshots.sort();
+        holds.sort();
+        Ok((snapshots, holds))
     }
 
     pub fn load_snapshot(&self, name: &str) -> Res<Snapshot> {
-        let sealed = read_from_dir(&self.snapshot_dir()?, Path::new(&format!("{name}.snap")))
-            .map_err(|e| format!("snapshot {name}: {e}"))?;
+        self.open_snapshot(name, &Self::read_snapshot(&self.snapshot_dir()?, name)?)
+    }
+
+    fn read_snapshot(dir: &fs::File, name: &str) -> Res<Vec<u8>> {
+        read_from_dir(dir, Path::new(&format!("{name}.snap")))
+            .map_err(|e| format!("snapshot {name}: {e}"))
+    }
+
+    fn open_snapshot(&self, name: &str, sealed: &[u8]) -> Res<Snapshot> {
         let plain = self
             .keys
-            .open_compressed(&sealed, &snapshot::aad(name), 1 << 30)
+            .open_compressed(sealed, &snapshot::aad(name), 1 << 30)
             .map_err(|e| format!("snapshot {name}: {e}"))?;
         Snapshot::decode(&plain)
     }
@@ -582,6 +599,7 @@ impl Repo {
         let filename = format!("{name}.snap");
         let dir = self.snapshot_dir()?;
         pool::regular(&dir, Path::new(&filename))?;
+        self.check_rollup_deletion(&dir, name, unix_now())?;
         fs::remove_file(pool::fd_path(&dir).join(filename))
             .map_err(|e| format!("delete {name}: {e}"))
     }

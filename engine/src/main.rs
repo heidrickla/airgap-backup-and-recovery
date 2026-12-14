@@ -84,6 +84,7 @@ airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snaps
 airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
 airgap-engine gc                          apply retention and collect garbage
+airgap-engine rollup <snapshot> <30|90|365>   extend a stored VMware point's retention from its UTC capture
 airgap-engine check-restore <snapshot>    restore every file to a hash and compare
 airgap-engine restore <snapshot> <file> <dest>
 airgap-engine mount <vm> <run|latest>     mount a snapshot read-only under /run/airgap-engine/mnt
@@ -304,6 +305,13 @@ fn dispatch(args: &[String]) -> Res<bool> {
     if cmd == "recovery" {
         let args: Vec<_> = args[1..].iter().map(String::as_str).collect();
         println!("{}", recovery::run(&args)?);
+        return Ok(true);
+    }
+    if cmd == "rollup" {
+        let [_, snapshot, days] = args else {
+            return Err("usage: airgap-engine rollup <snapshot> <30|90|365>".into());
+        };
+        println!("{}", backup::promote_rollup(snapshot, days)?);
         return Ok(true);
     }
     let a = split(&args[1..], VALUE_FLAGS);

@@ -7,13 +7,15 @@ use serde::Serialize;
 use super::{Blocked, GcPacks, GcReport, Repo, crypto::to_hex, retention, snapshot::split_name};
 use crate::{
     hash::Id,
-    util::{Res, log},
+    util::{Res, log, rfc3339, unix_now},
 };
 
 #[derive(Default, Serialize)]
 pub(crate) struct RetentionReport {
     deleted: Vec<String>,
     held: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    rollup_held: BTreeMap<String, u64>,
     rollup: Option<Rollup>,
     pub(crate) gc: GcReport,
 }
@@ -67,6 +69,7 @@ impl Pause {
 struct Plan {
     obsolete: Vec<String>,
     held: Vec<String>,
+    rollup_held: BTreeMap<String, u64>,
     survivors: Vec<String>,
     live: HashSet<Id>,
     pinned: HashSet<Id>,
@@ -82,8 +85,8 @@ impl Plan {
     ) -> Result<Self, Pause> {
         repo.check_pack_layout()
             .map_err(|e| Pause::Deferred(format!("check repository volumes: {e}")))?;
-        let names = repo
-            .list_snapshots()
+        let (names, holds) = repo
+            .list_snapshot_entries()
             .map_err(|e| Pause::Deferred(format!("list recovery points: {e}")))?;
         if let Some(missing) = mounted.iter().find(|n| !names.contains(n)) {
             return Err(Pause::Deferred(format!(
@@ -94,11 +97,20 @@ impl Plan {
         let scheduled = policy.map_or_else(HashSet::new, |policy| obsolete_points(&names, policy));
         let mut obsolete = Vec::new();
         let mut held = Vec::new();
+        let mut rollup_held = BTreeMap::new();
         let mut survivors = Vec::new();
         let mut verified_packs = HashSet::new();
         let mut expired_chunks = HashSet::new();
         let mut live = HashSet::new();
         let mut pinned = HashSet::new();
+        let now = unix_now();
+        for name in holds
+            .iter()
+            .filter(|name| names.binary_search(name).is_err())
+        {
+            repo.check_orphan_rollup(name, now)
+                .map_err(|e| Pause::blocked(name, e))?;
+        }
 
         for name in names {
             if pending.contains(&name) {
@@ -107,8 +119,8 @@ impl Plan {
                     "snapshot is awaiting deletion by reconciliation".into(),
                 ));
             }
-            let snapshot = repo
-                .load_snapshot(&name)
+            let (snapshot, hold) = repo
+                .load_snapshot_and_hold(&name)
                 .map_err(|e| Pause::blocked(&name, format!("read snapshot manifest: {e}")))?;
             if snapshot.name() != name {
                 return Err(Pause::blocked(
@@ -119,8 +131,12 @@ impl Plan {
 
             let mounted = mounted.contains(&name);
             let expires = scheduled.contains(&name);
+            let rollup_until = hold
+                .map_err(|e| Pause::blocked(&name, e))?
+                .map(|hold| hold.until)
+                .filter(|until| *until > now);
             let chunks = snapshot.files.iter().flat_map(|file| &file.chunks);
-            if expires && !mounted {
+            if expires && !mounted && rollup_until.is_none() {
                 expired_chunks.extend(chunks.map(|(id, _)| *id));
                 obsolete.push(name);
                 continue;
@@ -136,7 +152,12 @@ impl Plan {
                 }
             }
             if expires {
-                held.push(name.clone());
+                if mounted {
+                    held.push(name.clone());
+                }
+                if let Some(until) = rollup_until {
+                    rollup_held.insert(name.clone(), until);
+                }
             }
             survivors.push(name);
         }
@@ -149,6 +170,7 @@ impl Plan {
         Ok(Self {
             obsolete,
             held,
+            rollup_held,
             survivors,
             live,
             pinned,
@@ -202,7 +224,12 @@ fn obsolete_points(names: &[String], policy: retention::Policy) -> HashSet<Strin
         .collect()
 }
 
-fn check_extent(repo: &Repo, id: &Id, len: u32, verified_packs: &mut HashSet<usize>) -> Res<()> {
+pub(super) fn check_extent(
+    repo: &Repo,
+    id: &Id,
+    len: u32,
+    verified_packs: &mut HashSet<usize>,
+) -> Res<()> {
     let loc = repo.index.get(id).ok_or_else(|| {
         format!(
             "chunk {} is missing from authenticated pack indexes",
@@ -264,6 +291,12 @@ impl Repo {
                 "retention: {name} is due for deletion; held while mounted"
             ));
         }
+        for (name, until) in &plan.rollup_held {
+            let until = rfc3339(*until);
+            log(&format!(
+                "retention: {name} is due for deletion; rollup keeps it until {until}"
+            ));
+        }
         for name in &plan.obsolete {
             self.delete_snapshot(name)?;
             log(&format!("retention: deleted snapshot {name}"));
@@ -272,6 +305,7 @@ impl Repo {
         Ok(RetentionReport {
             deleted: plan.obsolete,
             held: plan.held,
+            rollup_held: plan.rollup_held,
             rollup: Some(plan.rollup),
             gc,
         })

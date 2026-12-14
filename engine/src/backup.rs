@@ -3,7 +3,8 @@
 //! and the clone's .vmx and .nvram join the same snapshot, and the clone is destroyed. Then GFS
 //! retention and garbage collection.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -461,13 +462,14 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
     let mut native = Vec::new();
     let mut names = repo.list_snapshots()?;
     names.reverse();
+    let now = unix_now();
     for n in names {
         let Some((run, vm)) = split_name(&n) else {
             continue;
         };
         // An unreadable manifest is left out here and reported in `health.unreadable_snapshots`.
-        let s = match repo.load_snapshot(&n) {
-            Ok(s) => s,
+        let (s, hold) = match repo.load_snapshot_and_hold(&n) {
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 log(&format!("backups.json: {e}"));
                 continue;
@@ -491,6 +493,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
             "stats": s.meta["stats"],
             "ingest_bytes_per_s": s.meta["ingest_bytes_per_s"],
             "hash_backend": s.meta["hash_backend"],
+            "rollup": crate::store::rollup::status(&s, hold, now),
         });
         vms.entry(vm.to_string())
             .or_insert_with(|| Value::Array(vec![]))
@@ -534,6 +537,98 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
         }))
     })
     .map(|_| ())
+}
+
+pub(crate) fn promote_rollup(name: &str, days: &str) -> Res<Value> {
+    let duration = crate::store::rollup::request(name, days)?;
+    let _job = lock_rollup(crate::util::engine_lock, &Journal::default_path())?;
+    let _gc = crate::util::gc_lock(false)?;
+    let repo = crate::store::open_default()?;
+    let report = repo.promote_rollup(name, duration, unix_now())?;
+    if repo.rollup_until(name)? != report["requested_until"].as_u64() {
+        return Err("rollup hold could not be confirmed after publication".into());
+    }
+    write_state(&repo, None)
+        .map_err(|e| format!("rollup hold is saved. Cannot refresh backups.json: {e}"))?;
+    Ok(report)
+}
+
+fn lock_rollup(lock: impl FnOnce() -> Res<std::fs::File>, journal: &Journal) -> Res<std::fs::File> {
+    let engine = lock()?;
+    require_clear_rollup_journal(journal)?;
+    Ok(engine)
+}
+
+fn require_clear_rollup_journal(journal: &Journal) -> Res<()> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&journal.path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read engine journal for rollup: {e}")),
+    };
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("rollup requires a regular engine journal".into());
+    }
+    let mut rows = Vec::new();
+    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+        let line = line.map_err(|e| format!("cannot read engine journal for rollup: {e}"))?;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let row: journal::Row = serde_json::from_slice(&line).map_err(|_| {
+            format!(
+                "rollup requires a readable engine journal. Invalid row {}.",
+                index + 1
+            )
+        })?;
+        rows.push(row);
+    }
+    let state = journal::fold(&rows);
+    let plan = journal::plan(&state, &journal::alive);
+    if !plan.remove.is_empty() || !plan.end.is_empty() || !plan.running.is_empty() {
+        return Err(
+            "rollup requires a clear engine journal. Resolve pending reconciliation first.".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rollup_preflight_refuses_pending_or_unreadable_journal() {
+    let temp = crate::testdir::TempDir::new("vm-rollup-journal");
+    let journal = Journal::at(&temp.0);
+    assert!(require_clear_rollup_journal(&journal).is_ok());
+    let mut row = journal::Row::new("acquired", "sample");
+    row.id = Some(1);
+    row.res = Some(Resource::StoreSnapshot {
+        name: "20261214-000000_vm".into(),
+    });
+    journal.append(&row).unwrap();
+    assert!(
+        require_clear_rollup_journal(&journal)
+            .unwrap_err()
+            .contains("pending reconciliation")
+    );
+    row.row = "released".into();
+    journal.append(&row).unwrap();
+    assert!(require_clear_rollup_journal(&journal).is_ok());
+    std::fs::write(&journal.path, b"{\"row\":").unwrap();
+    assert!(
+        require_clear_rollup_journal(&journal)
+            .unwrap_err()
+            .contains("Invalid row 1")
+    );
+
+    let bad_lock = || crate::util::lock_at(&temp.0, false, "test rollup lock");
+    assert!(
+        lock_rollup(bad_lock, &journal)
+            .unwrap_err()
+            .contains("lock file")
+    );
 }
 
 /// backups.json's `store`: the store's size with `bytes_at`, the moment it was read, as one
