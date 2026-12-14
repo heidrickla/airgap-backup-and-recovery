@@ -1,5 +1,5 @@
 //! SSH stdin carries a single bounded request followed by a restore bundle, if any.
-use super::{Res, Target, collect, docker, proxmox};
+use super::{Consistency, CoordinatedStorage, Res, Target, collect, docker, proxmox};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,6 +121,12 @@ pub(super) enum Operation {
         storage: String,
         command: proxmox::replica::Command,
     },
+    CheckStorage {
+        subject: Subject,
+    },
+    CaptureStorage {
+        subject: Subject,
+    },
     Restore {
         subject: Subject,
         destination: String,
@@ -139,8 +145,15 @@ pub(super) enum Reply {
     ReplicaRejected {
         message: String,
     },
+    StorageCaptured {
+        consistency: Consistency,
+        storage: CoordinatedStorage,
+    },
     Restored {
         identity: String,
+    },
+    StorageRefused {
+        message: String,
     },
 }
 
@@ -210,6 +223,51 @@ pub(super) fn capture_stopped(
     .map(|_| ())
 }
 
+pub(super) fn check_storage(alias: &str, subject: Subject) -> Res<()> {
+    match call(alias, Operation::CheckStorage { subject }, None, None)? {
+        Some(Reply::Ready) => Ok(()),
+        Some(Reply::StorageRefused { message }) => Err(storage_error(message)),
+        _ => Err("Coordinated storage access did not confirm readiness".into()),
+    }
+}
+
+pub(super) fn capture_storage(
+    alias: &str,
+    subject: Subject,
+    bundle: &Path,
+) -> Res<(Consistency, CoordinatedStorage)> {
+    match call(
+        alias,
+        Operation::CaptureStorage { subject },
+        None,
+        Some(bundle),
+    )? {
+        Some(Reply::StorageCaptured {
+            consistency,
+            storage,
+        }) if matches!(consistency, Consistency::PoweredOff | Consistency::Quiesced)
+            && storage.valid() =>
+        {
+            Ok((consistency, storage))
+        }
+        Some(Reply::StorageRefused { message }) => Err(storage_error(message)),
+        _ => Err("The receiver did not confirm all coordinated disks and guest consistency".into()),
+    }
+}
+
+fn storage_error(message: String) -> String {
+    if !message.is_empty() && message.len() <= 512 && !message.chars().any(char::is_control) {
+        message
+    } else {
+        "The receiver refused the coordinated storage request".into()
+    }
+}
+
+pub(super) fn write_reply(mut output: impl Write, reply: &Reply) -> Res<()> {
+    serde_json::to_writer(&mut output, reply).map_err(|_| "Cannot write native reply")?;
+    writeln!(output).map_err(|_| "Cannot finish native reply".into())
+}
+
 pub(super) fn restore(
     alias: &str,
     subject: Subject,
@@ -276,7 +334,9 @@ fn call(
     upload: Option<File>,
     download: Option<&Path>,
 ) -> Res<Option<Reply>> {
-    let timeout = if matches!(op, Operation::Check { .. }) {
+    let timeout = if matches!(op, Operation::CheckStorage { .. }) {
+        "2m"
+    } else if matches!(op, Operation::Check { .. }) {
         "30s"
     } else {
         TRANSFER_TIMEOUT
@@ -312,6 +372,7 @@ fn exchange(
         .map_err(|_| "Cannot start the native provider connection")?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
+    let has_prefix = matches!(op, Operation::CaptureStorage { .. });
     let result = std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> io::Result<()> {
             stdin.write_all(&header)?;
@@ -322,16 +383,24 @@ fn exchange(
             Ok(())
         });
         let result = if let Some((mut file, limit)) = file {
-            let result = io::copy(&mut stdout.take(limit.saturating_add(1)), &mut file)
-                .map_err(|_| "Cannot write native provider bundle");
-            match result {
-                Ok(n) if n > 0 && n <= limit => file
-                    .sync_all()
-                    .map(|_| None)
-                    .map_err(|_| "Cannot sync native bundle".into()),
-                Ok(_) => Err("Native bundle is empty or exceeded available staging space".into()),
-                Err(e) => Err(e.into()),
-            }
+            let mut reader = BufReader::new(stdout);
+            (|| {
+                let reply = if has_prefix {
+                    Some(line(&mut reader)?)
+                } else {
+                    None
+                };
+                if matches!(reply, Some(Reply::StorageRefused { .. })) {
+                    return no_extra(&mut reader).map(|()| reply);
+                }
+                let bytes = io::copy(&mut reader.take(limit.saturating_add(1)), &mut file)
+                    .map_err(|_| "Cannot write native provider bundle")?;
+                if bytes == 0 || bytes > limit {
+                    return Err("Native bundle is empty or exceeded available staging space".into());
+                }
+                file.sync_all().map_err(|_| "Cannot sync native bundle")?;
+                Ok(reply)
+            })()
         } else {
             let mut reader = BufReader::new(stdout);
             line(&mut reader).and_then(|reply| no_extra(&mut reader).map(|_| Some(reply)))
@@ -361,21 +430,23 @@ pub(super) fn receive(provider: &str, spool: &Path, extra: &[String]) -> Res<()>
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let op = line(&mut input)?;
-    let reply = match provider {
-        "proxmox" if extra.len() <= 2 => proxmox::receive(
-            spool,
-            extra.first().map(String::as_str),
-            extra.get(1).map(String::as_str),
-            op,
-            &mut input,
-        ),
+    let storage = matches!(
+        op,
+        Operation::CheckStorage { .. } | Operation::CaptureStorage { .. }
+    );
+    let response = match provider {
+        "proxmox" => proxmox::receive(spool, extra, op, &mut input),
         "docker" if extra.len() == 1 => docker::receive(spool, &extra[0], op, &mut input),
         _ => Err("Invalid configured native provider".into()),
-    }?;
+    };
+    let reply = match response {
+        Err(message) if storage => Some(Reply::StorageRefused {
+            message: storage_error(message),
+        }),
+        other => other?,
+    };
     if let Some(reply) = reply {
-        serde_json::to_writer(io::stdout().lock(), &reply)
-            .map_err(|_| "Cannot write native reply")?;
-        println!();
+        write_reply(io::stdout().lock(), &reply)?;
     }
     Ok(())
 }
@@ -495,6 +566,50 @@ mod tests {
                 }),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn coordinated_capture_requires_a_valid_receipt_and_binary_bundle() -> Res<()> {
+        let stage = crate::testdir::TempDir::new("coordinated-ssh");
+        let message = r#"{"status":"storage_captured","consistency":"quiesced","storage":{"disks":2,"drivers":["ceph-rbd","lvm-thin"]}}"#;
+        let refusal = r#"{"status":"storage_refused","message":"Unsupported VM disk layout"}"#;
+        let responses = [
+            (message, r"cfg\000disk", "0", true),
+            (message, "", "0", false),
+            (message, "partial", "1", false),
+            (refusal, "unexpected", "0", false),
+            (refusal, "", "0", true),
+        ];
+        for (index, (reply, body, code, success)) in responses.into_iter().enumerate() {
+            let path = stage.join(index.to_string());
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                r#"read -r header && printf "%s\n" "$1" && printf "%b" "$2"; exit "$3""#,
+                "fixture",
+                reply,
+                body,
+                code,
+            ]);
+            let response = exchange(
+                command,
+                Operation::CaptureStorage { subject: subject() },
+                None,
+                Some(&path),
+            );
+            assert_eq!(response.is_ok(), success, "{index}");
+            if index == 0 {
+                assert!(
+                    matches!(response?, Some(Reply::StorageCaptured { consistency: Consistency::Quiesced, storage }) if storage.valid())
+                );
+                assert_eq!(fs::read(path).unwrap(), b"cfg\0disk");
+            } else if index == 4 {
+                assert!(
+                    matches!(response?, Some(Reply::StorageRefused { message }) if message == "Unsupported VM disk layout")
+                );
+            }
+        }
         Ok(())
     }
 

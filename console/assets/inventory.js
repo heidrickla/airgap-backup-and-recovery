@@ -650,12 +650,18 @@ function ivNativeRecovery(points, selected) {
   const point=()=>points.find(p=>p.key===selector?.value) || points[0];
   const repaint=()=>{
     const p=point();
-    const consistency={"powered-off":"Powered off","quiesced":"Guest-quiesced",
+    const storage=p.coordinated_storage;
+    const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
+    const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
+    const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
       "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot"}[p.consistency];
     $("iv-native-details").innerHTML=ivFacts([
       ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
       ["Object ID",p.object],["Captured",when(p.time)],["Bundle size",gb(p.bytes)],
       ["Consistency",consistency],
+      ["Capture method",storage&&"Coordinated storage snapshots"],
+      ["Captured disks",storage&&String(storage.disks)],
+      ["Disk storage",media],
       ["Restore destination",p.restore?.label]
     ]);
     $("iv-native-restore").hidden=!p.restore;

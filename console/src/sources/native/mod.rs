@@ -6,7 +6,7 @@ mod vmware;
 mod wire;
 
 use super::*;
-use crate::native_point::{BUNDLE, Consistency, Lineage, Point, Workload};
+use crate::native_point::{BUNDLE, Consistency, CoordinatedStorage, Lineage, Point, Workload};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -18,6 +18,8 @@ pub(super) struct Settings {
     pub(super) restore_storage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) replica_bridge: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    coordinated_storage: bool,
     vmware: Option<vmware::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) hyperv: Option<hyperv::Settings>,
@@ -55,12 +57,14 @@ impl Settings {
                 self.ssh.is_some()
                     && self.nodes.is_empty()
                     && node_settings
+                    && !self.coordinated_storage
                     && self.vmware.is_none()
             }
             Platform::Vcenter | Platform::Esxi => {
                 self.ssh.is_none()
                     && self.nodes.is_empty()
                     && node_settings
+                    && !self.coordinated_storage
                     && self.vmware.as_ref().is_some_and(vmware::Settings::check)
             }
             _ => false,
@@ -159,12 +163,25 @@ impl Target {
 
     pub(super) fn platform_label(&self) -> &'static str {
         match self.profile.platform {
+            Platform::Proxmox if self.coordinated_storage() => {
+                "Proxmox VE coordinated storage backup"
+            }
             Platform::Proxmox => "Proxmox VE native backup",
             Platform::Docker => "Docker native backup",
             Platform::Vcenter | Platform::Esxi => "VMware native backup",
             Platform::Hyperv => "Hyper-V native backup",
             _ => "Native workload backup",
         }
+    }
+
+    fn coordinated_storage(&self) -> bool {
+        self.object.starts_with("qemu:")
+            && self.profile.platform == Platform::Proxmox
+            && self
+                .profile
+                .native
+                .as_ref()
+                .is_some_and(|settings| settings.coordinated_storage)
     }
 
     fn workload(&self) -> Workload {
@@ -180,6 +197,7 @@ impl Target {
             name: self.name.clone(),
             label: self.label.clone(),
             consistency: None,
+            coordinated_storage: None,
         }
     }
 
@@ -202,23 +220,22 @@ impl Target {
         let stage = wire::Stage::new(Path::new(RESTORE))?;
         let bundle = stage.path().join(BUNDLE);
         log.line(&format!("Collect {} from {}", self.name, self.label));
-        let consistency = match self.profile.platform {
-            Platform::Proxmox => proxmox::capture(self, &bundle, stopped).map(|()| {
-                if stopped.is_some() {
-                    Consistency::PoweredOff
-                } else {
-                    Consistency::ProviderSnapshot
-                }
-            }),
-            Platform::Docker => docker::capture(self, &bundle).map(|()| Consistency::PoweredOff),
-            Platform::Vcenter | Platform::Esxi => vmware::capture(self, &bundle),
-            Platform::Hyperv => {
-                hyperv::capture(self, &bundle).map(|()| Consistency::ProviderSnapshot)
+        let (consistency, coordinated_storage) = match self.profile.platform {
+            Platform::Proxmox => proxmox::capture(self, &bundle, stopped)?,
+            Platform::Docker => {
+                docker::capture(self, &bundle)?;
+                (Consistency::PoweredOff, None)
             }
-            _ => Err("No native adapter is available for this platform".into()),
-        }?;
+            Platform::Hyperv => {
+                hyperv::capture(self, &bundle)?;
+                (Consistency::ProviderSnapshot, None)
+            }
+            Platform::Vcenter | Platform::Esxi => (vmware::capture(self, &bundle)?, None),
+            _ => return Err("No native adapter is available for this platform".into()),
+        };
         let mut workload = self.workload();
         workload.consistency = Some(consistency);
+        workload.coordinated_storage = coordinated_storage;
         let descriptor = stage.path().join("workload.json");
         fs::write(
             &descriptor,
@@ -277,6 +294,7 @@ fn engine(args: &[&str], paths: &[&Path]) -> Res<Point> {
 
 fn valid_point(point: &Point) -> bool {
     point.bytes > 0
+        && point.workload.valid_capture()
         && crate::engine::split_snapshot(&point.snapshot).is_some_and(|(run, vm)| {
             point.workload.lineage.slot().as_deref() == Ok(vm)
                 && crate::timefmt::parse_stamp(run).is_some_and(|time| {
@@ -319,7 +337,7 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
                 "platform":lineage.platform,"consistency":point.workload.consistency,
-                "restore":restore
+                "coordinated_storage":point.workload.coordinated_storage,"restore":restore
             })
         })
         .collect()
@@ -563,6 +581,16 @@ fn with_verified_bundle<T>(point: &Point, run: impl FnOnce(&Path) -> Res<T>) -> 
     run(&bundle)
 }
 
+pub(crate) fn thaw(args: &[String]) -> ExitCode {
+    match proxmox::thaw(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("airgap native freeze watchdog: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub(crate) fn receive(args: &[String]) -> ExitCode {
     let status = (|| {
         let [provider, spool, extra @ ..] = args else {
@@ -600,6 +628,7 @@ mod tests {
                 lineage,
                 label: "East PVE".into(),
                 name: "Ledger".into(),
+                coordinated_storage: None,
                 consistency: Some(Consistency::PoweredOff),
             },
         })

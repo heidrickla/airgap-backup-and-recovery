@@ -66,6 +66,7 @@ fn main() -> ExitCode {
         Some("retry-jobs") if args.len() == 2 => jobs::dispatch(),
         Some("workstation-request") if args.len() == 2 => workstation_ops::receive(),
         Some("native-request") => sources::native::receive(&args[2..]),
+        Some("native-thaw") => sources::native::thaw(&args[2..]),
         Some("inventory-probe") if args.len() == 3 => match sources::probe(&args[2]) {
             Ok(msg) => {
                 println!("{msg}");

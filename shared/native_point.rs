@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const BUNDLE: &str = "workload.bundle";
 
@@ -43,6 +44,45 @@ pub struct Workload {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency: Option<Consistency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinated_storage: Option<CoordinatedStorage>,
+}
+
+impl Workload {
+    pub fn valid_capture(&self) -> bool {
+        self.coordinated_storage.as_ref().is_none_or(|capture| {
+            self.lineage.platform == "proxmox"
+                && self.lineage.object.starts_with("qemu:")
+                && matches!(
+                    self.consistency,
+                    Some(Consistency::PoweredOff | Consistency::Quiesced)
+                )
+                && capture.valid()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatedStorage {
+    pub disks: usize,
+    pub drivers: BTreeSet<StorageDriver>,
+}
+
+impl CoordinatedStorage {
+    pub fn valid(&self) -> bool {
+        (1..=128).contains(&self.disks)
+            && !self.drivers.is_empty()
+            && self.drivers.len() <= self.disks
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageDriver {
+    CephRbd,
+    LvmThin,
+    Zfs,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

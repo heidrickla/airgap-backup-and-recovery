@@ -75,6 +75,9 @@ fn ingest(
     bytes: u64,
     now: u64,
 ) -> Res<Point> {
+    if !workload.valid_capture() {
+        return Err("Invalid native capture metadata".into());
+    }
     let mut snapshot = Snapshot {
         vm: workload.lineage.slot()?,
         run: util::stamp(now),
@@ -119,7 +122,8 @@ pub fn point(snapshot: &Snapshot) -> Option<Point> {
     let [file] = snapshot.files.as_slice() else {
         return None;
     };
-    if workload.lineage.slot().ok()? != snapshot.vm
+    if !workload.valid_capture()
+        || workload.lineage.slot().ok()? != snapshot.vm
         || file.name != BUNDLE
         || file.size == 0
         || snapshot.meta["blake3"][BUNDLE]
@@ -219,7 +223,41 @@ mod tests {
             name: name.into(),
             label: "PVE site".into(),
             consistency: None,
+            coordinated_storage: None,
         }
+    }
+
+    #[test]
+    fn coordinated_storage_point_verifies_one_bundle_with_consistency_and_all_drivers() -> Res<()> {
+        use crate::native_point::{Consistency, CoordinatedStorage, StorageDriver};
+        let root = TempDir::new("coordinated-point");
+        Repo::init(&root.0, &[42; 32], 1 << 20, 8 << 20)?;
+        let mut repo = Repo::open(&root.0, &[42; 32])?;
+        let mut vm = workload("site-a", "qemu-uid-1", "Mixed storage VM");
+        let slot = vm.lineage.slot()?;
+        vm.coordinated_storage = Some(CoordinatedStorage {
+            disks: 3,
+            drivers: [
+                StorageDriver::CephRbd,
+                StorageDriver::LvmThin,
+                StorageDriver::Zfs,
+            ]
+            .into(),
+        });
+        let bytes = b"guest configuration and all three disk streams";
+        assert!(ingest(&mut repo, vm.clone(), &bytes[..], bytes.len() as u64, 100).is_err());
+        vm.consistency = Some(Consistency::Quiesced);
+        let saved = ingest(&mut repo, vm.clone(), &bytes[..], bytes.len() as u64, 100)?;
+        let mut output = Vec::new();
+        assert_eq!(read(&repo, &saved.snapshot, &mut output)?, saved);
+        assert_eq!(output, bytes);
+        assert_eq!(saved.workload, vm);
+        let mut manifest = repo.load_snapshot(&saved.snapshot)?;
+        assert_eq!(manifest.vm, slot);
+        assert_eq!(manifest.files.len(), 1);
+        manifest.meta["native_workload"]["coordinated_storage"]["disks"] = json!(2);
+        assert!(point(&manifest).is_none());
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,8 @@
 export async function testNative({evaluate,check,expect,s,sleep,posted,pageErrors}, serve) {
   const snapshot="20261212-013500_native-"+"a".repeat(40);
   const vmSnapshot="20261212-014500_native-"+"c".repeat(40);
+  const storagePoint="20261212-015500_native-"+"d".repeat(40);
+  let sourceVmid, sourceId, sourceObject;
   const instance="fixture-daemon";
   const object="a".repeat(64);
   const restore=serve(d=>{
@@ -10,6 +12,14 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
     const vmware=d.infrastructure.sources.find(s=>s.platform==="esxi");
     const vm=vmware.objects.find(o=>o.kind==="vm");
     vmware.instance="fixture-vmware-host";
+    const proxmox=d.infrastructure.sources.find(s=>s.platform==="proxmox");
+    const stored=proxmox.objects.find(o=>o.kind==="vm");
+    sourceId=proxmox.id;
+    sourceObject=stored.id;
+    sourceVmid=stored.id.split(":")[1];
+    Object.assign(stored,{identity:"u".repeat(20),state:"running",selection:"coordinated-selection",
+      job_type:"native",job_available:true,backup_type:"native",backup_token:"coordinated-backup",
+      access:{assigned:"native",status:"ready",choices:[{id:"native",label:"Proxmox VE coordinated storage backup"}]}});
     Object.assign(target,{id:object,state:"exited",selection:"native-selection",
       job_type:"native",job_available:true,backup_type:"native",backup_token:"native-backup-token",
       access:{assigned:"native",status:"ready",choices:[{id:"native",label:"Docker native backup"}]}});
@@ -20,7 +30,11 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         name:target.name,source:"retired-source",source_label:"Retired site",object,identity:object,instance,platform:"docker"},
       {snapshot:vmSnapshot,time:"2026-12-12T01:45:00Z",bytes:160_000_000,name:vm.name,source:vmware.id,source_label:vmware.label,
         object:vm.id,identity:vm.identity,instance:vmware.instance,platform:"esxi",consistency:"quiesced",
-        restore:{label:"Recovery folder · Isolated recovery",revision:"vmware-restore-placement"}}
+        restore:{label:"Recovery folder · Isolated recovery",revision:"vmware-restore-placement"}},
+      {snapshot:storagePoint,time:"2026-12-12T01:55:00Z",bytes:33_500_000,name:stored.name,source:proxmox.id,source_label:proxmox.label,
+        object:stored.id,identity:stored.identity,instance:proxmox.instance,platform:"proxmox",consistency:"quiesced",
+        coordinated_storage:{disks:3,drivers:["ceph-rbd","lvm-thin","zfs"]},
+        restore:{label:"Recovery pool on pve-lab",revision:"coordinated-destination"}}
     ];
     const member={source:source.id,object,name:target.name,selection:target.selection};
     const template=d.protection.jobs.find(j=>j.kind==="managed");
@@ -127,6 +141,58 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         JSON.stringify(view));
       expect(action?.kind==="native-recovery" && action.confirm==="recovery-vm" &&
         action.task.snapshot===vmSnapshot && action.task.revision==="vmware-restore-placement",JSON.stringify(action));
+    });
+    await check("coordinated backup dispatches the exact Proxmox VM from Inventory",async()=>{
+      await evaluate('load().then(()=>go("inventory"))');
+      const start=posted.length;
+      await evaluate(`(()=>{
+        ivNavigate(${JSON.stringify(sourceId)});
+        document.querySelector('#iv-detail [data-iv="backup"]').click();
+        $("dlg-ok").click();
+      })()`);
+      const end=Date.now()+2200;
+      while (!posted[start] && Date.now()<end) await sleep(25);
+      const action=posted[start];
+      expect(action?.kind==="inventory-backup" && action.source===sourceId &&
+        action.object===sourceObject && action.selection==="coordinated-backup",JSON.stringify(action));
+    });
+    await check("coordinated VM recovery shows every disk and restores only to a different VMID",async()=>{
+      await evaluate('load().then(()=>go("inventory"))');
+      const start=posted.length;
+      await s("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+      try {
+        const view=await evaluate(`(()=>{
+          $("iv-native").focus();
+          $("iv-native").click();
+          const selector=$("iv-native-point");
+          const keyboard=document.activeElement===selector && selector.labels.length>0;
+          selector.value="${storagePoint}";
+          selector.dispatchEvent(new Event("change"));
+          const facts=$("iv-native-details").innerText;
+          const fit=$("ir-dialog").getBoundingClientRect().width<=innerWidth;
+          $("iv-native-restore").click();
+          $("iv-native-destination").value=${JSON.stringify(sourceVmid)};
+          $("ir-ok").click();
+          const refused=Boolean($("ir-error").textContent);
+          $("iv-native-destination").value="190321";
+          $("ir-ok").click();
+          const isolated=$("dlg-b").innerText.includes("Recovery pool on pve-lab");
+          $("dlg-in").value="190321";
+          $("dlg-in").dispatchEvent(new Event("input"));
+          $("dlg-ok").click();
+          return {keyboard,fit,facts,refused,isolated};
+        })()`);
+        const end=Date.now()+2200;
+        while (!posted[start] && Date.now()<end) await sleep(25);
+        const action=posted[start];
+        expect(view.keyboard && view.fit && view.refused && view.isolated &&
+          view.facts.includes("Coordinated storage snapshots") && view.facts.includes("Guest filesystems quiesced") &&
+          view.facts.includes("Captured disks\n3") && view.facts.includes("Ceph RBD, LVM-thin, ZFS"),JSON.stringify(view));
+        expect(action?.task?.op==="restore" && action.confirm==="190321" &&
+          action.task.snapshot===storagePoint && action.task.revision==="coordinated-destination",JSON.stringify(action));
+      } finally {
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
     });
   } finally {
     restore();

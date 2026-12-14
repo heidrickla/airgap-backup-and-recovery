@@ -1,8 +1,10 @@
 //! PVE snapshots and restore commands operate on native VMIDs and verified guest UIDs.
 pub(in crate::sources) mod replica;
+#[path = "proxmox_storage.rs"]
+mod storage;
 
 use super::{
-    Res, Target,
+    Consistency, CoordinatedStorage, Res, Target,
     wire::{self, Operation, Reply, Stage, Subject},
 };
 use serde::Deserialize;
@@ -46,22 +48,36 @@ pub(super) fn source(target: &Target) -> Res<(&str, Subject)> {
 
 pub(super) fn preflight(target: &Target) -> Res<()> {
     let (alias, subject) = source(target)?;
-    wire::check(alias, subject)
+    if target.coordinated_storage() {
+        wire::check_storage(alias, subject)
+    } else {
+        wire::check(alias, subject)
+    }
 }
 
-pub(super) fn capture(target: &Target, bundle: &Path, stopped: Option<&str>) -> Res<()> {
+pub(super) fn capture(
+    target: &Target,
+    bundle: &Path,
+    stopped: Option<&str>,
+) -> Res<(Consistency, Option<CoordinatedStorage>)> {
     let (alias, subject) = source(target)?;
-    if let Some(owner) = stopped {
+    let capture = if let Some(owner) = stopped {
         wire::capture_stopped(alias, subject, owner, bundle)?;
+        (Consistency::PoweredOff, None)
+    } else if target.coordinated_storage() {
+        let (consistency, storage) = wire::capture_storage(alias, subject, bundle)?;
+        (consistency, Some(storage))
     } else {
         wire::capture(alias, subject, bundle)?;
-    }
+        (Consistency::ProviderSnapshot, None)
+    };
     wire::run(
         wire::provider_command(ZSTD, "4h")
             .args(["-q", "-t"])
             .arg(bundle),
     )
-    .map_err(|_| "Proxmox backup did not return a valid Zstandard stream".into())
+    .map_err(|_| "Proxmox backup did not return a valid Zstandard stream")?;
+    Ok(capture)
 }
 
 pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<String> {
@@ -429,13 +445,37 @@ fn isolated_config(config: &Value) -> Res<Vec<String>> {
     Ok(arguments)
 }
 
+fn receiver_options(extra: &[String]) -> Res<(Option<&str>, Option<&str>, bool)> {
+    let (params, coordinated) = match extra.split_last() {
+        Some((flag, left)) if flag == "--coordinated-storage" => (left, true),
+        _ => (extra, false),
+    };
+    if !params.iter().all(|s| super::super::key(s)) {
+        return Err("Invalid native restore storage or replica bridge".into());
+    }
+    match params {
+        [] => Ok((None, None, coordinated)),
+        [store] => Ok((Some(store), None, coordinated)),
+        [store, bridge] => Ok((Some(store), Some(bridge), coordinated)),
+        _ => Err("Invalid Proxmox native receiver arguments".into()),
+    }
+}
+
 pub(super) fn receive(
     spool: &Path,
-    allowed_storage: Option<&str>,
-    replica_bridge: Option<&str>,
+    extra: &[String],
     op: Operation,
     input: &mut dyn Read,
 ) -> Res<Option<Reply>> {
+    let (allowed_storage, replica_bridge, coordinated) = receiver_options(extra)?;
+    if !coordinated
+        && matches!(
+            op,
+            Operation::CheckStorage { .. } | Operation::CaptureStorage { .. }
+        )
+    {
+        return Err("This Proxmox receiver key has not enabled coordinated storage backup".into());
+    }
     let node = local_node()?;
     match op {
         Operation::Replica {
@@ -461,6 +501,16 @@ pub(super) fn receive(
                 Err(message) => Reply::ReplicaRejected { message },
             };
             Ok(Some(reply))
+        }
+        Operation::CheckStorage { subject } => {
+            wire::no_extra(input)?;
+            storage::check(&bind(&subject, &node, &get)?, &subject)?;
+            Ok(Some(Reply::Ready))
+        }
+        Operation::CaptureStorage { subject } => {
+            wire::no_extra(input)?;
+            storage::capture(spool, &bind(&subject, &node, &get)?, &subject)?;
+            Ok(None)
         }
         Operation::Check { subject } => {
             wire::no_extra(input)?;
@@ -490,6 +540,7 @@ pub(super) fn receive(
         Operation::Capture { subject } => {
             wire::no_extra(input)?;
             let guest = bind(&subject, &node, &get)?;
+            let _lock = storage::lock(spool, &guest)?;
             guest.check(&subject.identity, &get)?;
             wire::run(
                 wire::provider_command(VZDUMP, "4h")
@@ -544,8 +595,41 @@ pub(super) fn receive(
     }
 }
 
+pub(super) fn thaw(args: &[String]) -> Res<()> {
+    storage::thaw_watchdog(args)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coordinated_storage_and_replica_permissions_are_independent() {
+        for (words, expected) in [
+            ("", (None, None, false)),
+            ("--coordinated-storage", (None, None, true)),
+            ("fast", (Some("fast"), None, false)),
+            ("fast --coordinated-storage", (Some("fast"), None, true)),
+            ("fast vmbr1", (Some("fast"), Some("vmbr1"), false)),
+            (
+                "fast vmbr1 --coordinated-storage",
+                (Some("fast"), Some("vmbr1"), true),
+            ),
+        ] {
+            let args: Vec<_> = words.split_whitespace().map(str::to_string).collect();
+            assert_eq!(super::receiver_options(&args).unwrap(), expected);
+        }
+        for words in [
+            "fast vmbr1 unknown",
+            "bad/name",
+            "fast ../bridge",
+            "fast --other",
+            "--coordinated-storage vmbr1",
+            "--coordinated-storage --coordinated-storage",
+        ] {
+            let args: Vec<_> = words.split_whitespace().map(str::to_string).collect();
+            assert!(super::receiver_options(&args).is_err());
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
