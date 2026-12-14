@@ -109,6 +109,8 @@
 .rollup-facts dd { margin:0 }
 .rollup-facts dt { color:var(--dim) }
 
+.workstation-run { display:block }
+
 .workstation-lock-summary {
   display:block;
   color:var(--dim);

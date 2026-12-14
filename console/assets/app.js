@@ -777,7 +777,7 @@ function enginePointRows(p, name = "", now=D?.now) {
     const summary=p.rollup ? workstationRollupFacts(p,now)
       .filter(([label])=>label!=="Inherited from earlier points" && label!=="Roll-up")
       .map(([label,value])=>label==="Referenced packs" ? value+" referenced" : label+" "+value).join(" · ") : "";
-    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${p.time==null?"Unknown":esc(retentionDate(p.time))} <span class="calm">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span>${
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m">${p.time==null?"Unknown":esc(retentionDate(p.time))} <span class="calm workstation-run">${esc(p.snapshot)}</span></td><td colspan="6"><span class="tag t">Offsite committed</span>${
       summary ? ` <span class="tag t">Verified roll-up</span><small class="workstation-lock-summary">${esc(summary)}</small>` : ""
     }</td></tr>`;
   }
