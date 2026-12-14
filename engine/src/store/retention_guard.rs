@@ -1,10 +1,16 @@
 //! Prove the surviving recovery points share a complete store before pruning any manifest.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    os::unix::fs::FileExt,
+};
 
 use serde::Serialize;
 
-use super::{Blocked, GcPacks, GcReport, Repo, crypto::to_hex, retention, snapshot::split_name};
+use super::{
+    Blocked, GcPacks, GcReport, Repo, authenticate_chunk, crypto::to_hex, retention,
+    snapshot::split_name,
+};
 use crate::{
     hash::Id,
     util::{Res, log, rfc3339, unix_now},
@@ -73,6 +79,7 @@ struct Plan {
     survivors: Vec<String>,
     live: HashSet<Id>,
     pinned: HashSet<Id>,
+    shared_with_expiring: Vec<Id>,
     rollup: Rollup,
 }
 
@@ -162,9 +169,13 @@ impl Plan {
             survivors.push(name);
         }
 
+        let shared_with_expiring: Vec<_> = expired_chunks
+            .into_iter()
+            .filter(|id| live.contains(id))
+            .collect();
         let rollup = Rollup {
             obsolete_points: obsolete.len(),
-            shared_chunks_kept: live.intersection(&expired_chunks).count(),
+            shared_chunks_kept: shared_with_expiring.len(),
             authenticated_pack_indexes: verified_packs.len(),
         };
         Ok(Self {
@@ -174,6 +185,7 @@ impl Plan {
             survivors,
             live,
             pinned,
+            shared_with_expiring,
             rollup,
         })
     }
@@ -202,6 +214,52 @@ impl Plan {
                     repo.read_chunk(id)
                         .map_err(|e| self.unreadable_chunk(repo, id, &e))?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_shared(&mut self, repo: &Repo, packs: &GcPacks) -> Result<(), Pause> {
+        // Duplicate settlement and the rewrite preflight already verified their payloads.
+        self.shared_with_expiring.retain(|id| {
+            !repo.copies.contains_key(id)
+                && packs
+                    .rewrite
+                    .binary_search_by_key(&repo.index[id].pack, |(pack, _)| *pack)
+                    .is_err()
+        });
+        self.shared_with_expiring.sort_unstable_by_key(|id| {
+            let loc = repo.index[id];
+            (loc.pack, loc.offset)
+        });
+        let mut sealed = Vec::new();
+        for ids in self
+            .shared_with_expiring
+            .chunk_by(|a, b| repo.index[a].pack == repo.index[b].pack)
+        {
+            let pack = &repo.packs[repo.index[&ids[0]].pack];
+            let file = repo
+                .open_pack(&pack.path)
+                .map_err(|e| self.unreadable_chunk(repo, &ids[0], &e))?;
+            for id in ids {
+                let loc = repo.index[id];
+                let len = loc.sealed_len as usize;
+                let mut verify = || -> Res<()> {
+                    if len > sealed.len() {
+                        sealed
+                            .try_reserve_exact(len - sealed.len())
+                            .map_err(|e| e.to_string())?;
+                        sealed.resize(len, 0);
+                    }
+                    let bytes = &mut sealed[..len];
+                    file.read_exact_at(bytes, loc.offset)
+                        .map_err(|e| e.to_string())?;
+                    authenticate_chunk(&repo.keys, id, loc.plain_len, bytes)?;
+                    Ok(())
+                };
+                verify().map_err(|e| {
+                    self.unreadable_chunk(repo, id, &format!("pack {}: {e}", pack.name))
+                })?;
             }
         }
         Ok(())
@@ -272,7 +330,7 @@ impl Repo {
         pending: &[String],
         policy: Option<retention::Policy>,
     ) -> Res<RetentionReport> {
-        let plan = match Plan::build(self, mounted, pending, policy) {
+        let mut plan = match Plan::build(self, mounted, pending, policy) {
             Ok(plan) => plan,
             Err(pause) => return Ok(pause.report()),
         };
@@ -281,7 +339,10 @@ impl Repo {
             Ok(packs) => packs,
             Err((id, error)) => return Ok(plan.unreadable_chunk(self, &id, &error).report()),
         };
-        if let Err(pause) = plan.verify_rewrites(self, &packs) {
+        if let Err(pause) = plan
+            .verify_rewrites(self, &packs)
+            .and_then(|()| plan.verify_shared(self, &packs))
+        {
             return Ok(pause.report());
         }
 

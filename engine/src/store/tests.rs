@@ -579,6 +579,160 @@ fn gc_sweeps_old_tmp_files_only() {
     assert!(fresh.exists());
 }
 
+#[test]
+fn retention_authenticates_shared_payloads_in_unchanged_and_pinned_packs() {
+    use std::os::unix::fs::FileExt;
+
+    for pinned in [false, true] {
+        let t = TempDir::new(if pinned {
+            "retention-pinned"
+        } else {
+            "retention-unchanged"
+        });
+        let mut repo = small_repo(&t);
+        let shared = pseudo_random(170, 24 * 1024);
+        let expired_only = pseudo_random(171, 24 * 1024);
+        // Store the kept data in its own, fully live pack.
+        let kept = backup(
+            &mut repo,
+            "vm",
+            "20261116-020000",
+            &[("shared.raw", &shared)],
+        );
+        let old = backup(
+            &mut repo,
+            "vm",
+            "20261116-010000",
+            &[("shared.raw", &shared), ("old.raw", &expired_only)],
+        );
+        assert_eq!(old.files[0].chunks, kept.files[0].chunks);
+        let id = kept.files[0].chunks[0].0;
+        let loc = repo.index[&id];
+        assert!(!repo.copies.contains_key(&id));
+        let live: HashSet<_> = kept.files[0].chunks.iter().map(|(id, _)| *id).collect();
+        let held_chunks = if pinned { live.clone() } else { HashSet::new() };
+        let mounted = if pinned {
+            vec![kept.name()]
+        } else {
+            Vec::new()
+        };
+        let candidate = repo
+            .plan_gc(&live, &held_chunks, &mut GcReport::default())
+            .unwrap();
+        assert!(!candidate.rewrite.iter().any(|(pack, _)| *pack == loc.pack));
+        assert!(!candidate.dead.is_empty());
+
+        let pack = &repo.packs[loc.pack];
+        let path = pack.path.clone();
+        let index = repo.read_pack_index(&path, &pack.name).unwrap();
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let offset = loc.offset + crypto::NONCE as u64;
+        let mut original = [0];
+        file.read_exact_at(&mut original, offset).unwrap();
+        file.write_all_at(&[original[0] ^ 1], offset).unwrap();
+        assert_eq!(repo.read_pack_index(&path, &pack.name).unwrap(), index);
+        assert!(restore(&repo, &kept.name(), "shared.raw").is_err());
+
+        let snapshots = repo.list_snapshots().unwrap();
+        let packs: Vec<_> = repo.packs.iter().map(|pack| pack.path.clone()).collect();
+        let held = repo.retain_and_collect(&mounted, &[]).unwrap();
+        let report = serde_json::to_value(&held).unwrap();
+        assert_eq!(
+            held.gc
+                .blocked
+                .as_ref()
+                .map(|error| error.snapshot.as_str()),
+            Some(kept.name().as_str()),
+            "{report}"
+        );
+        assert!(
+            held.gc
+                .blocked
+                .unwrap()
+                .error
+                .contains("cannot be preserved")
+        );
+        assert_eq!(report["deleted"], serde_json::json!([]));
+        assert!(report["rollup"].is_null());
+        assert_eq!(held.gc.packs_deleted, 0);
+        assert_eq!(held.gc.packs_written, 0);
+        assert_eq!(reopen(&t).list_snapshots().unwrap(), snapshots);
+        assert!(packs.iter().all(|path| path.is_file()));
+
+        file.write_all_at(&original, offset).unwrap();
+        let repaired = reopen(&t);
+        assert_eq!(
+            restore(&repaired, &old.name(), "shared.raw").unwrap(),
+            shared
+        );
+        assert_eq!(
+            restore(&repaired, &old.name(), "old.raw").unwrap(),
+            expired_only
+        );
+        let retry = repo.retain_and_collect(&mounted, &[]).unwrap();
+        assert!(
+            retry.gc.blocked.is_none() && retry.gc.deferred.is_none(),
+            "{:?}",
+            retry.gc
+        );
+        assert_eq!(
+            serde_json::to_value(retry).unwrap()["deleted"],
+            serde_json::json!([old.name()])
+        );
+        let fresh = reopen(&t);
+        assert_eq!(fresh.list_snapshots().unwrap(), [kept.name()]);
+        assert_eq!(restore(&fresh, &kept.name(), "shared.raw").unwrap(), shared);
+        assert!(fresh.verify().errors.is_empty());
+        assert!(path.is_file());
+    }
+}
+
+#[test]
+fn retention_payload_check_skips_unrelated_live_packs() {
+    use std::os::unix::fs::FileExt;
+
+    let t = TempDir::new("retention-unrelated");
+    let mut repo = small_repo(&t);
+    let shared = pseudo_random(173, 24 * 1024);
+    let kept = backup(&mut repo, "vm", "20261116-020000", &[("disk.raw", &shared)]);
+    let other = backup(
+        &mut repo,
+        "other",
+        "20261116-010000",
+        &[("disk.raw", &pseudo_random(172, 24 * 1024))],
+    );
+    let loc = repo.index[&other.files[0].chunks[0].0];
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&repo.packs[loc.pack].path)
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, loc.offset).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], loc.offset).unwrap();
+    assert!(restore(&repo, &other.name(), "disk.raw").is_err());
+
+    let no_expiry = repo.retain_and_collect(&[], &[]).unwrap();
+    assert!(no_expiry.gc.blocked.is_none());
+    assert_eq!(
+        serde_json::to_value(no_expiry).unwrap()["rollup"]["obsolete_points"],
+        0
+    );
+    let old = backup(&mut repo, "vm", "20261116-010000", &[("disk.raw", &shared)]);
+    let expiry = repo.retain_and_collect(&[], &[]).unwrap();
+    assert!(expiry.gc.blocked.is_none());
+    assert_eq!(
+        serde_json::to_value(expiry).unwrap()["deleted"],
+        serde_json::json!([old.name()])
+    );
+    assert_eq!(repo.list_snapshots().unwrap(), [other.name(), kept.name()]);
+    assert_eq!(restore(&repo, &kept.name(), "disk.raw").unwrap(), shared);
+}
+
 /// A mount keeps reading through the index it loaded while GC runs: every pack holding a chunk
 /// of a mounted snapshot is pinned, neither deleted nor rewritten. Packs no mount needs still go.
 #[test]
