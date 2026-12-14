@@ -53,6 +53,32 @@
   overscroll-behavior: contain;
 }
 
+#rp-details {
+  overflow-wrap: anywhere;
+}
+
+#rp-details details {
+  margin-block-start: 12px;
+}
+
+#rp-details ul {
+  margin-block: 6px 0;
+  padding-inline-start: 1.25em;
+}
+
+#rp-details li + li {
+  margin-block-start: 6px;
+}
+
+#rp-details [data-rp-drill] {
+  display: block;
+  margin-block-start: 6px;
+}
+
+#rp-destination-hint {
+  margin-block: 5px 0;
+}
+
 @media (max-width: 1210px) {
   .iv-shell:not([data-detail]) > .iv-detail,
   .iv-shell[data-detail] > .iv-main {
@@ -93,8 +119,15 @@
   #iv-point,
   #iv-rollup-days,
   #iv-scope-select,
+  #rp-add,
+  #rp-details :is(button,summary),
+  #ir-fields :is(input,select)[id^="rp-"],
   .iv-toolbar input,
   .iv-toolbar select {
     min-block-size: 44px;
+  }
+
+  #rp-details summary {
+    align-content: center;
   }
 }
