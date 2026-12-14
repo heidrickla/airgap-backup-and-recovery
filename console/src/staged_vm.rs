@@ -361,7 +361,10 @@ fn self_contained(text: &str, name: &str, capacity: u64) -> bool {
             let valid = match key {
                 "version" => value == "1",
                 "encoding" => quoted(),
-                "CID" => value.len() == 8 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+                // qemu-img emits the 32-bit CID without leading zeroes.
+                "CID" => {
+                    (1..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+                }
                 "parentCID" => value == "ffffffff",
                 "createType" => value == "\"streamOptimized\"",
                 k => {
@@ -681,6 +684,22 @@ mod tests {
         image[512..512 + desc.len()].copy_from_slice(desc.as_bytes());
         fs::write(path, image).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn qemu_content_ids_can_omit_leading_zeroes_but_must_fit_u32() {
+        let check = |cid: &str| {
+            let descriptor = format!(
+                "version=1\nCID={cid}\nparentCID=ffffffff\ncreateType=\"streamOptimized\"\nRW 128 SPARSE \"{DISK}\"\n"
+            );
+            self_contained(&descriptor, DISK, 128)
+        };
+        for id in ["0", "ca25c34", "00000001", "FFabcdeF"] {
+            assert!(check(id), "{id}");
+        }
+        for id in ["", "0x123", "-1", "+1", "xyz", "000000000", "123456789"] {
+            assert!(!check(id), "{id}");
+        }
     }
 
     #[test]
