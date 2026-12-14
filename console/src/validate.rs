@@ -485,6 +485,11 @@ impl Action {
                     Task::Check { .. } => "check",
                     Task::Scrub { .. } => "scrub",
                     Task::Restore { .. } => "restore",
+                    Task::Rollup { run, days, .. } => {
+                        return format!(
+                            "request workstation roll-up for {source} point {run} with {days} days from capture"
+                        );
+                    }
                 };
                 format!("request workstation {op} for {source}")
             }

@@ -88,7 +88,7 @@ fn main() -> ExitCode {
         Some("guest-stop") => engine_act::guest_stop(args.get(2)),
         _ => {
             eprintln!(
-                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | portable keygen|export|preview|prepare | guest-serve <instance> | guest-stop <instance>"
+                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|observe-rollup|receive | portable keygen|export|preview|prepare | guest-serve <instance> | guest-stop <instance>"
             );
             ExitCode::from(2)
         }

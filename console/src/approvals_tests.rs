@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn one_time_workstation_backup_preserves_existing_approval_categories() {
+fn workstation_rollup_uses_retention_approval_and_preserves_existing_categories() {
     use crate::workstation_ops::Task;
     let operation = |task| Action::Workstation {
         source: "synthetic".into(),
@@ -15,6 +15,14 @@ fn one_time_workstation_backup_preserves_existing_approval_categories() {
             confirmation: after.into()
         })),
         None
+    );
+    assert_eq!(
+        category(&operation(Task::Rollup {
+            run: after.into(),
+            days: 365,
+            confirmation: after.into(),
+        })),
+        Some(Category::Retention)
     );
     assert_eq!(
         category(&operation(Task::Restore {

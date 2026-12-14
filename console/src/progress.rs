@@ -4,6 +4,7 @@ use crate::act::ActResult;
 use crate::model::{JobRuns, Run};
 use crate::serve::api::UnitInfo;
 use crate::timefmt::now;
+use crate::workstation_ops::{self, valid_run};
 use crate::workstation_progress::{JOURNAL_PREFIX, Phase as WorkPhase, Progress};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -44,6 +45,8 @@ const HISTORY_S: i64 = 30 * 86_400;
 const MAX_POINTS: usize = 12;
 const COMMIT_PREFIX: &str = "tree backup committed: ";
 const REQUEST_RECEIPT_PREFIX: &str = "tree backup receipt: ";
+const ROLLUP_PREFIX: &str = "tree rollup verified: ";
+const WORKSTATION_BACKUP_SERVICE: &str = "airgap-engine-tree-backup.service";
 const MAX_REQUEST_RECEIPTS: usize = 4;
 
 fn is_false(value: &bool) -> bool {
@@ -104,6 +107,10 @@ struct Report {
     request_receipts: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     full_requests: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    rollup_requests: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    rollup_busy: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receipts: Vec<RequestReceipt>,
 }
@@ -113,6 +120,33 @@ struct Report {
 struct CommittedPoint {
     run: String,
     time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollup: Option<Rollup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Rollup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    packs: u64,
+    bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_bytes: Option<u64>,
+    until: u64,
+    pack_until: u64,
+}
+
+impl Rollup {
+    fn valid_for(&self, run: &str) -> bool {
+        self.run.as_deref().is_none_or(|reported| reported == run)
+            && self.until > 0
+            && self.pack_until >= self.until
+            && self.inherited.is_none_or(|count| count <= self.packs)
+            && self.inherited_bytes.is_none_or(|bytes| bytes <= self.bytes)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -348,36 +382,41 @@ fn report_for(state_dir: &str, key: &str) -> Option<Report> {
         .and_then(|f| read_report(f).ok())
 }
 
-pub fn host_status(key: &str, t: i64) -> serde_json::Value {
-    let Some(mut r) = report_for(crate::paths::BACKUP_PROGRESS, key) else {
-        return serde_json::Value::Null;
-    };
-    r.committed_points
-        .retain(|p| (t.saturating_sub(HISTORY_S)..=t).contains(&p.time));
-    r.committed_points
-        .sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
+fn reported_points(
+    mut points: Vec<CommittedPoint>,
+    receipts: &[RequestReceipt],
+    t: i64,
+) -> Vec<CommittedPoint> {
+    let window = t.saturating_sub(HISTORY_S)..=t;
+    points.retain(|p| window.contains(&p.time));
+    points.sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
     let mut seen = std::collections::HashSet::new();
-    r.committed_points.retain(|p| seen.insert(p.run.clone()));
-    for receipt in &r.receipts {
-        if (t.saturating_sub(HISTORY_S)..=t).contains(&receipt.time)
-            && seen.insert(receipt.run.clone())
-        {
-            r.committed_points.push(CommittedPoint {
+    points.retain(|p| seen.insert(p.run.clone()));
+    for receipt in receipts {
+        if window.contains(&receipt.time) && seen.insert(receipt.run.clone()) {
+            points.push(CommittedPoint {
                 run: receipt.run.clone(),
                 time: receipt.time,
+                rollup: None,
             });
         }
     }
-    r.committed_points
-        .sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
-    r.committed_points.truncate(MAX_POINTS);
-    let full_after = r
-        .full_requests
-        .then(|| latest_commit(&r.committed_points))
-        .flatten();
-    serde_json::json!({"observed_at":r.observed_at,"fresh":fresh(t,r.observed_at),"busy":r.job.is_some(),
-        "points":r.committed_points,"request_receipts":r.request_receipts,"receipts":r.receipts,
-        "full_requests":r.full_requests,"full_after":full_after})
+    points.sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
+    points.truncate(MAX_POINTS);
+    points
+}
+
+fn host_report(r: Report, t: i64) -> serde_json::Value {
+    let points = reported_points(r.committed_points, &r.receipts, t);
+    let full_after = r.full_requests.then(|| latest_commit(&points)).flatten();
+    serde_json::json!({"observed_at":r.observed_at,"fresh":fresh(t,r.observed_at),"busy":r.job.is_some() || r.rollup_busy,
+        "points":points,"request_receipts":r.request_receipts,"receipts":r.receipts,
+        "full_requests":r.full_requests,"full_after":full_after,"rollup_requests":r.rollup_requests})
+}
+
+pub fn host_status(key: &str, t: i64) -> serde_json::Value {
+    report_for(crate::paths::BACKUP_PROGRESS, key)
+        .map_or(serde_json::Value::Null, |r| host_report(r, t))
 }
 
 fn latest_commit(points: &[CommittedPoint]) -> Option<&str> {
@@ -385,8 +424,16 @@ fn latest_commit(points: &[CommittedPoint]) -> Option<&str> {
 }
 
 pub(crate) fn latest_workstation_commit() -> Option<String> {
-    let report = observe(&["airgap-engine-tree-backup.service".into()]).ok()?;
+    let report = observe(&[WORKSTATION_BACKUP_SERVICE.into()], false).ok()?;
     latest_commit(&report.committed_points).map(str::to_owned)
+}
+
+pub(crate) fn workstation_commit_known(run: &str) -> bool {
+    observe(&[WORKSTATION_BACKUP_SERVICE.into()], false).is_ok_and(|r| {
+        reported_points(r.committed_points, &r.receipts, r.observed_at)
+            .iter()
+            .any(|point| point.run == run)
+    })
 }
 
 fn fresh(t: i64, observed_at: i64) -> bool {
@@ -416,10 +463,14 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
         return Err("invalid workstation progress sample".into());
     }
     if report.committed_points.len() > MAX_POINTS
-        || report
-            .committed_points
-            .iter()
-            .any(|point| !valid_run(&point.run) || !(1..=report.observed_at).contains(&point.time))
+        || report.committed_points.iter().any(|point| {
+            !valid_run(&point.run)
+                || !(1..=report.observed_at).contains(&point.time)
+                || point
+                    .rollup
+                    .as_ref()
+                    .is_some_and(|proof| !proof.valid_for(&point.run))
+        })
     {
         return Err("invalid workstation recovery point".into());
     }
@@ -433,20 +484,6 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
         return Err("invalid workstation request receipts".into());
     }
     Ok(report)
-}
-
-fn valid_run(run: &str) -> bool {
-    let mut parts = run.split('-');
-    let digits = |part: &str, n| part.len() == n && part.bytes().all(|b| b.is_ascii_digit());
-    parts.next().is_some_and(|part| digits(part, 8))
-        && parts.next().is_some_and(|part| digits(part, 6))
-        && parts.next().is_some_and(|part| {
-            part.len() == 8
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        && parts.next().is_none()
 }
 
 // An indexed slice match also finds request instances after they unload. Expanding
@@ -465,57 +502,129 @@ fn commit_matches(services: &[String], request_slices: &[String]) -> Vec<String>
     filters
 }
 
+#[derive(Deserialize)]
+struct PointLine<'a> {
+    #[serde(rename = "_SYSTEMD_UNIT")]
+    unit: &'a str,
+    #[serde(rename = "_SYSTEMD_SLICE")]
+    slice: Option<&'a str>,
+    #[serde(rename = "_UID")]
+    uid: &'a str,
+    #[serde(rename = "MESSAGE")]
+    message: String,
+    #[serde(rename = "__REALTIME_TIMESTAMP")]
+    timestamp: &'a str,
+}
+
+impl<'a> PointLine<'a> {
+    fn root(line: &'a str) -> Option<Self> {
+        if line.len() as u64 > MAX_REPORT {
+            return None;
+        }
+        let line: Self = serde_json::from_str(line).ok()?;
+        (line.uid == "0").then_some(line)
+    }
+
+    fn backup_unit(&self, services: &[String], requests: bool) -> bool {
+        services.iter().any(|unit| unit == self.unit)
+            || requests && workstation_ops::backup_request_id(self.unit).is_some()
+    }
+
+    fn run_after_baseline(&self, run: &str) -> bool {
+        workstation_ops::full_request_baseline(self.unit).is_none_or(|after| run > after)
+    }
+}
+
 fn journal_point(line: &str, services: &[String], requests: bool) -> Option<CommittedPoint> {
-    #[derive(Deserialize)]
-    struct CommitLine<'a> {
-        #[serde(rename = "_SYSTEMD_UNIT")]
-        unit: &'a str,
-        #[serde(rename = "_UID")]
-        uid: &'a str,
-        #[serde(rename = "MESSAGE")]
-        message: &'a str,
-        #[serde(rename = "__REALTIME_TIMESTAMP")]
-        timestamp: &'a str,
-    }
-    let line: CommitLine = serde_json::from_str(line).ok()?;
-    if line.uid != "0"
-        || !(services.iter().any(|unit| unit == line.unit)
-            || requests && crate::workstation_ops::backup_request_id(line.unit).is_some())
-    {
-        return None;
-    }
+    let line = PointLine::root(line)?;
     let run = line.message.strip_prefix(COMMIT_PREFIX)?;
-    if crate::workstation_ops::full_request_baseline(line.unit).is_some_and(|after| run <= after) {
-        return None;
-    }
     let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
-    (time > 0 && valid_run(run)).then(|| CommittedPoint {
+    (time > 0
+        && valid_run(run)
+        && workstation_ops::rollup_unit_run(line.unit).is_none()
+        && line.backup_unit(services, requests)
+        && line.run_after_baseline(run))
+    .then(|| CommittedPoint {
         run: run.into(),
         time,
+        rollup: None,
     })
 }
 
+fn journal_rollup(line: &str, services: &[String], requests: bool, t: i64) -> Option<Rollup> {
+    let line = PointLine::root(line)?;
+    let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
+    if !(t.saturating_sub(HISTORY_S).max(1)..=t).contains(&time) {
+        return None;
+    }
+    let proof: Rollup = serde_json::from_str(line.message.strip_prefix(ROLLUP_PREFIX)?).ok()?;
+    let run = proof.run.as_deref()?;
+    let trusted = match workstation_ops::rollup_unit_run(line.unit) {
+        Some(expected) => run == expected && line.slice == Some(workstation_ops::ROLLUP_SLICE),
+        None => line.backup_unit(services, requests) && line.run_after_baseline(run),
+    };
+    (trusted && valid_run(run) && proof.valid_for(run)).then_some(proof)
+}
+
+fn attach_rollups(points: &mut [CommittedPoint], latest_first: impl Iterator<Item = Rollup>) {
+    for mut proof in latest_first {
+        if let Some(point) = points.iter_mut().find(|point| {
+            point.rollup.is_none() && proof.run.as_deref() == Some(point.run.as_str())
+        }) {
+            proof.run = None;
+            point.rollup = Some(proof);
+        }
+    }
+}
+
+fn report_rollups(points: &mut [CommittedPoint], services: &[String], slices: &[String], t: i64) {
+    if points.is_empty() {
+        return;
+    }
+    let mut rollup_slices = slices.to_vec();
+    rollup_slices.push(workstation_ops::ROLLUP_SLICE.into());
+    let args = [
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_SLICE,__REALTIME_TIMESTAMP",
+        "--lines=64",
+        "--since=-30days",
+        "--reverse",
+        "--grep",
+        "^tree rollup verified: ",
+    ];
+    if let Some(output) =
+        workstation_ops::journal_output(&args, &commit_matches(services, &rollup_slices))
+        && let Ok(journal) = std::str::from_utf8(&output)
+    {
+        attach_rollups(
+            points,
+            journal
+                .lines()
+                .take(64)
+                .filter_map(|line| journal_rollup(line, services, !slices.is_empty(), t)),
+        );
+    }
+}
+
 fn committed_points(services: &[String], request_slices: &[String]) -> Option<Vec<CommittedPoint>> {
-    let output = crate::sys::cmd("journalctl")
-        .ok()?
-        .args([
-            "--quiet",
-            "--no-pager",
-            "--output=json",
-            "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,__REALTIME_TIMESTAMP",
-            "--lines=12",
-            "--since=-30days",
-            "--grep",
-            &format!("^{COMMIT_PREFIX}"),
-        ])
-        .args(commit_matches(services, request_slices))
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() as u64 > MAX_REPORT * MAX_POINTS as u64 {
+    let args = [
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,__REALTIME_TIMESTAMP",
+        "--lines=12",
+        "--since=-30days",
+        "--grep",
+        &format!("^{COMMIT_PREFIX}"),
+    ];
+    let output = workstation_ops::journal_output(&args, &commit_matches(services, request_slices))?;
+    if output.len() as u64 > MAX_REPORT * MAX_POINTS as u64 {
         return None;
     }
     Some(
-        std::str::from_utf8(&output.stdout)
+        std::str::from_utf8(&output)
             .ok()?
             .lines()
             .filter_map(|line| journal_point(line, services, !request_slices.is_empty()))
@@ -570,19 +679,29 @@ fn request_receipts(t: i64, slices: &[String]) -> Vec<RequestReceipt> {
     if slices.is_empty() {
         return Vec::new();
     }
-    let output = crate::sys::cmd("journalctl")
-        .and_then(|mut cmd| cmd.args([
-            "--quiet", "--no-pager", "--output=json",
-            "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,__REALTIME_TIMESTAMP",
-            "--since=-2days", "--lines=12", "--reverse",
-            "--grep", "^tree backup receipt: ", "_UID=0",
-        ]).args(slices.iter().map(|slice| format!("_SYSTEMD_SLICE={slice}"))).output().map_err(|e| e.to_string()))
-        .ok();
-    let Some(output) = output.filter(|o| o.status.success() && o.stdout.len() <= 64 * 1024) else {
+    let args = [
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,__REALTIME_TIMESTAMP",
+        "--since=-2days",
+        "--lines=12",
+        "--reverse",
+        "--grep",
+        "^tree backup receipt: ",
+        "_UID=0",
+    ];
+    let matches: Vec<_> = slices
+        .iter()
+        .map(|slice| format!("_SYSTEMD_SLICE={slice}"))
+        .collect();
+    let Some(output) =
+        workstation_ops::journal_output(&args, &matches).filter(|o| o.len() <= 64 * 1024)
+    else {
         return Vec::new();
     };
     let mut rows = std::collections::BTreeMap::new();
-    for row in String::from_utf8_lossy(&output.stdout)
+    for row in String::from_utf8_lossy(&output)
         .lines()
         .filter_map(|line| journal_receipt(line, t))
     {
@@ -741,7 +860,7 @@ fn disk_activity(group: &str) -> Option<(u64, u64)> {
     io_totals(&fs::read_to_string(path).ok()?)
 }
 
-fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
+fn observe(services: &[String], rollup: bool) -> Result<Report, Box<dyn std::error::Error>> {
     if services.is_empty()
         || services
             .iter()
@@ -828,17 +947,25 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
             break;
         }
     }
+    let receipts = request_receipts(t, &request_slices);
+    let mut committed_points: Vec<_> = committed_points(&services, &request_slices)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|point| point.time <= t)
+        .collect();
+    if rollup {
+        committed_points = reported_points(committed_points, &receipts, t);
+        report_rollups(&mut committed_points, &services, &request_slices, t);
+    }
     Ok(Report {
         observed_at: t,
         job,
-        committed_points: committed_points(&services, &request_slices)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|point| point.time <= t)
-            .collect(),
+        committed_points,
         request_receipts: request_receipts_enabled,
         full_requests: full_slice.is_some(),
-        receipts: request_receipts(t, &request_slices),
+        rollup_requests: rollup && workstation_ops::rollup_supported(),
+        rollup_busy: rollup && workstation_ops::rollup_busy(),
+        receipts,
     })
 }
 
@@ -847,6 +974,15 @@ fn encode_report(mut report: Report) -> Result<String, Box<dyn std::error::Error
         let text = serde_json::to_string(&report)?;
         if (text.len() as u64) < MAX_REPORT {
             return Ok(text);
+        }
+        if let Some(oldest) = report
+            .committed_points
+            .iter_mut()
+            .filter(|point| point.rollup.is_some())
+            .min_by_key(|point| point.time)
+        {
+            oldest.rollup = None;
+            continue;
         }
         if report.committed_points.pop().is_none() && report.receipts.pop().is_none() {
             return Err("backup progress exceeds the status report budget".into());
@@ -876,12 +1012,17 @@ fn receive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn command(args: &[String]) -> ExitCode {
     let result: Result<(), Box<dyn std::error::Error>> = match args {
-        [verb, services @ ..] if verb == "observe" => observe(services).and_then(|report| {
-            writeln!(io::stdout().lock(), "{}", encode_report(report)?)?;
-            Ok(())
-        }),
+        [verb, services @ ..] if matches!(verb.as_str(), "observe" | "observe-rollup") => {
+            observe(services, verb == "observe-rollup").and_then(|report| {
+                writeln!(io::stdout().lock(), "{}", encode_report(report)?)?;
+                Ok(())
+            })
+        }
         [verb, path] if verb == "receive" => receive(Path::new(path)),
-        _ => Err("usage: airgap-console backup-progress observe UNIT... | receive FILE".into()),
+        _ => Err(
+            "usage: airgap-console backup-progress observe|observe-rollup UNIT... | receive FILE"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -951,6 +1092,147 @@ mod tests {
     }
 
     #[test]
+    fn rollup_evidence_requires_root_a_matching_unit_and_a_bounded_proof() {
+        let run = "20261214-025518-9a99f06b";
+        let answer = serde_json::json!({
+            "run":run, "packs":143, "bytes":111111, "inherited":57,
+            "inherited_bytes":8888, "until":1798880103u64, "pack_until":1799484903u64,
+        });
+        let backup = [WORKSTATION_BACKUP_SERVICE.into()];
+        let scheduled = |unit: &str, uid: &str, slice: &str, proof: &serde_json::Value| {
+            serde_json::json!({
+                "_SYSTEMD_UNIT":unit, "_UID":uid, "_SYSTEMD_SLICE":slice,
+                "__REALTIME_TIMESTAMP":"1797280001000000", "MESSAGE":format!("{ROLLUP_PREFIX}{proof}"),
+            }).to_string()
+        };
+        let read = |line: &str| journal_rollup(line, &backup, true, 1797280001);
+        let normal = scheduled(WORKSTATION_BACKUP_SERVICE, "0", "system.slice", &answer);
+        assert_eq!(read(&normal).unwrap().inherited, Some(57));
+        let request = "airgap-workstation-request@20261214T025000-abcdef.service";
+        let independent =
+            "airgap-workstation-full@20261214T025000-abcdef.20261213-010203-abcdef12.service";
+        for unit in [request, independent] {
+            assert!(read(&scheduled(unit, "0", "workstation.slice", &answer)).is_some());
+        }
+        let manual = format!("airgap-workstation-rollup-20261214T025000-abcdef.{run}.service");
+        let mut recheck = answer.clone();
+        recheck.as_object_mut().unwrap().remove("inherited");
+        recheck.as_object_mut().unwrap().remove("inherited_bytes");
+        assert_eq!(
+            read(&scheduled(
+                &manual,
+                "0",
+                workstation_ops::ROLLUP_SLICE,
+                &recheck
+            ))
+            .unwrap()
+            .inherited,
+            None
+        );
+        assert!(journal_point(&normal, &backup, true).is_none());
+        for (unit, uid, slice) in [
+            (WORKSTATION_BACKUP_SERVICE, "1000", "system.slice"),
+            ("other.service", "0", workstation_ops::ROLLUP_SLICE),
+            (&manual, "0", "other.slice"),
+            (
+                "airgap-workstation-rollup-20261214T025000-abcdef.20261213-010203-abcdef12.service",
+                "0",
+                workstation_ops::ROLLUP_SLICE,
+            ),
+            (
+                "airgap-workstation-full@20261214T025000-abcdef.20261214-025518-9a99f06b.service",
+                "0",
+                "workstation.slice",
+            ),
+        ] {
+            assert!(
+                read(&scheduled(unit, uid, slice, &answer)).is_none(),
+                "{unit}"
+            );
+        }
+        for (field, value) in [
+            ("run", serde_json::json!("../point")),
+            ("run", serde_json::Value::Null),
+            ("packs", serde_json::json!(-1)),
+            ("inherited", serde_json::json!(144)),
+            ("inherited_bytes", serde_json::json!(111112)),
+            ("pack_until", serde_json::json!(0)),
+            ("unexpected", serde_json::json!(true)),
+        ] {
+            let mut invalid = answer.clone();
+            invalid[field] = value;
+            assert!(
+                read(&scheduled(
+                    WORKSTATION_BACKUP_SERVICE,
+                    "0",
+                    "system.slice",
+                    &invalid
+                ))
+                .is_none(),
+                "{field}"
+            );
+        }
+        assert!(read(&(normal.clone() + &" ".repeat(MAX_REPORT as usize))).is_none());
+        assert!(journal_rollup(&normal, &backup, true, 1797280000).is_none());
+    }
+
+    #[test]
+    fn rollup_updates_only_its_committed_point_and_preserves_capture_time() {
+        let run = "20261214-025518-9a99f06b";
+        let newer = "20261214-025618-9a99f06c";
+        let show = 1797280001;
+        let capture = show - 200;
+        let report = serde_json::json!({
+            "observed_at":show, "job":null, "rollup_requests":true, "rollup_busy":true, "full_requests":true,
+            "committed_points":[{"run":run,"time":capture},{"run":newer,"time":capture+100}],
+        });
+        let mut report = read_report(report.to_string().as_bytes()).unwrap();
+        let proof = |run: &str, until| Rollup {
+            run: Some(run.into()),
+            packs: 10,
+            bytes: 100,
+            inherited: None,
+            inherited_bytes: None,
+            until,
+            pack_until: until + 10,
+        };
+        attach_rollups(
+            &mut report.committed_points,
+            [
+                proof("20261214-025718-9a99f06d", 1799290000),
+                proof(run, 1799290000),
+                proof(run, 1798890000),
+            ]
+            .into_iter(),
+        );
+        let encoded = encode_report(report).unwrap();
+        let status = host_report(read_report(encoded.as_bytes()).unwrap(), show);
+        assert_eq!(status["rollup_requests"], true);
+        assert_eq!(status["busy"], true);
+        assert_eq!(status["full_after"], newer);
+        assert_eq!(status["points"].as_array().unwrap().len(), 2);
+        assert_eq!(status["points"][0]["run"], newer);
+        assert!(status["points"][0].get("rollup").is_none());
+        assert_eq!(status["points"][1]["run"], run);
+        assert_eq!(status["points"][1]["time"], capture);
+        assert_eq!(status["points"][1]["rollup"]["until"], 1799290000u64);
+        assert!(status["points"][1]["rollup"].get("run").is_none());
+        assert!(status["points"][1]["rollup"].get("inherited").is_none());
+
+        let expired = host_report(
+            read_report(encoded.as_bytes()).unwrap(),
+            capture + HISTORY_S + 1,
+        );
+        assert_eq!(expired["points"].as_array().unwrap().len(), 1);
+        assert_eq!(expired["points"][0]["run"], newer);
+        let mismatched = encoded.replace(
+            r#""rollup":{"packs""#,
+            &format!(r#""rollup":{{"run":"{newer}","packs""#),
+        );
+        assert!(read_report(mismatched.as_bytes()).is_err());
+    }
+
+    #[test]
     fn journal_proof_requires_the_exact_request_unit_and_trusted_invocation() {
         let request = "20261213T010203-abcdef";
         let mut line = serde_json::json!({
@@ -999,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_reports_keep_legacy_fields_optional_and_limit_receipts() {
+    fn bounded_rollup_reports_keep_legacy_fields_optional_and_preserve_receipts() {
         let legacy = r#"{"observed_at":12,"job":null}"#;
         let decoded = read_report(legacy.as_bytes()).unwrap();
         assert_eq!(encode_report(decoded).unwrap(), legacy);
@@ -1030,11 +1312,14 @@ mod tests {
             observed_at: i64::MAX,
             request_receipts: true,
             full_requests: true,
+            rollup_requests: false,
+            rollup_busy: false,
             receipts: receipts.clone(),
             committed_points: (0..MAX_POINTS)
                 .map(|n| CommittedPoint {
                     run: format!("20261213-010203-{n:08x}"),
                     time: i64::MAX,
+                    rollup: None,
                 })
                 .collect(),
             job: Some(Observation {
@@ -1045,6 +1330,21 @@ mod tests {
                 work: Some(work),
             }),
         };
+        let mut full_report = report.clone();
+        full_report.rollup_requests = true;
+        full_report.rollup_busy = true;
+        for (index, point) in full_report.committed_points.iter_mut().enumerate() {
+            point.time -= index as i64;
+            point.rollup = Some(Rollup {
+                run: Some(point.run.clone()),
+                packs: u64::MAX,
+                bytes: u64::MAX,
+                inherited: Some(u64::MAX),
+                inherited_bytes: Some(u64::MAX),
+                until: u64::MAX,
+                pack_until: u64::MAX,
+            });
+        }
         let mut legacy_progress = report.clone();
         legacy_progress.request_receipts = false;
         legacy_progress.full_requests = false;
@@ -1057,13 +1357,19 @@ mod tests {
             after_processing_seconds: 30 * 86_400,
             publishing_seconds: 30 * 86_400,
         });
-        for report in [legacy_progress, report] {
+        for report in [legacy_progress, report, full_report] {
             let expected_receipts = report.receipts.len();
             let encoded = encode_report(report).unwrap();
             assert!((encoded.len() as u64) < MAX_REPORT);
             let validated = read_report(encoded.as_bytes()).unwrap();
             assert_eq!(validated.receipts.len(), expected_receipts);
             assert_eq!(validated.committed_points.len(), MAX_POINTS);
+            if validated.rollup_requests {
+                assert!(validated.committed_points.first().unwrap().rollup.is_some());
+                assert!(validated.committed_points.last().unwrap().rollup.is_none());
+            } else {
+                assert!(!encoded.contains("rollup"));
+            }
             assert!(validated.job.unwrap().work.unwrap().valid());
         }
         let overflow = serde_json::json!({"observed_at":i64::MAX,"job":null,"receipts":[

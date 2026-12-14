@@ -877,14 +877,20 @@ fn workstation_report_ok(
     if status["fresh"] != true || status["busy"] != false {
         return Err("Wait for a current, idle workstation report".into());
     }
-    if let crate::workstation_ops::Task::Restore { run, .. } = task
+    use crate::workstation_ops::Task;
+    if matches!(task, Task::Rollup { .. }) && status["rollup_requests"] != true {
+        return Err(
+            "Upgrade this workstation's receiver and engine before requesting a roll-up".into(),
+        );
+    }
+    if let Task::Restore { run, .. } | Task::Rollup { run, .. } = task
         && !status["points"]
             .as_array()
             .is_some_and(|points| points.iter().any(|pt| pt["run"].as_str() == Some(run)))
     {
         return Err("This workstation did not report that recovery point".into());
     }
-    if let crate::workstation_ops::Task::Full { after, .. } = task {
+    if let Task::Full { after, .. } = task {
         if status["full_requests"] != true {
             return Err(
                 "Upgrade this workstation's receiver before requesting an independent backup"
@@ -966,6 +972,36 @@ fn independent_backup_requires_current_idle_capability_and_exact_committed_head(
         )
         .is_ok()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn rollup_requires_current_idle_capability_and_the_confirmed_reported_point() {
+    use crate::workstation_ops::Task;
+    let run = "20261214-013000-0123abcd";
+    let task = Task::Rollup {
+        run: run.into(),
+        days: 90,
+        confirmation: run.into(),
+    };
+    let status = serde_json::json!({
+        "fresh": true, "busy": false, "rollup_requests": true,
+        "points": [{"run":"20261214-023000-1234abcd"}, {"run":run}],
+    });
+    workstation_report_ok(&task, &status).unwrap();
+    for (field, value) in [
+        ("fresh", serde_json::json!(false)),
+        ("busy", serde_json::json!(true)),
+        ("rollup_requests", serde_json::Value::Null),
+        (
+            "points",
+            serde_json::json!([{"run":"20261214-023000-1234abcd"}]),
+        ),
+    ] {
+        let mut changed = status.clone();
+        changed[field] = value;
+        assert!(workstation_report_ok(&task, &changed).is_err(), "{field}");
+    }
 }
 
 #[cfg(test)]

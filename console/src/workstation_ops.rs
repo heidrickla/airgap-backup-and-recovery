@@ -17,6 +17,10 @@ const SSH_CONFIG: &str = "/etc/airgap/inventory_ssh_config";
 const BACKUP_UNIT: &str = "airgap-engine-tree-backup.service";
 const SCRUB_UNIT: &str = "airgap-engine-tree-scrub.service";
 const RESTORE_UNIT_PREFIX: &str = "airgap-workstation-restore-";
+const ROLLUP_UNIT_PREFIX: &str = "airgap-workstation-rollup-";
+pub(crate) const ROLLUP_SLICE: &str = "airgap-workstation-rollup.slice";
+const CREDENTIALS: [&str; 2] = ["airgap-workstation-b2.json", "airgap-workstation-store-key"];
+const CREDENTIALS_DIR: &str = "/etc/airgap-engine/workstation-credentials";
 pub(crate) const REQUEST_UNIT_PREFIX: &str = "airgap-workstation-request@";
 
 pub(crate) fn backup_request_template_installed() -> bool {
@@ -77,10 +81,21 @@ const MAX_REPLY: u64 = 1024;
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Task {
     Backup {},
-    Full { after: String, confirmation: String },
+    Full {
+        after: String,
+        confirmation: String,
+    },
     Check {},
     Scrub {},
-    Restore { run: String, paths: Vec<String> },
+    Restore {
+        run: String,
+        paths: Vec<String>,
+    },
+    Rollup {
+        run: String,
+        days: u16,
+        confirmation: String,
+    },
 }
 
 impl Task {
@@ -95,6 +110,19 @@ impl Task {
             } else {
                 Err("Type the exact latest committed workstation run to confirm an independent backup".into())
             };
+        }
+        if let Self::Rollup {
+            run,
+            days,
+            confirmation,
+        } = self
+        {
+            if !valid_run(run) || confirmation != run {
+                return Err("Type the exact committed workstation run to confirm a roll-up".into());
+            }
+            if !matches!(days, 30 | 90 | 365) {
+                return Err("Choose 30, 90, or 365 days from the original capture".into());
+            }
         }
         let Self::Restore { run, paths } = self else {
             return Ok(());
@@ -116,7 +144,7 @@ impl Task {
     }
 }
 
-fn valid_run(run: &str) -> bool {
+pub(crate) fn valid_run(run: &str) -> bool {
     let bytes = run.as_bytes();
     bytes.len() == 24
         && bytes[8] == b'-'
@@ -161,6 +189,7 @@ impl Request {
 enum Receipt {
     Queued { id: String },
     FullQueued { id: String, after: String },
+    RollupQueued { id: String, run: String, days: u16 },
     Available { id: String },
     Refused { reason: Refusal },
 }
@@ -174,6 +203,8 @@ enum Refusal {
     Duplicate,
     BaselineReserved,
     UnsupportedFull,
+    UnsupportedRollup,
+    UnknownPoint,
     StaleBaseline,
     Unavailable,
     Unconfirmed,
@@ -190,6 +221,8 @@ impl Refusal {
                 "An independent backup was already requested after this point"
             }
             Self::UnsupportedFull => "This workstation does not support independent backups yet",
+            Self::UnsupportedRollup => "This workstation does not support roll-up requests yet",
+            Self::UnknownPoint => "The workstation no longer reports that committed recovery point",
             Self::StaleBaseline => {
                 "The workstation has a different latest committed point. Refresh and review it again"
             }
@@ -284,11 +317,17 @@ fn interpret(
             && matches!(task, Task::Full { after: expected, .. } if expected == &after) => {
             Ok(format!("Independent workstation backup queued after {after}. Completion is pending."))
         }
-        (Some(0), Ok(Receipt::Queued { id: saved })) if saved == id && !matches!(task, Task::Check {} | Task::Full { .. }) => {
+        (Some(0), Ok(Receipt::RollupQueued { id: saved, run, days })) if saved == id
+            && matches!(task, Task::Rollup { run: point, days: retention, .. } if point == &run && *retention == days) => {
+            Ok(format!("Workstation roll-up queued for {run} with {days} days from capture. Verification is pending."))
+        }
+        (Some(0), Ok(Receipt::Queued { id: saved })) if saved == id && !matches!(task, Task::Check {} | Task::Full { .. } | Task::Rollup { .. }) => {
             Ok("Workstation queued the request. Completion is pending.".into())
         }
         (Some(1), Ok(Receipt::Refused { reason: Refusal::Invalid }))
             if matches!(task, Task::Full { .. }) => Err(DispatchError::NotQueued(Refusal::UnsupportedFull.message().into())),
+        (Some(1), Ok(Receipt::Refused { reason: Refusal::Invalid }))
+            if matches!(task, Task::Rollup { .. }) => Err(DispatchError::NotQueued(Refusal::UnsupportedRollup.message().into())),
         // A duplicate ID or a lost systemd acknowledgement may mean the request already ran.
         (Some(1), Ok(Receipt::Refused { reason })) if !matches!(reason, Refusal::Unconfirmed | Refusal::Duplicate) => {
             Err(DispatchError::NotQueued(reason.message().into()))
@@ -322,13 +361,9 @@ pub fn receive() -> ExitCode {
                         BACKUP_UNIT,
                     ]))?;
                     if loaded != b"loaded\n"
-                        || ["airgap-workstation-b2.json", "airgap-workstation-store-key"]
+                        || CREDENTIALS
                             .iter()
-                            .any(|key| {
-                                !Path::new("/etc/airgap-engine/workstation-credentials")
-                                    .join(key)
-                                    .is_file()
-                            })
+                            .any(|key| !Path::new(CREDENTIALS_DIR).join(key).is_file())
                     {
                         return Err(Refusal::Unavailable);
                     }
@@ -336,6 +371,7 @@ pub fn receive() -> ExitCode {
                 } else {
                     enqueue(&request).map(|()| match request.task {
                         Task::Full { after, .. } => Receipt::FullQueued { id, after },
+                        Task::Rollup { run, days, .. } => Receipt::RollupQueued { id, run, days },
                         _ => Receipt::Queued { id },
                     })
                 }
@@ -442,15 +478,49 @@ fn system_output(command: &mut Command) -> Result<Vec<u8>, Refusal> {
     Ok(output)
 }
 
+pub(crate) fn rollup_unit_run(unit: &str) -> Option<&str> {
+    let suffix = unit
+        .strip_prefix(ROLLUP_UNIT_PREFIX)?
+        .strip_suffix(".service")?;
+    let (id, run) = suffix.split_once('.')?;
+    (validate::id_ok(id) && valid_run(run)).then_some(run)
+}
+
+pub(crate) fn journal_output(args: &[&str], matches: &[String]) -> Option<Vec<u8>> {
+    system_output(
+        system_command("/usr/bin/journalctl")
+            .ok()?
+            .args(args)
+            .args(matches),
+    )
+    .ok()
+}
+
+pub(crate) fn rollup_supported() -> bool {
+    system_command(crate::paths::adapter_engine())
+        .and_then(|mut cmd| system_output(cmd.arg("--help")))
+        .is_ok_and(|help| supports_rollup(&help))
+}
+
+fn supports_rollup(help: &[u8]) -> bool {
+    std::str::from_utf8(help).is_ok_and(|help| {
+        help.lines().any(|line| {
+            line.strip_prefix("airgap-engine tree-rollup <run> <days>")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t']))
+        })
+    })
+}
+
 fn workstation_unit(unit: &str) -> bool {
     matches!(
         unit,
         BACKUP_UNIT | SCRUB_UNIT | "airgap-workstation-backup.service"
     ) || backup_request_id(unit).is_some()
         || unit.starts_with(RESTORE_UNIT_PREFIX) && unit.ends_with(".service")
+        || rollup_unit_run(unit).is_some()
 }
 
-fn ensure_idle() -> Result<(), Refusal> {
+fn system_has_unit(matches: impl Fn(&str) -> bool) -> Result<bool, Refusal> {
     let active = system_output(system_command(SYSTEMCTL)?.args([
         "--system",
         "--full",
@@ -473,12 +543,20 @@ fn ensure_idle() -> Result<(), Refusal> {
         String::from_utf8_lossy(bytes)
             .lines()
             .filter_map(|line| line.split_ascii_whitespace().nth(column))
-            .any(workstation_unit)
+            .any(&matches)
     };
-    if has_unit(&active, 0) || has_unit(&queued, 1) {
+    Ok(has_unit(&active, 0) || has_unit(&queued, 1))
+}
+
+fn ensure_idle() -> Result<(), Refusal> {
+    if system_has_unit(workstation_unit)? {
         return Err(Refusal::Busy);
     }
     Ok(())
+}
+
+pub(crate) fn rollup_busy() -> bool {
+    system_has_unit(|unit| rollup_unit_run(unit).is_some()).unwrap_or(true)
 }
 
 fn enqueue(request: &Request) -> Result<(), Refusal> {
@@ -552,6 +630,16 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
             let stage = restore_stage(&request.id)?;
             restore_command(&request.id, run, paths, &stage)?
         }
+        Task::Rollup { run, days, .. } => {
+            if !rollup_supported() {
+                return Err(Refusal::UnsupportedRollup);
+            }
+            if !crate::progress::workstation_commit_known(run) {
+                return Err(Refusal::UnknownPoint);
+            }
+            ensure_idle()?;
+            rollup_command(&request.id, run, *days)?
+        }
     };
     // Reserve the ID before handing work to the manager. A lost reply must not replay it.
     exclusive_file(&dispatch.join(&request.id)).map_err(|error| {
@@ -586,12 +674,7 @@ fn restore_stage(id: &str) -> Result<std::path::PathBuf, Refusal> {
     Ok(stage)
 }
 
-fn restore_command(
-    id: &str,
-    run: &str,
-    paths: &[String],
-    stage: &Path,
-) -> Result<Command, Refusal> {
+fn tree_command() -> Result<Command, Refusal> {
     let mut command = system_command(SYSTEMD_RUN)?;
     command
         .args([
@@ -605,9 +688,42 @@ fn restore_command(
             "--property=PrivateTmp=yes",
             "--property=ProtectSystem=strict",
             "--property=RuntimeMaxSec=12h",
-            "--property=LoadCredentialEncrypted=airgap-workstation-b2.json:/etc/airgap-engine/workstation-credentials/airgap-workstation-b2.json",
-            "--property=LoadCredentialEncrypted=airgap-workstation-store-key:/etc/airgap-engine/workstation-credentials/airgap-workstation-store-key",
         ])
+        .args(CREDENTIALS.map(|key| {
+            format!("--property=LoadCredentialEncrypted={key}:{CREDENTIALS_DIR}/{key}")
+        }));
+    Ok(command)
+}
+
+fn rollup_command(id: &str, run: &str, days: u16) -> Result<Command, Refusal> {
+    let mut command = tree_command()?;
+    command
+        .arg(format!("--unit={ROLLUP_UNIT_PREFIX}{id}.{run}.service"))
+        .arg(format!("--slice={ROLLUP_SLICE}"))
+        .args([
+            "--property=ProtectHome=yes",
+            "--property=PrivateDevices=yes",
+            "--property=ProtectKernelTunables=yes",
+            "--property=ProtectKernelModules=yes",
+            "--property=ProtectControlGroups=yes",
+            "--property=ReadOnlyPaths=/tmp /var/tmp",
+            "--",
+            crate::paths::adapter_engine(),
+            "tree-rollup",
+            run,
+        ])
+        .arg(days.to_string());
+    Ok(command)
+}
+
+fn restore_command(
+    id: &str,
+    run: &str,
+    paths: &[String],
+    stage: &Path,
+) -> Result<Command, Refusal> {
+    let mut command = tree_command()?;
+    command
         .arg(format!("--unit={RESTORE_UNIT_PREFIX}{id}.service"))
         .arg(format!("--property=ReadWritePaths={}", stage.display()))
         .args(["--", crate::paths::adapter_engine(), "tree-restore", run]);
@@ -747,6 +863,115 @@ mod tests {
         assert!(read_limit(payload.as_slice(), 4).is_err());
         assert!(workstation_unit("airgap-workstation-restore-foo.service"));
         assert!(!workstation_unit("airgap-inventory.service"));
+    }
+
+    #[test]
+    fn rollup_requires_a_confirmed_run_and_an_allowed_capture_window() {
+        let task = |run: &str, days, confirmation: &str| Task::Rollup {
+            run: run.into(),
+            days,
+            confirmation: confirmation.into(),
+        };
+        for days in [30, 90, 365] {
+            let task = task(RUN, days, RUN);
+            let request = Request {
+                id: ID.into(),
+                task: task.clone(),
+            };
+            let encoded = serde_json::to_vec(&request).unwrap();
+            assert_eq!(Request::decode(&encoded).unwrap().task, task);
+        }
+        for rejected in [
+            task(RUN, 0, RUN),
+            task(RUN, 31, RUN),
+            task(RUN, 366, RUN),
+            task("../point", 30, "../point"),
+            task(RUN, 30, "wrong"),
+        ] {
+            assert!(rejected.validate().is_err());
+        }
+        assert!(supports_rollup(b"airgap-engine tree-rollup <run> <days>\n"));
+        assert!(!supports_rollup(
+            b"airgap-engine tree-rollup <run> <days>...\n"
+        ));
+        assert!(!supports_rollup(
+            b"airgap-engine tree-restore <run> <path> <new-dir>\n"
+        ));
+    }
+
+    #[test]
+    fn rollup_ack_matches_the_request_and_leaves_verification_pending() {
+        let task = Task::Rollup {
+            run: RUN.into(),
+            days: 90,
+            confirmation: RUN.into(),
+        };
+        let receipt = |id: &str, run: &str, days| {
+            serde_json::to_vec(&Receipt::RollupQueued {
+                id: id.into(),
+                run: run.into(),
+                days,
+            })
+            .unwrap()
+        };
+        let matching = receipt(ID, RUN, 90);
+        assert!(
+            interpret(ID, &task, Some(0), &matching)
+                .unwrap()
+                .ends_with("Verification is pending.")
+        );
+        for other in [
+            receipt("different-id", RUN, 90),
+            receipt(ID, "20261213-070000-abcdef12", 90),
+            receipt(ID, RUN, 365),
+            serde_json::to_vec(&Receipt::Queued { id: ID.into() }).unwrap(),
+        ] {
+            assert_eq!(
+                interpret(ID, &task, Some(0), &other),
+                Err(DispatchError::Unknown)
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_uses_a_tracked_hardened_service_with_the_restore_credentials() {
+        let unit = format!("{ROLLUP_UNIT_PREFIX}{ID}.{RUN}.service");
+        assert!(workstation_unit(&unit));
+        assert_eq!(rollup_unit_run(&unit), Some(RUN));
+        assert!(!workstation_unit(&format!(
+            "{ROLLUP_UNIT_PREFIX}{ID}.bogus.service"
+        )));
+        let command = rollup_command(ID, RUN, 90).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let boundary = args.iter().position(|arg| *arg == "--").unwrap();
+        let properties = &args[..boundary];
+        for literal in [
+            format!("--unit={unit}"),
+            format!("--slice={ROLLUP_SLICE}"),
+            "--expand-environment=no".into(),
+            "--property=ProtectSystem=strict".into(),
+            "--property=ProtectHome=yes".into(),
+            "--property=ReadOnlyPaths=/tmp /var/tmp".into(),
+        ] {
+            assert!(properties.contains(&literal.as_str()), "{literal}");
+        }
+        for key in CREDENTIALS {
+            let expected =
+                format!("--property=LoadCredentialEncrypted={key}:{CREDENTIALS_DIR}/{key}");
+            assert!(properties.contains(&expected.as_str()));
+        }
+        assert!(
+            !properties
+                .iter()
+                .any(|arg| arg.starts_with("--property=ReadWritePaths"))
+        );
+        assert_eq!(
+            args[boundary + 1..],
+            [crate::paths::adapter_engine(), "tree-rollup", RUN, "90"]
+        );
     }
 
     #[test]
