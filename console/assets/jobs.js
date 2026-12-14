@@ -37,7 +37,10 @@ function jobMember(row) {
   return {source:source.id, object:object.id, selection:object.selection, name:object.name};
 }
 
-function jobScheduleState(job) {
+const JOB_RUNNING = ["Running","jb-running"];
+
+function jobState(job) {
+  if (job.running) return JOB_RUNNING;
   if (job.timer?.error) return ["Schedule error","bad"];
   if (!job.timer?.installed) return ["Manual",""];
   if (!job.timer.enabled) return ["Paused","warn"];
@@ -76,7 +79,7 @@ function jobResultState(job) {
 function jobLatest(job) {
   const last = job.last;
   if (!last) return job.running ? "<p>Run in progress.</p>" : "<p>No recorded run.</p>";
-  const badge = jobResultState(job) || ["Running","live"];
+  const badge = jobResultState(job) || JOB_RUNNING;
   const time = D?.now ?? Math.floor(Date.now()/1000);
   const note = last.until && last.results?.some(r=>r.state==="missing")
     ? time >= last.until ? "The backup window has ended."
@@ -110,7 +113,7 @@ function jbJobDetail(job, admin, systems) {
     const row = systems.get(jobKey(member.source, member.object));
     const available = jobAllows(job.kind, row);
     const state = entry?.state === "unconfirmed" ? ["Outcome unknown","warn"] : entry?.missed ? ["Missing","bad"]
-      : ({done:["Backed up","good"],running:["Running","live"],queued:["Queued","warn"],
+      : ({done:["Backed up","good"],running:JOB_RUNNING,queued:["Queued","warn"],
           waiting:["Waiting",""],failed:["Failed","bad"],missing:["Missing","bad"]})[entry?.state];
     return `<li><div><strong>${esc(row?.object.name || member.name || member.object)}</strong><small>${esc(row?.source.label || member.source)}${row?.object.job_type === "storage" ? " · Storage media" : ""}</small>
         ${entry?.message ? `<small>${esc(entry.message)}</small>` : ""}${jobOutcome(entry)}</div>
@@ -132,7 +135,7 @@ function jbJobDetail(job, admin, systems) {
       ${job.kind !== "service" ? jobAction("clone","Clone") : ""}
       ${job.kind === "managed" ? jobAction("remove","Remove",{className:"d",disabled:job.running}) : ""}
     </div>` : "";
-  return `<div class="jb-detail-head"><div><small>${esc(JOB_KINDS[job.kind] || job.kind)}</small><h2>${esc(job.name)}</h2></div>${jobStatus(...jobScheduleState(job))}</div>
+  return `<div class="jb-detail-head"><div><small>${esc(JOB_KINDS[job.kind] || job.kind)}</small><h2>${esc(job.name)}</h2></div>${jobStatus(...jobState(job))}</div>
     ${job.description ? `<p class="jb-description">${esc(job.description)}</p>` : ""}
     ${actions}
     <section class="jb-section"><h3>Schedule</h3>${schedule}
@@ -223,11 +226,11 @@ function renderJobs(d) {
   if (selected && !jobs.some(job => job.id === JOBS_UI.selected)) JOBS_UI.selected = selected.id;
   $("jb-count").textContent = `${rows.length} ${rows.length === 1 ? "job" : "jobs"}${rows.length !== jobs.length ? " of " + jobs.length : ""}${jobs.some(job => job.running) ? " · " + jobs.filter(job => job.running).length + " running" : ""}`;
   jobReplace($("jb-list"), rows.length ? rows.map(job => {
-    const result = jobResultState(job);
+    const result = !job.running && jobResultState(job);
     const size = jobEffective(job).length;
     return `<button type="button" class="jb-job${job.id === selected?.id ? " current" : ""}" aria-pressed="${job.id === selected?.id}" data-jb-job="${esc(job.id)}">
       <span><strong>${esc(job.name)}</strong><small>${esc(JOB_KINDS[job.kind] || job.kind)}${job.kind === "service" ? "" : ` · ${job.membership_error ? "Membership unavailable" : `${size} ${size === 1 ? "system" : "systems"}`}`}</small></span>
-      <span class="jb-badges">${job.running ? jobStatus("Running","live") : ""}${result ? jobStatus("Latest: " + result[0],result[1]) : ""}${jobStatus(...jobScheduleState(job))}</span><span class="jb-next"><small>Next run</small>${esc(jobDate(job.timer?.next))}</span></button>`;
+      <span class="jb-badges">${result ? jobStatus("Latest: " + result[0],result[1]) : ""}${jobStatus(...jobState(job))}</span><span class="jb-next"><small>Next run</small>${esc(jobDate(job.timer?.next))}</span></button>`;
   }).join("") : `<div class="ir-empty"><h3>${jobs.length ? "No matching jobs" : "No backup jobs available"}</h3>
     <p>${jobs.length ? "Change the search or job type." : admin ? "Create a job to schedule backups for inventory systems." : "Backup job administration is limited to site admins."}</p></div>`);
   const detail = $("jb-detail");

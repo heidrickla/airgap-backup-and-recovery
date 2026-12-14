@@ -23,7 +23,7 @@
 .jb-status { display: inline-flex; align-items: center; gap: 6px; color: var(--readable); font-size: 12px; text-wrap: balance; }
 .jb-status::before { content: ""; width: 6px; height: 6px; flex: none; background: currentColor; border-radius: 50%; }
 .jb-status.good { color: var(--teal); }
-.jb-status.live { color: var(--cyan); }
+.jb-status.jb-running { color: var(--cyan); white-space: nowrap; }
 .jb-status.warn, .jb-warning { color: var(--amber); }
 .jb-status.bad { color: var(--red); }
 .jb-detail { padding: 17px; }

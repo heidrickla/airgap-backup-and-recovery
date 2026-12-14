@@ -287,6 +287,45 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     ]),JSON.stringify(actual));
   });
 
+  await check("Running replaces timer badges and fits on one line until the job finishes",async () => {
+    await selectJob("local");
+    try {
+      for (const width of [1920,1280,900,390,320]) {
+        await s("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:width<600});
+        const seen = await js(() => {
+          const job = D.protection.jobs.find(j => j.id === "local");
+          const previous = {...job};
+          const labels = () => {
+            renderJobs(D);
+            return [...document.querySelectorAll(".jb-job.current .jb-status,.jb-detail-head .jb-status")].map(el => el.textContent);
+          };
+          try {
+            Object.assign(job,{name:"Offsite repository copy",running:true,last:{ok:true,time:D.now-120}});
+            const active = labels();
+            const fits = [...document.querySelectorAll(".jb-job.current .jb-status,.jb-detail-head .jb-status")].every(el => {
+              const text = document.createRange();
+              text.selectNodeContents(el);
+              const box = el.getBoundingClientRect();
+              const parent = el.closest(".jb-job,.jb-detail-head").getBoundingClientRect();
+              return text.getClientRects().length === 1 && text.getBoundingClientRect().right <= box.right+1 &&
+                box.top >= parent.top-1 && box.bottom <= parent.bottom+1 && box.right <= parent.right+1;
+            });
+            job.running = false;
+            const done = labels();
+            job.timer = {...previous.timer,enabled:false};
+            return {active,fits,done,paused:labels()};
+          } finally { Object.assign(job,previous); renderJobs(D); }
+        });
+        expect(seen.fits && seen.active.join("/") === "Running/Running" &&
+          seen.done.join("/") === "Latest: Succeeded/Scheduled/Scheduled" &&
+          seen.paused.join("/") === "Latest: Succeeded/Paused/Paused",width+" "+JSON.stringify(seen));
+      }
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await selectJob("nightly");
+    }
+  });
+
   await check("Run now uses the job shown after filtering and refresh",async () => {
     await selectJob("nightly");
     const n = posted.length;
