@@ -257,6 +257,42 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
     }
   });
 
+  await check("Inventory exports the latest workstation capture and keeps an unknown capture null",async()=>{
+    try {
+      const result=await js(async()=>{
+        const source=D.infrastructure.sources[2];
+        const publish=Date.parse("2026-11-17T07:15:00Z")/1000;
+        const invalid={run:"20260230-013000-6000e757",time:publish+60};
+        const download=async points=>{
+          source.status.points=points;
+          ivNavigate(source.id);
+          const create=URL.createObjectURL,click=HTMLAnchorElement.prototype.click;
+          let file,filename;
+          try {
+            URL.createObjectURL=blob=>{ file=blob; return create.call(URL,blob); };
+            HTMLAnchorElement.prototype.click=function(){filename=this.download;};
+            $("iv-export").click();
+          } finally {
+            URL.createObjectURL=create;
+            HTMLAnchorElement.prototype.click=click;
+          }
+          const {objects}=JSON.parse(await file.text());
+          const [row]=objects;
+          return {filename,rows:objects.length,source:row.source,count:row.recovery_points,capture:row.latest_point};
+        };
+        const mixed=await download([invalid,{run:"20261116-220000-6000e756",time:publish+120},
+          {run:"20261117-013008-6000e755",time:publish}]);
+        return [mixed,await download([invalid])];
+      });
+      const [mixed,unknown]=result;
+      expect(result.every(r=>r.filename==="airgap-inventory.json" && r.rows===1 && r.source==="Design workstation") &&
+        mixed.count===3 && mixed.capture===Date.parse("2026-11-17T01:30:08Z")/1000 &&
+        unknown.count===1 && unknown.capture===null,JSON.stringify(result));
+    } finally {
+      await evaluate('load().then(()=>go("inventory"))');
+    }
+  });
+
   const rollupPoint="20261001-013500-6000e756";
   const openRollupFixture=()=>evaluate(`(()=>{
     const source=D.infrastructure.sources[2];

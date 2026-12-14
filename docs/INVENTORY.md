@@ -179,6 +179,12 @@ For attributable results, upgrade the backup server's report receiver before the
 2. Check that `observed_at` advances, then match the run IDs to `Engine` in the console. An idle workstation can still have recovery points. The template flag only indicates support for request receipts. A specific job needs its own matching receipt.
 3. If the time stops advancing, check the reporter timer, the service exit status, its access to the system journal and the authenticated delivery path. Compare the service duration with its timeout. If the time advances but a point is missing, check that the reporter watches the right writer service and that its commit is still in the journal.
 
+#### Match a workstation capture across views
+
+Match the run ID first. Its first two fields give the original capture time in UTC. Inventory and Recovery points display that time in the U.S. Central time zone. Engine and Restore label workstation captures in UTC. For example, `20261117-013008-6000e755` means 17 November at 01:30:08 UTC, which was 16 November at 19:30:08 CST. Both dates identify the same recovery point.
+
+In Inventory, select the workstation and check the run under Recovery point. In `Export JSON`, `latest_point` is the latest known capture in Unix seconds. An invalid capture date displays as unknown and exports as `null` if no capture date is known. The writer can publish hours after capture. Its commit time and the reporter’s `observed_at` show when those events happened. Neither restarts the [retention period](SYNTHETIC-FULLS.md#choose-an-operation).
+
 #### Start a workstation operation
 
 Console submissions require a current, idle workstation report. `Scrub latest` checks the latest committed workstation recovery point. To recover files, select a point and enter one to sixteen distinct relative paths beginning with the backup root name, such as `files/Documents/report.pdf`. The workstation stages them under `/var/lib/airgap-engine/workstation-restores/` in a private directory named for the request. Retrieve them on the workstation.
@@ -211,6 +217,8 @@ Use `Replace source` when moving the same backup name and job memberships to a d
 `Test access` checks the currently assigned profile. Choose another profile and use `Save and test` to change the binding after a successful check. These checks read connection and permission evidence without starting a backup.
 
 ## Schedule and run a backup job
+
+While a job is active, Jobs and Inventory show `Running`. When it finishes, the Jobs list shows the latest result and the schedule state again. The schedule stays in place throughout the run.
 
 Open `Jobs` and select `New backup job`. Enter a name and select one or more eligible systems. A managed job can combine primary-vCenter VMs, [native workloads](NATIVE.md), [Hyper-V guests](HYPERV.md), mapped backup services, controlled workstations and native storage sources. Choose an optional schedule and review the changes. A job without a schedule runs on demand. Use [automatic membership](MEMBERSHIP.md) to include VMs by vCenter cluster, folder or tag and review exclusions before saving.
 
