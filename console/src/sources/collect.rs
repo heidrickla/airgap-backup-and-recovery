@@ -174,6 +174,9 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
         Platform::Docker if p.native.is_some() => {
             return platforms::docker_with_identity(|cmd| ssh(p, cmd));
         }
+        Platform::Proxmox if p.native.is_some() => {
+            return platforms::proxmox_with_identity(|cmd| ssh(p, cmd));
+        }
         other => return platforms::collect(other, |cmd| ssh(p, cmd)),
     };
     Ok(Scan {

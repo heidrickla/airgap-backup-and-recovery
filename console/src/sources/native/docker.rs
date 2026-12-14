@@ -388,7 +388,7 @@ fn read_header(file: &mut File, total: u64) -> Res<Header> {
     Ok(header)
 }
 
-fn emit(stage: &Stage, header: &Header, output: &mut dyn Write) -> Res<()> {
+fn emit(stage: &Path, header: &Header, output: &mut dyn Write) -> Res<()> {
     let metadata =
         serde_json::to_vec(header).map_err(|_| "Cannot encode Docker bundle metadata")?;
     if metadata.len() as u64 > METADATA_LIMIT {
@@ -399,8 +399,7 @@ fn emit(stage: &Stage, header: &Header, output: &mut dyn Write) -> Res<()> {
         .and_then(|_| output.write_all(&(metadata.len() as u32).to_be_bytes()))
         .and_then(|_| output.write_all(&metadata))
         .map_err(|_| "Cannot send Docker bundle header")?;
-    let mut image =
-        File::open(stage.path().join(IMAGE)).map_err(|_| "Missing Docker image archive")?;
+    let mut image = File::open(stage.join(IMAGE)).map_err(|_| "Missing Docker image archive")?;
     copy_member(&mut image, output, header.image_bytes)?;
     wire::no_extra(&mut image)?;
     for (index, volume) in header.volumes.iter().enumerate() {
@@ -423,8 +422,8 @@ fn copy_member(input: &mut dyn Read, out: &mut dyn Write, length: u64) -> Res<()
     Ok(())
 }
 
-fn volume_path(stage: &Stage, index: usize) -> std::path::PathBuf {
-    stage.path().join(format!("volume-{index}.tar"))
+fn volume_path(stage: &Path, index: usize) -> std::path::PathBuf {
+    stage.join(format!("volume-{index}.tar"))
 }
 
 fn save_member(mut command: Command, path: &Path, stage: &Stage) -> Res<u64> {
@@ -487,7 +486,7 @@ fn capture_bundle(spool: &Path, image: &str, daemon: String, subject: &Subject) 
             available_volume(&name)?;
             let bytes = save_member(
                 tar_volume(image, &name, false),
-                &volume_path(&stage, index),
+                &volume_path(stage.path(), index),
                 &stage,
             )?;
             available_volume(&name)?;
@@ -507,7 +506,7 @@ fn capture_bundle(spool: &Path, image: &str, daemon: String, subject: &Subject) 
     let clean = wire::run(docker().args(["image", "rm", "--no-prune", &id]));
     let header = captured?;
     clean.map_err(|_| "The temporary Docker image could not be released")?;
-    emit(&stage, &header, &mut io::stdout().lock())
+    emit(stage.path(), &header, &mut io::stdout().lock())
 }
 
 fn isolated_create(header: &Header, volumes: &BTreeMap<String, String>) -> Res<Value> {
@@ -818,5 +817,36 @@ mod tests {
         header.container.mounts[0].kind = "volume".into();
         header.volumes.clear();
         assert!(header.payload_len().is_err());
+    }
+
+    #[test]
+    fn docker_bundle_keeps_configuration_image_and_volume_payloads_in_order() -> Res<()> {
+        let stage = crate::testdir::TempDir::new("docker-bundle");
+        let mut header = checked_header();
+        let image = b"image tar\0bytes";
+        let volume = b"volume tar\xffbytes";
+        header.image_bytes = image.len() as u64;
+        header.volumes[0].bytes = volume.len() as u64;
+        std::fs::write(stage.join(IMAGE), image).unwrap();
+        std::fs::write(volume_path(&stage, 0), volume).unwrap();
+        let mut archive = vec![];
+        emit(&stage, &header, &mut archive)?;
+        let saved = stage.join("archive");
+        std::fs::write(&saved, &archive).unwrap();
+        let mut file = File::open(saved).unwrap();
+        let opened = read_header(&mut file, archive.len() as u64)?;
+        assert_eq!(opened.container, header.container);
+        assert_eq!(opened.image, header.image);
+        opened.matches(Some("fixture-daemon"), &header.container.id)?;
+        let mut restored = vec![];
+        copy_member(&mut file, &mut restored, opened.image_bytes)?;
+        assert_eq!(restored, image);
+        restored.clear();
+        copy_member(&mut file, &mut restored, opened.volumes[0].bytes)?;
+        assert_eq!(restored, volume);
+        wire::no_extra(&mut file)?;
+        std::fs::write(volume_path(&stage, 0), b"truncated").unwrap();
+        assert!(emit(&stage, &header, &mut io::sink()).is_err());
+        Ok(())
     }
 }

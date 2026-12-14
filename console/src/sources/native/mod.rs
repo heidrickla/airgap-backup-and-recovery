@@ -98,6 +98,7 @@ impl Target {
             }
             Platform::Proxmox
                 if matches!(object.kind.as_str(), "vm" | "container")
+                    && s.instance.is_some()
                     && node
                         .as_ref()
                         .is_some_and(|n| settings.nodes.contains_key(n)) =>

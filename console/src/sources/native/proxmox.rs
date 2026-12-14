@@ -5,7 +5,7 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{io::Read, path::Path, process::Stdio};
+use std::{fs, io::Read, path::Path, process::Stdio};
 
 const PVESH: &str = "/usr/bin/pvesh";
 const VZDUMP: &str = "/usr/bin/vzdump";
@@ -290,20 +290,47 @@ struct ClusterStatus {
     cluster_id: Option<String>,
 }
 
-fn cluster(get: &impl Fn(&str, &[&str]) -> Res<Value>) -> Res<Option<String>> {
+fn cluster(
+    get: &impl Fn(&str, &[&str]) -> Res<Value>,
+    standalone: impl FnOnce() -> Res<String>,
+) -> Res<String> {
     let status: Vec<ClusterStatus> = serde_json::from_value(get("/cluster/status", &[])?)
         .map_err(|_| "Invalid Proxmox cluster identity")?;
-    let mut ids = status
-        .into_iter()
-        .filter(|v| v.kind == "cluster")
-        .map(|v| v.cluster_id);
-    let first = ids.next().flatten();
-    if ids.next().is_some() {
-        return Err("Ambiguous Proxmox cluster identity".into());
+    let mut clusters = status.iter().filter(|v| v.kind == "cluster");
+    match (clusters.next(), clusters.next()) {
+        (Some(cluster), None) => cluster
+            .cluster_id
+            .clone()
+            .ok_or_else(|| "Missing Proxmox cluster ID".into()),
+        (None, None) if status.len() == 1 && status[0].kind == "node" => standalone(),
+        _ => Err("Ambiguous Proxmox cluster identity".into()),
     }
-    Ok(first)
 }
 
+fn standalone_identity(machine_id: &str) -> Res<String> {
+    let id = machine_id.trim_end_matches(char::is_whitespace);
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+    {
+        return Err("Invalid Proxmox standalone installation ID".into());
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"airgap-proxmox-native-v1");
+    let signature = ring::hmac::sign(&key, id.as_bytes());
+    let hex = signature
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok(format!("standalone:{hex}"))
+}
+
+fn local_instance() -> Res<String> {
+    let id = fs::read_to_string("/etc/machine-id")
+        .map_err(|_| "Cannot read Proxmox standalone installation identity")?;
+    standalone_identity(&id)
+}
 fn local_node() -> Res<String> {
     let node = wire::text(
         wire::provider_command("/usr/bin/hostname", "10s").arg("-s"),
@@ -330,7 +357,7 @@ fn bind<'a>(
     get: &impl Fn(&str, &[&str]) -> Res<Value>,
 ) -> Res<Guest<'a>> {
     let guest = Guest::read(subject)?;
-    if guest.node != node || cluster(get)? != subject.instance {
+    if guest.node != node || Some(cluster(get, local_instance)?) != subject.instance {
         return Err("The native Proxmox connection reported a different node or cluster".into());
     }
     Ok(guest)
@@ -512,6 +539,22 @@ mod tests {
                 "zstd"
             ]
         );
+    }
+
+    #[test]
+    fn standalone_pve_identity_matches_the_collector_without_exposing_machine_id() -> Res<()> {
+        let digest = standalone_identity("aabbccddeeaabbccddeeaabbccddee12\n")?;
+        assert_eq!(
+            digest,
+            "standalone:f35da784097c1d3932795a324c6d54a726e2b51e8557910acce6e7e5082bbbad"
+        );
+        let node = |_: &str, _: &[&str]| Ok(json!([{"type":"node","name":"node-a"}]));
+        assert_eq!(cluster(&node, || Ok(digest.clone()))?, digest);
+        let unknown =
+            |_: &str, _: &[&str]| Ok(json!([{"type":"cluster"},{"type":"node","name":"node-a"}]));
+        assert!(cluster(&unknown, || Ok(digest.clone())).is_err());
+        assert!(standalone_identity("invalid-id").is_err());
+        Ok(())
     }
 
     #[test]

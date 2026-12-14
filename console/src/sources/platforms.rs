@@ -30,6 +30,15 @@ my $members = [grep { $_->{type} eq "node" } @$status];
 my %identities = map { $_->{"cluster-id"} => 1 } grep { defined($_->{"cluster-id"}) } @$status;
 die "inconsistent Proxmox cluster identity\n" if keys(%identities) > 1;
 my ($cluster_id) = keys %identities;
+if (@ARGV && !defined($cluster_id)) {
+    die "missing Proxmox cluster identity\n" unless @$status == 1 && @$members == 1;
+    require Digest::SHA;
+    open my $identity, "<", "/etc/machine-id" or die "cannot read standalone identity\n";
+    my $id = <$identity>;
+    close $identity or die "cannot read standalone identity\n";
+    die "invalid standalone identity\n" unless defined($id) && $id =~ /\A([0-9a-f]{32})\s*\z/;
+    $cluster_id = "standalone:" . Digest::SHA::hmac_sha256_hex($1, "airgap-proxmox-native-v1");
+}
 my $inventory = resources("/cluster/resources", qr/\A(?:node|qemu|lxc)\z/,
     qw(type node vmid name status maxcpu maxmem maxdisk uid));
 print encode_json({cluster_id => $cluster_id, members => $members, resources => $inventory}), "\n";
@@ -99,6 +108,16 @@ pub(super) fn docker_daemon_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
+}
+
+pub(super) fn proxmox_with_identity(
+    run: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<super::collect::Scan, String> {
+    let scan = parse_proxmox(&run(&format!("{PROXMOX_COMMAND} native"))?)?;
+    if scan.instance.is_none() {
+        return Err("Native Proxmox inventory did not report a stable source identity".into());
+    }
+    Ok(scan)
 }
 
 fn parse_docker(output: &str) -> Result<Vec<Object>, String> {
