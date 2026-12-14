@@ -367,6 +367,18 @@ mod tests {
         assert_eq!(inherited_bytes(&meta), Some(236));
         meta["vadp"]["disks"]["b"]["base_change_id"] = json!("prior");
         assert_eq!(inherited_bytes(&meta), Some(1128));
+        let mut extra = meta.clone();
+        extra["vadp"]["disks"]["other"] = json!({});
+        assert_eq!(inherited_bytes(&extra), None);
+        assert_eq!(
+            inherited_bytes(&json!({
+                "hardware":{"disks":[]}, "vadp":{"disks":{}}
+            })),
+            None
+        );
+        meta["vadp"]["disks"]["a"]["base_change_id"] = json!("");
+        assert_eq!(inherited_bytes(&meta), None);
+        meta["vadp"]["disks"]["a"]["base_change_id"] = json!("old");
         meta["vadp"]["disks"]["a"]["read_bytes"] = json!(301);
         assert_eq!(inherited_bytes(&meta), None);
         meta["vadp"]["disks"].as_object_mut().unwrap().remove("a");
@@ -376,7 +388,12 @@ mod tests {
 
     #[test]
     fn rollup_accepts_only_exact_names_and_durations() {
-        assert_eq!(request("20240229-235959_Example.VM", "90"), Ok(90));
+        for days in [30, 90, 365] {
+            assert_eq!(
+                request("20240229-235959_Example.VM", &days.to_string()),
+                Ok(days)
+            );
+        }
         for name in [
             "20260229-120000_vm",
             "20261017-240000_vm",
@@ -444,6 +461,28 @@ mod tests {
         );
         assert_eq!(expired["status"], "expired");
         assert!(expired["until"].is_null());
+    }
+
+    #[test]
+    fn rollup_accepts_the_instant_of_capture_but_refuses_the_future() {
+        let temp = TempDir::new("vm-rollup-future");
+        let mut repo = small_repo(&temp);
+        let first = 1_790_000_000;
+        let name = vm_point(&mut repo, first, b"single block").name();
+        assert!(
+            repo.promote_rollup(&name, 30, first - 1)
+                .unwrap_err()
+                .contains("future")
+        );
+        assert_eq!(
+            repo.promote_rollup(&name, 30, first).unwrap()["until"],
+            first + 30 * DAY
+        );
+        assert!(
+            repo.promote_rollup(&name, 30, first + 30 * DAY)
+                .unwrap_err()
+                .contains("elapsed")
+        );
     }
 
     #[test]

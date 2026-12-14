@@ -1392,6 +1392,10 @@ mod tests {
             "GC ran. 0 bytes freed, 0 packs deleted, 0 obsolete recovery points, 42 shared chunks kept, 3 pack indexes authenticated."
         );
 
+        let mut warnings = report.clone();
+        warnings["last"]["gc"]["errors"] = serde_json::json!(["read failed"]);
+        set_gc(&mut f, warnings);
+        assert!(current(&f).ends_with("See the log for reported issues."));
         let mut held = report;
         held["deferred_reason"] = serde_json::json!("could not acquire cleanup lock");
         set_gc(&mut f, held.clone());

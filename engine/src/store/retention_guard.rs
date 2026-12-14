@@ -89,6 +89,7 @@ impl Plan {
         mounted: &[String],
         pending: &[String],
         policy: Option<retention::Policy>,
+        now: u64,
     ) -> Result<Self, Pause> {
         repo.check_pack_layout()
             .map_err(|e| Pause::Deferred(format!("check repository volumes: {e}")))?;
@@ -110,7 +111,6 @@ impl Plan {
         let mut expired_chunks = HashSet::new();
         let mut live = HashSet::new();
         let mut pinned = HashSet::new();
-        let now = unix_now();
         for name in holds
             .iter()
             .filter(|name| names.binary_search(name).is_err())
@@ -232,7 +232,18 @@ impl Plan {
             let loc = repo.index[id];
             (loc.pack, loc.offset)
         });
+        // One reusable scratch buffer, bounded by the largest authenticated extent.
+        let capacity = self
+            .shared_with_expiring
+            .iter()
+            .map(|id| repo.index[id].sealed_len as usize)
+            .max()
+            .unwrap_or(0);
         let mut sealed = Vec::new();
+        sealed
+            .try_reserve_exact(capacity)
+            .map_err(|e| Pause::Deferred(format!("reserve shared block buffer: {e}")))?;
+        sealed.resize(capacity, 0);
         for ids in self
             .shared_with_expiring
             .chunk_by(|a, b| repo.index[a].pack == repo.index[b].pack)
@@ -245,12 +256,6 @@ impl Plan {
                 let loc = repo.index[id];
                 let len = loc.sealed_len as usize;
                 let mut verify = || -> Res<()> {
-                    if len > sealed.len() {
-                        sealed
-                            .try_reserve_exact(len - sealed.len())
-                            .map_err(|e| e.to_string())?;
-                        sealed.resize(len, 0);
-                    }
                     let bytes = &mut sealed[..len];
                     file.read_exact_at(bytes, loc.offset)
                         .map_err(|e| e.to_string())?;
@@ -342,7 +347,7 @@ impl Repo {
         policy: Option<retention::Policy>,
         confirm: impl FnOnce(&Repo) -> Res<()>,
     ) -> Res<RetentionReport> {
-        let mut plan = match Plan::build(self, mounted, pending, policy) {
+        let mut plan = match Plan::build(self, mounted, pending, policy, unix_now()) {
             Ok(plan) => plan,
             Err(pause) => return Ok(pause.report()),
         };
@@ -388,5 +393,92 @@ impl Repo {
             rollup: Some(plan.rollup),
             gc,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::pseudo_random;
+    use crate::store::tests::{backup, small_repo};
+    use crate::testdir::TempDir;
+    use crate::util::stamp;
+    use serde_json::json;
+
+    fn daily() -> Option<retention::Policy> {
+        Some(retention::Policy {
+            daily: 1,
+            weekly: 0,
+            monthly: 0,
+            annual: 0,
+        })
+    }
+
+    #[test]
+    fn retention_releases_only_at_the_capture_based_deadline() {
+        let t = TempDir::new("expiry-boundary");
+        let mut repo = small_repo(&t);
+        let first = 1_790_000_000;
+        let until = first + 30 * 86_400;
+        let files = [("a", b"aligned blocks".as_slice())];
+        let mut old = backup(&mut repo, "vm", &stamp(first), &files);
+        old.meta =
+            json!({"source_host":"test","source_datastore":"test","hardware":{"disks":[{}]}});
+        repo.save_snapshot(&old).unwrap();
+        let _newer = backup(&mut repo, "vm", &stamp(first + 86_400), &files);
+        repo.promote_rollup(&old.name(), 30, first + 600).unwrap();
+        let plan = |at| Plan::build(&repo, &[], &[], daily(), at).ok().unwrap();
+        assert_eq!(plan(until - 1).rollup_held[&old.name()], until);
+        assert_eq!(plan(until).obsolete, [old.name()]);
+        assert_eq!(plan(until + 1).obsolete, [old.name()]);
+    }
+
+    #[test]
+    fn retention_checks_the_index_and_pack_size_separately() {
+        let t = TempDir::new("pack-index-changed");
+        let mut repo = small_repo(&t);
+        let point = backup(&mut repo, "vm", "20261201-120000", &[("a", b"one")]);
+        let (id, len) = point.files[0].chunks[0];
+        let pack = repo.index[&id].pack;
+        let check = |repo: &Repo| check_extent(repo, &id, len, &mut HashSet::new());
+        check(&repo).unwrap();
+        repo.packs[pack].bytes += 1;
+        assert!(check(&repo).unwrap_err().contains("changed since"));
+        repo.packs[pack].bytes -= 1;
+        repo.packs[pack].entries.clear();
+        assert!(check(&repo).unwrap_err().contains("changed since"));
+    }
+
+    #[test]
+    fn retention_authenticates_multiple_packs_once_per_shared_chunk() {
+        let t = TempDir::new("shared-rewrite");
+        let mut repo = small_repo(&t);
+        let data = pseudo_random(343, 700 * 1024);
+        let files = [("a", data.as_slice())];
+        backup(&mut repo, "vm", "20261201-120000", &files);
+        let latest = backup(&mut repo, "vm", "20261202-120000", &files);
+        let mut plan = Plan::build(&repo, &[], &[], daily(), unix_now())
+            .ok()
+            .unwrap();
+        assert!(repo.packs.len() >= 3);
+        let id = latest.files[0].chunks[0].0;
+        let rewrite = repo.index[&id].pack;
+        let ids = repo.packs[rewrite].entries.iter().map(|e| e.id).collect();
+        let packs = GcPacks {
+            dead: vec![],
+            rewrite: vec![(rewrite, ids)],
+        };
+        let total = plan.shared_with_expiring.len();
+        assert!(plan.verify_rewrites(&repo, &packs).is_ok());
+        assert!(plan.verify_shared(&repo, &packs).is_ok());
+        assert_eq!(
+            plan.shared_with_expiring.len(),
+            total - repo.packs[rewrite].entries.len()
+        );
+        assert!(
+            plan.shared_with_expiring
+                .iter()
+                .all(|id| repo.index[id].pack != rewrite)
+        );
     }
 }

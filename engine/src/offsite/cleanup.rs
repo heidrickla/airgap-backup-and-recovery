@@ -136,6 +136,27 @@ mod tests {
             assert!(check_copy(&repo, &s, now).is_err());
             s.last_run[key] = Value::Bool(true);
         }
+        let original = serde_json::to_value(&s).unwrap();
+        for (field, value) in [("bucket", ""), ("prefix", "test/")] {
+            let mut changed = original.clone();
+            changed[field] = json!(value);
+            changed["last_run"][field] = json!(value);
+            let altered: State = serde_json::from_value(changed).unwrap();
+            assert!(check_copy(&repo, &altered, now).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("/lock", "unreadable"),
+            ("/bucket", ""),
+            ("/bucket", "another"),
+            ("/prefix", "test/"),
+            ("/last_run/bucket", "another"),
+            ("/last_run/prefix", "test/"),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(field).unwrap() = json!(value);
+            let altered: State = serde_json::from_value(changed).unwrap();
+            assert!(check_copy(&repo, &altered, now).is_err(), "{field}");
+        }
         s.pending = 1;
         assert!(check_copy(&repo, &s, now).is_err());
         s.pending = 0;

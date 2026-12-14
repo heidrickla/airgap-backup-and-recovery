@@ -46,7 +46,7 @@ const MAX_POINTS: usize = 12;
 const COMMIT_PREFIX: &str = "tree backup committed: ";
 const REQUEST_RECEIPT_PREFIX: &str = "tree backup receipt: ";
 const ROLLUP_PREFIX: &str = "tree rollup verified: ";
-const AUDIT_PACK_MARGIN: u64 = 7 * 86_400;
+const PACK_MARGIN: u64 = 7 * 86_400;
 const WORKSTATION_BACKUP_SERVICE: &str = "airgap-engine-tree-backup.service";
 const MAX_REQUEST_RECEIPTS: usize = 4;
 
@@ -144,7 +144,10 @@ impl Rollup {
     fn valid_for(&self, run: &str) -> bool {
         self.run.as_deref().is_none_or(|reported| reported == run)
             && self.until > 0
-            && self.pack_until >= self.until
+            && self
+                .until
+                .checked_add(PACK_MARGIN)
+                .is_some_and(|minimum| self.pack_until >= minimum)
             && self.inherited.is_some() == self.inherited_bytes.is_some()
             && self.inherited.is_none_or(|count| count <= self.packs)
             && self.inherited_bytes.is_none_or(|bytes| bytes <= self.bytes)
@@ -580,10 +583,6 @@ fn journal_rollup(
             && line.slice == Some(workstation_ops::AUDIT_SLICE)
             && proof.inherited.is_none()
             && proof.until > time as u64
-            && proof
-                .until
-                .checked_add(AUDIT_PACK_MARGIN)
-                .is_some_and(|minimum| proof.pack_until >= minimum)
     } else if let Some(expected) = workstation_ops::rollup_unit_run(line.unit) {
         run == expected && line.slice == Some(workstation_ops::ROLLUP_SLICE)
     } else {
@@ -1146,7 +1145,7 @@ mod tests {
 
     #[test]
     fn rollup_evidence_requires_root_a_matching_unit_and_a_bounded_proof() {
-        let run = "20261214-025518-9a99f06b";
+        let run = "20261214-025518-feedab12";
         let answer = serde_json::json!({
             "run":run, "packs":143, "bytes":111111, "inherited":57,
             "inherited_bytes":8888, "until":1798880103u64, "pack_until":1799484903u64,
@@ -1194,7 +1193,7 @@ mod tests {
                 workstation_ops::ROLLUP_SLICE,
             ),
             (
-                "airgap-workstation-full@20261214T025000-abcdef.20261214-025518-9a99f06b.service",
+                "airgap-workstation-full@20261214T025000-abcdef.20261214-025518-feedab12.service",
                 "0",
                 "workstation.slice",
             ),
@@ -1211,6 +1210,9 @@ mod tests {
             ("inherited", serde_json::json!(144)),
             ("inherited_bytes", serde_json::json!(111112)),
             ("pack_until", serde_json::json!(0)),
+            ("pack_until", serde_json::json!(1799484902u64)),
+            ("until", serde_json::json!(0)),
+            ("inherited_bytes", serde_json::Value::Null),
             ("unexpected", serde_json::json!(true)),
         ] {
             let mut invalid = answer.clone();
@@ -1226,13 +1228,15 @@ mod tests {
                 "{field}"
             );
         }
-        assert!(read(&(normal.clone() + &" ".repeat(MAX_REPORT as usize))).is_none());
+        let exact = normal.clone() + &" ".repeat(MAX_REPORT as usize - normal.len());
+        assert!(read(&exact).is_some());
+        assert!(read(&(exact + " ")).is_none());
         assert!(journal_rollup(&normal, &backup, true, 1797280000).is_none());
     }
 
     #[test]
     fn audit_rollup_requires_exact_root_unit_slice_and_verified_lock_margin() {
-        let run = "20261214-025518-9a99f06b";
+        let run = "20261214-025518-feedab12";
         let observed = 1_797_280_001;
         let audit = format!("airgap-workstation-audit-{run}.service");
         let backup = [WORKSTATION_BACKUP_SERVICE.into(), audit.clone()];
@@ -1240,7 +1244,7 @@ mod tests {
         let until = observed as u64 + 86_400;
         let proof = serde_json::json!({
             "run":run, "packs":143, "bytes":111111,
-            "until":until, "pack_until":until + AUDIT_PACK_MARGIN
+            "until":until, "pack_until":until + PACK_MARGIN
         });
         let journal = |unit: &str, uid: &str, slice: &str, message: &str| {
             serde_json::json!({
@@ -1261,7 +1265,7 @@ mod tests {
             (&audit[..], "1000", slice),
             (&audit[..], "0", "other.slice"),
             (
-                "airgap-workstation-audit-20261214-025519-9a99f06b.service",
+                "airgap-workstation-audit-20261214-025519-feedab12.service",
                 "0",
                 slice,
             ),
@@ -1271,13 +1275,10 @@ mod tests {
             assert!(read(unit, uid, unit_slice, &proof).is_none(), "{unit}");
         }
         for (field, value) in [
-            ("run", serde_json::json!("20261214-025519-9a99f06b")),
+            ("run", serde_json::json!("20261214-025519-feedab12")),
             ("until", serde_json::json!(observed)),
             ("until", serde_json::json!(u64::MAX)),
-            (
-                "pack_until",
-                serde_json::json!(until + AUDIT_PACK_MARGIN - 1),
-            ),
+            ("pack_until", serde_json::json!(until + PACK_MARGIN - 1)),
             ("extra", serde_json::json!("injected")),
         ] {
             let mut changed = proof.clone();
@@ -1305,7 +1306,7 @@ mod tests {
         );
 
         inherited["until"] = (until - 100).into();
-        inherited["pack_until"] = (until + AUDIT_PACK_MARGIN - 100).into();
+        inherited["pack_until"] = (until + PACK_MARGIN - 100).into();
         let mut older_auto =
             read(WORKSTATION_BACKUP_SERVICE, "0", "system.slice", &inherited).unwrap();
         older_auto.0 -= 1;
@@ -1336,7 +1337,7 @@ mod tests {
             state.join("example/status.json"),
             r#"{
             "observed_at":1185, "job":null,
-            "committed_points":[{"run":"20261214-025518-9a99f06b","time":1000}]
+            "committed_points":[{"run":"20261214-025518-feedab12","time":1000}]
         }"#,
         )
         .unwrap();
@@ -1355,8 +1356,8 @@ mod tests {
 
     #[test]
     fn rollup_updates_only_its_committed_point_and_preserves_capture_time() {
-        let run = "20261214-025518-9a99f06b";
-        let newer = "20261214-025618-9a99f06c";
+        let run = "20261214-025518-feedab12";
+        let newer = "20261214-025618-feedab13";
         let show = 1797280001;
         let capture = show - 200;
         let report = serde_json::json!({
@@ -1371,12 +1372,12 @@ mod tests {
             inherited: None,
             inherited_bytes: None,
             until,
-            pack_until: until + 10,
+            pack_until: until + PACK_MARGIN,
         };
         attach_rollups(
             &mut report.committed_points,
             [
-                proof("20261214-025718-9a99f06d", 1799290000),
+                proof("20261214-025718-feedab14", 1799290000),
                 proof(run, 1799290000),
                 Rollup {
                     packs: 9,
@@ -1540,7 +1541,7 @@ mod tests {
                 bytes: u64::MAX,
                 inherited: Some(u64::MAX),
                 inherited_bytes: Some(u64::MAX),
-                until: u64::MAX,
+                until: u64::MAX - PACK_MARGIN,
                 pack_until: u64::MAX,
             });
         }

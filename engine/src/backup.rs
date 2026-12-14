@@ -618,6 +618,32 @@ fn rollup_preflight_refuses_pending_or_unreadable_journal() {
     let temp = crate::testdir::TempDir::new("vm-rollup-journal");
     let journal = Journal::at(&temp.0);
     assert!(require_clear_rollup_journal(&journal).is_ok());
+    let target = temp.0.join("journal-empty");
+    std::fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, &journal.path).unwrap();
+    assert!(
+        require_clear_rollup_journal(&journal)
+            .unwrap_err()
+            .contains("cannot read engine journal")
+    );
+    std::fs::remove_file(&journal.path).unwrap();
+    for live in [false, true] {
+        let mut started = journal::Row::new("started", "incomplete");
+        if live {
+            let pid = std::process::id();
+            started.pid = Some(pid);
+            started.pid_start = journal::pid_start(pid);
+            started.boot = Some(journal::boot_id());
+            assert!(journal::alive(&started));
+        }
+        journal.append(&started).unwrap();
+        assert!(
+            require_clear_rollup_journal(&journal)
+                .unwrap_err()
+                .contains("pending reconciliation")
+        );
+        std::fs::remove_file(&journal.path).unwrap();
+    }
     let mut row = journal::Row::new("acquired", "sample");
     row.id = Some(1);
     row.res = Some(Resource::StoreSnapshot {
