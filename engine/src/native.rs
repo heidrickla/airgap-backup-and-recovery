@@ -31,7 +31,7 @@ fn regular(path: &Path) -> Res<File> {
     }
 }
 
-pub fn capture(description: &Path, bundle: &Path) -> Res<Point> {
+fn read_descriptor(description: &Path) -> Res<Workload> {
     let mut descriptor = Vec::new();
     regular(description)?
         .take(8193)
@@ -40,8 +40,11 @@ pub fn capture(description: &Path, bundle: &Path) -> Res<Point> {
     if descriptor.len() > 8192 {
         return Err("Native workload descriptor is too large".into());
     }
-    let workload: Workload =
-        serde_json::from_slice(&descriptor).map_err(|_| "Invalid native workload descriptor")?;
+    serde_json::from_slice(&descriptor).map_err(|_| "Invalid native workload descriptor".into())
+}
+
+pub fn capture(description: &Path, bundle: &Path) -> Res<Point> {
+    let workload = read_descriptor(description)?;
     let file = regular(bundle)?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     let _engine = util::engine_lock()?;
@@ -121,7 +124,7 @@ pub fn point(snapshot: &Snapshot) -> Option<Point> {
         || file.size == 0
         || snapshot.meta["blake3"][BUNDLE]
             .as_str()
-            .is_none_or(|v| v.len() != 64)
+            .is_none_or(|v| blake3::Hash::from_hex(v).is_err())
     {
         return None;
     }
@@ -172,6 +175,38 @@ mod tests {
     use super::*;
     use crate::{native_point::Lineage, testdir::TempDir};
 
+    #[test]
+    fn native_inputs_are_regular_bounded_and_read_to_eof() -> io::Result<()> {
+        let tmp = TempDir::new("native-input");
+        let desc = tmp.0.join("workload.json");
+        let link = tmp.0.join("link");
+        std::fs::write(&desc, [])?;
+        assert!(regular(&desc).is_err());
+        assert!(regular(&tmp.0).is_err());
+        let w = workload("source", "guest", "Guest");
+        let mut data = serde_json::to_vec(&w)?;
+        data.resize(8192, b' ');
+        std::fs::write(&desc, &data)?;
+        assert_eq!(read_descriptor(&desc).unwrap(), w);
+        std::os::unix::fs::symlink(&desc, &link)?;
+        assert!(regular(&link).is_err());
+        data.push(b' ');
+        std::fs::write(&desc, data)?;
+        assert_eq!(
+            read_descriptor(&desc).unwrap_err(),
+            "Native workload descriptor is too large"
+        );
+        let mut reader = HashInput {
+            input: &b"hi"[..],
+            hash: blake3::Hasher::new(),
+        };
+        let mut buf = [0; 4];
+        assert_eq!(reader.read(&mut buf)?, 2);
+        assert_eq!(reader.read(&mut buf)?, 0);
+        assert_eq!(reader.hash.finalize(), blake3::hash(b"hi"));
+        Ok(())
+    }
+
     fn workload(source: &str, identity: &str, name: &str) -> Workload {
         Workload {
             lineage: Lineage {
@@ -208,6 +243,20 @@ mod tests {
         assert_eq!(read(&repo, &saved.snapshot, &mut out)?, saved);
         assert_eq!(out, bytes);
         let mut sealed = repo.load_snapshot(&saved.snapshot)?;
+        assert_eq!(point(&sealed), Some(saved.clone()));
+        for case in 0..7 {
+            let mut bad = sealed.clone();
+            match case {
+                0 => bad.vm = b.lineage.slot()?,
+                1 => bad.files[0].name = "other".into(),
+                2 => bad.files[0].size = 0,
+                3 => bad.meta["blake3"][BUNDLE] = json!("g".repeat(64)),
+                4 => bad.meta["blake3"][BUNDLE] = json!("0".repeat(63)),
+                5 => bad.meta["source_kind"] = json!("storage"),
+                _ => bad.meta["native_verified"] = json!(false),
+            }
+            assert!(point(&bad).is_none(), "invalid point case {case}");
+        }
         sealed.meta["blake3"][BUNDLE] = json!("0".repeat(64));
         repo.save_snapshot(&sealed)?;
         assert!(read(&repo, &saved.snapshot, &mut io::sink()).is_err());

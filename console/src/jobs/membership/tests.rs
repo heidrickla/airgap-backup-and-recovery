@@ -52,6 +52,52 @@ fn rule(snapshot: &Snapshot, source: &str, kind: Kind, label: &str, exclude: boo
 }
 
 #[test]
+fn reviewed_rules_are_bounded_and_cannot_be_reused_with_other_members() {
+    let snapshot = Snapshot::membership_fixture(fixture());
+    let base = rule(&snapshot, PRIMARY, Kind::Cluster, "Compute", false);
+    let mut rules: Vec<_> = (0..32)
+        .map(|n| Rule {
+            id: format!("{n:064x}"),
+            ..base.clone()
+        })
+        .collect();
+    validate_rules(&[], &rules).unwrap();
+    rules.push(base.clone());
+    assert!(validate_rules(&[], &rules).is_err());
+    for bad in [
+        Rule {
+            source: "other".into(),
+            ..base.clone()
+        },
+        Rule {
+            id: "invalid".into(),
+            ..base.clone()
+        },
+        Rule {
+            kind: Kind::Vm,
+            ..base.clone()
+        },
+        base.clone(),
+    ] {
+        assert!(validate_rules(&[], &[base.clone(), bad]).is_err());
+    }
+    let mut job = Job {
+        name: "Daily".into(),
+        window_minutes: 60,
+        options: Default::default(),
+        members: vec![],
+        rules: vec![base],
+    };
+    let before = generation(&job);
+    job.members.push(vm(&snapshot, PRIMARY, "vm-1"));
+    assert_ne!(generation(&job), before);
+    job.members.clear();
+    assert_eq!(generation(&job), before);
+    job.rules[0].source = EDGE.into();
+    assert_ne!(generation(&job), before);
+}
+
+#[test]
 fn preview_unions_nested_groups_and_tags_with_pins_and_exclusion_precedence() {
     let snapshot = Snapshot::membership_fixture(fixture());
     let mail = vm(&snapshot, PRIMARY, "vm-1");

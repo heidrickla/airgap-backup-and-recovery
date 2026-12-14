@@ -13,6 +13,21 @@ pub(crate) fn validate_connections(value: &Value) -> Res<()> {
     Ok(())
 }
 
+#[test]
+fn restored_connections_cannot_shadow_provisioned_sources() {
+    let connection =
+        |name: &str| json!({(name): {"platform":"docker","address":"lab.example","ssh":"lab"}});
+    validate_connections(&connection("lab-docker")).unwrap();
+    for name in [
+        "bad/name",
+        "primary",
+        "report-not-a-host",
+        "storage-reserved",
+    ] {
+        assert!(validate_connections(&connection(name)).is_err(), "{name}");
+    }
+}
+
 pub(crate) fn prepare(catalog: &mut Catalog) -> Res<usize> {
     let mut ids = BTreeSet::new();
     if catalog.sources.len() > MAX_SOURCES {
