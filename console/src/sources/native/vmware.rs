@@ -1,5 +1,6 @@
 //! Secondary vSphere sources export OVF disks through the provider's NFC lease.
 mod ovf;
+pub(in crate::sources) mod replica;
 
 use super::{Platform, Res, Target, collect, wire};
 use crate::native_point::Consistency;
@@ -13,6 +14,8 @@ pub(super) struct Settings {
     #[serde(default)]
     pub quiesce: bool,
     pub restore: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_network: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -39,6 +42,8 @@ impl Settings {
             ]
             .into_iter()
             .all(|p| exact_path(p))
+        }) && self.replica_network.as_deref().is_none_or(|service| {
+            exact_path(service) && self.restore.as_ref().is_some_and(|r| r.network != service)
         })
     }
 }
@@ -56,11 +61,11 @@ fn exact_path(p: &str) -> bool {
         })
 }
 
-pub(super) fn valid_destination(value: &str) -> bool {
+pub(in crate::sources) fn valid_destination(value: &str) -> bool {
     crate::validate::name_ok(value, 80)
 }
 
-pub(super) fn valid_uuid(value: &str) -> bool {
+pub(in crate::sources) fn valid_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -68,7 +73,7 @@ pub(super) fn valid_uuid(value: &str) -> bool {
         })
 }
 
-fn object_ref(value: &str) -> bool {
+pub(in crate::sources) fn object_ref(value: &str) -> bool {
     crate::validate::name_ok(value, 128)
 }
 
@@ -392,10 +397,13 @@ fn cleanup(target: &Target, reference: &str, marker: &str) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn capture(target: &Target, bundle: &Path) -> Res<Consistency> {
+pub(super) fn capture(target: &Target, bundle: &Path, stopped: bool) -> Res<Consistency> {
     endpoint(target)?;
     let reference = reference(target)?;
     let ready = ready(target, &reference)?;
+    if stopped && ready.state != "poweredOff" {
+        return Err("The VMware recovery VM must remain powered off for its final point".into());
+    }
     let parent = bundle.parent().ok_or("Missing VMware bundle stage")?;
     let stage = wire::Stage::new(parent)?;
     // Export files and their bundle coexist briefly. Reserve worst-case disk
@@ -623,6 +631,22 @@ pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<
     if find(target, &placement.folder, destination)?.is_some() {
         return Err("The VMware restore name was taken during staging".into());
     }
+    import_ovf(target, placement, destination, &options, stage.path())?;
+    let reference = find(target, &placement.folder, destination)?
+        .ok_or("VMware did not report the restored virtual machine")?;
+    isolated_copy(target, &reference, destination, &shape)?;
+    Ok(format!(
+        "Restored {destination} on VMware with power off and network adapters disconnected."
+    ))
+}
+
+fn import_ovf(
+    target: &Target,
+    placement: &Placement,
+    destination: &str,
+    options: &Path,
+    stage: &Path,
+) -> Res<()> {
     let mut command = command(
         target,
         "4h",
@@ -645,15 +669,9 @@ pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<
             "-options",
         ],
     )?;
-    wire::run(command.arg(&options).arg(stage.path().join("workload.ovf"))).map_err(|_| {
-        "VMware import was not confirmed. Inspect the restore folder for a stopped partial copy.".to_string()
-    })?;
-    let reference = find(target, &placement.folder, destination)?
-        .ok_or("VMware did not report the restored virtual machine")?;
-    isolated_copy(target, &reference, destination, &shape)?;
-    Ok(format!(
-        "Restored {destination} on VMware with power off and network adapters disconnected."
-    ))
+    wire::run(command.arg(options).arg(stage.join("workload.ovf"))).map_err(|_| {
+        "VMware import was not confirmed. Inspect the restore folder for a stopped partial copy.".into()
+    })
 }
 
 #[cfg(test)]

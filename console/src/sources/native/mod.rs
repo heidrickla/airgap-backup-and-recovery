@@ -2,7 +2,7 @@
 mod docker;
 pub(super) mod hyperv;
 pub(super) mod proxmox;
-mod vmware;
+pub(super) mod vmware;
 mod wire;
 
 use super::*;
@@ -216,9 +216,19 @@ impl Target {
     }
 
     pub(super) fn capture(&self, log: &mut Log, stopped: Option<&str>) -> Res<Point> {
+        self.capture_checked(log, stopped, || Ok(()))
+    }
+
+    pub(super) fn capture_checked(
+        &self,
+        log: &mut Log,
+        stopped: Option<&str>,
+        check: impl Fn() -> Res<()>,
+    ) -> Res<Point> {
         let _lock = local_lock()?;
         let stage = wire::Stage::new(Path::new(RESTORE))?;
         let bundle = stage.path().join(BUNDLE);
+        check()?;
         log.line(&format!("Collect {} from {}", self.name, self.label));
         let (consistency, coordinated_storage) = match self.profile.platform {
             Platform::Proxmox => proxmox::capture(self, &bundle, stopped)?,
@@ -230,9 +240,12 @@ impl Target {
                 hyperv::capture(self, &bundle)?;
                 (Consistency::ProviderSnapshot, None)
             }
-            Platform::Vcenter | Platform::Esxi => (vmware::capture(self, &bundle)?, None),
+            Platform::Vcenter | Platform::Esxi => {
+                (vmware::capture(self, &bundle, stopped.is_some())?, None)
+            }
             _ => return Err("No native adapter is available for this platform".into()),
         };
+        check()?;
         let mut workload = self.workload();
         workload.consistency = Some(consistency);
         workload.coordinated_storage = coordinated_storage;
@@ -499,33 +512,56 @@ impl Task {
     }
 }
 
+pub(super) fn replica_node(source: &Source, profiles: &Profiles) -> Res<String> {
+    let profile = source.profile(profiles)?;
+    let settings = profile
+        .native
+        .as_ref()
+        .ok_or("Configure native replica access at both sites")?;
+    let node = match source.platform {
+        Platform::Proxmox if settings.replica_bridge.is_some() => settings.restore_node.as_deref(),
+        Platform::Vcenter | Platform::Esxi if !profile.primary => settings
+            .vmware
+            .as_ref()
+            .and_then(vmware::replica::configured_host),
+        _ => None,
+    };
+    node.map(str::to_owned)
+        .ok_or("Configure a replica-enabled restore location for each site".into())
+}
+
 pub(super) fn replica_target(
     source: &Source,
     profiles: &Profiles,
     node: &str,
     vmid: &str,
     uid: &str,
+    vmware_object: Option<&str>,
 ) -> Res<Target> {
     let profile = source.profile(profiles)?;
-    let config = profile.native.as_ref().ok_or("No native Proxmox profile")?;
-    if source.platform != Platform::Proxmox
-        || source.instance.is_none()
-        || !config.nodes.contains_key(node)
-        || config.replica_bridge.is_none()
-        || !proxmox::valid_destination(vmid)
-        || !proxmox::valid_uid(uid)
-    {
-        return Err(
-            "The replica requires a pinned Proxmox QEMU VM and replica-enabled profile".into(),
-        );
+    if replica_node(source, profiles)? != node || source.instance.is_none() {
+        return Err("The replica site identity or configured placement is unavailable".into());
     }
+    let (object, name) = match source.platform {
+        Platform::Proxmox if proxmox::valid_destination(vmid) && proxmox::valid_uid(uid) => {
+            (format!("qemu:{vmid}"), format!("VM {vmid}"))
+        }
+        Platform::Vcenter | Platform::Esxi
+            if source.instance.as_deref().is_some_and(vmware::valid_uuid)
+                && vmware::valid_uuid(uid)
+                && vmware_object.is_none_or(vmware::object_ref) =>
+        {
+            (vmware_object.unwrap_or_default().into(), vmid.into())
+        }
+        _ => return Err("The replica requires a supported and pinned VM identity".into()),
+    };
     Ok(Target {
         profile: profile.clone(),
         source: source.id.clone(),
         instance: source.instance.clone(),
-        object: format!("qemu:{vmid}"),
+        object,
         identity: uid.into(),
-        name: format!("VM {vmid}"),
+        name,
         node: Some(node.into()),
         label: source.label.clone(),
     })
@@ -570,7 +606,7 @@ impl Target {
     }
 }
 
-fn with_verified_bundle<T>(point: &Point, run: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
+pub(super) fn with_verified_bundle<T>(point: &Point, run: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
     let _lock = local_lock()?;
     let stage = wire::Stage::new(Path::new(RESTORE))?;
     stage.require(point.bytes)?;

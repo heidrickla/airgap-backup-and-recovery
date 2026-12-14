@@ -6,6 +6,7 @@ use super::{
             self,
             replica::{Command, State},
         },
+        vmware::{self, replica as vmware_replica},
     },
     *,
 };
@@ -39,15 +40,35 @@ struct Site {
     node: String,
     revision: String,
     label: String,
+    #[serde(default = "proxmox_platform")]
+    platform: Platform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vmware: Option<vmware_replica::SitePin>,
 }
 
 impl Site {
-    fn selection(&self, vm_uid: Option<&str>) -> String {
-        crate::repository::checksum(
-            json!([self.source, self.instance, self.node, self.revision, vm_uid])
-                .to_string()
-                .as_bytes(),
-        )
+    fn selection(&self, guest: Option<(&str, &str)>) -> String {
+        let uid = guest.map(|(_, uid)| uid);
+        let mut selected = json!([self.source, self.instance, self.node, self.revision, uid]);
+        if is_vmware(self.platform) {
+            selected = json!([selected, self.platform, guest.map(|(object, _)| object)]);
+        }
+        crate::repository::checksum(selected.to_string().as_bytes())
+    }
+
+    fn same_instance(&self, other: &Self) -> bool {
+        self.instance.eq_ignore_ascii_case(&other.instance)
+            || self
+                .vmware
+                .as_ref()
+                .zip(other.vmware.as_ref())
+                .is_some_and(|(a, b)| a.host_uuid == b.host_uuid)
+    }
+
+    fn replica_site(&self) -> Res<&vmware_replica::SitePin> {
+        self.vmware
+            .as_ref()
+            .ok_or("Missing verified VMware site placement".into())
     }
 }
 
@@ -56,9 +77,17 @@ struct Guest {
     vmid: String,
     uid: String,
     owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vmware: Option<vmware_replica::GuestPin>,
 }
 
 impl Guest {
+    fn pin(&self) -> Res<&vmware_replica::GuestPin> {
+        self.vmware
+            .as_ref()
+            .ok_or("Missing verified VMware guest identity".into())
+    }
+
     fn owner(&self) -> Res<String> {
         self.owner
             .clone()
@@ -170,18 +199,15 @@ impl Step {
         }
     }
 
-    fn valid(&self) -> bool {
+    fn valid(&self, destination: impl Fn(&str) -> bool) -> bool {
         match self {
             Self::Replicate { vmid, snapshot } => {
-                proxmox::valid_destination(vmid)
-                    && snapshot.as_deref().is_none_or(validate::snapshot_ok)
+                destination(vmid) && snapshot.as_deref().is_none_or(validate::snapshot_ok)
             }
-            Self::Drill { vmid, replica } => {
-                proxmox::valid_destination(vmid) && validate::id_ok(replica)
-            }
+            Self::Drill { vmid, replica } => destination(vmid) && validate::id_ok(replica),
             Self::StopDrill { drill } => validate::id_ok(drill),
             Self::Cutover { replica } => validate::id_ok(replica),
-            Self::Return { vmid } => proxmox::valid_destination(vmid),
+            Self::Return { vmid } => destination(vmid),
         }
     }
 }
@@ -263,15 +289,20 @@ impl Task {
                     && [origin_selection, recovery_selection]
                         .into_iter()
                         .all(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                    && object
+                    && (object
                         .strip_prefix("qemu:")
                         .is_some_and(proxmox::valid_destination)
+                        || vmware::object_ref(object))
             }
             Self::Run {
                 plan,
                 revision,
                 step,
-            } => validate::id_ok(plan) && validate::id_ok(revision) && step.valid(),
+            } => {
+                validate::id_ok(plan)
+                    && validate::id_ok(revision)
+                    && step.valid(vmware::valid_destination)
+            }
             Self::Resume {
                 plan,
                 revision,
@@ -279,11 +310,13 @@ impl Task {
             } => {
                 validate::id_ok(plan)
                     && validate::id_ok(revision)
-                    && vmid.as_deref().is_none_or(proxmox::valid_destination)
+                    && vmid.as_deref().is_none_or(vmware::valid_destination)
             }
         };
         if !valid {
-            return Err("Choose a valid replica plan, site, exact recovery point and VMID".into());
+            return Err(
+                "Choose a valid replica plan, site, exact recovery point and destination".into(),
+            );
         }
         Ok(())
     }
@@ -315,7 +348,7 @@ impl Task {
             recovery_selection,
         } = self
         {
-            let plan = new_plan(
+            let mut plan = new_plan(
                 id,
                 label,
                 catalog.get(origin)?,
@@ -323,7 +356,10 @@ impl Task {
                 catalog.get(recovery)?,
                 &profiles,
             )?;
-            if &plan.origin.selection(Some(&plan.active.guest.uid)) != origin_selection
+            if &plan
+                .origin
+                .selection(Some((object, &plan.active.guest.uid)))
+                != origin_selection
                 || &plan.recovery.selection(None) != recovery_selection
             {
                 return Err(
@@ -331,16 +367,19 @@ impl Task {
                         .into(),
                 );
             }
+            backend.enroll(&mut plan, object)?;
             if plans.values().any(|old| {
-                std::iter::once(&old.active).chain(&old.fenced).any(|loc| {
-                    old.site(loc.side).instance == plan.origin.instance
-                        && loc.guest.uid == plan.active.guest.uid
-                })
+                std::iter::once(&old.active)
+                    .chain(&old.fenced)
+                    .chain(old.copies.iter().map(|copy| &copy.location))
+                    .chain(old.drills.iter().map(|drill| &drill.copy.location))
+                    .any(|loc| {
+                        old.site(loc.side).same_instance(&plan.origin)
+                            && loc.guest.uid.eq_ignore_ascii_case(&plan.active.guest.uid)
+                    })
             }) {
-                return Err("This Proxmox VM already belongs to a replica plan".into());
+                return Err("This VM already belongs to a replica plan".into());
             }
-            backend.verify_site(&plan.origin, &plan.active.guest)?;
-            backend.verify_site(&plan.recovery, &plan.active.guest)?;
             if backend
                 .control(
                     &plan.origin,
@@ -354,7 +393,7 @@ impl Task {
             plans.insert(id.into(), plan);
             save_plans(&plans)?;
             return Ok(format!(
-                "Saved replica plan {label} with two verified Proxmox site identities"
+                "Saved replica plan {label} with two verified site identities"
             ));
         }
         let (Self::Run { plan, revision, .. } | Self::Resume { plan, revision, .. }) = self else {
@@ -381,6 +420,9 @@ impl Task {
                 .as_mut()
                 .ok_or("This replica plan has no pending operation")?;
             if let Some(vmid) = vmid {
+                if !valid_destination(current.origin.platform, vmid) {
+                    return Err("Enter a valid destination for this replica provider".into());
+                }
                 reassign(pending, vmid)?;
                 current.revision = id.into();
                 save(&current)?;
@@ -425,24 +467,71 @@ fn save_plans(plans: &BTreeMap<String, Plan>) -> Res<()> {
     Ok(())
 }
 
-fn site(source: &Source, guest: &Guest, profiles: &Profiles) -> Res<Site> {
-    let profile = source.profile(profiles)?;
-    let node = profile
-        .native
-        .as_ref()
-        .and_then(|p| p.restore_node.as_deref())
-        .ok_or("Configure a replica restore node for each site")?;
-    let target = native::replica_target(source, profiles, node, &guest.vmid, &guest.uid)?;
+fn proxmox_platform() -> Platform {
+    Platform::Proxmox
+}
+
+fn is_vmware(platform: Platform) -> bool {
+    matches!(platform, Platform::Vcenter | Platform::Esxi)
+}
+
+fn valid_destination(platform: Platform, value: &str) -> bool {
+    match platform {
+        Platform::Proxmox => proxmox::valid_destination(value),
+        Platform::Vcenter | Platform::Esxi => vmware::valid_destination(value),
+        _ => false,
+    }
+}
+
+fn site(source: &Source, profiles: &Profiles) -> Res<Site> {
+    let node = native::replica_node(source, profiles)?;
+    let uid = if is_vmware(source.platform) {
+        "00000000-0000-0000-0000-000000000000"
+    } else {
+        "00000000000000000000"
+    };
+    let target = native::replica_target(source, profiles, &node, "100", uid, None)?;
     Ok(Site {
         source: source.id.clone(),
         instance: source
             .instance
             .clone()
-            .ok_or("A Proxmox site has no provider instance identity")?,
-        node: node.into(),
+            .ok_or("Missing provider instance identity")?,
+        node,
         revision: target.fingerprint(),
         label: source.label.clone(),
+        platform: source.platform,
+        vmware: None,
     })
+}
+
+fn eligible_vm(site: &Site, source: &Source, row: &Object) -> bool {
+    if row.kind != "vm" {
+        return false;
+    }
+    let vmware = is_vmware(site.platform);
+    let (id_valid, node_kind, node_name) = if vmware {
+        (
+            vmware::object_ref(&row.id) && row.identity.as_deref().is_some_and(vmware::valid_uuid),
+            "host",
+            site.node.rsplit('/').next().unwrap_or_default(),
+        )
+    } else {
+        (
+            row.id
+                .strip_prefix("qemu:")
+                .is_some_and(proxmox::valid_destination)
+                && row.identity.as_deref().is_some_and(proxmox::valid_uid),
+            "node",
+            site.node.as_str(),
+        )
+    };
+    id_valid
+        && source.objects.iter().any(|node| {
+            node.kind == node_kind
+                && Some(node.id.as_str()) == row.parent.as_deref()
+                && (node.name == node_name || (vmware && node.name.eq_ignore_ascii_case(node_name)))
+        })
 }
 
 fn new_plan(
@@ -453,33 +542,31 @@ fn new_plan(
     dst: &Source,
     profiles: &Profiles,
 ) -> Res<Plan> {
+    let origin = site(src, profiles)?;
+    let recovery = site(dst, profiles)?;
+    if is_vmware(origin.platform) != is_vmware(recovery.platform)
+        || origin.instance.eq_ignore_ascii_case(&recovery.instance)
+    {
+        return Err("Choose two distinct instances of the same replica provider family".into());
+    }
     let row = src
         .objects
         .iter()
-        .find(|row| row.id == object && row.kind == "vm")
-        .ok_or("Refresh inventory and choose an original Proxmox VM")?;
-    let source_node = src
-        .objects
-        .iter()
-        .find(|candidate| {
-            Some(candidate.id.as_str()) == row.parent.as_deref() && candidate.kind == "node"
-        })
-        .ok_or("The original VM's node is unknown")?;
+        .find(|row| row.id == object && eligible_vm(&origin, src, row))
+        .ok_or("Refresh inventory and choose a VM on the enrolled origin host")?;
     let original = Guest {
-        vmid: object.strip_prefix("qemu:").ok_or("Not a QEMU VM")?.into(),
-        uid: row
-            .identity
-            .clone()
-            .ok_or("Original Proxmox VM UID is unknown")?,
+        vmid: if is_vmware(origin.platform) {
+            row.name.clone()
+        } else {
+            object
+                .strip_prefix("qemu:")
+                .ok_or("Choose a QEMU VM")?
+                .into()
+        },
+        uid: row.identity.clone().ok_or("Missing original VM identity")?,
         owner: None,
+        vmware: None,
     };
-    let origin = site(src, &original, profiles)?;
-    let recovery = site(dst, &original, profiles)?;
-    if source_node.name != origin.node || origin.instance == recovery.instance {
-        return Err(
-            "Use two distinct Proxmox instances and the original VM's enrolled node".into(),
-        );
-    }
     Ok(Plan {
         id: id.into(),
         revision: id.into(),
@@ -498,20 +585,64 @@ fn new_plan(
 }
 
 fn lineage(site: &Site, guest: &Guest) -> Lineage {
+    let (platform, object) = match site.platform {
+        Platform::Vcenter | Platform::Esxi => (
+            if site.platform == Platform::Vcenter {
+                "vcenter"
+            } else {
+                "esxi"
+            },
+            guest
+                .vmware
+                .as_ref()
+                .map(|pin| pin.object.clone())
+                .unwrap_or_default(),
+        ),
+        _ => ("proxmox", format!("qemu:{}", guest.vmid)),
+    };
     Lineage {
-        platform: "proxmox".into(),
+        platform: platform.into(),
         source: site.source.clone(),
         instance: Some(site.instance.clone()),
-        object: format!("qemu:{}", guest.vmid),
+        object,
         identity: guest.uid.clone(),
+    }
+}
+
+struct Materialized {
+    state: State,
+    vmware: Option<vmware_replica::GuestPin>,
+}
+
+impl From<State> for Materialized {
+    fn from(state: State) -> Self {
+        Self {
+            state,
+            vmware: None,
+        }
+    }
+}
+
+impl From<(State, vmware_replica::GuestPin)> for Materialized {
+    fn from((state, pin): (State, vmware_replica::GuestPin)) -> Self {
+        Self {
+            state,
+            vmware: Some(pin),
+        }
     }
 }
 
 trait Backend {
     fn verify_site(&mut self, site: &Site, guest: &Guest) -> Res<()>;
     fn control(&mut self, site: &Site, guest: &Guest, command: Command) -> Res<State>;
-    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<State>>;
-    fn import(&mut self, site: &Site, guest: &Guest, point: &Point, owner: &str) -> Res<State>;
+    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<Materialized>>;
+    fn import(
+        &mut self,
+        site: &Site,
+        guest: &Guest,
+        point: &Point,
+        owner: &str,
+    ) -> Res<Materialized>;
     fn capture(&mut self, site: &Site, guest: &Guest, stopped: bool) -> Res<Point>;
     fn exact(&mut self, snapshot: &str) -> Res<Point>;
 }
@@ -523,50 +654,143 @@ struct Provider<'a> {
 }
 
 impl Provider<'_> {
-    fn target(&self, site: &Site, guest: &Guest) -> Res<Target> {
+    fn target_for(&self, site: &Site, guest: &Guest, object: Option<&str>) -> Res<Target> {
         let source = self.catalog.get(&site.source)?;
-        let target =
-            native::replica_target(source, self.profiles, &site.node, &guest.vmid, &guest.uid)?;
-        if source.instance.as_deref() != Some(&site.instance)
+        let target = native::replica_target(
+            source,
+            self.profiles,
+            &site.node,
+            &guest.vmid,
+            &guest.uid,
+            object,
+        )?;
+        if source.platform != site.platform
+            || source.instance.as_deref() != Some(&site.instance)
             || target.fingerprint() != site.revision
         {
             return Err(format!(
-                "The Proxmox identity or replica profile changed for {}",
+                "The provider identity or replica profile changed for {}",
                 site.label
             ));
         }
         Ok(target)
     }
+
+    fn target(&self, site: &Site, guest: &Guest) -> Res<Target> {
+        self.target_for(
+            site,
+            guest,
+            guest.vmware.as_ref().map(|pin| pin.object.as_str()),
+        )
+    }
+
+    fn enroll(&mut self, plan: &mut Plan, object: &str) -> Res<()> {
+        let guest = &mut plan.active.guest;
+        if is_vmware(plan.origin.platform) {
+            let source = self.target_for(&plan.origin, guest, Some(object))?;
+            let origin = vmware_replica::site(&source)?;
+            let recovery = vmware_replica::site(&self.target(&plan.recovery, guest)?)?;
+            if origin.host_uuid == recovery.host_uuid {
+                return Err("Choose two VMware sites with distinct physical hosts".into());
+            }
+            guest.vmware = Some(vmware_replica::pin_original(&source, &origin)?);
+            plan.origin.vmware = Some(origin);
+            plan.recovery.vmware = Some(recovery);
+        } else {
+            self.verify_site(&plan.origin, guest)?;
+            self.verify_site(&plan.recovery, guest)?;
+        }
+        Ok(())
+    }
 }
 
 impl Backend for Provider<'_> {
     fn verify_site(&mut self, site: &Site, guest: &Guest) -> Res<()> {
-        self.target(site, guest)?.replica(Command::Site).map(|_| ())
+        let target = self.target_for(site, guest, None)?;
+        if is_vmware(site.platform) {
+            return vmware_replica::verify_site(&target, site.replica_site()?);
+        }
+        target.replica(Command::Site).map(|_| ())
     }
 
     fn control(&mut self, site: &Site, guest: &Guest, command: Command) -> Res<State> {
-        self.target(site, guest)?
+        let target = self.target(site, guest)?;
+        if is_vmware(site.platform) {
+            return vmware_replica::control(
+                &target,
+                site.replica_site()?,
+                guest.pin()?,
+                guest.owner.as_deref(),
+                command,
+            );
+        }
+        target
             .replica(command)?
             .ok_or("Missing Proxmox replica state".into())
     }
 
-    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<State>> {
-        self.target(site, guest)?.replica(Command::Find {
-            owner: owner.into(),
-        })
+    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<Materialized>> {
+        let target = self.target_for(site, guest, None)?;
+        if is_vmware(site.platform) {
+            return vmware_replica::existing(&target, site.replica_site()?, &guest.vmid, owner)
+                .map(|found| found.map(Into::into));
+        }
+        target
+            .replica(Command::Find {
+                owner: owner.into(),
+            })
+            .map(|found| found.map(Into::into))
     }
 
-    fn import(&mut self, site: &Site, guest: &Guest, point: &Point, owner: &str) -> Res<State> {
+    fn import(
+        &mut self,
+        site: &Site,
+        guest: &Guest,
+        point: &Point,
+        owner: &str,
+    ) -> Res<Materialized> {
         self.log.line(&format!(
             "Stream verified {} to {} VM {}",
             point.snapshot, site.label, guest.vmid
         ));
-        self.target(site, guest)?.import_replica(point, owner)
+        let target = self.target_for(site, guest, None)?;
+        if is_vmware(site.platform) {
+            return native::with_verified_bundle(point, |bundle| {
+                vmware_replica::import(
+                    &target,
+                    site.replica_site()?,
+                    point,
+                    bundle,
+                    &guest.vmid,
+                    owner,
+                )
+                .map(Into::into)
+            });
+        }
+        target.import_replica(point, owner).map(Into::into)
     }
 
     fn capture(&mut self, site: &Site, guest: &Guest, stopped: bool) -> Res<Point> {
         let target = self.target(site, guest)?;
         let owner = if stopped { Some(guest.owner()?) } else { None };
+        if is_vmware(site.platform) {
+            return target.capture_checked(self.log, owner.as_deref(), || {
+                let state = vmware_replica::control(
+                    &target,
+                    site.replica_site()?,
+                    guest.pin()?,
+                    guest.owner.as_deref(),
+                    guest.inspect(),
+                )?;
+                if stopped {
+                    require_fenced(state)
+                } else if state.fenced {
+                    Err("The VMware serving VM is fenced".into())
+                } else {
+                    Ok(())
+                }
+            });
+        }
         target.capture(self.log, owner.as_deref())
     }
 
@@ -586,6 +810,9 @@ fn begin(
 ) -> Res<()> {
     if plan.pending.is_some() {
         return Err("Resume the pending replica operation before starting another".into());
+    }
+    if !step.valid(|value| valid_destination(plan.origin.platform, value)) {
+        return Err("Enter a valid destination for this replica provider".into());
     }
     match &step {
         Step::Replicate { .. } if plan.active.side == Side::Origin => {}
@@ -699,13 +926,23 @@ fn warm_copy(
         vmid: vmid.into(),
         uid: point.workload.lineage.identity.clone(),
         owner: Some(pending.id.clone()),
+        vmware: None,
     };
-    let state = match backend.existing(site, &guest, &pending.id)? {
-        Some(state) => state,
+    let Materialized { state, vmware } = match backend.existing(site, &guest, &pending.id)? {
+        Some(receipt) => receipt,
         None => backend.import(site, &guest, point, &pending.id)?,
     };
-    if !passive(&state) || state.identity == guest.uid {
+    if !passive(&state) || state.identity.eq_ignore_ascii_case(&guest.uid) {
         return Err("The prepared copy has no distinct, stopped and isolated identity".into());
+    }
+    if let Some(mut pin) = vmware {
+        if pin.same_mac(plan.active.guest.pin()?) {
+            return Err("The VMware replica reused the serving VM's MAC address".into());
+        }
+        pin.drill = matches!(pending.step, Step::Drill { .. });
+        guest.vmware = Some(pin);
+    } else if is_vmware(site.platform) {
+        return Err("Missing verified VMware import placement and guest identity".into());
     }
     guest.uid = state.identity;
     let loc = Location { side, guest };
@@ -761,7 +998,7 @@ fn activate(
         }
         let state = inspect(plan, backend, &current)?;
         if state.running {
-            return Err("Shut down the serving VM in Proxmox before activating the replica".into());
+            return Err("Shut down the serving VM gracefully before activating the replica".into());
         }
         require_fenced(backend.control(
             plan.site(current.side),
@@ -780,7 +1017,9 @@ fn activate(
         },
     )?;
     if !after.running || after.isolated || after.fenced {
-        return Err("Proxmox did not observe the target running with its service link up".into());
+        return Err(
+            "The provider did not observe the target running with its service link up".into(),
+        );
     }
     require_fenced(inspect(plan, backend, &current)?)?;
     plan.fenced.push(current);
@@ -810,6 +1049,9 @@ fn advance(
             }
             let point = verified_point(plan, pending, backend, save, snapshot.as_deref(), false)?;
             let loc = warm_copy(plan, pending, backend, save, &vmid)?;
+            if !passive(&inspect(plan, backend, &loc)?) {
+                return Err("The prepared copy is no longer stopped and isolated".into());
+            }
             plan.copies.push(Copy {
                 operation: pending.id.clone(),
                 point,
@@ -832,7 +1074,7 @@ fn advance(
                 },
             )?;
             if !state.running || !state.isolated || state.fenced {
-                return Err("Proxmox did not observe an isolated drill boot".into());
+                return Err("The provider did not observe an isolated drill boot".into());
             }
             plan.drills.push(Drill {
                 copy: Copy {
@@ -886,15 +1128,20 @@ fn advance(
                 let mut destination = active.guest.clone();
                 destination.vmid = vmid.clone();
                 backend.existing(&plan.origin, &destination, &pending.id)?;
-                let stopped = backend.control(
-                    plan.site(active.side),
-                    &active.guest,
-                    Command::Stop {
-                        owner: active.guest.owner()?,
-                    },
-                )?;
-                if !passive(&stopped) {
-                    return Err("The recovery VM did not stop and remain isolated".into());
+                let site = plan.site(active.side);
+                if is_vmware(site.platform) {
+                    require_fenced(backend.control(site, &active.guest, active.guest.fence())?)?;
+                } else {
+                    let stopped = backend.control(
+                        site,
+                        &active.guest,
+                        Command::Stop {
+                            owner: active.guest.owner()?,
+                        },
+                    )?;
+                    if !passive(&stopped) {
+                        return Err("The recovery VM did not stop and remain isolated".into());
+                    }
                 }
             }
             let point = verified_point(plan, pending, backend, save, None, true)?;
@@ -930,25 +1177,35 @@ fn advance(
 }
 
 pub(super) fn view(catalog: &Catalog, profiles: &Profiles) -> Value {
-    let probe = Guest {
-        vmid: "100".into(),
-        uid: "0".repeat(20),
-        owner: None,
-    };
-    let sites: Vec<_> = catalog.sources.iter().filter_map(|source| {
-        let pinned = site(source, &probe, profiles).ok()?;
-        let node = source.objects.iter().find(|row| row.kind == "node" && row.name == pinned.node);
-        let vms: Vec<_> = source.objects.iter().filter_map(|vm| {
-            let uid = vm.identity.as_deref().filter(|uid| proxmox::valid_uid(uid))?;
-            if vm.kind != "vm" || !vm.id.strip_prefix("qemu:").is_some_and(proxmox::valid_destination)
-                || !node.is_some_and(|node| Some(node.id.as_str()) == vm.parent.as_deref())
-            {
-                return None;
-            }
-            Some(json!({"id":vm.id,"name":vm.name,"selection":pinned.selection(Some(uid))}))
-        }).collect();
-        Some(json!({"id":source.id,"label":source.label,"selection":pinned.selection(None),"vms":vms}))
-    }).collect();
+    let sites: Vec<_> = catalog
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let pinned = site(source, profiles).ok()?;
+            let vms: Vec<_> = source
+                .objects
+                .iter()
+                .filter_map(|vm| {
+                    if !eligible_vm(&pinned, source, vm) {
+                        return None;
+                    }
+                    let uid = vm.identity.as_deref()?;
+                    Some(json!({
+                        "id": vm.id,
+                        "name": vm.name,
+                        "selection": pinned.selection(Some((&vm.id, uid)))
+                    }))
+                })
+                .collect();
+            Some(json!({
+                "id": source.id,
+                "label": source.label,
+                "platform": source.platform,
+                "selection": pinned.selection(None),
+                "vms": vms
+            }))
+        })
+        .collect();
     match read_plans() {
         Ok(plans) => json!({"sites":sites,"plans":plans.into_values().collect::<Vec<_>>()}),
         Err(error) => json!({"sites":sites,"error":error,"plans":[]}),

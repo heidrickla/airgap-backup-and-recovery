@@ -32,6 +32,16 @@ impl Sites {
     fn vm(&mut self, site: &Site, guest: &Guest) -> &mut Vm {
         self.vms.get_mut(&select(site, guest)).unwrap()
     }
+
+    fn materialized(&self, site: &Site, state: State) -> Res<Materialized> {
+        if is_vmware(site.platform) {
+            let id = &state.identity[state.identity.len() - 4..];
+            let suffix = id.parse::<u16>().map_err(|e| e.to_string())?;
+            let pin = vmware_pin(&format!("vm-{id}"), suffix)?;
+            return Ok((state, pin).into());
+        }
+        Ok(state.into())
+    }
 }
 
 impl Backend for Sites {
@@ -68,6 +78,9 @@ impl Backend for Sites {
             }
             Command::Stop { owner } => {
                 assert_eq!(Some(owner), vm.owner);
+                if is_vmware(site.platform) && vm.state.running {
+                    return Err("Shut down the VMware guest before resuming".into());
+                }
                 vm.state.isolated = true;
                 vm.state.running = false;
             }
@@ -92,21 +105,31 @@ impl Backend for Sites {
         Ok(self.vm(site, guest).state.clone())
     }
 
-    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<State>> {
+    fn existing(&mut self, site: &Site, guest: &Guest, owner: &str) -> Res<Option<Materialized>> {
         if let Some(vm) = self.vms.get(&select(site, guest)) {
             if vm.owner.as_deref() != Some(owner) {
                 return Err("VMID is occupied".into());
             }
-            return Ok(Some(vm.state.clone()));
+            return Ok(Some(self.materialized(site, vm.state.clone())?));
         }
         Ok(None)
     }
 
-    fn import(&mut self, site: &Site, guest: &Guest, point: &Point, owner: &str) -> Res<State> {
+    fn import(
+        &mut self,
+        site: &Site,
+        guest: &Guest,
+        point: &Point,
+        owner: &str,
+    ) -> Res<Materialized> {
         let (verified, body) = &self.archives[&point.snapshot];
         assert_eq!(verified, point);
         let state = State {
-            identity: format!("{:020}", 1000 + self.imports),
+            identity: if is_vmware(site.platform) {
+                format!("52050820-d76c-5ead-0244-{:012}", 1000 + self.imports)
+            } else {
+                format!("{:020}", 1000 + self.imports)
+            },
             running: false,
             fenced: false,
             isolated: true,
@@ -128,13 +151,17 @@ impl Backend for Sites {
             self.lose_import_reply = false;
             return Err("Connection closed after marking the freshly restored VM".into());
         }
-        Ok(state)
+        self.materialized(site, state)
     }
 
     fn capture(&mut self, site: &Site, guest: &Guest, stopped: bool) -> Res<Point> {
         let vm = self.vm(site, guest);
         if stopped {
-            assert!(passive(&vm.state));
+            if is_vmware(site.platform) {
+                require_fenced(vm.state.clone())?;
+            } else {
+                assert!(passive(&vm.state));
+            }
         }
         let body = vm.payload.clone();
         let lineage = lineage(site, guest);
@@ -175,11 +202,14 @@ fn setup() -> (Plan, Sites) {
         node: format!("pve-{name}"),
         revision: "fixture profile digest".into(),
         label: name.into(),
+        platform: Platform::Proxmox,
+        vmware: None,
     };
     let guest = Guest {
         vmid: "110".into(),
         uid: "aaaaaaaaaaaaaaaaaaaa".into(),
         owner: None,
+        vmware: None,
     };
     let plan = Plan {
         id: PLAN.into(),
@@ -219,6 +249,125 @@ fn setup() -> (Plan, Sites) {
         boots: 0,
     };
     (plan, sites)
+}
+
+#[test]
+fn legacy_proxmox_replica_plans_keep_their_selection_and_revisions() -> Res<()> {
+    let (plan, _) = setup();
+    let mut legacy = serde_json::to_value(&plan).map_err(|error| error.to_string())?;
+    for side in ["origin", "recovery"] {
+        legacy[side].as_object_mut().unwrap().remove("platform");
+    }
+    let restored: Plan = serde_json::from_value(legacy).map_err(|error| error.to_string())?;
+    assert_eq!(restored.revision, plan.revision);
+    assert_eq!(restored.origin.platform, Platform::Proxmox);
+    let uid = &restored.active.guest.uid;
+    let selected = restored.origin.selection(Some(("qemu:110", uid)));
+    let prior_selection = json!([
+        plan.origin.source,
+        plan.origin.instance,
+        plan.origin.node,
+        plan.origin.revision,
+        uid
+    ]);
+    assert_eq!(
+        selected,
+        crate::repository::checksum(prior_selection.to_string().as_bytes())
+    );
+    Ok(())
+}
+
+fn vmware_pin(object: &str, suffix: u16) -> Res<vmware_replica::GuestPin> {
+    serde_json::from_value(json!({
+        "object": object, "folder": "Folder:vm-folder", "pool": "ResourcePool:root",
+        "nic": {"name":"ethernet-0","key":4000,"mac":format!("00:50:56:89:{:02x}:{:02x}", suffix >> 8, suffix & 255)},
+        "drill": false
+    })).map_err(|error| error.to_string())
+}
+
+#[test]
+fn vmware_replica_round_trip_captures_the_fenced_recovery_guest_and_keeps_old_copies() -> Res<()> {
+    let (mut plan, mut sites) = setup();
+    let initial = sites
+        .vms
+        .remove(&select(&plan.origin, &plan.active.guest))
+        .unwrap();
+    plan.origin.platform = Platform::Vcenter;
+    plan.recovery.platform = Platform::Esxi;
+    plan.active.guest.vmid = "app-primary".into();
+    plan.active.guest.uid = "52050820-d76c-5ead-0244-000000000001".into();
+    plan.active.guest.vmware = Some(vmware_pin("vm-1", 1)?);
+    let original = plan.active.guest.clone();
+    let old_path = select(&plan.origin, &original);
+    sites.vms.insert(
+        old_path,
+        Vm {
+            state: State {
+                identity: original.uid.clone(),
+                ..initial.state
+            },
+            ..initial
+        },
+    );
+    let mut save = |_: &Plan| Ok(());
+    begin(
+        &mut plan,
+        PREPARE,
+        Step::Replicate {
+            vmid: "app-replica".into(),
+            snapshot: None,
+        },
+        &mut save,
+    )?;
+    run(&mut plan, &mut sites, &mut save)?;
+    assert_eq!(plan.copies[0].point.workload.lineage.platform, "vcenter");
+    assert_eq!(plan.copies[0].point.workload.lineage.object, "vm-1");
+    begin(
+        &mut plan,
+        CUTOVER,
+        Step::Cutover {
+            replica: PREPARE.into(),
+        },
+        &mut save,
+    )?;
+    assert!(run(&mut plan, &mut sites, &mut save).is_err());
+    sites.vm(&plan.origin, &original).state.running = false;
+    run(&mut plan, &mut sites, &mut save)?;
+    let recovered = plan.active.guest.clone();
+    sites.vm(&plan.recovery, &recovered).payload = "database changes at recovery".into();
+    begin(
+        &mut plan,
+        RETURN,
+        Step::Return {
+            vmid: "app-returned".into(),
+        },
+        &mut save,
+    )?;
+    assert!(run(&mut plan, &mut sites, &mut save).is_err());
+    assert!(plan.pending.as_ref().unwrap().point.is_none());
+    sites.vm(&plan.recovery, &recovered).state.running = false;
+    run(&mut plan, &mut sites, &mut save)?;
+    assert_eq!(plan.active.side, Side::Origin);
+    assert_ne!(plan.active.guest.uid, original.uid);
+    assert_eq!(
+        sites.vm(&plan.origin, &plan.active.guest).payload,
+        "database changes at recovery"
+    );
+    assert_eq!(
+        plan.copies.last().unwrap().point.workload.lineage.platform,
+        "esxi"
+    );
+    assert_eq!(
+        plan.copies.last().unwrap().point.workload.lineage.identity,
+        recovered.uid
+    );
+    assert_eq!(plan.fenced.len(), 2);
+    for old in &plan.fenced {
+        require_fenced(sites.vm(plan.site(old.side), &old.guest).state.clone())?;
+    }
+    assert_eq!(sites.vms.values().filter(|vm| vm.state.running).count(), 1);
+    assert_eq!(sites.vms.len(), 3);
+    Ok(())
 }
 
 #[test]
