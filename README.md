@@ -8,23 +8,41 @@ The [engine](docs/ENGINE.md#the-store) stores duplicate chunks once and compress
 
 ## Try it on Linux
 
-For Debian 13 or Ubuntu 24.04 on x86-64, use the `airgap-debian-amd64` artifact from a successful CI run. Extract the `.deb` and matching `.sha256` into an empty directory and run these commands there.
+Choose the Debian package for a backup server or Cargo for a local build.
+
+### Debian or Ubuntu package
+
+Before replacing an existing installation, follow the [upgrade steps](docs/SETUP.md#move-an-existing-installation).
+
+On Debian 13 or Ubuntu 24.04 for x86-64, download the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.0/airgap-backup-and-recovery_0.1.0-2_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.0/airgap-backup-and-recovery_0.1.0-2_amd64.deb.sha256) into the same folder. In that folder, verify the download and install both programs.
 
 ```sh
-sha256sum -c airgap-backup-and-recovery_*_amd64.deb.sha256 &&
-sudo apt install ./airgap-backup-and-recovery_*_amd64.deb
+pkg=airgap-backup-and-recovery_0.1.0-2_amd64.deb
+sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-The package installs the engine and console in `/usr/bin`. No compiler is required. You choose when to configure the server and enable backups. [Upgrading a manual install](docs/SETUP.md#move-an-existing-installation) or [building from source](docs/SETUP.md#build-from-source) is also supported.
+The package installs the engine and console in `/usr/bin`. No compiler is required. On a new server, services and backup timers stay off until you enable them.
 
-Try a local hash benchmark without a VM, cloud account or backup credentials.
+### Build from source with Cargo
+
+Install Git, Rust 1.100.1 with Cargo and a [C toolchain](docs/SETUP.md#requirements). On Debian and Ubuntu, `build-essential` supplies the C toolchain. Cargo installs both programs in `~/.cargo/bin` by default. Add that directory to your `PATH` if needed.
+
+```sh
+cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery airgap-engine airgap-console
+```
+
+For a server build with systemd units and the polkit rule, [build the Debian package from source](docs/SETUP.md#build-from-source).
+
+### Check either installation
+
+Run a local hash benchmark without a VM, cloud account or backup credentials.
 
 ```sh
 demo=$(mktemp -d)
 AIRGAP_STATE_DIR="$demo" AIRGAP_WORKERS_CONF="$demo/workers.json" RAYON_NUM_THREADS=2 airgap-engine bench-hash
 ```
 
-Look for `the selector would choose: cpu` after the throughput result. [Set up systemd, HTTPS and OpenID Connect](docs/SETUP.md) to run the console.
+Look for `the selector would choose: cpu` after the throughput result. For the packaged console, start with `/usr/share/airgap/site.example.json` and [configure HTTPS, OpenID Connect and systemd](docs/SETUP.md#connect-the-console).
 
 ## From inventory to recovery
 
