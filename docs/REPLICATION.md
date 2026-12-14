@@ -17,7 +17,7 @@ Set `replica_bridge` in each site's `native` profile to the existing active Prox
 }
 ```
 
-On each node, append the exact configured bridge to the authorized key's native forced command. Use a dedicated SSH key and pinned host key for each site. The receiver checks the storage and bridge in every replica control request against the forced command.
+On each node, put the configured bridge immediately after the restore storage in the key’s forced command. If the same key also enables [coordinated storage snapshots](PROXMOX-STORAGE.md), put `--coordinated-storage` last. Use a dedicated SSH key and pinned host key for each site. The receiver checks the storage and bridge in every replica control request against the forced command.
 
 ```text
 restrict,command="/usr/bin/airgap-console native-request proxmox /srv/airgap-spool local-lvm vmbr7" ssh-ed25519 PUBLIC_KEY

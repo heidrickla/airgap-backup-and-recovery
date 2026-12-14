@@ -63,7 +63,7 @@ Import vCenter, standalone ESXi, Proxmox VE, Hyper-V, Docker and individual serv
 
 The v0.1.1 package supports the primary vCenter directly and uses [mapped services](docs/INVENTORY.md#site-connections) for additional providers. The source build adds [native backup and isolated recovery](docs/NATIVE.md) for additional vCenters, standalone ESXi, Proxmox VE and stopped Docker containers, plus a [Hyper-V receiver](docs/HYPERV.md).
 
-In the source build, open Configuration to [export encrypted settings](docs/PORTABLE.md), [check storage and require a second administrator](docs/REPOSITORY-SETUP.md).
+In the source build, [add backup volumes and forecast capacity](docs/REPOSITORY-CAPACITY.md), [export selected SQLite records](docs/APPLICATION-RECOVERY.md) or [take coordinated Proxmox storage snapshots](docs/PROXMOX-STORAGE.md). Configuration lets you [export encrypted settings](docs/PORTABLE.md) and [require a second administrator for selected changes](docs/REPOSITORY-SETUP.md).
 
 | Workflow | Airgap | Veeam Backup & Replication | NAKIVO Backup & Replication |
 |---|---|---|---|
@@ -71,7 +71,7 @@ In the source build, open Configuration to [export encrypted settings](docs/PORT
 | Start a VM from backup | [Isolated instant recovery](docs/ENGINE.md#instant-recovery) | [Instant Recovery](https://helpcenter.veeam.com/docs/vbr/userguide/instant_recovery.html) | [Flash Boot](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Instant-VM-Recovery-Flash-Boot.htm) |
 | Proxmox VE | [Native VM and container recovery](docs/NATIVE.md) in source. | [Native VM backup](https://helpcenter.veeam.com/docs/vbr/userguide/proxmox_ve.html) | [Native VM backup](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Proxmox-VE-Backup.htm) |
 | Enroll new VMs by rule | [Preview vCenter folders, clusters and tags](docs/MEMBERSHIP.md) in source. | [Folders, clusters and tags](https://helpcenter.veeam.com/docs/vbr/userguide/backup_job_vms_vm.html) | [Policy rules](https://helpcenter.nakivo.com/User-Guide/Content/Overview/Policy-Based-Data-Protection.htm) |
-| Replica failback | Coming soon | [Failback](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) | [VMware failback](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
+| Replica failback | [Planned cutover and return on Proxmox VE](docs/REPLICATION.md) in source. VMware failback is planned (Coming soon). | [Failback](https://helpcenter.veeam.com/docs/vbr/userguide/failback.html) | [VMware failback](https://helpcenter.nakivo.com/User-Guide/Content/Recovery/Planning-Disaster-Recovery/Replica-Failback-for-VMware/Replica-Failback-for-VMware.htm) |
 
 “Coming soon” means planned, with no release date. [Compare backup and recovery workflows and provider requirements](docs/COMPARISON.md).
 

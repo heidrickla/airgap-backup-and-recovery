@@ -8,6 +8,8 @@ Use the package and SHA-256 file from the same trusted build. After unpacking th
 
 The package supplies server units in `/usr/lib/systemd/system`, an example site file and a polkit rule in `/usr/share/airgap`, and a setup guide in `/usr/share/doc/airgap-backup-and-recovery`. Installation leaves services stopped and timers disabled on a new server. It never initializes a store or changes administrator files.
 
+For [application recovery](APPLICATION-RECOVERY.md), install SQLite 3.37 or later at `/usr/bin/sqlite3` on the console server. This optional feature exports selected records from a guest database to a new file. Other recovery workflows run without SQLite.
+
 ## Move an existing installation
 
 1. Save a recovery copy of the current executables, configuration under `/etc/airgap*`, job and inventory state under `/var/lib/airgap*`, relevant units, drop-ins and timer settings. Protect the copy as you would the store key. Verify it can be read.
