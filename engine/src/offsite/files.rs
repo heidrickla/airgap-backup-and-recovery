@@ -148,7 +148,11 @@ pub(crate) fn archive_closure(repo: &Repo) -> Res<Vec<Local>> {
 
 pub(super) fn snapshot_packs(repo: &Repo, name: &str) -> Res<BTreeSet<usize>> {
     let mut packs = BTreeSet::new();
-    for file in repo.load_snapshot(name)?.files {
+    let snapshot = repo.load_snapshot(name)?;
+    if snapshot.name() != name {
+        return Err(format!("snapshot {name} has a different archive identity"));
+    }
+    for file in snapshot.files {
         for (id, length) in file.chunks {
             let location = repo
                 .index

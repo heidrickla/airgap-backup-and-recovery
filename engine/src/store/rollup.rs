@@ -74,6 +74,27 @@ fn is_vmware(snapshot: &Snapshot) -> bool {
             .is_some_and(|disks| !disks.is_empty())
 }
 
+// A "*" base describes a sparse initial read. Unallocated zero blocks
+// omitted from that transfer do not count as inherited storage.
+fn inherited_bytes(meta: &Value) -> Option<u64> {
+    let disks = meta["hardware"]["disks"].as_array()?;
+    let changes = meta["vadp"]["disks"].as_object()?;
+    if disks.is_empty() || disks.len() != changes.len() {
+        return None;
+    }
+    disks.iter().try_fold(0u64, |total, disk| {
+        let read = changes.get(disk["part"].as_str()?)?;
+        let skipped = disk["capacity"]
+            .as_u64()?
+            .checked_sub(read["read_bytes"].as_u64()?)?;
+        match read["base_change_id"].as_str()? {
+            "" => None,
+            "*" => Some(total),
+            _ => total.checked_add(skipped),
+        }
+    })
+}
+
 pub(crate) fn status(point: &Snapshot, hold: Res<Option<Hold>>, now: u64) -> Value {
     match hold {
         Ok(Some(hold)) => {
@@ -88,9 +109,11 @@ pub(crate) fn status(point: &Snapshot, hold: Res<Option<Hold>>, now: u64) -> Val
                 "authenticated_pack_indexes": hold.authenticated_pack_indexes,
                 "logical_bytes_shared_with_older_vm_points": hold.logical_bytes_shared_with_older_vm_points,
                 "original_cbt_reused_bytes": hold.original_cbt_reused_bytes,
+                "inherited_bytes": inherited_bytes(&point.meta),
             })
         }
-        Ok(None) if is_vmware(point) => json!({"status":"eligible", "until":null}),
+        Ok(None) if is_vmware(point) => json!({"status":"eligible", "until":null,
+            "inherited_bytes":inherited_bytes(&point.meta)}),
         Ok(None) => Value::Null,
         Err(reason) => json!({"status":"unknown", "until":null, "reason":reason}),
     }
@@ -235,10 +258,7 @@ impl Repo {
                     logical_bytes_shared_with_older_vm_points: self
                         .shared_with_older(&point, target)
                         .ok(),
-                    original_cbt_reused_bytes: point.meta["logical_bytes"]
-                        .as_u64()
-                        .zip(point.meta["read_bytes"].as_u64())
-                        .and_then(|(logical, read)| logical.checked_sub(read)),
+                    original_cbt_reused_bytes: inherited_bytes(&point.meta),
                 };
                 self.publish_hold(&dir, name, &hold)?;
                 hold
@@ -318,11 +338,28 @@ mod tests {
         point.time = rfc3339(capture + 120);
         point.meta = json!({
             "source_host":"sample-host", "source_datastore":"sample-storage",
-            "hardware":{"disks":[{"part":"disk0"}]}, "logical_bytes":data.len(),
-            "read_bytes":0,
+            "hardware":{"disks":[{"part":"disk0","capacity":data.len()}]}, "logical_bytes":data.len(),
+            "vadp":{"disks":{"disk0":{"base_change_id":"prior","read_bytes":0}}}, "read_bytes":0,
         });
         repo.save_snapshot(&point).unwrap();
         point
+    }
+
+    #[test]
+    fn rollup_reports_only_skipped_blocks_with_an_actual_cbt_base() {
+        let mut meta = json!({
+            "hardware":{"disks":[{"part":"a","capacity":300},{"part":"b","capacity":900}]},
+            "vadp":{"disks":{"a":{"base_change_id":"previous","read_bytes":64},
+                              "b":{"base_change_id":"*","read_bytes":8}}}
+        });
+        assert_eq!(inherited_bytes(&meta), Some(236));
+        meta["vadp"]["disks"]["b"]["base_change_id"] = json!("prior");
+        assert_eq!(inherited_bytes(&meta), Some(1128));
+        meta["vadp"]["disks"]["a"]["read_bytes"] = json!(301);
+        assert_eq!(inherited_bytes(&meta), None);
+        meta["vadp"]["disks"].as_object_mut().unwrap().remove("a");
+        assert_eq!(inherited_bytes(&meta), None);
+        assert_eq!(inherited_bytes(&Value::Null), None);
     }
 
     #[test]

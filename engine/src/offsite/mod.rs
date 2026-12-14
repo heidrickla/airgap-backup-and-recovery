@@ -91,15 +91,16 @@ pub fn lock_from_reply(status: u16, body: &str) -> Lock {
 /// The lock headers for a new object: compliance until `now` plus 14 days, and only when the
 /// bucket reports Object Lock enabled. Any other state gets none.
 pub fn lock_headers(lock: &Lock, now: u64) -> Vec<(String, String)> {
+    lock_through(lock, retain_until(now))
+}
+
+fn lock_through(lock: &Lock, until: u64) -> Vec<(String, String)> {
     if *lock != Lock::Enabled {
         return Vec::new();
     }
     vec![
         ("x-amz-object-lock-mode".into(), "COMPLIANCE".into()),
-        (
-            "x-amz-object-lock-retain-until-date".into(),
-            rfc3339(retain_until(now)),
-        ),
+        ("x-amz-object-lock-retain-until-date".into(), rfc3339(until)),
     ]
 }
 
@@ -361,7 +362,20 @@ fn compliance_until(head: &s3::Response) -> Option<u64> {
         .and_then(parse_rfc3339)
 }
 
-fn verify_ranges(c: &Client, key: &str, file: &File, size: u64) -> Res<&'static str> {
+fn immutable_version(reply: &s3::Response) -> Res<&str> {
+    reply
+        .header("x-amz-version-id")
+        .filter(|v| !v.is_empty() && *v != "null")
+        .ok_or_else(|| "no immutable object version reported".into())
+}
+
+fn verify_ranges(
+    c: &Client,
+    key: &str,
+    file: &File,
+    size: u64,
+    version: Option<&str>,
+) -> Res<&'static str> {
     if size == 0 {
         return Ok("size");
     }
@@ -370,7 +384,12 @@ fn verify_ranges(c: &Client, key: &str, file: &File, size: u64) -> Res<&'static 
         ranges.push((size - SAMPLE, size - 1));
     }
     for (start, end) in ranges {
-        let reply = c.get_range(key, start, end)?;
+        let reply = c.get_range(key, start, end, version)?;
+        if let Some(expected) = version
+            && immutable_version(&reply)? != expected
+        {
+            return Err("object version changed during range verification".into());
+        }
         let mut expected = vec![0; (end - start + 1) as usize];
         file.read_exact_at(&mut expected, start)
             .map_err(|e| e.to_string())?;
@@ -387,8 +406,14 @@ fn verify(
     file: &File,
     digest: &digest::FileDigest,
     until: Option<u64>,
+    uploaded_version: Option<&str>,
 ) -> Res<(&'static str, Option<u64>)> {
     let head = checked_head(c, key, digest.size)?;
+    if let Some(expected) = uploaded_version
+        && immutable_version(&head)? != expected
+    {
+        return Err("current object version differs from upload receipt".into());
+    }
     let held = compliance_until(&head);
     if until.is_some_and(|until| held.is_none_or(|held| held < until)) {
         return Err(
@@ -398,7 +423,7 @@ fn verify(
     let how = match etag_matches(head.header("etag").unwrap_or(""), &digest.md5) {
         Some(true) => "size and MD5 ETag",
         Some(false) => return Err("ETag differs from the local MD5".into()),
-        None => verify_ranges(c, key, file, digest.size)?,
+        None => verify_ranges(c, key, file, digest.size, uploaded_version)?,
     };
     Ok((how, held))
 }
@@ -407,12 +432,31 @@ struct LockBucket<'a> {
     client: &'a Client,
     prefix: &'a str,
     objects: &'a BTreeMap<String, Obj>,
+    versions: std::sync::Mutex<BTreeMap<String, String>>,
+}
+
+impl LockBucket<'_> {
+    fn observe(&self, path: &str, version: &str) -> Res<()> {
+        let mut versions = self
+            .versions
+            .lock()
+            .map_err(|_| "version tracking interrupted")?;
+        let first = versions
+            .entry(path.into())
+            .or_insert_with(|| version.to_string());
+        if first != version {
+            return Err("object version changed while checking retention".into());
+        }
+        Ok(())
+    }
 }
 
 impl rollup::Storage for LockBucket<'_> {
     fn retained(&self, object: &Local) -> Res<Option<u64>> {
         let key = format!("{}{}", self.prefix, object.rel);
         let head = checked_head(self.client, &key, object.size)?;
+        let version = immutable_version(&head)?;
+        self.observe(&object.rel, version)?;
         let etag = head.header("etag").unwrap_or("").trim().trim_matches('"');
         let is_md5 = etag.len() == 32 && etag.bytes().all(|byte| byte.is_ascii_hexdigit());
         let verified_md5 = self
@@ -424,16 +468,31 @@ impl rollup::Storage for LockBucket<'_> {
             Some(expected) if etag.eq_ignore_ascii_case(expected) => {}
             Some(_) => return Err("ETag differs from the verified MD5".into()),
             None => {
-                verify_ranges(self.client, &key, &object.open()?, object.size)?;
+                verify_ranges(
+                    self.client,
+                    &key,
+                    &object.open()?,
+                    object.size,
+                    Some(version),
+                )?;
             }
         }
         Ok(compliance_until(&head))
     }
 
     fn extend(&self, object: &Local, until: u64) -> Res<()> {
-        let reply = self
-            .client
-            .put_retention(&format!("{}{}", self.prefix, object.rel), &rfc3339(until))?;
+        let version = self
+            .versions
+            .lock()
+            .map_err(|_| "version tracking interrupted")?
+            .get(&object.rel)
+            .cloned()
+            .ok_or("no checked version to protect")?;
+        let reply = self.client.put_retention(
+            &format!("{}{}", self.prefix, object.rel),
+            &version,
+            &rfc3339(until),
+        )?;
         if reply.status != 200 {
             return Err(self.client.redact(&reply.why()));
         }
@@ -500,6 +559,11 @@ pub fn run(o: &Options) -> Res<bool> {
     let state_path = state_path(&o.state_dir, production, &bucket, &o.prefix);
     let mut st = load_state(&state_path, &bucket, &o.prefix)?;
     let managed = !o.test_subset && lock == Lock::Enabled;
+    // An interrupted run must never lend its predecessor's proof to partial updates.
+    if let Some(last) = st.last_run.as_object_mut() {
+        last.remove("dependency_locks_verified");
+        last.remove("verified_maps");
+    }
     st.lock_required |= !o.test_subset && (managed || st.lock == Lock::Enabled.label());
     let lock_unavailable = !o.test_subset
         && !managed
@@ -528,6 +592,7 @@ pub fn run(o: &Options) -> Res<bool> {
         )
     };
 
+    save(&mut st)?;
     let mut errors = Vec::new();
     if lock_unavailable {
         errors.push(format!(
@@ -541,10 +606,17 @@ pub fn run(o: &Options) -> Res<bool> {
     let jobs = o.jobs.max(1);
     let mut held = 0usize;
     let mut extended = 0;
-    let headers = lock_headers(&lock, started);
-    let deadline = (lock == Lock::Enabled).then(|| retain_until(started));
+    let mut publish = BTreeMap::<String, u64>::new();
     // One object: digest, PUT with the lock headers, then HEAD to verify. Runs on a worker.
-    let upload_one = |l: &Local| -> Res<(digest::FileDigest, &'static str, f64, Option<u64>)> {
+    let upload_one = |l: &Local,
+                      requested: Option<u64>|
+     -> Res<(digest::FileDigest, &'static str, f64, Option<u64>)> {
+        let deadline =
+            (lock == Lock::Enabled).then(|| requested.unwrap_or_else(|| retain_until(started)));
+        let headers = requested.map_or_else(
+            || lock_headers(&lock, started),
+            |until| lock_through(&lock, until),
+        );
         let key = format!("{}{}", o.prefix, l.rel);
         let file = l.open()?;
         let d = digest::reader(&file)?;
@@ -557,7 +629,16 @@ pub fn run(o: &Options) -> Res<bool> {
         if r.status != 200 {
             return Err(format!("PUT: {}", c.redact(&r.why())));
         }
-        let (how, retained) = verify(&c, &key, &file, &d, deadline)?;
+        let version = deadline.map(|_| immutable_version(&r)).transpose()?;
+        let (how, retained) = verify(&c, &key, &file, &d, deadline, version)?;
+        if let (Some(requested), Some(held)) = (requested, retained)
+            && held > requested
+        {
+            return Err(
+                "manifest lock exceeds the checked dependency window, retry to extend its packs"
+                    .into(),
+            );
+        }
         Ok((d, how, secs, retained))
     };
     // Upload config and packs first. Both new and existing managed manifests use the same
@@ -577,6 +658,7 @@ pub fn run(o: &Options) -> Res<bool> {
                         client: &c,
                         prefix: &o.prefix,
                         objects: &st.objects,
+                        versions: Default::default(),
                     },
                     &dependencies,
                     &local,
@@ -587,6 +669,7 @@ pub fn run(o: &Options) -> Res<bool> {
             })();
             match checked {
                 Ok(protected) => {
+                    publish = protected.publish;
                     extended = protected.extended;
                     log(&format!(
                         "Object Lock retention: {} confirmed, {extended} extended",
@@ -621,7 +704,12 @@ pub fn run(o: &Options) -> Res<bool> {
         pool(
             &batch,
             jobs,
-            |l| upload_one(l),
+            |l| {
+                if managed && l.kind == Kind::Manifest && !publish.contains_key(&l.rel) {
+                    return Err("missing verified retention plan".into());
+                }
+                upload_one(l, publish.get(&l.rel).copied())
+            },
             |l, res| {
                 match res {
                     Ok((d, how, secs, until)) => {
@@ -673,7 +761,16 @@ pub fn run(o: &Options) -> Res<bool> {
         })
         .count();
     st.pending_since = pending_since(st.pending, st.pending_since.take(), started);
-    let ok = errors.is_empty();
+    let ok = errors.is_empty() && st.pending == 0;
+    let verified_maps: BTreeMap<_, _> = if managed && ok && production {
+        local
+            .iter()
+            .filter(|item| item.kind == Kind::Manifest)
+            .filter_map(|item| Some((&item.rel, st.objects.get(&item.rel)?.retain_until.as_ref()?)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let summary = json!({
         "kind": "offsite",
         "run": stamp(started),
@@ -700,11 +797,13 @@ pub fn run(o: &Options) -> Res<bool> {
         "replaced": p.replaced,
         "remote_only": p.remote_only,
         "extended": extended,
+        "dependency_locks_verified": !verified_maps.is_empty(),
         "pending": st.pending,
         "pending_since": st.pending_since,
         "errors": errors,
     });
     st.last_run = summary.clone();
+    st.last_run["verified_maps"] = json!(verified_maps);
     save(&mut st)?;
     append_jsonl(&o.state_dir.join("runs.jsonl"), &summary)?;
     log(&format!(
@@ -776,6 +875,114 @@ fn pending_since(pending: usize, prev: Option<String>, started: u64) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_mirror_pins_ranges_and_lock_writes_to_the_observed_version() {
+        use super::rollup::Storage;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let root = crate::testdir::TempDir::new("mirror-version");
+        std::fs::write(root.0.join("fixture"), b"pack").unwrap();
+        let item = Local::load(&root.0, "fixture".into(), Kind::Pack).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let client = Client::new(&endpoint, "bucket", "fixture", "fixture").unwrap();
+        let server = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for (verb, version) in [
+                ("HEAD", "a+1"),
+                ("GET", "a+1"),
+                ("PUT", "a+1"),
+                ("HEAD", "a+2"),
+                ("HEAD", "a+1"),
+                ("GET", "a+2"),
+                ("HEAD", "a+2"),
+                ("HEAD", "null"),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut input = BufReader::new(stream);
+                let mut request = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                    request.push_str(&line);
+                }
+                lines.push(request.lines().next().unwrap().to_owned());
+                let mut body = vec![0; length];
+                input.read_exact(&mut body).unwrap();
+                if verb == "PUT" {
+                    assert!(
+                        String::from_utf8(body)
+                            .unwrap()
+                            .contains("2026-11-15T00:00:00Z")
+                    );
+                }
+                let (status, size, payload) = match verb {
+                    "GET" => ("206 Partial Content", 4, "pack"),
+                    "PUT" => ("200 OK", 0, ""),
+                    _ => ("200 OK", 4, ""),
+                };
+                write!(input.get_mut(),"HTTP/1.1 {status}\r\nContent-Length: {size}\r\nx-amz-version-id: {version}\r\nConnection: close\r\n\r\n{payload}").unwrap();
+            }
+            lines
+        });
+        let bucket = LockBucket {
+            client: &client,
+            prefix: "copy/",
+            objects: &BTreeMap::new(),
+            versions: Default::default(),
+        };
+        assert_eq!(bucket.retained(&item).unwrap(), None);
+        bucket.extend(&item, 1_794_700_800).unwrap();
+        assert!(
+            bucket
+                .retained(&item)
+                .unwrap_err()
+                .contains("version changed while checking")
+        );
+        assert!(
+            bucket
+                .retained(&item)
+                .unwrap_err()
+                .contains("changed during range")
+        );
+        let file = item.open().unwrap();
+        let hash = digest::reader(&file).unwrap();
+        assert!(
+            verify(
+                &client,
+                "copy/fixture",
+                &file,
+                &hash,
+                Some(1_794_700_800),
+                Some("a+1")
+            )
+            .unwrap_err()
+            .contains("differs from upload")
+        );
+        assert!(bucket.retained(&item).unwrap_err().contains("no immutable"));
+        let lines = server.join().unwrap();
+        assert_eq!(
+            lines[1],
+            "GET /bucket/copy/fixture?versionId=a%2B1 HTTP/1.1"
+        );
+        assert_eq!(
+            lines[2],
+            "PUT /bucket/copy/fixture?retention=&versionId=a%2B1 HTTP/1.1"
+        );
+    }
 
     #[test]
     fn pending_since_holds_until_nothing_is_pending() {

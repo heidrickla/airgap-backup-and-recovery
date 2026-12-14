@@ -765,18 +765,19 @@ impl Client {
         self.send("HEAD", key, &[], &[], Body::Empty)
     }
 
-    pub fn get_range(&self, key: &str, from: u64, to: u64) -> Res<Response> {
+    pub fn get_range(&self, key: &str, from: u64, to: u64, version: Option<&str>) -> Res<Response> {
+        let query = version.map(|v| ("versionId", v));
         self.send(
             "GET",
             key,
-            &[],
+            query.as_slice(),
             &[("range".to_string(), format!("bytes={from}-{to}"))],
             Body::Empty,
         )
     }
 
     /// `PutObjectRetention` in compliance mode until `until` (RFC 3339).
-    pub fn put_retention(&self, key: &str, until: &str) -> Res<Response> {
+    pub fn put_retention(&self, key: &str, version: &str, until: &str) -> Res<Response> {
         let xml = retention_xml(until);
         let h = vec![(
             "content-md5".to_string(),
@@ -785,7 +786,7 @@ impl Client {
         self.send(
             "PUT",
             key,
-            &[("retention", "")],
+            &[("retention", ""), ("versionId", version)],
             &h,
             Body::Bytes(xml.as_bytes()),
         )

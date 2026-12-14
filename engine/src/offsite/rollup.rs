@@ -5,7 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{DAY, EXTEND_BELOW_DAYS, Kind, Local, files, pool, retain_until};
 use crate::{store::Repo, util::Res};
 
-pub(super) type Dependencies = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Dependencies = BTreeMap<String, Map>;
+
+pub(super) struct Map {
+    packs: BTreeSet<String>,
+    until: Option<u64>,
+}
 
 pub(super) fn dependencies(repo: &Repo) -> Res<Dependencies> {
     let mut paths = BTreeMap::new();
@@ -26,7 +31,13 @@ pub(super) fn dependencies(repo: &Repo) -> Res<Dependencies> {
             };
             packs.insert(path.clone());
         }
-        snapshots.insert(format!("snapshots/{name}.snap"), packs);
+        snapshots.insert(
+            format!("snapshots/{name}.snap"),
+            Map {
+                packs,
+                until: repo.rollup_until(&name)?,
+            },
+        );
     }
     Ok(snapshots)
 }
@@ -40,6 +51,7 @@ pub(super) trait Storage: Sync {
 pub(super) struct Protected {
     pub extended: usize,
     pub deadlines: BTreeMap<String, u64>,
+    pub publish: BTreeMap<String, u64>,
 }
 
 impl Protected {
@@ -96,20 +108,22 @@ pub(super) fn protect(
             }
         },
         |manifest, found| {
-            let packs = dependencies.get(&manifest.rel).ok_or_else(|| {
+            let map = dependencies.get(&manifest.rel).ok_or_else(|| {
                 format!("{}: missing authenticated archive closure", manifest.rel)
             })?;
             let retained = found
                 .map_err(|why| format!("{}: {why}", manifest.rel))?
-                .filter(|held| *held >= threshold);
-            let until = retained.unwrap_or_else(|| retain_until(now));
-            for path in std::iter::once("config.json").chain(packs.iter().map(String::as_str)) {
+                .filter(|held| *held >= threshold.max(map.until.unwrap_or(0)));
+            let until = retained.unwrap_or_else(|| retain_until(now).max(map.until.unwrap_or(0)));
+            for path in std::iter::once("config.json").chain(map.packs.iter().map(String::as_str)) {
                 let deadline = required.entry(path).or_default();
                 *deadline = (*deadline).max(until);
             }
             if let Some(held) = retained {
                 protected.record(manifest, Ok((held, false)))?;
-            } else if !pending.contains(manifest.rel.as_str()) {
+            } else if pending.contains(manifest.rel.as_str()) {
+                protected.publish.insert(manifest.rel.clone(), until);
+            } else {
                 renew.push((*manifest, until));
             }
             Ok(())
@@ -137,7 +151,13 @@ pub(super) fn protect(
     pool(
         &renew,
         jobs,
-        |(manifest, until)| extend_and_verify(storage, manifest, *until),
+        |(manifest, until)| {
+            let result = extend_and_verify(storage, manifest, *until)?;
+            if result.0 > *until {
+                return Err("manifest lock exceeds the checked dependency window, retry to extend its packs".into());
+            }
+            Ok(result)
+        },
         |(manifest, _), result| protected.record(manifest, result),
     )?;
     Ok(protected)
@@ -156,6 +176,7 @@ mod tests {
         held: Mutex<BTreeMap<String, u64>>,
         calls: Mutex<Vec<(String, Option<u64>)>>,
         unchanged: Option<String>,
+        extra: bool,
     }
 
     impl Storage for Remote {
@@ -170,7 +191,15 @@ mod tests {
                 .unwrap()
                 .push((object.rel.clone(), Some(until)));
             if self.unchanged.as_deref() != Some(&object.rel) {
-                self.held.lock().unwrap().insert(object.rel.clone(), until);
+                let extra = if self.extra && object.kind == Kind::Manifest {
+                    DAY
+                } else {
+                    0
+                };
+                self.held
+                    .lock()
+                    .unwrap()
+                    .insert(object.rel.clone(), until + extra);
             }
             Ok(())
         }
@@ -194,19 +223,14 @@ mod tests {
             object("snapshots/longer.snap", Kind::Manifest),
             object("snapshots/pending.snap", Kind::Manifest),
         ];
+        let deps = |name: &str| Map {
+            packs: [format!("packs/{name}.pack")].into(),
+            until: None,
+        };
         let dependencies = [
-            (
-                "snapshots/existing.snap".into(),
-                ["packs/compacted.pack".into()].into(),
-            ),
-            (
-                "snapshots/longer.snap".into(),
-                ["packs/compacted.pack".into()].into(),
-            ),
-            (
-                "snapshots/pending.snap".into(),
-                ["packs/new.pack".into()].into(),
-            ),
+            ("snapshots/existing.snap".into(), deps("compacted")),
+            ("snapshots/longer.snap".into(), deps("compacted")),
+            ("snapshots/pending.snap".into(), deps("new")),
         ]
         .into();
         (files, dependencies)
@@ -260,6 +284,55 @@ mod tests {
             "packs/remote-only.pack",
         ] {
             assert!(!calls.iter().any(|(key, _)| key == path));
+        }
+    }
+
+    #[test]
+    fn requested_local_deadlines_follow_only_their_dependency_sets() {
+        let (files, mut deps) = fixture();
+        let existing = "snapshots/existing.snap";
+        let pending = "snapshots/pending.snap";
+        let extended = NOW + 90 * DAY;
+        let longest = NOW + 365 * DAY;
+        deps.get_mut(existing).unwrap().until = Some(extended);
+        deps.get_mut(pending).unwrap().until = Some(longest);
+        let remote = Remote {
+            held: Mutex::new([(existing.into(), retain_until(NOW))].into()),
+            ..Remote::default()
+        };
+        let report = protect(&remote, &deps, &files, &[&files[5]], 2, NOW).unwrap();
+        for path in ["config.json", "packs/new.pack"] {
+            assert_eq!(report.deadlines[path], longest);
+        }
+        assert_eq!(report.publish[pending], longest);
+        assert_eq!(report.deadlines[existing], extended);
+        assert_eq!(report.deadlines["packs/compacted.pack"], extended);
+        assert_eq!(report.deadlines["snapshots/longer.snap"], retain_until(NOW));
+        assert_eq!(
+            protect(&remote, &deps, &files, &[&files[5]], 2, NOW)
+                .unwrap()
+                .extended,
+            0
+        );
+    }
+
+    #[test]
+    fn a_longer_manifest_than_requested_requires_a_retry_of_its_dependencies() {
+        let (files, deps) = fixture();
+        let remote = Remote {
+            extra: true,
+            ..Default::default()
+        };
+        let result = protect(&remote, &deps, &files, &[&files[5]], 2, NOW);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .contains("exceeds the checked dependency window")
+        );
+        let report = protect(&remote, &deps, &files, &[&files[5]], 2, NOW).unwrap();
+        for path in ["config.json", "packs/compacted.pack"] {
+            assert_eq!(report.deadlines[path], retain_until(NOW) + DAY);
         }
     }
 
