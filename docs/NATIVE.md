@@ -41,6 +41,10 @@ Use the first form on capture-only nodes. Use the second on the configured resto
 
 Airgap uses `vzdump` snapshot mode to capture guest configuration and its included disks. Keep all required disks and container mount points enrolled in Proxmox storage with backup enabled. Guests with external drives, excluded mount points, attached host devices, detached volumes, or custom host configuration must have those dependencies addressed before capture. Snapshot behavior follows the guest and storage backend. A restored VMID must be unused in the cluster. Proxmox assigns a new UID and MAC addresses. Airgap disables automatic startup and disconnects every restored network link. [Proxmox VE backup and restore](https://github.com/proxmox/pve-docs/blob/master/vzdump.adoc)
 
+For a running QEMU guest with a working guest agent and supported disks, [coordinated storage capture](PROXMOX-STORAGE.md) also records the freeze result and the storage used by each disk. [Planned replication](REPLICATION.md) needs a separate bridge setting and the ability to fence the old VM before promotion.
+
+In an isolated Proxmox VE 9.3.1 lab, a stopped unprivileged LXC container was backed up and restored to a new VMID. The copy had a new UID and MAC, a disconnected link and automatic startup disabled. Its file contents, mode and symbolic link matched the original. If Proxmox reports a permission error during an unprivileged backup, check that the container's mapped user can traverse the provider's temporary directory. Keep the Airgap spool private.
+
 ## Docker
 
 Use a standalone Linux Docker Engine with a stable daemon ID, a local Unix socket at `/var/run/docker.sock`, and `curl` on the provider host. Use a local utility image that contains GNU tar at `/usr/bin/tar`. Pin the utility image by its complete local `sha256:` ID. The receiver starts the utility with networking disabled and only the selected volume mounted. It never pulls the image during backup or restore.

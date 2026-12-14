@@ -46,6 +46,12 @@ Use the plan's pending operation and the console action log to see the last veri
 
 This is full-copy, operator-driven replication for planned recovery with both sites reachable. Data at cutover is current through the selected prepared point. Return includes the verified final stopped capture. Allow time and storage for full native backup and restore on both paths. PVE configuration locking, network isolation and disabled autostart fence a stopped guest during normal management. Keep root overrides, direct VM starts, manual changes, and external VM orchestration outside the workflow. If either site, an identity or a required fence is unverifiable, Airgap blocks promotion. Recover site access and check both VMs before resuming.
 
+### Proxmox test coverage
+
+An isolated Proxmox VE 9.3.1 node exercised the receiver against a Linux VM with two disks. The test captured the stopped VM, imported a copy, found the same copy on retry, booted a separate drill with its NIC removed and shut it down through the guest agent. It fenced the original VM, promoted the replica, wrote new data, stopped it and imported a fresh capture into a fourth VM. The fourth VM booted with the original and new data. Both older service VMs were still stopped, network-isolated and locked.
+
+The lab used different VMIDs on one disconnected node. Automated fixtures cover coordination between sites. Rehearse the plan with your own storage, bridges, guests and two independent sites before moving a service.
+
 ## VMware vSphere
 
 ### Configure VMware sites
@@ -104,4 +110,4 @@ Allow time and storage for a full export, repository verification and import dur
 
 Automated provider fixtures cover a planned VMware return with changes, including a fresh return identity, preserved old copies, refusal after a reported unclean shutdown or a lost fence, and restart after lost import and power-on replies. The test verifies that the recovery site's writes arrive once, with no second import or power-on. Browser tests exercise the plan and actions in Inventory.
 
-Loopback tests with simulated ESXi and vCenter endpoints covered importing an OVF fixture to a selected host, datastore and resource pool, reconfiguring the NIC, disconnecting it for isolation and booting a separate drill with its NIC removed. The simulator lacks VM export. The full round trip uses a provider fixture for that step. Before a production move, rehearse with a disposable guest on both sites and verify guest applications, routing and return data. No production failover was performed for this test.
+Loopback tests with simulated ESXi and vCenter endpoints covered importing an OVF fixture to a selected host, datastore and resource pool, reconfiguring the NIC, disconnecting it for isolation and booting a separate drill with its NIC removed. Both simulators transferred a disk from a running snapshot and confirmed removal of that snapshot while the VM remained powered on. They lack powered-off VM export and OVF descriptor generation. Automated return tests use a provider fixture for those operations. Before a production move, rehearse with a disposable guest on both sites and verify guest applications, routing and return data. No production failover was performed for this test.

@@ -43,3 +43,7 @@ Use Back up system from Inventory for a single capture, or add the VM to a manag
 Open the VM's Recovery options or choose Native recovery points in Inventory. Verify the point or choose Restore as copy, enter a distinct name and confirm it. The receiver validates the bundle against the original host and VM identity, creates a separate copy with a new VM ID, and disconnects all planned network adapters before import. The copy is returned only after Airgap checks that it is off, disconnected, and configured to stay off on host startup. Existing VMs and recovery points are kept. [Compare-VM](https://learn.microsoft.com/powershell/module/hyper-v/compare-vm), [Import-VM](https://learn.microsoft.com/powershell/module/hyper-v/import-vm)
 
 Open the restored copy in Hyper-V Manager using the ID from the receipt. If a restore reports an existing name, choose a different copy name. If the host loses power or the SSH request is interrupted during import, check for the stopped copy and the private `airgap-*` directory before retrying.
+
+## Tested scope
+
+PowerShell tests use simulated Hyper-V cmdlets to check export, disk-chain handling, stopped copy import, network disconnection and rollback. The Rust tests check host identity, disk references and bundle handling. Rehearse with a disposable VM on your Windows host to verify production checkpoints, host permissions and storage paths before protecting a service.

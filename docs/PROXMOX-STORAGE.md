@@ -19,6 +19,10 @@ In Console Inventory, select the VM and use Backup access to test Proxmox VE coo
 
 Filesystem quiescence describes the guest agent's filesystem state. Application-specific hooks and freeze limits are governed by the guest and its agent. If a guest agent or storage topology fails the eligibility check, change the VM configuration or use a different supported backup route for that workload.
 
-The storage operations were exercised with synthetic provider responses and the VMA archive was checked with the released Proxmox tool. A live Proxmox, Ceph, LVM-thin or ZFS cluster is needed to verify hardware and guest-agent behavior in the target estate.
+### Tested scope
+
+An isolated Proxmox VE 9.3.1 lab captured a stopped VM on LVM-thin and ZFS, then a running Linux VM with one disk each on LVM-thin, ZFS and Ceph RBD. The QEMU guest agent reported thawed after capture. The source stayed online. The test checked snapshot cleanup, verified the VMA, stored it in an encrypted Airgap repository and restored it to a fresh, stopped VM on LVM-thin. Its disk contents matched, the UID and MAC changed, and the network link and automatic startup remained off.
+
+The lab used nested KVM and a single Ceph node. Rehearse on your own hardware before relying on cluster failover, production load or application-specific quiescence.
 
 Sources for operators include the [Proxmox VE Administration Guide](https://pve.proxmox.com/pve-docs/pve-admin-guide.html), [Proxmox guest snapshot implementation](https://github.com/proxmox/pve-guest-common/blob/master/src/PVE/AbstractConfig.pm), and [QEMU Guest Agent protocol](https://www.qemu.org/docs/master/interop/qemu-ga-ref.html).

@@ -2,7 +2,7 @@
 use super::*;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::{fs::OpenOptionsExt, process::ExitStatusExt};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -265,13 +265,33 @@ fn find(guest: &Guest<'_>, source_uid: &str, owner: &str) -> Res<Option<State>> 
 }
 
 fn archive_config(path: &Path) -> Res<()> {
+    // Staging is outside Proxmox storage. pvesm extractconfig expects a volume ID.
+    let mut decode = wire::provider_command(ZSTD, "30s");
+    decode.args(["-q", "-d", "-c"]).arg(path);
+    let mut config = wire::provider_command(VMA, "30s");
+    config.args(["config", "-"]);
+    read_config(decode, config)
+}
+
+fn read_config(mut decode: std::process::Command, mut config: std::process::Command) -> Res<()> {
+    let mut child = decode
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| "Cannot start Proxmox replica archive decoder")?;
     let output = wire::text(
-        wire::provider_command("/usr/sbin/pvesm", "30s")
-            .arg("extractconfig")
-            .arg(path),
+        config.stdin(child.stdout.take().expect("piped decoder")),
         128 << 10,
-    )
-    .map_err(|_| "Cannot read the Proxmox replica archive configuration")?;
+    );
+    drop(config);
+    let status = child
+        .wait()
+        .map_err(|_| "Cannot wait for Proxmox replica archive decoder")?;
+    let output = output.map_err(|_| "Cannot read the Proxmox replica archive configuration")?;
+    // vma config closes its input after the header. zstd reports a broken
+    // output pipe as write error 70 or SIGPIPE. qmrestore reads the full stream.
+    if !status.success() && status.code() != Some(70) && status.signal() != Some(libc::SIGPIPE) {
+        return Err("Cannot decompress the Proxmox replica archive configuration".into());
+    }
     let config = std::str::from_utf8(&output)
         .map_err(|_| "The replica archive has invalid configuration")?;
     check_archive_config(config)
@@ -314,7 +334,7 @@ fn import(
     } = requested;
     let owner_tag = tag(owner)?;
     let stage = Stage::new(spool)?;
-    // A standard archive filename lets pvesm and qmrestore select the VMA reader.
+    // A standard archive filename lets qmrestore select the VMA reader.
     let path = stage.path().join(format!(
         "vzdump-qemu-{}-2000_01_01-00_00_00.vma.zst",
         guest.id
@@ -502,6 +522,30 @@ pub(super) fn receive(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn staged_config_uses_only_a_complete_successful_vma_header() -> Res<()> {
+        fn pipe(script: &str, reader: &str) -> Res<()> {
+            let mut decoder = wire::provider_command("/bin/sh", "3s");
+            decoder.args(["-c", script]);
+            let mut config = wire::provider_command("/bin/sh", "3s");
+            config.args(["-c", reader]);
+            read_config(decoder, config)
+        }
+        let net = "echo 'net0: virtio=BC:24:11:01:02:03,bridge=vmbr1'";
+        pipe(net, "cat")?;
+        pipe(&format!("{net}; exit 70"), "cat")?;
+        pipe(&format!("{net}; kill -PIPE $$"), "cat")?;
+        for code in [1, 69, 71, 124] {
+            assert!(pipe(&format!("{net}; exit {code}"), "cat").is_err());
+        }
+        assert!(pipe(net, "cat; exit 1").is_err());
+        assert!(pipe("exit 70", "cat").is_err());
+        assert!(pipe(&format!("{net}; echo 'onboot: 1'"), "cat").is_err());
+        assert!(pipe(&format!("{net}; printf '\\377'"), "cat").is_err());
+        assert!(pipe(&format!("{net}; head -c 131072 /dev/zero"), "cat").is_err());
+        Ok(())
+    }
 
     #[test]
     fn historical_archive_must_be_safe_to_import_before_any_power_control() -> Res<()> {

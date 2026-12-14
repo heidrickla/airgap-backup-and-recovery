@@ -1,6 +1,6 @@
 //! A Proxmox snapshot supplies one configuration and immutable member per attached disk.
 use super::{
-    Consistency, CoordinatedStorage, Guest, Kind, PVESH, QM, Res, Stage, Subject, ZSTD, bind,
+    Consistency, CoordinatedStorage, Guest, Kind, PVESH, QM, Res, Stage, Subject, VMA, ZSTD, bind,
     cluster, get, local_node, numbered, option, protection, wire,
 };
 use crate::native_point::StorageDriver;
@@ -18,7 +18,6 @@ use std::{
 };
 
 const PVESM: &str = "/usr/sbin/pvesm";
-const VMA: &str = "/usr/bin/vma";
 const QEMU_IMG: &str = "/usr/bin/qemu-img";
 const LVS: &str = "/sbin/lvs";
 const LVCHANGE: &str = "/sbin/lvchange";
@@ -396,10 +395,15 @@ impl Snapshot<'_> {
 
     fn create(&self, running: bool, started: Instant) -> Res<()> {
         let route = self.guest.path("snapshot");
-        let task = json_command(
-            "create",
-            &route,
+        // Local pvesh runs the worker before printing its JSON return value.
+        let response = command_text(
+            PVESH,
+            if running { "18s" } else { "85s" },
             &[
+                "create",
+                &route,
+                "--output-format",
+                "json",
                 "--snapname",
                 &self.name,
                 "--description",
@@ -407,12 +411,8 @@ impl Snapshot<'_> {
                 "--vmstate",
                 "0",
             ],
-            "5s",
         )?;
-        let id = task
-            .as_str()
-            .filter(|id| snapshot_task(id, self.guest))
-            .ok_or("Proxmox did not return the owned snapshot task")?;
+        let id = snapshot_reply(&response, self.guest)?;
         let task = self
             .task
             .get_or_init(|| format!("/nodes/{}/tasks/{id}", self.guest.node));
@@ -507,6 +507,17 @@ fn confirmed_config(original: &Value, mut stored: Value) -> Res<Value> {
         actual.insert("description".into(), description);
     }
     Ok(stored)
+}
+
+// Only the last non-blank line is the API result. Earlier lines are worker output.
+fn snapshot_reply(response: &str, guest: &Guest<'_>) -> Res<String> {
+    response
+        .trim_end()
+        .lines()
+        .next_back()
+        .and_then(|line| serde_json::from_str::<String>(line).ok())
+        .filter(|id| snapshot_task(id, guest))
+        .ok_or_else(|| "Proxmox did not return the owned snapshot task".into())
 }
 
 fn snapshot_task(id: &str, guest: &Guest<'_>) -> bool {
@@ -1240,6 +1251,31 @@ mod tests {
                 disk_layout(&original, "310", backend).is_err(),
                 "{rejected}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_snapshot_receipt_follows_progress_and_must_identify_the_selected_task() -> Res<()> {
+        let guest = Guest {
+            kind: Kind::Qemu,
+            id: "100",
+            node: "lab",
+        };
+        let id = "UPID:lab:00000346:0000051C:6B1FB35D:qmsnapshot:100:root@pam:";
+        let json = format!("\"{id}\"\n");
+        let progress =
+            "snapshotting 'drive-virtio0' (testthin:vm-100-disk-0)\n  Logical volume created.\n";
+        assert_eq!(snapshot_reply(&json, &guest)?, id);
+        assert_eq!(snapshot_reply(&format!("{progress}{json}\n"), &guest)?, id);
+        for reply in [
+            progress.to_string(),
+            id.to_string(),
+            format!("{json}error"),
+            format!("{json}null"),
+            format!("{json}{}", json.replace(":100:", ":123:")),
+        ] {
+            assert!(snapshot_reply(&reply, &guest).is_err());
         }
         Ok(())
     }

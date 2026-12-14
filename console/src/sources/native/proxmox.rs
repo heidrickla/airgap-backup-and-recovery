@@ -17,6 +17,7 @@ const QMRESTORE: &str = "/usr/sbin/qmrestore";
 const QM: &str = "/usr/sbin/qm";
 const PCT: &str = "/usr/sbin/pct";
 const ZSTD: &str = "/usr/bin/zstd";
+const VMA: &str = "/usr/bin/vma";
 const METADATA_LIMIT: u64 = 32 << 20;
 
 pub(in crate::sources) fn valid_uid(v: &str) -> bool {
