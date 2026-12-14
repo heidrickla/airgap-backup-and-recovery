@@ -14,10 +14,10 @@ Choose the Debian package for a backup server or Cargo for a local build.
 
 Before replacing an existing installation, follow the [upgrade steps](docs/SETUP.md#move-an-existing-installation).
 
-On Debian 13 or Ubuntu 24.04 for x86-64, download the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.0/airgap-backup-and-recovery_0.1.0-2_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.0/airgap-backup-and-recovery_0.1.0-2_amd64.deb.sha256) into the same folder. In that folder, verify the download and install both programs.
+On Debian 13 or Ubuntu 24.04 for x86-64, download the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.1/airgap-backup-and-recovery_0.1.1-1_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.1.1/airgap-backup-and-recovery_0.1.1-1_amd64.deb.sha256) into the same folder. In that folder, verify the download and install both programs.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.1.0-2_amd64.deb
+pkg=airgap-backup-and-recovery_0.1.1-1_amd64.deb
 sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
