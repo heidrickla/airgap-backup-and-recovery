@@ -23,6 +23,77 @@ use std::{
 const WORKSPACE: &str = "airgap-repository-setup";
 const STORE: &str = "repository";
 const CONSOLE_KEY: &str = "/var/lib/airgap-repo/setup.key";
+const WORKSPACE_ACCESS: libc::c_int = libc::W_OK | libc::X_OK;
+const KEY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+const MIN_WORKSPACE_FREE: u64 = 1 << 20;
+
+fn restricted_identity(uid: u32, gid: u32) -> bool {
+    uid != 0 && gid != 0
+}
+
+fn private_workspace(metadata: &fs::Metadata, uid: u32, gid: u32) -> bool {
+    metadata.uid() == uid && metadata.gid() == gid && metadata.mode() & 0o777 == 0o700
+}
+
+fn workspace_writable(path: &Path) -> Res<bool> {
+    let access =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid workspace path.")?;
+    // The check uses the credentials that will prepare the workspace.
+    Ok(unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            access.as_ptr(),
+            WORKSPACE_ACCESS,
+            libc::AT_EACCESS,
+        )
+    } == 0)
+}
+
+struct MountOptions {
+    read_only: bool,
+    nosuid: bool,
+    nodev: bool,
+    noexec: bool,
+}
+
+impl MountOptions {
+    fn from_flags(flags: u64) -> Self {
+        Self {
+            read_only: flags & libc::ST_RDONLY != 0,
+            nosuid: flags & libc::ST_NOSUID != 0,
+            nodev: flags & libc::ST_NODEV != 0,
+            noexec: flags & libc::ST_NOEXEC != 0,
+        }
+    }
+}
+
+struct SetupPolicy {
+    restricted: bool,
+    private: bool,
+    writable: bool,
+    read_only: bool,
+    free_bytes: u64,
+    occupied: bool,
+}
+
+impl SetupPolicy {
+    fn ready(&self) -> bool {
+        self.restricted
+            && self.private
+            && self.writable
+            && !self.read_only
+            && self.free_bytes >= MIN_WORKSPACE_FREE
+            && !self.occupied
+    }
+}
+
+fn destination_occupied(destination: &Path) -> Res<bool> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("Cannot determine whether the repository destination is empty.".into()),
+    }
+}
 
 #[derive(Serialize)]
 struct Identity {
@@ -85,20 +156,9 @@ impl Workspace {
         }
         // The effective credentials are the same credentials that will prepare the directory.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let uid_isolated = uid != 0 && gid != 0;
-        let access =
-            CString::new(self.io.as_os_str().as_bytes()).map_err(|_| "Invalid workspace path.")?;
-        // access looks up the pinned directory through the process's descriptor.
-        let writable = unsafe {
-            libc::faccessat(
-                libc::AT_FDCWD,
-                access.as_ptr(),
-                libc::W_OK | libc::X_OK,
-                libc::AT_EACCESS,
-            )
-        } == 0;
-        let private =
-            metadata.uid() == uid && metadata.gid() == gid && metadata.mode() & 0o777 == 0o700;
+        let uid_isolated = restricted_identity(uid, gid);
+        let writable = workspace_writable(&self.io)?;
+        let private = private_workspace(&metadata, uid, gid);
         let mut status: libc::statvfs = unsafe { std::mem::zeroed() };
         // fstatvfs only reads capacity and mount flags for the open workspace.
         if unsafe { libc::fstatvfs(self.dir.as_raw_fd(), &mut status) } != 0 {
@@ -106,22 +166,18 @@ impl Workspace {
         }
         let free_bytes = status.f_bavail.saturating_mul(status.f_frsize);
         let size_bytes = status.f_blocks.saturating_mul(status.f_frsize);
-        let read_only = status.f_flag & libc::ST_RDONLY != 0;
-        let nosuid = status.f_flag & libc::ST_NOSUID != 0;
-        let nodev = status.f_flag & libc::ST_NODEV != 0;
-        let noexec = status.f_flag & libc::ST_NOEXEC != 0;
-        let destination = self.io.join(STORE);
-        let occupied = match fs::symlink_metadata(&destination) {
-            Ok(_) => true,
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(_) => {
-                return Err("Cannot determine whether the repository destination is empty.".into());
-            }
-        };
+        let mount = MountOptions::from_flags(status.f_flag);
+        let occupied = destination_occupied(&self.io.join(STORE))?;
         let key = key_file(key, uid, metadata.dev()).ok();
-        let policy_ready =
-            uid_isolated && private && writable && !read_only && free_bytes >= 1 << 20 && !occupied;
-        let review = match (policy_ready, &key) {
+        let policy = SetupPolicy {
+            restricted: uid_isolated,
+            private,
+            writable,
+            read_only: mount.read_only,
+            free_bytes,
+            occupied,
+        };
+        let review = match (policy.ready(), &key) {
             (true, Some((_, key))) => {
                 let identity = Identity {
                     path: self.path.clone(),
@@ -146,8 +202,8 @@ impl Workspace {
             "workspace": self.path,
             "destination": self.path.join(STORE),
             "uid": uid, "gid": gid, "restricted_identity": uid_isolated,
-            "private_workspace": private, "writable": writable, "read_only_mount": read_only,
-            "nosuid": nosuid, "nodev": nodev, "noexec": noexec,
+            "private_workspace": private, "writable": writable, "read_only_mount": mount.read_only,
+            "nosuid": mount.nosuid, "nodev": mount.nodev, "noexec": mount.noexec,
             "free_bytes": free_bytes, "capacity_bytes": size_bytes,
             "occupied": occupied, "separate_key_ready": key.is_some(), "review": review,
             "immutability": "unverified", "retention": "not-configured", "verified": false,
@@ -214,7 +270,7 @@ impl Workspace {
 fn key_file(path: &Path, uid: u32, workspace_device: u64) -> Res<(File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(KEY_OPEN_FLAGS)
         .open(path)
         .map_err(|_| "The separate repository key file is unavailable.")?;
     let metadata = file
@@ -318,6 +374,14 @@ fn nominated(target: &str) -> Res<Workspace> {
 }
 
 pub fn run(args: &[&str]) -> Res<Value> {
+    run_with_target(args, Path::new(CONSOLE_KEY), nominated)
+}
+
+fn run_with_target(
+    args: &[&str],
+    setup_key: &Path,
+    open_target: impl Fn(&str) -> Res<Workspace>,
+) -> Res<Value> {
     match args {
         ["keygen", path] => {
             keygen(Path::new(path))?;
@@ -326,8 +390,8 @@ pub fn run(args: &[&str]) -> Res<Value> {
         ["inspect", path, key] => Workspace::open(Path::new(path))?.inspect(Path::new(key)),
         ["prepare", path, key, review] => Workspace::open(Path::new(path))?.prepare(Path::new(key), review),
         ["verify", path, key] => Workspace::open(Path::new(path))?.verify(Path::new(key)),
-        ["inspect-target", id] => nominated(id)?.inspect(Path::new(CONSOLE_KEY)),
-        ["prepare-target", id, review] => nominated(id)?.prepare(Path::new(CONSOLE_KEY), review),
+        ["inspect-target", id] => open_target(id)?.inspect(setup_key),
+        ["prepare-target", id, review] => open_target(id)?.prepare(setup_key, review),
         _ => Err("Usage: repository-setup keygen KEY | inspect WORKSPACE KEY | prepare WORKSPACE KEY REVIEW | verify WORKSPACE KEY".into()),
     }
 }
@@ -340,7 +404,9 @@ mod tests {
 
     fn alternate_keys() -> TempDir {
         let nonce = crypto::to_hex(&crypto::random::<8>());
-        let path = Path::new("/dev/shm").join(format!("airgap-test-isolated-key-{nonce}"));
+        let root = std::env::var_os("AIRGAP_REPO_SETUP_TEST_KEYS")
+            .map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from);
+        let path = root.join(format!("airgap-test-isolated-key-{nonce}"));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         TempDir(path)
     }
@@ -354,12 +420,46 @@ mod tests {
         let root = absolute.to_str().unwrap();
         let key = keys.join("recovery.key");
         let key = key.to_str().unwrap();
+        let open_target = |id: &str| {
+            if id == "fixture-target" {
+                Workspace::open(&absolute)
+            } else {
+                Err("fixture target unavailable".into())
+            }
+        };
         assert_eq!(run(&["keygen", key]).unwrap()["key_created"], true);
         assert!(run(&["keygen", key]).is_err());
         let inspected = run(&["inspect", root, key]).unwrap();
         assert_eq!(inspected["private_workspace"], true);
         assert_eq!(inspected["separate_key_ready"], true);
         assert_eq!(inspected["immutability"], "unverified");
+        assert_eq!(
+            run_with_target(
+                &["inspect-target", "fixture-target"],
+                Path::new(key),
+                open_target
+            )
+            .unwrap(),
+            inspected
+        );
+        assert_eq!(
+            run_with_target(
+                &["inspect-target", "unavailable"],
+                Path::new(key),
+                open_target
+            )
+            .unwrap_err(),
+            "fixture target unavailable"
+        );
+        assert_eq!(
+            run_with_target(
+                &["prepare-target", "unavailable", "review"],
+                Path::new(key),
+                open_target
+            )
+            .unwrap_err(),
+            "fixture target unavailable"
+        );
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
         if !inspected["restricted_identity"].as_bool().unwrap() {
             assert!(inspected["review"].is_null());
@@ -378,20 +478,205 @@ mod tests {
         );
         fs::remove_file(workspace.join(STORE).join("existing")).unwrap();
         fs::remove_dir(workspace.join(STORE)).unwrap();
-        let prepared = run(&["prepare", root, key, review]).unwrap();
+        let prepared = run_with_target(
+            &["prepare-target", "fixture-target", review],
+            Path::new(key),
+            open_target,
+        )
+        .unwrap();
         assert_eq!(prepared["verified"], true);
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
         assert_eq!(
             fs::metadata(workspace.join(STORE)).unwrap().mode() & 0o777,
             0o700
         );
-        assert!(workspace.join(STORE).join("config.json").is_file());
+        let config: crate::store::Config =
+            serde_json::from_slice(&fs::read(workspace.join(STORE).join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config.chunk_min, 256 << 10);
+        assert_eq!(config.chunk_avg, 1 << 20);
+        assert_eq!(config.chunk_max, 4 << 20);
+        assert_eq!(config.pack_target, 64 << 20);
         assert_eq!(run(&["verify", root, key]).unwrap()["verified"], true);
         let other = keys.join("other.key");
         let other = other.to_str().unwrap();
         run(&["keygen", other]).unwrap();
         assert!(run(&["verify", root, other]).is_err());
         assert!(run(&["prepare", root, key, review]).is_err());
+    }
+
+    #[test]
+    fn inspection_rejects_a_replaced_workspace_on_the_same_mount() {
+        let scratch = TempDir::new("replaced-workspace");
+        let path = scratch.canonicalize().unwrap().join("current");
+        fs::create_dir(&path).unwrap();
+        let pinned = Workspace::open(&path).unwrap();
+        fs::rename(&path, scratch.join("previous")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let current = Workspace::open(&path).unwrap();
+        assert_eq!(
+            repository::mount_id(pinned.dir.as_raw_fd()).unwrap(),
+            repository::mount_id(current.dir.as_raw_fd()).unwrap()
+        );
+        assert_eq!(
+            pinned.inspect(&scratch.join("irrelevant")).unwrap_err(),
+            "The inspected workspace changed or was remounted."
+        );
+    }
+
+    #[test]
+    fn restricted_credentials_and_a_private_workspace_need_both_uid_and_gid() {
+        assert!(restricted_identity(1000, 1000));
+        assert!(!restricted_identity(0, 1000));
+        assert!(!restricted_identity(1000, 0));
+        assert!(!restricted_identity(0, 0));
+
+        let workspace = TempDir::new("workspace-ownership");
+        fs::set_permissions(&*workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        let owned = fs::metadata(&*workspace).unwrap();
+        let (uid, gid) = (owned.uid(), owned.gid());
+        assert!(private_workspace(&owned, uid, gid));
+        assert!(!private_workspace(&owned, uid ^ 1, gid));
+        assert!(!private_workspace(&owned, uid, gid ^ 1));
+        fs::set_permissions(&*workspace, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(!private_workspace(
+            &fs::metadata(&*workspace).unwrap(),
+            uid,
+            gid
+        ));
+    }
+
+    #[test]
+    fn writer_requires_both_write_and_search_permissions() {
+        assert_eq!(WORKSPACE_ACCESS, libc::W_OK | libc::X_OK);
+        let workspace = TempDir::new("workspace-access");
+        let pinned = Workspace::open(&workspace.canonicalize().unwrap()).unwrap();
+        fs::set_permissions(&*workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(workspace_writable(&pinned.io).unwrap());
+        // Root can bypass directory permissions on Linux.
+        if unsafe { libc::geteuid() } != 0 {
+            for mode in [0o500, 0o600] {
+                fs::set_permissions(&*workspace, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(!workspace_writable(&pinned.io).unwrap(), "mode {mode:o}");
+            }
+            fs::set_permissions(&*workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn mount_flags_are_reported_independently() {
+        for (flag, expected) in [
+            (0, [false, false, false, false]),
+            (libc::ST_RDONLY, [true, false, false, false]),
+            (libc::ST_NOSUID, [false, true, false, false]),
+            (libc::ST_NODEV, [false, false, true, false]),
+            (libc::ST_NOEXEC, [false, false, false, true]),
+            (
+                libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC,
+                [true; 4],
+            ),
+        ] {
+            let flags = MountOptions::from_flags(flag);
+            assert_eq!(
+                [flags.read_only, flags.nosuid, flags.nodev, flags.noexec],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_requires_each_policy_condition_and_the_exact_space_boundary() {
+        let ready = SetupPolicy {
+            restricted: true,
+            private: true,
+            writable: true,
+            read_only: false,
+            free_bytes: 1 << 20,
+            occupied: false,
+        };
+        assert!(ready.ready());
+        assert!(
+            SetupPolicy {
+                free_bytes: (1 << 20) + 1,
+                ..ready
+            }
+            .ready()
+        );
+        for blocked in [
+            SetupPolicy {
+                restricted: false,
+                ..ready
+            },
+            SetupPolicy {
+                private: false,
+                ..ready
+            },
+            SetupPolicy {
+                writable: false,
+                ..ready
+            },
+            SetupPolicy {
+                read_only: true,
+                ..ready
+            },
+            SetupPolicy {
+                free_bytes: (1 << 20) - 1,
+                ..ready
+            },
+            SetupPolicy {
+                occupied: true,
+                ..ready
+            },
+        ] {
+            assert!(!blocked.ready());
+        }
+    }
+
+    #[test]
+    fn destination_absence_is_distinct_from_an_occupied_path_or_failed_probe() {
+        let workspace = TempDir::new("destination-probe");
+        let destination = workspace.join(STORE);
+        assert!(!destination_occupied(&destination).unwrap());
+        symlink("missing", &destination).unwrap();
+        assert!(destination_occupied(&destination).unwrap());
+        let not_directory = workspace.join("file");
+        fs::write(&not_directory, b"fixture").unwrap();
+        assert_eq!(
+            destination_occupied(&not_directory.join(STORE)).unwrap_err(),
+            "Cannot determine whether the repository destination is empty."
+        );
+    }
+
+    #[test]
+    fn setup_keys_refuse_symlinks_and_check_metadata_independently() {
+        let scratch = TempDir::new("setup-key");
+        let key = scratch.join("key");
+        keygen(&key).unwrap();
+        let metadata = fs::metadata(&key).unwrap();
+        let (uid, dev) = (metadata.uid(), metadata.dev());
+        let different_device = dev ^ 1;
+        let (opened, _) = key_file(&key, uid, different_device).unwrap();
+        let flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        let alias = scratch.join("alias");
+        symlink(&key, &alias).unwrap();
+        assert!(key_file(&alias, uid, different_device).is_err());
+        assert!(key_file(&key, uid ^ 1, different_device).is_err());
+        assert!(key_file(&key, uid, dev).is_err());
+
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(key_file(&key, uid, different_device).is_err());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(opened);
+        for len in [64, 66] {
+            OpenOptions::new()
+                .write(true)
+                .open(&key)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+            assert!(key_file(&key, uid, different_device).is_err());
+        }
     }
 
     #[test]
