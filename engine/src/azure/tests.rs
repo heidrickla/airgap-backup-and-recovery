@@ -94,7 +94,7 @@ fn profile() -> Profile {
     Profile::parse(&json!({"account":"airgapstore","container":"archive-data","prefix":"store/archive/","credential":"AZURE_ARCHIVE_SAS"})).unwrap()
 }
 
-fn source() -> (TempDir, Vec<(String, u64)>) {
+fn source() -> (TempDir, Vec<offsite::Local>) {
     let tmp = TempDir::new("azure-source");
     let data = [
         ("config.json", b"cfg".as_slice()),
@@ -104,17 +104,22 @@ fn source() -> (TempDir, Vec<(String, u64)>) {
     let plan = data
         .iter()
         .map(|&(name, bytes)| {
-            let path = tmp.join(name);
+            let (root, kind) = match name {
+                PACK => (tmp.join("secondary"), offsite::Kind::Pack),
+                SNAP => (tmp.0.clone(), offsite::Kind::Manifest),
+                _ => (tmp.0.clone(), offsite::Kind::Config),
+            };
+            let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
-            (name.to_string(), bytes.len() as u64)
+            offsite::Local::load(&root, name.into(), kind).unwrap()
         })
         .collect();
     (tmp, plan)
 }
 
 #[test]
-fn plan_uses_exact_packs_referenced_by_committed_manifests() {
+fn archive_from_pooled_referenced_packs_stages_as_an_independent_store() {
     use crate::hash::Cpu;
     use crate::store::{IngestStats, snapshot::Snapshot};
 
@@ -138,11 +143,37 @@ fn plan_uses_exact_packs_referenced_by_committed_manifests() {
         snapshot.name()
     };
     let deleted = make(&mut repo, "20261213-040000", b"no longer referenced");
+    let extra = TempDir::new("azure-volume");
+    repo.add_test_volume(&extra, 0, true);
+    let primary = repo.root.clone();
+    repo.space.free = std::sync::Arc::new(move |root| {
+        Ok(if root == primary.as_path() {
+            32 << 10
+        } else {
+            1 << 40
+        })
+    });
     make(&mut repo, "20261213-050000", b"archive this");
+    assert!(
+        repo.packs[1]
+            .path
+            .canonicalize()
+            .unwrap()
+            .starts_with(extra.0.canonicalize().unwrap())
+    );
     repo.delete_snapshot(&deleted).unwrap();
     assert_eq!(repo.packs.len(), 2);
-    let plan = plan(&source.0, &key).unwrap();
-    let names: Vec<_> = plan.iter().map(|(path, _)| path.as_str()).collect();
+    let plan = plan(&repo).unwrap();
+    let names: Vec<_> = plan.iter().map(|source| source.rel.as_str()).collect();
+    assert!(
+        names.contains(
+            &repo
+                .relative(&repo.packs[1].path)
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
     assert!(names.contains(&"config.json"));
     assert!(names.contains(&SNAP));
     assert_eq!(
@@ -152,6 +183,34 @@ fn plan_uses_exact_packs_referenced_by_committed_manifests() {
             .count(),
         1
     );
+
+    let profile = profile();
+    let seal = crypto::Keys::new(&key);
+    let mut azure = Fake::ready();
+    copy(
+        &mut azure,
+        &profile,
+        &seal,
+        &plan,
+        ID,
+        set_time(ID).unwrap(),
+    )
+    .unwrap();
+    let catalog = load(&mut azure, &profile, &seal, ID).unwrap();
+    for (_, blob) in azure.blobs.values_mut() {
+        blob.tier = Tier::Online;
+    }
+    let staged = TempDir::new("azure-pooled-stage");
+    materialize(&mut azure, &profile, &catalog, &staged.0).unwrap();
+    let independent = Repo::open(&staged.0, &key).unwrap();
+    let manifests = independent.list_snapshots().unwrap();
+    assert_eq!(manifests, ["20261213-050000_VM"]);
+    let snapshot = independent.load_snapshot(&manifests[0]).unwrap();
+    let mut restored = Vec::new();
+    independent
+        .restore_file(&snapshot.files[0], &mut restored)
+        .unwrap();
+    assert_eq!(restored, b"archive this");
 }
 
 #[test]
@@ -164,15 +223,14 @@ fn copy_verifies_bytes_before_archive_and_publishes_the_catalog_last() {
         &mut azure,
         &profile,
         &seal,
-        &from.0,
         &plan,
         ID,
         set_time(ID).unwrap(),
     )
     .unwrap();
     assert_eq!(result["status"], "offline");
-    for (index, (name, _)) in plan.iter().enumerate() {
-        let key = profile.object_key(ID, name);
+    for (index, source) in plan.iter().enumerate() {
+        let key = profile.object_key(ID, &source.rel);
         assert_eq!(
             &azure.calls[index * 3..index * 3 + 3],
             &[
@@ -206,17 +264,22 @@ fn copy_verifies_bytes_before_archive_and_publishes_the_catalog_last() {
     }
     let dest = TempDir::new("azure-stage");
     materialize(&mut azure, &profile, &catalog, &dest.0).unwrap();
-    for (name, _) in plan {
+    for source in plan {
+        let root = if source.rel == PACK {
+            from.join("secondary")
+        } else {
+            from.0.clone()
+        };
         assert_eq!(
-            fs::read(dest.join(&name)).unwrap(),
-            fs::read(from.join(&name)).unwrap()
+            fs::read(dest.join(&source.rel)).unwrap(),
+            fs::read(root.join(&source.rel)).unwrap()
         );
     }
 }
 
 #[test]
 fn corruption_or_missing_lock_cannot_create_a_committed_archive() {
-    let (from, plan) = source();
+    let (_from, plan) = source();
     let profile = profile();
     let seal = crypto::Keys::new(&[8; 32]);
     let key = profile.object_key(ID, "config.json");
@@ -231,7 +294,6 @@ fn corruption_or_missing_lock_cannot_create_a_committed_archive() {
                 &mut azure,
                 &profile,
                 &seal,
-                &from.0,
                 &plan,
                 ID,
                 set_time(ID).unwrap()

@@ -201,13 +201,14 @@ pub fn run(
         )?;
         let engine = util::engine_lock()?;
         let _gc = util::gc_lock(true)?;
-        let root = paths::store_root()?;
-        let plan = plan(&root, &key)?;
+        let repo = Repo::open_active(&key)?;
+        let plan = plan(&repo)?;
+        // Release the writer lock but keep all source volumes pinned until the copy finishes.
         drop(engine);
         let created = now();
         let id = format!("{created:010}-{}", crypto::to_hex(&crypto::random::<16>()));
         eprintln!("Azure archive set planned: {id}");
-        return copy(&mut azure, &profile, &seal, &root, &plan, &id, created)
+        return copy(&mut azure, &profile, &seal, &plan, &id, created)
             .map_err(|e| format!("Azure archive set {id}: {e}"));
     }
     let id = set.ok_or("select a committed Azure archive set")?;
@@ -312,63 +313,24 @@ fn version_ok(version: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b"-:T.Z".contains(&b))
 }
 
-fn plan(root: &Path, key: &[u8; 32]) -> Res<Vec<(String, u64)>> {
-    let repo = Repo::open(root, key)?;
-    let manifests = repo.list_snapshots()?;
-    if manifests.is_empty() {
-        return Err("the Airgap store has no committed snapshots".into());
-    }
-    let mut packs = BTreeSet::new();
-    let mut needed = BTreeSet::from(["config.json".to_string()]);
-    for name in manifests {
-        let snapshot = repo.load_snapshot(&name)?;
-        needed.insert(format!("snapshots/{name}.snap"));
-        for file in &snapshot.files {
-            for (id, length) in &file.chunks {
-                let location = repo
-                    .index
-                    .get(id)
-                    .filter(|p| p.plain_len == *length)
-                    .ok_or("committed snapshot has a missing archive chunk")?;
-                packs.insert(location.pack);
-            }
-        }
-    }
-    for index in packs {
-        let pack = repo
-            .packs
-            .get(index)
-            .ok_or("archive pack index is invalid")?;
-        needed.insert(
-            pack.path
-                .strip_prefix(root)
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or("archive pack is outside the local store")?
-                .to_owned(),
-        );
-    }
-    let mut out = Vec::new();
-    for object in offsite::scan(root)? {
-        if needed.remove(&object.rel) {
-            if !store_path(&object.rel) || object.size == 0 || object.size > MAX_OBJECT_BYTES {
-                return Err("committed object is outside supported Azure archive bounds".into());
-            }
-            out.push((object.rel, object.size));
-        }
-    }
-    if !needed.is_empty() || out.len() > MAX_OBJECTS {
+fn plan(repo: &Repo) -> Res<Vec<offsite::Local>> {
+    let objects = offsite::archive_closure(repo)?;
+    if objects.len() > MAX_OBJECTS {
         return Err("the committed archive plan is incomplete or too large".into());
     }
-    Ok(out)
+    if objects.iter().any(|object| {
+        !store_path(&object.rel) || object.size == 0 || object.size > MAX_OBJECT_BYTES
+    }) {
+        return Err("committed object is outside supported Azure archive bounds".into());
+    }
+    Ok(objects)
 }
 
 fn copy(
     azure: &mut impl Transport,
     profile: &Profile,
     seal: &crypto::Keys,
-    root: &Path,
-    plan: &[(String, u64)],
+    plan: &[offsite::Local],
     id: &str,
     created: u64,
 ) -> Res<Value> {
@@ -378,17 +340,17 @@ fn copy(
         created,
         objects: Vec::new(),
     };
-    for (relative, bytes) in plan {
-        let key = profile.object_key(id, relative);
-        let mut local = open_object(root, relative, *bytes)?;
-        let digest = digest(&mut local, *bytes, &mut io::sink())?;
+    for source in plan {
+        let key = profile.object_key(id, &source.rel);
+        let mut local = source.open()?;
+        let digest = digest(&mut local, source.size, &mut io::sink())?;
         local
             .rewind()
             .map_err(|_| "cannot rewind local archive object")?;
-        let (etag, version) = azure.put(&key, *bytes, &mut local)?;
+        let (etag, version) = azure.put(&key, source.size, &mut local)?;
         let object = Object {
-            path: relative.clone(),
-            bytes: *bytes,
+            path: source.rel.clone(),
+            bytes: source.size,
             digest,
             etag,
             version,
@@ -436,30 +398,6 @@ fn copy(
         return Err("Azure archive catalog readback differs".into());
     }
     Ok(summary(&catalog, "offline"))
-}
-
-fn open_object(root: &Path, relative: &str, bytes: u64) -> Res<File> {
-    if !store_path(relative) {
-        return Err("invalid archive object path".into());
-    }
-    let path = root.join(relative);
-    for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
-        if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()) {
-            return Err("archive object path includes an unexpected directory".into());
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| "cannot open local archive object")?;
-    if !file
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
-    {
-        return Err("local object changed after the archive plan".into());
-    }
-    Ok(file)
 }
 
 fn read_small(reader: impl Read, limit: usize) -> Res<Vec<u8>> {

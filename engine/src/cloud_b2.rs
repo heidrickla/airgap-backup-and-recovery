@@ -351,11 +351,10 @@ impl Archive {
 
         let engine = util::engine_lock()?;
         let _gc = util::gc_lock(true)?;
-        let root = crate::paths::store_root()?;
-        let repo = Repo::open(&root, &master)?;
+        let repo = Repo::open_active(&master)?;
         let paths = closure(&repo)?;
         let repo_id = repo.cfg.repo_id.clone();
-        drop(repo);
+        // The repository keeps every source volume pinned through upload and verification.
         drop(engine);
 
         if let Some(marker) = prior {
@@ -365,12 +364,12 @@ impl Archive {
                     .objects
                     .iter()
                     .map(|entry| &entry.path)
-                    .ne(paths.iter())
+                    .ne(paths.iter().map(|source| &source.rel))
             {
                 return Err("the B2 set already names a different repository state".into());
             }
-            for entry in &commit.objects {
-                let file = open_local(&root, &entry.path)?;
+            for (entry, source) in commit.objects.iter().zip(&paths) {
+                let file = source.open()?;
                 let fingerprint = fingerprint(&file)?;
                 if !cached
                     .get(&entry.path)
@@ -393,9 +392,9 @@ impl Archive {
         offsite::pool(
             &paths,
             4,
-            |path| self.upload_local(&root, path, cached.get(path), minimum, target),
-            |path, receipt| {
-                receipts.insert(path.clone(), receipt?);
+            |source| self.upload_local(source, cached.get(&source.rel), minimum, target),
+            |source, receipt| {
+                receipts.insert(source.rel.clone(), receipt?);
                 Ok(())
             },
         )?;
@@ -417,17 +416,16 @@ impl Archive {
 
     fn upload_local(
         &self,
-        root: &Path,
-        path: &str,
+        source: &offsite::Local,
         cached: Option<&Receipt>,
         minimum: u64,
         target: u64,
     ) -> Res<Receipt> {
-        let file = open_local(root, path)?;
+        let file = source.open()?;
         let local = fingerprint(&file)?;
         if let Some(receipt) = cached.filter(|r| {
             r.local == local
-                && r.remote.path == path
+                && r.remote.path == source.rel
                 && r.remote.size == local.size
                 && valid_entry(&r.remote)
                 && r.retain_until > util::unix_now()
@@ -459,7 +457,7 @@ impl Archive {
         }
         Ok(Receipt {
             remote: Entry {
-                path: path.into(),
+                path: source.rel.clone(),
                 size: digest.size,
                 sha256: digest.sha256,
                 version,
@@ -921,51 +919,14 @@ impl Commit {
     }
 }
 
-fn closure(repo: &Repo) -> Res<Vec<String>> {
-    let mut paths = BTreeSet::from(["config.json".to_string()]);
-    let mut packs = BTreeSet::new();
-    for name in repo.list_snapshots()? {
-        let manifest = repo.load_snapshot(&name)?;
-        paths.insert(format!("snapshots/{name}.snap"));
-        for entry in manifest.files {
-            for (id, length) in entry.chunks {
-                let loc = repo
-                    .index
-                    .get(&id)
-                    .filter(|loc| loc.plain_len == length)
-                    .ok_or("local repository snapshot references an unavailable archive chunk")?;
-                packs.insert(loc.pack);
-            }
-        }
-    }
-    for index in packs {
-        let pack = &repo.packs[index].name;
-        let shard = pack.get(..2).ok_or("invalid archive pack name")?;
-        paths.insert(format!("packs/{shard}/{pack}.pack"));
-    }
-    if paths.len() < 2 || paths.len() > MAX_ENTRIES || !paths.iter().all(|p| valid_repo_path(p)) {
+fn closure(repo: &Repo) -> Res<Vec<offsite::Local>> {
+    let paths = offsite::archive_closure(repo)?;
+    if paths.len() > MAX_ENTRIES || !paths.iter().all(|p| valid_repo_path(&p.rel)) {
         return Err(
             "local repository has no complete archivable set or exceeds archive limits".into(),
         );
     }
-    Ok(paths.into_iter().collect())
-}
-
-fn open_local(root: &Path, path: &str) -> Res<File> {
-    if !valid_repo_path(path) {
-        return Err("invalid local archive path".into());
-    }
-    let full = root.join(path);
-    let parent = full.parent().ok_or("local archive object has no parent")?;
-    let actual = parent.canonicalize().map_err(|e| e.to_string())?;
-    if !actual.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
-        return Err("local archive path escapes the repository".into());
-    }
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(full)
-        .map_err(|e| format!("open local archive object: {e}"))
+    Ok(paths)
 }
 
 fn fingerprint(file: &File) -> Res<Fingerprint> {
@@ -1334,6 +1295,16 @@ mod tests {
         Repo::init(&tmp, &master, 16 * 1024, 256 * 1024).unwrap();
         let mut repo = Repo::open(&tmp, &master).unwrap();
         assert!(closure(&repo).is_err());
+        let extra = TempDir::new("b2-volume");
+        repo.add_test_volume(&extra, 0, true);
+        let primary = repo.root.clone();
+        repo.space.free = std::sync::Arc::new(move |root| {
+            Ok(if root == primary.as_path() {
+                32 << 10
+            } else {
+                1 << 40
+            })
+        });
         let mut writer = repo.writer();
         let data = crate::hash::pseudo_random(1, 64 * 1024);
         let file = writer
@@ -1354,12 +1325,32 @@ mod tests {
         };
         writer.commit(&snap).unwrap();
         let paths = closure(&repo).unwrap();
-        assert_eq!(paths.first().unwrap(), "config.json");
-        assert!(paths.iter().any(|p| p.starts_with("packs/")));
+        assert_eq!(paths.first().unwrap().rel, "config.json");
         assert_eq!(
-            paths.last().unwrap(),
+            paths.last().unwrap().rel,
             "snapshots/20261212-010100_fixture.snap"
         );
+        let pack = &repo.packs[repo.index[&referenced].pack].path;
+        assert!(
+            pack.canonicalize()
+                .unwrap()
+                .starts_with(extra.0.canonicalize().unwrap())
+        );
+        let rel = repo.relative(pack).unwrap();
+        let object = paths
+            .iter()
+            .find(|p| Path::new(&p.rel) == rel.as_path())
+            .unwrap();
+        let encrypted = fs::read(pack).unwrap();
+        let mut contents = Vec::new();
+        use std::io::Read;
+        object.open().unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, encrypted);
+        fs::remove_file(pack).unwrap();
+        let impostor = tmp.join(&rel);
+        fs::create_dir_all(impostor.parent().unwrap()).unwrap();
+        fs::write(impostor, &encrypted).unwrap();
+        assert!(object.open().is_err(), "must keep the assigned pack volume");
         repo.index.remove(&referenced);
         assert!(closure(&repo).is_err());
     }

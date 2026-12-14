@@ -5,7 +5,6 @@ use std::fs::File;
 use std::io::{Read, Seek, Write, pipe};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -63,7 +62,6 @@ impl Response {
 pub enum Body<'a> {
     Empty,
     /// A file streamed by curl, with its SHA-256 (hex) for the signature.
-    File(&'a Path, &'a str),
     Fd(&'a File, &'a str),
     /// A small body held in memory (the retention XML).
     Bytes(&'a [u8]),
@@ -591,7 +589,7 @@ impl Client {
             .collect();
         let payload = match body {
             Body::Empty => EMPTY_SHA256.to_string(),
-            Body::File(_, sha) | Body::Fd(_, sha) => sha.to_string(),
+            Body::Fd(_, sha) => sha.to_string(),
             Body::Bytes(b) => sigv4::sha256_hex(b),
         };
         let mut headers = vec![
@@ -653,13 +651,6 @@ impl Client {
         match body {
             Body::Empty if method == "HEAD" => cfg.push_str("head\n"),
             Body::Empty => cfg.push_str(&format!("request = {}\n", cfg_quote(method))),
-            Body::File(p, _) => {
-                cfg.push_str(&format!(
-                    "upload-file = {}\n",
-                    cfg_quote(&p.to_string_lossy())
-                ));
-                cfg.push_str(&format!("request = {}\n", cfg_quote(method)));
-            }
             Body::Fd(_, _) => {
                 cfg.push_str("upload-file = \"/proc/self/fd/100\"\n");
                 cfg.push_str(&format!("request = {}\n", cfg_quote(method)));
@@ -713,17 +704,17 @@ impl Client {
         }
     }
 
-    pub fn put_file(
+    pub fn put_fd(
         &self,
         key: &str,
-        path: &Path,
+        file: &File,
         md5: &[u8; 16],
         sha256: &str,
         extra: &[(String, String)],
     ) -> Res<Response> {
         let mut h = vec![("content-md5".to_string(), base64(md5))];
         h.extend(extra.iter().cloned());
-        self.send("PUT", key, &[], &h, Body::File(path, sha256))
+        self.send("PUT", key, &[], &h, Body::Fd(file, sha256))
     }
 
     pub fn put_fd_once(
@@ -914,6 +905,64 @@ mod tests {
             assert_eq!(response.status, 206);
             assert_eq!(response.body, b"ok");
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_put_retries_the_same_hashed_file_descriptor() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let local = crate::testdir::TempDir::new("archive-put");
+        let path = local.join("source.pack");
+        let contents = b"verified archive bytes";
+        std::fs::write(&path, contents).unwrap();
+        let file = File::open(&path).unwrap();
+        let digest = super::super::digest::reader(&file).unwrap();
+        std::fs::rename(&path, local.join("pinned.pack")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(request.starts_with("put /bucket/archive/packs/ab/ab.pack http/1.1\r\n"));
+                assert!(request.contains(&format!("content-length: {}\r\n", contents.len())));
+                let mut uploaded = vec![0; contents.len()];
+                stream.read_exact(&mut uploaded).unwrap();
+                assert_eq!(uploaded, contents);
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let client = Client::new(&endpoint, "bucket", "fixture", "fixture").unwrap();
+        let response = client
+            .put_fd(
+                "archive/packs/ab/ab.pack",
+                &file,
+                &digest.md5,
+                &digest.sha256,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(response.status, 200);
         server.join().unwrap();
     }
 

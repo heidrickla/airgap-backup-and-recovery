@@ -3,7 +3,6 @@
 //! computation, never a security boundary; the payload's SHA-256 is signed.
 
 use std::io::Read;
-use std::path::Path;
 
 use crate::store::crypto::to_hex;
 use crate::util::Res;
@@ -137,11 +136,6 @@ pub struct FileDigest {
     pub size: u64,
     pub md5: [u8; 16],
     pub sha256: String,
-}
-
-pub fn file(path: &Path) -> Res<FileDigest> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    reader(f)
 }
 
 pub fn reader(mut f: impl Read) -> Res<FileDigest> {

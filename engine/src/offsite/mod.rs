@@ -10,10 +10,15 @@
 //! `runs.jsonl` with `kind: "offsite"`.
 
 pub mod digest;
+mod files;
 pub mod s3;
+
+pub(crate) use files::archive_closure;
 pub mod sigv4;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -150,6 +155,7 @@ pub struct Local {
     pub rel: String,
     pub size: u64,
     pub kind: Kind,
+    root: PathBuf,
 }
 
 fn safe_rel(rel: &str) -> bool {
@@ -169,63 +175,9 @@ pub fn valid_prefix(p: &str) -> bool {
 }
 
 /// config.json, every pack and every manifest under the store root.
-pub fn scan(root: &Path) -> Res<Vec<Local>> {
-    let mut out = Vec::new();
-    let size = |p: &Path| -> Res<u64> {
-        std::fs::metadata(p)
-            .map(|m| m.len())
-            .map_err(|e| format!("{}: {e}", p.display()))
-    };
-    out.push(Local {
-        rel: "config.json".into(),
-        size: size(&root.join("config.json"))?,
-        kind: Kind::Config,
-    });
-    let read = |d: &Path| -> Res<Vec<PathBuf>> {
-        let mut v = Vec::new();
-        for e in std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))? {
-            v.push(e.map_err(|e| e.to_string())?.path());
-        }
-        v.sort();
-        Ok(v)
-    };
-    for sub in read(&root.join("packs"))?
-        .into_iter()
-        .filter(|p| p.is_dir())
-    {
-        for p in read(&sub)? {
-            if p.extension().and_then(|e| e.to_str()) == Some("pack") {
-                out.push(Local {
-                    rel: rel_of(root, &p)?,
-                    size: size(&p)?,
-                    kind: Kind::Pack,
-                });
-            }
-        }
-    }
-    for p in read(&root.join("snapshots"))? {
-        if p.extension().and_then(|e| e.to_str()) == Some("snap") {
-            out.push(Local {
-                rel: rel_of(root, &p)?,
-                size: size(&p)?,
-                kind: Kind::Manifest,
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn rel_of(root: &Path, p: &Path) -> Res<String> {
-    let rel = p
-        .strip_prefix(root)
-        .map_err(|_| format!("{} is outside the store", p.display()))?
-        .to_string_lossy()
-        .replace('\\', "/");
-    if safe_rel(&rel) {
-        Ok(rel)
-    } else {
-        Err(format!("refusing an unexpected store path {rel:?}"))
-    }
+#[cfg(test)]
+fn scan(root: &Path) -> Res<Vec<Local>> {
+    files::scan_volumes(&[root.to_path_buf()])
 }
 
 /// What a run uploads: local files missing remotely or whose remote size differs, config first,
@@ -402,13 +354,13 @@ fn referenced() -> Res<BTreeSet<String>> {
     }
     for p in &repo.packs {
         if p.entries.iter().any(|e| live.contains(&e.id)) {
-            out.insert(rel_of(&repo.root, &p.path)?);
+            out.insert(files::logical(&repo.relative(&p.path)?)?.to_owned());
         }
     }
     Ok(out)
 }
 
-fn verify(c: &Client, key: &str, path: &Path, d: &digest::FileDigest, lock: &Lock) -> Res<String> {
+fn verify(c: &Client, key: &str, file: &File, d: &digest::FileDigest, lock: &Lock) -> Res<String> {
     let h = c.head(key)?;
     if h.status != 200 {
         return Err(format!("HEAD after upload: {}", c.redact(&h.why())));
@@ -436,7 +388,9 @@ fn verify(c: &Client, key: &str, path: &Path, d: &digest::FileDigest, lock: &Loc
             }
             for (a, b) in ranges {
                 let r = c.get_range(key, a, b)?;
-                let want = crate::store::pack::read_at(path, a, (b - a + 1) as usize)?;
+                let mut want = vec![0; (b - a + 1) as usize];
+                file.read_exact_at(&mut want, a)
+                    .map_err(|e| e.to_string())?;
                 if r.status != 206 || r.body != want {
                     return Err(format!("read-back of bytes {a}-{b} differs"));
                 }
@@ -581,10 +535,12 @@ pub fn run(o: &Options) -> Res<bool> {
     let lock = c.lock_state();
     log(&format!("{}: {}", c.endpoint(), lock.detail()));
 
-    let pinned_root = crate::repository::pin_active()?;
-    let root_path = pinned_root.io_path();
-    let root = root_path.as_path();
-    let all = scan(root)?;
+    let pinned = crate::repository::pin_all()?;
+    let roots = pinned
+        .iter()
+        .map(|volume| volume.io_path())
+        .collect::<Vec<_>>();
+    let all = files::scan_volumes(&roots)?;
     let local = if o.test_subset {
         test_subset(&all)
     } else {
@@ -644,18 +600,21 @@ pub fn run(o: &Options) -> Res<bool> {
     // One object: digest, PUT with the lock headers, then HEAD to verify. Runs on a worker.
     let upload_one = |l: &Local| -> Res<(digest::FileDigest, String, f64, Option<String>)> {
         let key = format!("{}{}", o.prefix, l.rel);
-        let path = root.join(&l.rel);
-        let d = digest::file(&path)?;
+        let file = l.open()?;
+        let d = digest::reader(&file)?;
+        if d.size != l.size {
+            return Err("archive object changed while hashing".into());
+        }
         let now = unix_now();
         let headers = lock_headers(&lock, now);
         let until = headers.get(1).map(|(_, v)| v.clone());
         let t = Instant::now();
-        let r = c.put_file(&key, &path, &d.md5, &d.sha256, &headers)?;
+        let r = c.put_fd(&key, &file, &d.md5, &d.sha256, &headers)?;
         let secs = t.elapsed().as_secs_f64();
         if r.status != 200 {
             return Err(format!("PUT: {}", c.redact(&r.why())));
         }
-        let how = verify(&c, &key, &path, &d, &lock)?;
+        let how = verify(&c, &key, &file, &d, &lock)?;
         Ok((d, how, secs, until))
     };
     // Each kind is a batch, finished before the next starts, so a manifest never lands before
@@ -855,6 +814,7 @@ mod tests {
             rel: rel.into(),
             size,
             kind,
+            root: PathBuf::new(),
         }
     }
 
@@ -1151,12 +1111,15 @@ mod tests {
         std::fs::write(d.join("snapshots/20261116-010000_secrets.snap"), b"123").unwrap();
         std::fs::write(d.join("tmp/half.pack"), b"x").unwrap();
         let s = scan(&d).unwrap();
+        assert!(s.iter().all(|file| file.root == d.0));
         assert_eq!(
-            s,
-            vec![
-                l("config.json", 2, Kind::Config),
-                l("packs/ab/ab01.pack", 5, Kind::Pack),
-                l("snapshots/20261116-010000_secrets.snap", 3, Kind::Manifest),
+            s.iter()
+                .map(|file| (file.rel.as_str(), file.size, file.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("config.json", 2, Kind::Config),
+                ("packs/ab/ab01.pack", 5, Kind::Pack),
+                ("snapshots/20261116-010000_secrets.snap", 3, Kind::Manifest),
             ]
         );
     }
