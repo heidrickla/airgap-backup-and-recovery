@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -577,9 +578,24 @@ enum PackJob {
 }
 
 enum PackEvent {
-    Sent(Pending, SubmittedPack),
-    Verified(Receipt),
+    Sent(Pending, SubmittedPack, Duration),
+    Verified(Receipt, Duration),
     Failed(String),
+}
+
+#[derive(Default)]
+struct StageTiming {
+    packs: u64,
+    bytes: u64,
+    duration: Duration,
+}
+
+impl StageTiming {
+    fn record(&mut self, bytes: u64, duration: Duration) {
+        self.packs += 1;
+        self.bytes += bytes;
+        self.duration += duration;
+    }
 }
 
 struct Pipeline<'a> {
@@ -591,6 +607,8 @@ struct Pipeline<'a> {
     sent: VecDeque<(Pending, SubmittedPack)>,
     budget: UploadBudget,
     sample: Option<(UploadSample, usize, u64)>,
+    upload_timing: StageTiming,
+    verify_timing: StageTiming,
 }
 
 impl<'a> Pipeline<'a> {
@@ -605,6 +623,8 @@ impl<'a> Pipeline<'a> {
             sent: VecDeque::new(),
             budget,
             sample: None,
+            upload_timing: StageTiming::default(),
+            verify_timing: StageTiming::default(),
         }
     }
 
@@ -647,17 +667,21 @@ fn do_pack_job(
     storage: &dyn PackStore,
     until: &str,
 ) -> Res<PackEvent> {
+    let start = Instant::now();
     match job {
         PackJob::Send(pending) => {
             let sealed = stage
                 .lookup(&pending.staged_name)?
                 .ok_or("queued pack staging is absent")?;
             let upload = storage.send_pack(&pending.rel, &sealed, until)?;
-            Ok(PackEvent::Sent(pending, upload))
+            Ok(PackEvent::Sent(pending, upload, start.elapsed()))
         }
         PackJob::Verify(pending, upload) => {
             let verified = storage.verify_pack(&pending.rel, upload, until)?;
-            Ok(PackEvent::Verified(pack_receipt(&pending, verified)?))
+            Ok(PackEvent::Verified(
+                pack_receipt(&pending, verified)?,
+                start.elapsed(),
+            ))
         }
     }
 }
@@ -770,17 +794,20 @@ impl Ingest<'_> {
 
     fn accept_pack_event(&mut self, event: PackEvent) -> Res<()> {
         match event {
-            PackEvent::Sent(pending, uploaded) => {
+            PackEvent::Sent(pending, uploaded, duration) => {
+                self.pipeline.upload_timing.record(pending.size, duration);
                 self.pipeline.sending -= 1;
                 self.pipeline.sent.push_back((pending, uploaded));
                 self.pipeline.verify_next();
             }
-            PackEvent::Verified(receipt) => {
+            PackEvent::Verified(receipt, duration) => {
+                let bytes = receipt.pack.size;
+                self.pipeline.verify_timing.record(bytes, duration);
                 self.pipeline.verifying -= 1;
                 self.cp.acknowledge_pack(self.stage, &receipt)?;
                 if let Some(reason) = self
                     .pipeline
-                    .observe_receipt(receipt.pack.size, self.storage.retry_events())
+                    .observe_receipt(bytes, self.storage.retry_events())
                 {
                     progress(
                         &self.cp.run,
@@ -793,9 +820,23 @@ impl Ingest<'_> {
                 self.packs.insert(receipt.pack.name.clone(), receipt.pack);
                 self.pack_receipts += 1;
                 if self.pack_receipts == 1 || self.pack_receipts.is_multiple_of(16) {
+                    let upload = std::mem::take(&mut self.pipeline.upload_timing);
+                    let verify = std::mem::take(&mut self.pipeline.verify_timing);
                     progress(
                         &self.cp.run,
-                        format_args!("pack receipts saved={}", self.pack_receipts),
+                        format_args!(
+                            "pack receipts saved={} upload_count={} upload_bytes={} upload_ms={} verify_count={} verify_bytes={} verify_ms={} sending={} verifying={} awaiting_verification={}",
+                            self.pack_receipts,
+                            upload.packs,
+                            upload.bytes,
+                            upload.duration.as_millis(),
+                            verify.packs,
+                            verify.bytes,
+                            verify.duration.as_millis(),
+                            self.pipeline.sending,
+                            self.pipeline.verifying,
+                            self.pipeline.sent.len(),
+                        ),
                     );
                 }
                 self.pipeline.verify_next();

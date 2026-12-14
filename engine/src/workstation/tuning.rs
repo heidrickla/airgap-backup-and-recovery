@@ -8,7 +8,10 @@ const PROBE_SECONDS: f64 = 6.0;
 const PROBE_GAIN: f64 = 1.10;
 const THROUGHPUT_DROP: f64 = 0.75;
 const DOWNSHIFT_RATE: f64 = 0.95;
-const MAX_COOLDOWN: u8 = 6;
+const MEMORY_STALL_HOLD: Duration = Duration::from_secs(15);
+const PRESSURE_RECOVERY: Duration = Duration::from_secs(30);
+const TRIAL_RECOVERY: Duration = Duration::from_secs(60);
+const CPU_PROBE_LIMIT: f64 = 75.0;
 
 #[derive(Clone, Copy)]
 pub(super) enum UploadMode {
@@ -20,23 +23,27 @@ pub(super) enum UploadMode {
 struct HostSample {
     cpu: Option<(u64, u64)>,
     net: Option<NetworkCounters>,
-    memory_pressure: bool,
+    low_memory: bool,
+    memory_stall: bool,
     io_pressure: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Load {
     cpu_busy: Option<f64>,
-    memory_pressure: bool,
+    low_memory: bool,
+    memory_stall: bool,
     io_pressure: bool,
     network_bytes: Option<u64>,
 }
 
 impl Load {
-    fn constrained(self) -> bool {
+    fn cpu_at_limit(self) -> bool {
         self.cpu_busy.is_some_and(|busy| busy >= CPU_LIMIT)
-            || self.memory_pressure
-            || self.io_pressure
+    }
+
+    fn can_add_worker(self) -> bool {
+        self.cpu_busy.is_some_and(|busy| busy < CPU_PROBE_LIMIT)
     }
 }
 
@@ -54,7 +61,8 @@ impl HostSample {
                 .as_deref()
                 .and_then(cpu_counters),
             net: network.then(network_counters).flatten(),
-            memory_pressure: low_memory.unwrap_or(false) || pressure("memory", "full", 1.0),
+            low_memory: low_memory.unwrap_or(false),
+            memory_stall: pressure("memory", "full", 1.0),
             io_pressure: pressure("io", "some", 20.0),
         }
     }
@@ -71,7 +79,8 @@ impl HostSample {
                 });
         Load {
             cpu_busy,
-            memory_pressure: self.memory_pressure,
+            low_memory: self.low_memory,
+            memory_stall: self.memory_stall,
             io_pressure: self.io_pressure,
             network_bytes: self
                 .net
@@ -193,9 +202,9 @@ impl CpuBudget {
     }
 
     fn observe(&mut self, load: Load) {
-        if load.constrained() {
+        if load.cpu_at_limit() || load.low_memory || load.memory_stall || load.io_pressure {
             self.workers = (self.workers / 2).max(1);
-        } else if load.cpu_busy.is_some_and(|busy| busy < 75.0) {
+        } else if load.can_add_worker() {
             self.workers = (self.workers + 1).min(self.cap);
         }
     }
@@ -213,7 +222,9 @@ pub(super) struct UploadBudget {
     window: Window,
     trial: Option<Trial>,
     last_rate: Option<f64>,
-    cooldown: u8,
+    probe_after: Option<Instant>,
+    memory_stall_since: Option<Instant>,
+    last_blocker: Option<&'static str>,
 }
 
 struct Trial {
@@ -239,7 +250,9 @@ impl UploadBudget {
             window: Window::default(),
             trial: None,
             last_rate: None,
-            cooldown: 0,
+            probe_after: None,
+            memory_stall_since: None,
+            last_blocker: None,
         }
     }
 
@@ -261,13 +274,15 @@ impl UploadBudget {
         bytes: u64,
         retries: u64,
     ) -> Option<&'static str> {
-        let seconds = sample.start.elapsed().as_secs_f64();
         let load = HostSample::capture(true).load_since(sample.host);
-        self.observe(seconds, bytes, retries != sample.retries, load)
+        let now = Instant::now();
+        let seconds = now.duration_since(sample.start).as_secs_f64();
+        self.observe(now, seconds, bytes, retries != sample.retries, load)
     }
 
     fn observe(
         &mut self,
+        now: Instant,
         seconds: f64,
         bytes: u64,
         retried: bool,
@@ -277,27 +292,49 @@ impl UploadBudget {
             let other = wire.saturating_sub(bytes.saturating_mul(2));
             other > bytes && other as f64 > (4 << 20) as f64 * seconds
         });
-        if retried || load.constrained() || other_traffic {
+        let sustained_memory_stall = if load.memory_stall {
+            now.duration_since(*self.memory_stall_since.get_or_insert(now)) >= MEMORY_STALL_HOLD
+        } else {
+            self.memory_stall_since = None;
+            false
+        };
+        let blocker = if retried {
+            Some("storage request retried")
+        } else if load.cpu_at_limit() {
+            Some("host CPU at or above 90%")
+        } else if load.low_memory {
+            Some("low available host memory")
+        } else if load.io_pressure {
+            Some("host I/O pressure")
+        } else if sustained_memory_stall {
+            Some("sustained host memory stalls")
+        } else if other_traffic {
+            Some("competing traffic")
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
             self.window = Window::default();
             self.trial = None;
             self.last_rate = None;
-            self.cooldown = MAX_COOLDOWN;
-            if self.workers == 1 {
-                return None;
-            }
-            self.workers -= 1;
-            return Some(if retried {
-                "storage request retried"
-            } else if other_traffic {
-                "competing traffic"
-            } else {
-                "host resource pressure"
-            });
+            self.probe_after = self.probe_after.max(Some(now + PRESSURE_RECOVERY));
+            let announce = self.workers > 1 || self.last_blocker != blocker;
+            self.last_blocker = blocker;
+            self.workers = self.workers.saturating_sub(1).max(1);
+            return announce.then_some(reason);
         }
+        // Exclude a brief stall from throughput comparisons without resetting recovery.
+        if load.memory_stall {
+            return None;
+        }
+        self.last_blocker = None;
         self.window.batches = self.window.batches.saturating_add(1);
         self.window.seconds += seconds;
         self.window.bytes += bytes;
-        if self.window.batches < PROBE_BATCHES || self.window.seconds < PROBE_SECONDS {
+        if self.window.batches < PROBE_BATCHES
+            || self.window.seconds < PROBE_SECONDS
+            || self.probe_after.is_some_and(|at| now < at)
+        {
             return None;
         }
         let window = std::mem::take(&mut self.window);
@@ -313,11 +350,9 @@ impl UploadBudget {
             if rate < trial.previous_rate * target {
                 self.workers = trial.previous_workers;
                 self.last_rate = Some(trial.previous_rate);
-                self.cooldown = MAX_COOLDOWN;
+                self.probe_after = Some(now + TRIAL_RECOVERY);
                 return Some("trial concurrency did not improve verified throughput");
             }
-        } else if self.cooldown > 0 {
-            self.cooldown -= 1;
         } else if self.workers > 1
             && last_rate.is_some_and(|previous| rate < previous * THROUGHPUT_DROP)
         {
@@ -327,7 +362,7 @@ impl UploadBudget {
             });
             self.workers -= 1;
             return Some("measuring lower concurrency after throughput fell");
-        } else if self.workers < super::txn::MAX_UPLOAD_JOBS {
+        } else if self.workers < super::txn::MAX_UPLOAD_JOBS && load.can_add_worker() {
             self.trial = Some(Trial {
                 previous_workers: self.workers,
                 previous_rate: rate,
@@ -343,55 +378,184 @@ impl UploadBudget {
 mod tests {
     use super::*;
 
-    fn window(tuner: &mut UploadBudget, bytes: u64, load: Load) -> Option<&'static str> {
-        for _ in 1..PROBE_BATCHES {
-            assert!(tuner.observe(2.0, bytes, false, load).is_none());
+    const CLEAN: Load = Load {
+        cpu_busy: Some(20.0),
+        low_memory: false,
+        memory_stall: false,
+        io_pressure: false,
+        network_bytes: None,
+    };
+    const MIB: u64 = 1 << 20;
+
+    struct Timeline {
+        tuner: UploadBudget,
+        now: Instant,
+    }
+
+    impl Timeline {
+        fn new() -> Self {
+            Self {
+                tuner: UploadBudget::new(UploadMode::Auto),
+                now: Instant::now(),
+            }
         }
-        tuner.observe(2.0, bytes, false, load)
+
+        fn sample(
+            &mut self,
+            seconds: u64,
+            mib: u64,
+            retried: bool,
+            load: Load,
+        ) -> Option<&'static str> {
+            self.now += Duration::from_secs(seconds);
+            self.tuner
+                .observe(self.now, seconds as f64, mib * MIB, retried, load)
+        }
+
+        fn window(&mut self, mib: u64) -> Option<&'static str> {
+            for _ in 1..PROBE_BATCHES {
+                assert!(self.sample(2, mib, false, CLEAN).is_none());
+            }
+            self.sample(2, mib, false, CLEAN)
+        }
+
+        fn workers(&self) -> usize {
+            self.tuner.current()
+        }
     }
 
     #[test]
     fn probes_faster_workers_and_reverts_the_insufficient_gain() {
-        let mut tuner = UploadBudget::new(UploadMode::Auto);
-        assert_eq!(tuner.current(), 2);
-        assert!(window(&mut tuner, 16 << 20, Load::default()).is_some());
-        assert_eq!(tuner.current(), 3);
-        assert!(window(&mut tuner, 26 << 20, Load::default()).is_none());
-        assert_eq!(tuner.current(), 3);
-        assert!(window(&mut tuner, 26 << 20, Load::default()).is_some());
-        assert_eq!(tuner.current(), 4);
-        assert!(window(&mut tuner, 27 << 20, Load::default()).is_some());
-        assert_eq!(tuner.current(), 3);
-        for _ in 0..MAX_COOLDOWN {
-            assert!(window(&mut tuner, 26 << 20, Load::default()).is_none());
+        let mut run = Timeline::new();
+        assert_eq!(run.workers(), 2);
+        assert!(run.window(16).is_some());
+        assert_eq!(run.workers(), 3);
+        assert!(run.window(26).is_none());
+        assert_eq!(run.workers(), 3);
+        assert!(run.window(26).is_some());
+        assert_eq!(run.workers(), 4);
+        assert_eq!(
+            run.window(27),
+            Some("trial concurrency did not improve verified throughput")
+        );
+        assert_eq!(run.workers(), 3);
+        for _ in 1..TRIAL_RECOVERY.as_secs() / 6 {
+            assert!(run.window(26).is_none());
         }
-        assert!(window(&mut tuner, 26 << 20, Load::default()).is_some());
-        assert_eq!(tuner.current(), 4);
+        assert!(run.window(26).is_some());
+        assert_eq!(run.workers(), 4);
     }
 
     #[test]
-    fn backs_off_on_provider_retries_and_competing_network_traffic() {
-        let mut tuner = UploadBudget::new(UploadMode::Auto);
-        assert!(window(&mut tuner, 16 << 20, Load::default()).is_some());
-        assert_eq!(
-            tuner.observe(2.0, 24 << 20, true, Load::default()),
-            Some("storage request retried")
-        );
-        assert_eq!(tuner.current(), 2);
-        let busy_network = Load {
-            network_bytes: Some(64 << 20),
-            ..Load::default()
-        };
-        assert_eq!(
-            tuner.observe(2.0, 16 << 20, false, busy_network),
-            Some("competing traffic")
-        );
-        assert_eq!(tuner.current(), 1);
-        assert!(tuner.observe(2.0, 16 << 20, false, busy_network).is_none());
-        assert_eq!(tuner.current(), 1);
+    fn upload_limits_apply_at_once_and_fixed_jobs_still_bypass_autotuning() {
+        for (load, retried, reason) in [
+            (CLEAN, true, "storage request retried"),
+            (
+                Load {
+                    cpu_busy: Some(90.0),
+                    ..CLEAN
+                },
+                false,
+                "host CPU at or above 90%",
+            ),
+            (
+                Load {
+                    memory_stall: true,
+                    low_memory: true,
+                    ..CLEAN
+                },
+                false,
+                "low available host memory",
+            ),
+            (
+                Load {
+                    memory_stall: true,
+                    io_pressure: true,
+                    ..CLEAN
+                },
+                false,
+                "host I/O pressure",
+            ),
+            (
+                Load {
+                    network_bytes: Some(64 * MIB),
+                    ..CLEAN
+                },
+                false,
+                "competing traffic",
+            ),
+        ] {
+            let mut run = Timeline::new();
+            assert_eq!(run.sample(2, 16, retried, load), Some(reason));
+            assert_eq!(run.workers(), 1);
+            assert!(run.sample(2, 16, retried, load).is_none());
+            assert_eq!(run.workers(), 1);
+        }
         let fixed = UploadBudget::new(UploadMode::Fixed(4));
         assert!(fixed.start(0).is_none());
         assert_eq!(fixed.current(), 4);
+    }
+
+    #[test]
+    fn short_and_separated_memory_stalls_do_not_reduce_upload_workers() {
+        let mut run = Timeline::new();
+        let brief = Load {
+            memory_stall: true,
+            ..CLEAN
+        };
+        assert!(run.sample(5, 16, false, brief).is_none());
+        assert!(run.sample(5, 16, false, CLEAN).is_none());
+        assert!(run.sample(10, 16, false, brief).is_none());
+        assert_eq!(run.workers(), 2);
+        assert!(run.sample(5, 16, false, CLEAN).is_none());
+        assert_eq!(
+            run.sample(5, 16, false, CLEAN),
+            Some("measuring additional upload concurrency")
+        );
+        assert_eq!(run.workers(), 3);
+    }
+
+    #[test]
+    fn sustained_stalls_back_off_and_the_first_clean_sample_after_thirty_seconds_can_probe() {
+        let mut run = Timeline::new();
+        let stalled = Load {
+            memory_stall: true,
+            ..CLEAN
+        };
+        assert!(run.sample(5, 16, false, stalled).is_none());
+        assert!(run.sample(14, 16, false, stalled).is_none());
+        assert_eq!(run.workers(), 2);
+        assert_eq!(
+            run.sample(1, 16, false, stalled),
+            Some("sustained host memory stalls")
+        );
+        assert_eq!(run.workers(), 1);
+        assert!(run.sample(1, 16, false, stalled).is_none());
+        for seconds in [9, 10, 10] {
+            assert!(run.sample(seconds, 16, false, CLEAN).is_none());
+        }
+        assert_eq!(run.workers(), 1);
+        assert!(run.sample(1, 16, false, stalled).is_none());
+        assert_eq!(run.workers(), 1);
+        assert_eq!(
+            run.sample(1, 16, false, CLEAN),
+            Some("measuring additional upload concurrency")
+        );
+        assert_eq!(run.workers(), 2);
+    }
+
+    #[test]
+    fn recovery_does_not_add_upload_workers_without_cpu_headroom() {
+        for cpu_busy in [None, Some(CPU_PROBE_LIMIT), Some(CPU_LIMIT - 0.1)] {
+            let mut run = Timeline::new();
+            for _ in 0..4 {
+                assert!(
+                    run.sample(10, 32, false, Load { cpu_busy, ..CLEAN })
+                        .is_none()
+                );
+            }
+            assert_eq!(run.workers(), 2);
+        }
     }
 
     #[test]
@@ -399,44 +563,40 @@ mod tests {
         let mut tuner = CpuBudget::new(12);
         tuner.observe(Load {
             cpu_busy: Some(91.0),
-            ..Load::default()
+            ..CLEAN
         });
         assert_eq!(tuner.workers, 6);
         tuner.observe(Load {
             io_pressure: true,
-            ..Load::default()
+            ..CLEAN
         });
         assert_eq!(tuner.workers, 3);
         tuner.observe(Load {
-            memory_pressure: true,
-            ..Load::default()
+            memory_stall: true,
+            ..CLEAN
         });
         assert_eq!(tuner.workers, 1);
         for _ in 0..15 {
-            tuner.observe(Load {
-                cpu_busy: Some(50.0),
-                ..Load::default()
-            });
+            tuner.observe(CLEAN);
         }
         assert_eq!(tuner.workers, 12);
     }
 
     #[test]
     fn retests_concurrency_when_the_upstream_capacity_falls() {
-        let mut tuner = UploadBudget::new(UploadMode::Auto);
-        let clean = Load::default();
-        assert!(window(&mut tuner, 16 << 20, clean).is_some());
-        assert!(window(&mut tuner, 24 << 20, clean).is_none());
-        assert!(window(&mut tuner, 24 << 20, clean).is_some());
-        assert!(window(&mut tuner, 30 << 20, clean).is_none());
-        assert_eq!(tuner.current(), 4);
+        let mut run = Timeline::new();
+        assert!(run.window(16).is_some());
+        assert!(run.window(24).is_none());
+        assert!(run.window(24).is_some());
+        assert!(run.window(30).is_none());
+        assert_eq!(run.workers(), 4);
         assert_eq!(
-            window(&mut tuner, 12 << 20, clean),
+            run.window(12),
             Some("measuring lower concurrency after throughput fell")
         );
-        assert_eq!(tuner.current(), 3);
-        assert!(window(&mut tuner, 12 << 20, clean).is_none());
-        assert_eq!(tuner.current(), 3);
+        assert_eq!(run.workers(), 3);
+        assert!(run.window(12).is_none());
+        assert_eq!(run.workers(), 3);
     }
 
     #[test]
