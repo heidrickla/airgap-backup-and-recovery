@@ -39,6 +39,10 @@ fn pack_writer_stops_at_the_last_readable_index_entry() {
     let max = ((16 << 20) - 24 - 16) / 48;
     let target = pack::default_pack_target();
     assert_eq!(target, 268_435_456);
+    assert_eq!(pack::index_bytes(1), 88);
+    assert_eq!(pack::index_bytes(max), 16_777_192);
+    assert!(w.full(8));
+    assert!(!w.full(9));
     assert!(w.has_room_for(max));
     assert!(!w.has_room_for(max + 1));
     for i in 0..max {

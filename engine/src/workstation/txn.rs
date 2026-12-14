@@ -2451,6 +2451,9 @@ mod tests {
             manifest: None,
             terminal: None,
         };
+        let parent = "20261213-002714-54ed2ce3";
+        assert!(check_request(&stage, Some(parent)).is_ok());
+        assert!(check_request(&stage, Some("invalid")).is_err());
         cp.save(&stage).unwrap();
         let mut current = original.clone();
         current.pack_target = 256 << 20;
@@ -2459,6 +2462,27 @@ mod tests {
         current.bucket = "new-bucket".into();
         current.roots[0].path = t.join("new-root");
         assert!(planned_config(&stage, &current).unwrap() == original);
+        let mut cp = cp;
+        cp.run = "20261214-002714-12345678".into();
+        cp.snapshot = format!("airgap-{}", cp.run);
+        cp.full_after = Some(parent.into());
+        cp.save(&stage).unwrap();
+        assert!(Checkpoint::load(&stage).is_err());
+        cp.schema = 5;
+        cp.save(&stage).unwrap();
+        assert!(check_request(&stage, Some(parent)).is_ok());
+        assert!(check_request(&stage, None).is_ok());
+        assert!(check_request(&stage, Some("20261213-002714-12345678")).is_err());
+        for invalid in [
+            None,
+            Some("bad"),
+            Some(cp.run.as_str()),
+            Some("20261215-002714-12345678"),
+        ] {
+            cp.full_after = invalid.map(str::to_owned);
+            cp.save(&stage).unwrap();
+            assert!(Checkpoint::load(&stage).is_err());
+        }
     }
 
     #[test]
