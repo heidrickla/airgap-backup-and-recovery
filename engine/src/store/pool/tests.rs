@@ -118,18 +118,20 @@ fn pack_placement_honors_exact_reserves_and_has_stable_ties() {
     repo.space.ingest_floor = 512;
     repo.add_test_volume(&second, 128, true);
     let free = capacity(&mut repo, &[(&primary, 512 + 2048), (&second, 128 + 2048)]);
-    assert_eq!(repo.packing_volume(2048, true).unwrap().root, primary.0);
+    let (volume, usable) = repo.packing_volume(2048, true).unwrap();
+    assert_eq!(volume.root, primary.0);
+    assert_eq!(usable, 2048);
     set(&free, &primary, 512 + 2047);
-    assert_eq!(repo.packing_volume(2048, true).unwrap().root, second.0);
+    assert_eq!(repo.packing_volume(2048, true).unwrap().0.root, second.0);
     set(&free, &second, 128 + 2047);
     assert!(repo.packing_volume(2048, true).is_err());
     set(&free, &primary, 511);
     set(&free, &second, 127);
     assert!(repo.packing_volume(0, false).is_err());
     set(&free, &primary, 512);
-    assert_eq!(repo.packing_volume(0, false).unwrap().root, primary.0);
+    assert_eq!(repo.packing_volume(0, false).unwrap().0.root, primary.0);
     set(&free, &second, 129);
-    assert_eq!(repo.packing_volume(1, true).unwrap().root, second.0);
+    assert_eq!(repo.packing_volume(1, true).unwrap().0.root, second.0);
     repo.volumes[1].enabled = false;
     assert!(repo.packing_volume(1, true).is_err());
 }
@@ -350,5 +352,118 @@ fn duplicate_pack_ids_and_linked_or_missing_member_directories_fail_closed() {
     fs::remove_file(extra.join("packs")).unwrap();
     fs::rename(renamed, extra.join("packs")).unwrap();
     repo.reload().unwrap();
+    assert!(repo.verify().errors.is_empty());
+}
+
+#[test]
+fn ingest_fits_sealed_bytes_and_reuses_the_first_pack_after_a_capacity_failure() {
+    let first = pseudo_random(89, 1024);
+    let second = pseudo_random(90, 1024);
+    let files: [(&str, &[u8]); 2] = [("first.raw", &first), ("second.raw", &second)];
+    let roomy = TempDir::new("pool-pack-size-control");
+    let mut control = small_repo(&roomy);
+    backup(&mut control, "vm", "20261214-080000", &files);
+    assert_eq!(control.packs.len(), 1);
+    let size = fs::metadata(&control.packs[0].path).unwrap().len();
+    let last = control.packs[0].entries.last().unwrap();
+    let target = last.offset + u64::from(last.sealed_len);
+
+    for usable in [size, size - 1] {
+        let root = TempDir::new("pool-pack-size-primary");
+        let extra = TempDir::new("pool-pack-size-member");
+        let mut repo = small_repo(&root);
+        let reserve = 4096;
+        repo.cfg.pack_target = target;
+        repo.space.ingest_floor = reserve;
+        repo.add_test_volume(&extra, reserve, true);
+        let free = capacity(&mut repo, &[(&root, reserve), (&extra, reserve + usable)]);
+        let quota = repo.space.free.clone();
+        repo.space.free = Arc::new(move |path| {
+            let used = crate::store::tests::du(&path.join("packs"));
+            quota(path).map(|free| free.saturating_sub(used))
+        });
+
+        repo.preflight_pack().unwrap();
+        if usable == size {
+            backup(&mut repo, "vm", "20261214-080000", &files);
+            assert_eq!(repo.packs.len(), 1);
+            assert_eq!(fs::metadata(&repo.packs[0].path).unwrap().len(), size);
+            assert_eq!((repo.space.free)(&extra).unwrap(), reserve);
+            continue;
+        }
+
+        let mut writer = repo.writer();
+        let mut stats = IngestStats::default();
+        let entry = writer
+            .ingest("first.raw", &first[..], &Cpu, &mut stats)
+            .unwrap();
+        let error = writer
+            .ingest("second.raw", &second[..], &Cpu, &mut stats)
+            .unwrap_err();
+        assert!(crate::space::is_space_error(&error), "{error}");
+        writer.abandon();
+        assert!(repo.list_snapshots().unwrap().is_empty());
+        assert_eq!(fs::read_dir(extra.join("tmp")).unwrap().count(), 0);
+        assert!((repo.space.free)(&extra).unwrap() >= reserve);
+        let saved = repo.packs[repo.index[&entry.chunks[0].0].pack].name.clone();
+
+        set(&free, &extra, reserve + size * 2);
+        let snapshot = backup(&mut repo, "vm", "20261214-080000", &files);
+        assert_eq!(repo.packs.len(), 2);
+        assert_eq!(repo.packs[repo.index[&entry.chunks[0].0].pack].name, saved);
+        for (file, (_, expected)) in snapshot.files.iter().zip(files) {
+            let mut restored = Vec::new();
+            repo.restore_file(file, &mut restored).unwrap();
+            assert_eq!(restored, expected);
+        }
+        assert!(repo.verify().errors.is_empty());
+    }
+}
+
+#[test]
+fn gc_keeps_a_legacy_source_until_its_sealed_replacement_fits() {
+    let root = TempDir::new("pool-legacy-primary");
+    let extra = TempDir::new("pool-legacy-member");
+    let mut repo = small_repo(&root);
+    let live = pseudo_random(91, 2048);
+    let mut snapshot = backup(
+        &mut repo,
+        "vm",
+        "20261214-090000",
+        &[("live.raw", &live), ("dead.raw", &pseudo_random(92, 8192))],
+    );
+    let old = pack_of(&repo, &snapshot);
+    assert_eq!(repo.packs.len(), 1);
+    repo.delete_snapshot(&snapshot.name()).unwrap();
+    snapshot.files.truncate(1);
+    repo.save_snapshot(&snapshot).unwrap();
+
+    let entry = repo.index[&snapshot.files[0].chunks[0].0];
+    let size = PackWriter::initial_size(u64::from(entry.sealed_len), 1).unwrap();
+    assert!(size > 1024);
+    repo.cfg.pack_target = 512;
+    let reserve = 4096;
+    repo.space.ingest_floor = reserve;
+    repo.add_test_volume(&extra, reserve, true);
+    let free = capacity(&mut repo, &[(&root, reserve), (&extra, reserve + size - 1)]);
+    let report = repo.gc().unwrap();
+    assert_eq!(report.packs_written, 0);
+    assert!(crate::space::is_space_error(
+        &report.compaction_skipped.unwrap()
+    ));
+    assert!(old.is_file());
+    assert_eq!(fs::read_dir(extra.join("tmp")).unwrap().count(), 0);
+
+    set(&free, &extra, reserve + size);
+    let report = repo.gc().unwrap();
+    assert_eq!(report.compacted_packs, 1);
+    assert!(!old.exists());
+    let replacement = pack_of(&repo, &snapshot);
+    assert!(replacement.starts_with(&extra.0));
+    assert_eq!(fs::metadata(&replacement).unwrap().len(), size);
+    let mut restored = Vec::new();
+    repo.restore_file(&snapshot.files[0], &mut restored)
+        .unwrap();
+    assert_eq!(restored, live);
     assert!(repo.verify().errors.is_empty());
 }

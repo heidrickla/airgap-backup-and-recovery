@@ -60,6 +60,7 @@ pub struct PackWriter {
     out: BufWriter<fs::File>,
     pos: u64,
     entries: Vec<PackEntry>,
+    limit: u64,
 }
 
 struct LocalWrite {
@@ -78,11 +79,12 @@ impl PackWriter {
             out,
             pos: MAGIC.len() as u64,
             entries: Vec::new(),
+            limit: u64::MAX,
         })
     }
 
-    /// A new pack in `tmp/`. The caller has checked the space (`Space::require`).
-    pub fn create(root: &Path) -> Res<Self> {
+    /// A new pack in `tmp/`, limited to the measured usable bytes on its volume.
+    pub fn create(root: &Path, limit: u64) -> Res<Self> {
         let name = to_hex(&random::<16>());
         let directory = super::pool::directory(root)?;
         let tmp = super::pool::child_directory(&directory, Path::new("tmp"))?;
@@ -93,6 +95,7 @@ impl PackWriter {
             .open(&path)
             .map_err(|e| format!("create {}: {e}", path.display()))?;
         let mut writer = Self::on_file(name, f)?;
+        writer.limit = limit;
         writer.local = Some(LocalWrite {
             path: root.into(),
             root: directory,
@@ -105,17 +108,21 @@ impl PackWriter {
         if !self.has_room_for(1) {
             return Err("pack index would exceed 16 MiB".into());
         }
+        let sealed_len = u32::try_from(sealed.len()).map_err(|_| "sealed chunk exceeds 4 GiB")?;
+        if !self.fits(u64::from(sealed_len), 1) {
+            return Err("sealed pack would exceed its volume budget".into());
+        }
         self.out
             .write_all(sealed)
             .map_err(|e| format!("write pack {}: {e}", self.name))?;
         let entry = PackEntry {
             id,
             offset: self.pos,
-            sealed_len: sealed.len() as u32,
+            sealed_len,
             plain_len,
         };
         self.entries.push(entry);
-        self.pos += sealed.len() as u64;
+        self.pos += u64::from(sealed_len);
         Ok(())
     }
 
@@ -126,6 +133,27 @@ impl PackWriter {
 
     pub(super) fn has_room_for(&self, entries: usize) -> bool {
         entries <= MAX_ENTRIES.saturating_sub(self.count())
+    }
+
+    fn sealed_size(data_end: u64, payload: u64, entries: usize) -> Option<u64> {
+        if entries > MAX_ENTRIES {
+            return None;
+        }
+        data_end
+            .checked_add(payload)?
+            .checked_add(index_bytes(entries) as u64 + FOOTER as u64)
+    }
+
+    pub(super) fn initial_size(payload: u64, entries: usize) -> Res<u64> {
+        Self::sealed_size(MAGIC.len() as u64, payload, entries)
+            .ok_or_else(|| "sealed pack size exceeds the format limit".into())
+    }
+
+    pub(super) fn fits(&self, payload: u64, entries: usize) -> bool {
+        self.count()
+            .checked_add(entries)
+            .and_then(|count| Self::sealed_size(self.pos, payload, count))
+            .is_some_and(|size| size <= self.limit)
     }
 
     pub fn name(&self) -> &str {
@@ -142,6 +170,9 @@ impl PackWriter {
 
     /// Writes the shared wire format into the provided file and syncs it.
     pub fn seal(mut self, keys: &Keys) -> Res<(String, fs::File, Vec<PackEntry>, u64)> {
+        let expected = Self::sealed_size(self.pos, 0, self.count())
+            .filter(|bytes| *bytes <= self.limit)
+            .ok_or("sealed pack would exceed its volume budget")?;
         let mut idx = Vec::with_capacity(self.entries.len() * ENTRY);
         for e in &self.entries {
             idx.extend_from_slice(&e.id);
@@ -159,6 +190,12 @@ impl PackWriter {
         let f = self.out.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| format!("sync pack: {e}"))?;
         let bytes = f.metadata().map_err(|e| e.to_string())?.len();
+        if bytes != expected {
+            return Err(format!(
+                "pack {} wrote {bytes} bytes, expected {expected}",
+                self.name
+            ));
+        }
         Ok((self.name, f, self.entries, bytes))
     }
 

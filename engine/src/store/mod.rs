@@ -120,14 +120,17 @@ impl Space {
         }
     }
 
-    /// Refuses unless `need` bytes fit at `at` with `floor` left free. A free-space reading that
-    /// fails is logged and does not refuse; the write then meets the disk itself.
-    pub fn require(&self, at: &Path, need: u64, floor: u64) -> Res<()> {
+    /// Returns usable bytes at `at` if `need` fits with `floor` left free.
+    /// If the reading fails, rely on the disk to enforce its capacity.
+    pub fn require(&self, at: &Path, need: u64, floor: u64) -> Res<u64> {
         match (self.free)(at) {
-            Ok(free) => crate::space::require(&self.label, free, need, floor),
+            Ok(free) => {
+                crate::space::require(&self.label, free, need, floor)?;
+                Ok(free.saturating_sub(floor))
+            }
             Err(e) => {
                 log(&format!("free space of the {} not read: {e}", self.label));
-                Ok(())
+                Ok(u64::MAX)
             }
         }
     }
@@ -491,12 +494,17 @@ impl Repo {
     }
 
     fn read_chunk_at(&self, id: &Id, loc: &Loc) -> Res<Vec<u8>> {
+        self.read_verified_chunk_at(id, loc).map(|(plain, _)| plain)
+    }
+
+    fn read_verified_chunk_at(&self, id: &Id, loc: &Loc) -> Res<(Vec<u8>, Vec<u8>)> {
         let p = &self.packs[loc.pack];
         let (_, parent) = self.pack_parent(&p.path)?;
         let file = pool::fd_path(&parent).join(p.path.file_name().ok_or("pack has no name")?);
         let sealed = pack::read_at(&file, loc.offset, loc.sealed_len as usize)?;
-        authenticate_chunk(&self.keys, id, loc.plain_len, &sealed)
-            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))
+        let plain = authenticate_chunk(&self.keys, id, loc.plain_len, &sealed)
+            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))?;
+        Ok((plain, sealed))
     }
 
     /// A chunk's zstd frame, authenticated but not decompressed, with its plain length: what a
@@ -911,15 +919,30 @@ impl Repo {
         let mut w: Option<PackWriter> = None;
         let mut group: Vec<usize> = Vec::new();
         for (pi, ids) in sources {
-            // Never split a source across unsynced groups. Each readable source fits by itself.
+            // Keep the source whole even when reading a fallback copy with a different size.
+            let bytes = ids
+                .iter()
+                .map(|id| {
+                    let indexed = self.index[id].sealed_len;
+                    let max = self
+                        .copies
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .fold(indexed, |size, loc| size.max(loc.sealed_len));
+                    u64::from(max)
+                })
+                .sum();
             if w.as_ref()
-                .is_some_and(|writer| !writer.has_room_for(ids.len()))
+                .is_some_and(|writer| !writer.fits(bytes, ids.len()))
                 && !self.seal_group(&mut w, &mut group, report)
             {
                 return;
             }
             if w.is_none() {
-                match self.create_pack(target.saturating_mul(2), false) {
+                let pack = PackWriter::initial_size(bytes, ids.len())
+                    .and_then(|size| self.create_pack(size.max(target.saturating_mul(2)), false));
+                match pack {
                     Ok(x) => w = Some(x),
                     Err(e) => {
                         report.compaction_skipped = Some(e);
@@ -930,10 +953,13 @@ impl Repo {
             let writer = w.as_mut().expect("open pack");
             let mut whole = true;
             for id in ids {
-                let r = self.read_chunk(id).and_then(|c| {
-                    let s = self.keys.seal_compressed(&c, id, ZSTD_LEVEL)?;
-                    writer.append(*id, c.len() as u32, &s)
-                });
+                // The chunk encryption binds to its ID. The pack index binds to the pack name.
+                let r = self
+                    .first_good(id, |loc| {
+                        self.read_verified_chunk_at(id, loc)
+                            .map(|(_, sealed)| (loc.plain_len, sealed))
+                    })
+                    .and_then(|(len, sealed)| writer.append(*id, len, &sealed));
                 match r {
                     Ok(()) => report.rewritten_chunks += 1,
                     Err(e) => {
@@ -1217,17 +1243,23 @@ impl Writer<'_> {
         sealed: Vec<(Id, u32, Vec<u8>)>,
         stats: &mut IngestStats,
     ) -> Res<()> {
+        let target = self.repo.cfg.pack_target;
         for (id, plain_len, s) in sealed {
+            let bytes = s.len() as u64;
+            if self.open.as_ref().is_some_and(|w| !w.fits(bytes, 1)) {
+                self.seal_open()?;
+            }
             if self.open.is_none() {
-                self.open = Some(self.repo.create_pack(self.repo.cfg.pack_target, true)?);
+                let need = target.max(PackWriter::initial_size(bytes, 1)?);
+                self.open = Some(self.repo.create_pack(need, true)?);
             }
             let w = self.open.as_mut().expect("open pack");
             w.append(id, plain_len, &s)?;
             self.pending.insert(id);
             stats.new_chunks += 1;
             stats.new_bytes += u64::from(plain_len);
-            stats.stored_bytes += s.len() as u64;
-            if w.full(self.repo.cfg.pack_target) {
+            stats.stored_bytes += bytes;
+            if w.full(target) {
                 self.seal_open()?;
             }
         }

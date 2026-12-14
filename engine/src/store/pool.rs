@@ -279,13 +279,14 @@ impl Repo {
     }
 
     /// Standalone GC keeps its existing headroom policy; pooled rewrites honor each reserve.
-    fn packing_volume(&self, need: u64, writing_backup: bool) -> Res<&Volume> {
+    fn packing_volume(&self, need: u64, writing_backup: bool) -> Res<(&Volume, u64)> {
         let primary = &self.volumes[0];
         let floor = self.space.ingest_floor;
         if self.volumes.len() == 1 {
-            self.space
-                .require(&primary.root, need, if writing_backup { floor } else { 0 })?;
-            return Ok(primary);
+            let usable =
+                self.space
+                    .require(&primary.root, need, if writing_backup { floor } else { 0 })?;
+            return Ok((primary, usable));
         }
         let mut best: Option<(&Volume, u64)> = None;
         let mut available = 0;
@@ -314,8 +315,8 @@ impl Repo {
                 best = Some((volume, usable));
             }
         }
-        if let Some((volume, _)) = best {
-            return Ok(volume);
+        if let Some(placement) = best {
+            return Ok(placement);
         }
         crate::space::require(
             "roomiest enabled repository volume after reserve",
@@ -331,9 +332,9 @@ impl Repo {
     }
 
     pub(super) fn create_pack(&self, need: u64, writing_backup: bool) -> Res<PackWriter> {
-        let volume = self.packing_volume(need, writing_backup)?;
+        let (volume, usable) = self.packing_volume(need, writing_backup)?;
         volume.check(&["packs", "tmp"])?;
-        let writer = PackWriter::create(&volume.root)?;
+        let writer = PackWriter::create(&volume.root, usable)?;
         let name = writer.name();
         if self.packs.iter().any(|pack| pack.name == name)
             || self.bad_packs.iter().any(|pack| pack.name == name)

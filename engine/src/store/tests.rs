@@ -37,7 +37,7 @@ fn pack_writer_stops_at_the_last_readable_index_entry() {
     let t = TempDir::new("bounded-pack-index");
     fs::create_dir(t.join("packs")).unwrap();
     fs::create_dir(t.join("tmp")).unwrap();
-    let mut w = pack::PackWriter::create(&t.0).unwrap();
+    let mut w = pack::PackWriter::create(&t.0, u64::MAX).unwrap();
     let max = ((16 << 20) - 24 - 16) / 48;
     let target = pack::default_pack_target();
     assert_eq!(target, 268_435_456);
@@ -60,6 +60,22 @@ fn pack_writer_stops_at_the_last_readable_index_entry() {
     let (entries, bytes) = pack::read_index(&p.path, &p.name, &keys).unwrap();
     assert_eq!(entries.len(), max);
     assert_eq!(bytes, p.bytes);
+}
+
+#[test]
+fn pack_seal_refuses_extra_bytes_after_a_chunk() {
+    use std::io::Write;
+
+    let t = TempDir::new("partial-pack-append");
+    let file = fs::File::create(t.join("staged.pack")).unwrap();
+    let mut interrupted_write = file.try_clone().unwrap();
+    let mut writer = PackWriter::on_file("partial".into(), file).unwrap();
+    let sealed = vec![0; (1 << 20) + 1];
+    writer.append([0; 32], 1, &sealed).unwrap();
+    interrupted_write.write_all(b"partial chunk").unwrap();
+
+    let error = writer.seal(&Keys::new(&KEY)).unwrap_err();
+    assert!(error.contains("bytes, expected"), "{error}");
 }
 
 /// A small-chunk repository so tests cross many chunk and pack boundaries.
@@ -369,7 +385,7 @@ fn an_interrupted_write_leaves_no_snapshot_and_gc_reclaims_it() {
 }
 
 /// Bytes under a directory, recursively: the "used" side of a test quota.
-fn du(p: &Path) -> u64 {
+pub(super) fn du(p: &Path) -> u64 {
     let mut n = 0;
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
@@ -649,7 +665,7 @@ fn verify_reads_packs_written_after_it_opened() {
 /// after `after`, so the index keeps resolving each copied chunk to `after`.
 fn pack_after(repo: &Repo, after: &Path, ids: &[Id], extra: &[Vec<u8>]) -> PathBuf {
     loop {
-        let mut w = PackWriter::create(&repo.root).unwrap();
+        let mut w = PackWriter::create(&repo.root, u64::MAX).unwrap();
         for id in ids {
             let c = repo.read_chunk(id).unwrap();
             let s = repo.keys.seal_compressed(&c, id, ZSTD_LEVEL).unwrap();
