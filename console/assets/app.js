@@ -74,7 +74,8 @@ function ask(title, body, expect, labels) {
     const finish = (v) => { if (done) return; done = true; d.close(); resolve(v); };
     ok.onclick = () => finish(expect ? $("dlg-in").value : true);
     no.onclick = () => finish(null);
-    d.onclose = () => finish(null); // Escape closes the dialog: the same as No
+    // A previous close can arrive after this same dialog has reopened.
+    d.onclose = () => { if (!d.open) finish(null); };
     d.showModal();
     if (expect) $("dlg-in").focus();
   });

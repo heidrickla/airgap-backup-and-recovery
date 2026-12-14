@@ -34,13 +34,13 @@ export async function testHyperv({evaluate,check,expect,s,sleep,posted},serve) {
       await click("#dlg-ok");
       const action = await waitFor(index);
       expect(action?.kind === "inventory-backup" && action.source === source && action.object === object &&
-        action.selection === "host-and-guest-bound",JSON.stringify(action));
+        action.selection === "host-and-guest-bound", JSON.stringify(action) ?? "No Hyper-V capture request was submitted");
       await click('#iv-detail [data-iv="native-recover"]');
       expect(await evaluate('$("iv-native-details").innerText.includes("Microsoft Hyper-V")'),"Wrong recovery platform");
       await click("#iv-native-verify");
       await click("#dlg-ok");
       const verify = await waitFor(index+1);
-      expect(verify?.kind === "native-recovery" && verify.task.op === "verify" && verify.task.snapshot === snapshot,JSON.stringify(verify));
+      expect(verify?.kind === "native-recovery" && verify.task.op === "verify" && verify.task.snapshot === snapshot, JSON.stringify(verify) ?? "No Hyper-V verification request was submitted");
     });
     await check("Hyper-V restore confirms a distinct copy name on a narrow viewport",async()=>{
       await s("Emulation.setDeviceMetricsOverride",{width:375,height:820,deviceScaleFactor:1,mobile:true});

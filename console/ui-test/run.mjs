@@ -267,6 +267,22 @@ async function main() {
   }
   await sleep(300);
 
+  await check("A queued close event cannot cancel the next confirmation", async () => {
+    const state = await evaluate(`(async () => {
+      const a = ask("First", "Dismiss", null);
+      $("dlg-no").click();
+      const b = ask("Second", "Confirm explicitly", "second");
+      // close fires asynchronously. This is the close from First.
+      $("dlg").dispatchEvent(new Event("close"));
+      const reviewing = $("dlg").open && $("dlg-ok").disabled;
+      $("dlg-in").value = "second";
+      $("dlg-in").dispatchEvent(new Event("input"));
+      $("dlg-ok").click();
+      return [await a, reviewing, await b];
+    })()`);
+    expect(state[0] === null && state[1] && state[2] === "second", JSON.stringify(state));
+  });
+
   await check("every part of the page renders the overview without an error", async () => {
     const errs = cdp.events
       .filter((e) => e.method === "Runtime.exceptionThrown" || (e.method === "Runtime.consoleAPICalled" && e.params.type === "error"))
