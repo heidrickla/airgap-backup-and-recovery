@@ -220,31 +220,39 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
       a.task.paths.length===2 && a.task.paths[0]==="home/owner/One file",JSON.stringify(a));
   });
 
-  await check("workstation inventory uses capture time even when the commit crosses midnight",async()=>{
+  await check("workstation views agree on capture across midnight and the Central daylight change",async()=>{
     try {
+      // The browser clock, capture time and publication time must remain distinct.
+      await s("Emulation.setTimezoneOverride",{timezoneId:"Asia/Tokyo"});
       const result=await js(()=>{
         const source=D.infrastructure.sources[2];
-        // Two completions in reverse capture order and a legacy point with an invalid date.
         const committed=Date.parse("2026-11-17T07:15:00Z")/1000;
         source.status.points=[
-          {run:"20261116-013000-6000e756",time:committed+60},
+          {run:"20260308-075900-6000e756",time:committed+60},
           {run:"20261117-013008-6000e755",time:committed},
-          {run:"20260230-013000-6000e757",time:committed-60}
+          {run:"20260230-013000-6000e757",time:committed-60},
+          {run:"20260308-080100-6000e758",time:committed-120}
         ];
         go("inventory");
         ivNavigate(source.id);
         const row=IV.rows.find(r=>r.src===source && r.workload);
         const picker=$("iv-point");
+        const recovery=workstationRecoveryPoints(D).filter(p=>p.host===source.report);
+        const restore=pointsOf(D,"tree").filter(p=>p.raw.source===source).sort(newestPointFirst);
+        const times=points=>points.map(p=>p.time);
         return {label:document.querySelector('#iv-list button[data-row]').textContent,
-          times:row.history.map(p=>p.time),options:[...picker.options].map(o=>o.textContent),
+          views:[times(row.history),times(recovery),times(restore)],
+          options:[...picker.options].map(o=>o.textContent),restore:restore[0].sub,
           selected:picker.value,original:source.status.points[1].time};
       });
-      expect(result.label.includes("16 Nov, 19:30") && result.selected==="20261117-013008-6000e755" &&
-        result.times[0]===Date.parse("2026-11-17T01:30:08Z")/1000 && result.times[2]===null &&
-        result.original===Date.parse("2026-11-17T07:15:00Z")/1000 &&
-        result.options.join("/")==="16 Nov, 19:30 · Workstation/15 Nov, 19:30 · Workstation/Capture time unknown · Workstation",
+      const times=["2026-11-17T01:30:08Z","2026-03-08T08:01:00Z","2026-03-08T07:59:00Z"].map(t=>Date.parse(t)/1000);
+      expect(result.views.every(view=>view.length===4 && view[3]===null && times.every((t,i)=>view[i]===t)) &&
+        result.label.includes("16 Nov, 19:30") && result.selected==="20261117-013008-6000e755" &&
+        result.original===Date.parse("2026-11-17T07:15:00Z")/1000 && result.restore.includes("Nov 17, 2026, 01:30 UTC") &&
+        result.options.join("/")==="16 Nov, 19:30 · Workstation/08 Mar, 03:01 · Workstation/08 Mar, 01:59 · Workstation/Capture time unknown · Workstation",
         JSON.stringify(result));
     } finally {
+      await s("Emulation.setTimezoneOverride",{timezoneId:""});
       await evaluate('load().then(()=>go("inventory"))');
     }
   });
