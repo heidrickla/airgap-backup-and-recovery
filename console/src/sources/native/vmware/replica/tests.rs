@@ -237,6 +237,178 @@ fn vmware_replica_drill_loses_its_nic_before_boot_and_requires_manual_shutdown()
 }
 
 #[test]
+fn vmware_replica_network_states_require_all_link_flags() {
+    let (_, mut vm) = fixture();
+    for running in [false, true] {
+        vm.running = running;
+        for link in [Link::Isolated, Link::Service] {
+            for (connected, start) in [(false, false), (true, false), (false, true), (true, true)] {
+                let nic = vm.nic.as_mut().unwrap();
+                nic.link = link;
+                nic.connected = connected;
+                nic.start = start;
+                assert_eq!(
+                    vm.state().isolated,
+                    (link, connected, start) == (Link::Isolated, false, false)
+                );
+                assert_eq!(
+                    vm.service_ready(),
+                    matches!(
+                        (link, start, running, connected),
+                        (Link::Service, true, false, _) | (Link::Service, true, true, true)
+                    )
+                );
+            }
+        }
+    }
+    vm.nic = None;
+    assert!(vm.state().isolated);
+    assert!(!vm.service_ready());
+}
+
+#[test]
+fn vmware_replica_rechecks_isolation_and_liveness_after_an_acknowledged_write() -> Res<()> {
+    let (site, mut off) = fixture();
+    off.annotation = Some(off.receipt(OWNER));
+    let mut on = off.clone();
+    on.running = true;
+    let live = on.nic.as_mut().unwrap();
+    live.link = Link::Service;
+    live.start = true;
+    live.connected = true;
+
+    // Simulate a provider accepting a write but returning an unexpected state.
+    let attempt = |op: Operation, drill: bool, snapshots: Vec<Vm>| {
+        let mut pin = off.pin().unwrap();
+        pin.drill = drill;
+        let mut snapshots = snapshots.into_iter();
+        let initial = snapshots.next().unwrap();
+        let last = RefCell::new(initial);
+        let steps = RefCell::new(snapshots);
+        let writes = RefCell::new(Vec::new());
+        let result = transition(
+            &site,
+            &pin,
+            Some(OWNER),
+            op,
+            || Ok(last.borrow().clone()),
+            |args| {
+                writes.borrow_mut().push(args[0].to_owned());
+                if let Some(next) = steps.borrow_mut().next() {
+                    *last.borrow_mut() = next;
+                }
+                Ok(())
+            },
+        );
+        (result, writes.into_inner())
+    };
+    let mut mapped = off.clone();
+    mapped.nic.as_mut().unwrap().link = Link::Service;
+    let mut armed = mapped.clone();
+    armed.nic.as_mut().unwrap().start = true;
+    let mut fenced = off.clone();
+    fenced.fenced = true;
+    let mut lost = on.clone();
+    lost.nic.as_mut().unwrap().connected = false;
+    let promote = || Operation::Promote {
+        owner: OWNER.into(),
+    };
+    let drill = || Operation::Drill {
+        owner: OWNER.into(),
+    };
+    let fence = || Operation::Fence {
+        owner: Some(OWNER.into()),
+    };
+    let mut blocked = on.clone();
+    blocked.fenced = true;
+    for input in [fenced.clone(), blocked.clone(), lost.clone()] {
+        let (r, written) = attempt(promote(), false, vec![input]);
+        assert!(r.is_err());
+        assert!(written.is_empty());
+    }
+    assert!(attempt(promote(), true, vec![off.clone()]).0.is_err());
+    assert!(attempt(drill(), true, vec![fenced.clone()]).0.is_err());
+    assert!(attempt(drill(), true, vec![on.clone()]).0.is_err());
+    let mut no_nic = off.clone();
+    no_nic.nic = None;
+    let mut drill_fenced = no_nic.clone();
+    drill_fenced.fenced = true;
+    let mut drill_on = no_nic.clone();
+    drill_on.running = true;
+    for after in [off.clone(), drill_fenced.clone()] {
+        let (r, written) = attempt(drill(), true, vec![off.clone(), after]);
+        assert!(r.is_err());
+        assert_eq!(written, ["device.remove"]);
+    }
+    for after in [
+        no_nic.clone(),
+        on.clone(),
+        Vm {
+            fenced: true,
+            ..drill_on.clone()
+        },
+    ] {
+        assert!(
+            attempt(drill(), true, vec![no_nic.clone(), after])
+                .0
+                .is_err()
+        );
+    }
+    assert!(attempt(drill(), true, vec![drill_on]).1.is_empty());
+
+    let mut was_connected = mapped.clone();
+    was_connected.nic.as_mut().unwrap().connected = true;
+    for before in [was_connected.clone(), armed.clone()] {
+        for after in [
+            was_connected.clone(),
+            armed.clone(),
+            Vm {
+                running: true,
+                ..off.clone()
+            },
+        ] {
+            let (r, written) = attempt(fence(), false, vec![before.clone(), after]);
+            assert!(r.is_err());
+            assert_eq!(written, ["device.disconnect"]);
+        }
+    }
+    for after in [
+        mapped.clone(),
+        Vm {
+            running: true,
+            ..off.clone()
+        },
+    ] {
+        let (r, written) = attempt(fence(), false, vec![mapped.clone(), after]);
+        assert!(r.is_err());
+        assert_eq!(written, ["vm.network.change"]);
+    }
+    for after in [on.clone(), fenced.clone()] {
+        let (r, written) = attempt(promote(), false, vec![off.clone(), after]);
+        assert!(r.is_err());
+        assert_eq!(written, ["vm.network.change"]);
+    }
+    for after in [
+        on.clone(),
+        Vm {
+            fenced: true,
+            ..armed.clone()
+        },
+        mapped.clone(),
+    ] {
+        let (r, written) = attempt(promote(), false, vec![mapped.clone(), after]);
+        assert!(r.is_err());
+        assert_eq!(written, ["device.connect"]);
+    }
+    for after in [lost, blocked, armed.clone()] {
+        let (r, written) = attempt(promote(), false, vec![armed.clone(), after]);
+        assert!(r.is_err());
+        assert_eq!(written, ["vm.power"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn vmware_replica_receipt_rejects_partial_and_substituted_imports() {
     let (_, mut vm) = fixture();
     vm.annotation = Some(format!("{IMPORTING}{OWNER}"));
@@ -244,6 +416,10 @@ fn vmware_replica_receipt_rejects_partial_and_substituted_imports() {
     assert!(check_owner(&vm, None).is_err());
     vm.annotation = Some(vm.receipt(OWNER));
     assert!(check_owner(&vm, Some(OWNER)).is_ok());
+    assert!(check_owner(&vm, None).is_err());
+    let mut invalid = vm.clone();
+    invalid.annotation = Some(vm.receipt("invalid"));
+    assert!(check_owner(&invalid, Some("invalid")).is_err());
     assert!(check_owner(&vm, Some(OTHER)).is_err());
     let mut changed = vm.clone();
     changed.reference = "VirtualMachine:vm-99".into();
@@ -266,6 +442,7 @@ fn vmware_replica_rejects_autostart_and_foreign_network_backing() -> Res<()> {
         })
     };
     assert!(autostart_disabled(&auto("none"), &vm.reference).is_ok());
+    assert!(autostart_disabled(&auto("powerOn"), "VirtualMachine:vm-13").is_ok());
     assert!(autostart_disabled(&auto("powerOn"), &vm.reference).is_err());
     assert!(autostart_disabled(&Value::Null, &vm.reference).is_err());
 

@@ -346,7 +346,29 @@ fn vmware_replica_round_trip_captures_the_fenced_recovery_guest_and_keeps_old_co
     assert!(run(&mut plan, &mut sites, &mut save).is_err());
     assert!(plan.pending.as_ref().unwrap().point.is_none());
     sites.vm(&plan.recovery, &recovered).state.running = false;
+    sites.lose_import_reply = true;
+    assert!(run(&mut plan, &mut sites, &mut save).is_err());
+    let staged = plan.pending.as_ref().unwrap().point.clone().unwrap();
+    let stored = serde_json::to_vec(&plan).unwrap();
+    plan = serde_json::from_slice(&stored).unwrap();
+    sites.vm(&plan.recovery, &recovered).state.fenced = false;
+    assert!(
+        run(&mut plan, &mut sites, &mut save)
+            .unwrap_err()
+            .contains("fence")
+    );
+    assert_eq!(sites.imports, 2);
+    assert_eq!(sites.boots, 1);
+    sites.vm(&plan.recovery, &recovered).state.fenced = true;
+    sites.lose_promotion_reply = true;
+    assert!(run(&mut plan, &mut sites, &mut save).is_err());
+    assert!(plan.pending.as_ref().unwrap().activation_authorized);
+    let stored = serde_json::to_vec(&plan).unwrap();
+    plan = serde_json::from_slice(&stored).unwrap();
     run(&mut plan, &mut sites, &mut save)?;
+    assert_eq!(plan.copies.last().unwrap().point, staged);
+    assert_eq!(sites.imports, 2);
+    assert_eq!(sites.boots, 2);
     assert_eq!(plan.active.side, Side::Origin);
     assert_ne!(plan.active.guest.uid, original.uid);
     assert_eq!(

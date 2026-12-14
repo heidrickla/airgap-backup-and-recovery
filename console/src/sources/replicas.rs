@@ -1152,7 +1152,12 @@ fn advance(
                     "The recovery VM changed after its final point. Activation is blocked.".into(),
                 );
             }
-            if pending.activation_authorized || state.fenced {
+            // The VMware return point was captured behind a fence. If it
+            // disappeared, the prior capture is no longer safe to activate.
+            if is_vmware(plan.site(active.side).platform)
+                || pending.activation_authorized
+                || state.fenced
+            {
                 require_fenced(state)?;
             } else {
                 require_fenced(backend.control(

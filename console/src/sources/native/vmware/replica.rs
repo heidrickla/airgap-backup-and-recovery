@@ -772,7 +772,7 @@ fn transition(
                 ])?;
             }
         }
-        Operation::Drill { owner: requested } if Some(requested.as_str()) == owner && pin.drill => {
+        Operation::Drill { .. } if pin.drill => {
             if vm.fenced || !vm.state().isolated {
                 return Err("The VMware drill has no verified isolation".into());
             }
@@ -789,10 +789,13 @@ fn transition(
             if !vm.running {
                 write(&["vm.power", "-on", &reference])?;
             }
+            let after = read()?;
+            if !after.running || after.fenced || after.nic.is_some() {
+                return Err("VMware did not confirm a running drill without an adapter".into());
+            }
+            return Ok(after.state());
         }
-        Operation::Promote { owner: requested }
-            if Some(requested.as_str()) == owner && !pin.drill =>
-        {
+        Operation::Promote { .. } if !pin.drill => {
             if vm.fenced || (vm.running && !vm.service_ready()) {
                 return Err("The VMware target fence or service link is inconsistent".into());
             }

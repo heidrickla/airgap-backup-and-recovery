@@ -96,12 +96,12 @@ For either move, an explicit VMware report of an unclean shutdown blocks the fen
 
 ### Resume a VMware operation
 
-Check the pending operation and action log for the last verified step, then use Resume operation. Airgap rechecks both sites, the exact VMs and the required fences. It reuses the verified final point and completed import when available. If an import left an occupied name without confirming ownership, inspect that VM in VMware and choose a fresh name on Resume. Airgap retains partial and previous copies.
+Check the pending operation and action log for the last verified step, then use Resume operation. Airgap rechecks both sites, the exact VMs and the required fences. It reuses the verified final point and completed import when available. A VMware return stops if the source fence is missing after capture. Keep both guests isolated and check for newer writes before continuing. A new fence alone cannot prove that the data stayed unchanged. If an import left an occupied name without confirming ownership, inspect that VM in VMware and choose a fresh name on Resume. Airgap retains partial and previous copies.
 
 Allow time and storage for a full export, repository verification and import during return. A failure after a planned shutdown can extend the service interruption until Resume completes. During retries, preserve the source's stopped state. The VMware fence relies on verified network isolation, disabled AutoStart and an identity marker. Leave fenced VMs stopped and isolated, and keep manual power and network overrides and external VM orchestration outside the workflow.
 
 ### Tested scope
 
-Automated provider fixtures cover a planned VMware return with changes, including a fresh return identity, preserved old copies, refusal after a reported unclean shutdown and reconciliation after a lost power-on reply. Browser tests exercise the plan and actions in Inventory.
+Automated provider fixtures cover a planned VMware return with changes, including a fresh return identity, preserved old copies, refusal after a reported unclean shutdown or a lost fence, and restart after lost import and power-on replies. The test verifies that the recovery site's writes arrive once, with no second import or power-on. Browser tests exercise the plan and actions in Inventory.
 
 Loopback tests with simulated ESXi and vCenter endpoints covered importing an OVF fixture to a selected host, datastore and resource pool, reconfiguring the NIC, disconnecting it for isolation and booting a separate drill with its NIC removed. The simulator lacks VM export. The full round trip uses a provider fixture for that step. Before a production move, rehearse with a disposable guest on both sites and verify guest applications, routing and return data. No production failover was performed for this test.
