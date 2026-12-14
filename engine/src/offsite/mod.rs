@@ -15,7 +15,6 @@ pub mod sigv4;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -350,36 +349,39 @@ pub fn hold_back(kind: Kind, earlier_errors: usize) -> bool {
     kind == Kind::Manifest && earlier_errors > 0
 }
 
-/// Runs `work` over `items` on up to `jobs` threads and hands each result to `each` on the
-/// calling thread, in completion order. An error from `each` stops the pool: it closes the
-/// channel, so each worker starts nothing after the item it is on, and those finish before this
-/// returns the error.
+/// Run up to `jobs` items concurrently and present results to the caller in completion order.
+/// Each worker waits for its result to be accepted before taking another item. On error the
+/// caller drops the assignment channels and joins the workers already in flight.
 pub fn pool<T: Sync, R: Send>(
     items: &[T],
     jobs: usize,
     work: impl Fn(&T) -> R + Sync,
     mut each: impl FnMut(&T, R) -> Res<()>,
 ) -> Res<()> {
-    let next = AtomicUsize::new(0);
-    let (tx, rx) = mpsc::channel::<(usize, R)>();
-    std::thread::scope(|s| {
-        for _ in 0..jobs.max(1).min(items.len()) {
-            let tx = tx.clone();
-            let (next, work) = (&next, &work);
-            s.spawn(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(item) = items.get(i) else { break };
-                    // A closed channel means the caller stopped: start nothing more.
-                    if tx.send((i, work(item))).is_err() {
+    let (done, results) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut pending = items.iter();
+        let mut workers = Vec::new();
+        for (id, first) in pending.by_ref().take(jobs.max(1)).enumerate() {
+            let (assign, next) = mpsc::channel::<Option<&T>>();
+            workers.push(assign);
+            let (done, work) = (done.clone(), &work);
+            scope.spawn(move || {
+                let mut current = Some(first);
+                while let Some(item) = current {
+                    if done.send((id, item, work(item))).is_err() {
                         break;
                     }
+                    current = next.recv().unwrap_or(None);
                 }
             });
         }
-        drop(tx);
-        for (i, r) in rx {
-            each(&items[i], r)?;
+        drop(done);
+        for (id, item, result) in results {
+            each(item, result)?;
+            workers[id]
+                .send(pending.next())
+                .map_err(|_| "offsite worker stopped")?;
         }
         Ok(())
     })
@@ -1170,7 +1172,7 @@ mod tests {
     #[test]
     fn the_pool_runs_every_item_once_with_at_most_jobs_at_a_time() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
+        let first = std::sync::Barrier::new(4);
         let items: Vec<usize> = (0..40).collect();
         let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let main = std::thread::current().id();
@@ -1181,7 +1183,9 @@ mod tests {
             |&i| {
                 let n = live.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(n, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(5));
+                if i < 4 {
+                    first.wait();
+                }
                 live.fetch_sub(1, Ordering::SeqCst);
                 i * 2
             },
@@ -1199,29 +1203,63 @@ mod tests {
         .unwrap();
         seen.sort();
         assert_eq!(seen, items);
-        let peak = peak.load(Ordering::SeqCst);
-        assert!(peak > 1, "never ran in parallel (peak {peak})");
-        assert!(peak <= 4, "ran {peak} at once with jobs 4");
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
     }
 
     #[test]
     fn an_error_from_the_caller_stops_the_pool_before_the_rest_start() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
         let items: Vec<usize> = (0..200).collect();
-        let started = AtomicUsize::new(0);
+        let (started, starts) = mpsc::channel();
+        let mut callbacks = 0;
         let r = pool(
             &items,
             2,
-            |_| {
-                started.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(2));
+            |&i| started.send(i).unwrap(),
+            |_, ()| {
+                callbacks += 1;
+                // Keep the first save pending. Both workers can run, but neither
+                // gets a third item until the caller accepts a result.
+                let started_one = || starts.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut batch = [started_one(), started_one()];
+                batch.sort();
+                assert_eq!(batch, [0, 1]);
+                assert_eq!(
+                    starts.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                Err("state file not written".to_string())
             },
-            |_, ()| Err("state file not written".to_string()),
         );
         assert_eq!(r, Err("state file not written".to_string()));
-        let n = started.load(Ordering::SeqCst);
-        assert!(n <= 4, "{n} items started after the error");
+        assert_eq!(callbacks, 1);
+        assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_later_save_error_limits_work_to_accepted_items_plus_one_per_worker() {
+        for jobs in [0, 1, 2, 4, 17] {
+            let (started, starts) = mpsc::channel();
+            let items: Vec<_> = (0..12).collect();
+            let mut saved = Vec::new();
+            let result = pool(
+                &items,
+                jobs,
+                |&i| started.send(i).unwrap(),
+                |&i, ()| {
+                    if saved.len() == 3 {
+                        return Err("cannot save".into());
+                    }
+                    saved.push(i);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err("cannot save".into()));
+            let mut seen: Vec<_> = starts.try_iter().collect();
+            seen.sort();
+            assert_eq!(seen, items[..(3 + jobs.max(1)).min(items.len())]);
+            assert_eq!(saved.len(), 3);
+        }
     }
 
     #[test]
