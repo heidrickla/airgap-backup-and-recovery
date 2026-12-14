@@ -13,6 +13,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod image;
+
 const DOCKER: &str = "/usr/bin/docker";
 const CURL: &str = "/usr/bin/curl";
 const SOCKET: &str = "/var/run/docker.sock";
@@ -128,12 +130,19 @@ struct Container {
 impl Container {
     fn open(id: &str) -> Res<Self> {
         let rows: Vec<Self> = json_response(docker().args(["container", "inspect", id]))?;
-        let [row]: [Self; 1] = rows
+        Self::from_inspect(rows, id)
+    }
+
+    fn from_inspect(rows: Vec<Self>, id: &str) -> Res<Self> {
+        let [mut row]: [Self; 1] = rows
             .try_into()
             .map_err(|_| "Docker did not report exactly one container")?;
         if row.id != id {
             return Err("Docker reported a different container ID".into());
         }
+        // Docker enumerates the mount map in an arbitrary order on each inspect.
+        row.mounts
+            .sort_unstable_by(|a, b| a.destination.cmp(&b.destination));
         Ok(row)
     }
 
@@ -456,6 +465,38 @@ fn stage_id(stage: &Stage) -> &str {
         .expect("generated native staging name")
 }
 
+// The Docker CLI can print flag warnings on stdout before a successful commit ID.
+// Use the local Engine response for both creates so an ID never comes from display text.
+#[derive(Deserialize)]
+struct Created {
+    #[serde(rename = "Id")]
+    id: String,
+}
+
+fn post_id(path: &str, mut body: &[u8], timeout: &str) -> Res<String> {
+    let mut command = wire::provider_command(CURL, timeout);
+    command
+        .args([
+            "-q",
+            "--unix-socket",
+            SOCKET,
+            "--fail",
+            "--silent",
+            "--noproxy",
+            "*",
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ])
+        .arg(format!("http://localhost/{path}"));
+    let bytes = body.len() as u64;
+    let reply = feed(command, &mut body, bytes)?;
+    serde_json::from_slice::<Created>(&reply)
+        .map(|created| created.id)
+        .map_err(|_| "Invalid Docker creation response".into())
+}
+
 fn capture_bundle(spool: &Path, image: &str, daemon: String, subject: &Subject) -> Res<()> {
     let container = Container::open(&subject.object)?;
     let volumes = container.volumes()?;
@@ -463,16 +504,14 @@ fn capture_bundle(spool: &Path, image: &str, daemon: String, subject: &Subject) 
         available_volume(name)?;
     }
     let stage = Stage::new(spool)?;
-    let id = docker_text(
-        docker().args([
-            "container",
-            "commit",
-            "--pause=false",
-            "--message",
-            stage_id(&stage),
-            &container.id,
-        ]),
-        256,
+    let id = post_id(
+        &format!(
+            "commit?container={}&pause=0&comment={}",
+            container.id,
+            stage_id(&stage)
+        ),
+        b"{}",
+        "4h",
     )?;
     if !image_id(&id) {
         return Err("Docker did not return the captured image ID".into());
@@ -509,6 +548,28 @@ fn capture_bundle(spool: &Path, image: &str, daemon: String, subject: &Subject) 
     emit(stage.path(), &header, &mut io::stdout().lock())
 }
 
+fn orchestration_label(key: &str) -> bool {
+    [
+        "com.docker.compose.",
+        "com.docker.stack.",
+        "com.docker.swarm.",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+}
+
+fn managed(config: &Value) -> bool {
+    config["Labels"]
+        .as_object()
+        .is_some_and(|labels| labels.keys().any(|key| orchestration_label(key)))
+}
+
+fn strip_labels(config: &mut Map<String, Value>) {
+    if let Some(labels) = config.get_mut("Labels").and_then(Value::as_object_mut) {
+        labels.retain(|key, _| !orchestration_label(key));
+    }
+}
+
 fn isolated_create(header: &Header, volumes: &BTreeMap<String, String>) -> Res<Value> {
     let mut config = header
         .container
@@ -520,17 +581,7 @@ fn isolated_create(header: &Header, volumes: &BTreeMap<String, String>) -> Res<V
     for identity in ["Hostname", "Domainname", "MacAddress"] {
         config.remove(identity);
     }
-    if let Some(labels) = config.get_mut("Labels").and_then(Value::as_object_mut) {
-        labels.retain(|key, _| {
-            ![
-                "com.docker.compose.",
-                "com.docker.swarm.",
-                "com.docker.stack.",
-            ]
-            .iter()
-            .any(|p| key.starts_with(p))
-        });
-    }
+    strip_labels(&mut config);
     let original = &header.container.host_config;
     let mut host = Map::new();
     for key in [
@@ -570,7 +621,7 @@ fn feed(mut command: Command, input: &mut (impl Read + Send), bytes: u64) -> Res
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|_| "Cannot start a Docker restore command")?;
+        .map_err(|_| "Cannot start a Docker command")?;
     let mut stdin = child.stdin.take().expect("piped input");
     let stdout = child.stdout.take().expect("piped output");
     let mut reply = vec![];
@@ -581,11 +632,11 @@ fn feed(mut command: Command, input: &mut (impl Read + Send), bytes: u64) -> Res
     });
     let status = child
         .wait()
-        .map_err(|_| "Cannot wait for a Docker restore command")?;
+        .map_err(|_| "Cannot wait for a Docker command")?;
     if status.success() && written && read.is_ok() && reply.len() as u64 <= METADATA_LIMIT {
         Ok(reply)
     } else {
-        Err("Docker could not restore a complete bundle member".into())
+        Err("Docker could not complete the requested transfer".into())
     }
 }
 
@@ -631,6 +682,7 @@ fn confirm_clone(
     if container.name.strip_prefix('/') != Some(destination)
         || container.state.status != "created"
         || container.state.running
+        || managed(&container.config)
         || container.host_config["NetworkMode"] != "none"
         || container.host_config["RestartPolicy"]["Name"] != "no"
         || container.mounts.len() != header.container.mounts.len()
@@ -667,9 +719,16 @@ fn restore_bundle(
     let stage = Stage::new(spool)?;
     let path = stage.path().join("restore.bundle");
     wire::accept_bundle(&stage, &path, bytes, input)?;
-    let mut file = File::open(&path).map_err(|_| "Cannot reopen the Docker bundle")?;
-    let header = read_header(&mut file, bytes)?;
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|_| "Cannot reopen the Docker bundle")?;
+    let mut header = read_header(&mut file, bytes)?;
     header.matches(subject.instance.as_deref(), &subject.object)?;
+    if managed(&header.container.config) {
+        header.image = image::isolate(&mut file, header.image_bytes, &header.image)?;
+    }
     let mut command = docker();
     command.args(["image", "load", "--quiet"]);
     feed(command, &mut file, header.image_bytes)?;
@@ -684,33 +743,16 @@ fn restore_bundle(
         wire::no_extra(&mut file)?;
         let config = serde_json::to_vec(&isolated_create(&header, &volumes)?)
             .map_err(|_| "Cannot encode isolated Docker container configuration")?;
-        let mut command = wire::provider_command(CURL, "1m");
-        command
-            .args([
-                "-q",
-                "--unix-socket",
-                SOCKET,
-                "--fail",
-                "--silent",
-                "--noproxy",
-                "*",
-                "--header",
-                "Content-Type: application/json",
-                "--data-binary",
-                "@-",
-            ])
-            .arg(format!(
-                "http://localhost/containers/create?name={destination}"
-            ));
-        let reply = feed(command, &mut config.as_slice(), config.len() as u64)?;
-        let reply: Value =
-            serde_json::from_slice(&reply).map_err(|_| "Invalid Docker creation response")?;
-        let id = reply["Id"]
-            .as_str()
-            .filter(|id| container_id(id) && *id != subject.identity)
-            .ok_or("No distinct Docker container ID returned")?;
-        confirm_clone(&Container::open(id)?, destination, &header, &volumes)?;
-        Ok(id.into())
+        let id = post_id(
+            &format!("containers/create?name={destination}"),
+            &config,
+            "1m",
+        )?;
+        if !container_id(&id) || id == subject.identity {
+            return Err("No distinct Docker container ID returned".into());
+        }
+        confirm_clone(&Container::open(&id)?, destination, &header, &volumes)?;
+        Ok(id)
     })();
     if restored.is_err() {
         for volume in volumes.values() {
@@ -809,6 +851,34 @@ mod tests {
     }
 
     #[test]
+    fn inspect_ignores_mount_order_only_and_requires_the_selected_identity() -> Res<()> {
+        let mut row = checked_header().container;
+        let mut mount = row.mounts[0].clone();
+        mount.destination = "/tmp2".into();
+        row.mounts.push(mount);
+        let id = row.id.clone();
+        let check = |row: Container| Container::from_inspect(vec![row], &id);
+        let original = check(row.clone())?;
+        row.mounts.reverse();
+        assert_eq!(original, check(row.clone())?);
+        row.mounts[0].writable = !row.mounts[0].writable;
+        assert_ne!(original, check(row.clone())?);
+        assert!(Container::from_inspect(vec![row.clone(), row.clone()], &id).is_err());
+        row.id = "d".repeat(64);
+        assert!(check(row).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn engine_creation_uses_a_single_structured_id() {
+        let id = format!("sha256:{}", "e".repeat(64));
+        let parsed = serde_json::from_value::<Created>(json!({"Id":id,"Warnings":[]})).unwrap();
+        assert_eq!(parsed.id, id);
+        assert!(serde_json::from_str::<Created>(&format!("warning\\n{id}")).is_err());
+        assert!(serde_json::from_value::<Created>(json!({"message":id})).is_err());
+    }
+
+    #[test]
     fn docker_names_and_absolute_mount_paths_have_closed_boundaries() {
         assert!(valid_destination("clone-1.data_2"));
         assert!(valid_destination(&"a".repeat(128)));
@@ -867,10 +937,15 @@ mod tests {
             mount.name = volumes.get(&mount.name).unwrap().clone();
         }
         clone.mounts.reverse();
+        assert!(confirm_clone(&clone, "isolated", &header, &volumes).is_err());
+        strip_labels(clone.config.as_object_mut().unwrap());
         confirm_clone(&clone, "isolated", &header, &volumes)?;
         assert!(confirm_clone(&clone, "wrong-name", &header, &volumes).is_err());
 
         let cases: &[fn(&mut Container)] = &[
+            |v| v.config["Labels"]["com.docker.compose.project"] = json!(""),
+            |v| v.config["Labels"]["com.docker.stack.namespace"] = json!("old"),
+            |v| v.config["Labels"]["com.docker.swarm.service.name"] = json!("original"),
             |v| v.state.running = true,
             |v| v.state.status = "exited".into(),
             |v| v.host_config["NetworkMode"] = json!("bridge"),

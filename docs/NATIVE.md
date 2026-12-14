@@ -66,6 +66,10 @@ Stop the container and all Docker workloads sharing its volumes for the duration
 
 Restore enters a new container name on the enrolled daemon and creates new volumes for its copied data. The copy keeps the image configuration, environment, command, mount destinations, and supported limits. It starts with no network, published ports, restart policy, host device mappings, or orchestration labels. Use the retained source configuration when commissioning a copy into a production network. [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.46/)
 
+For Compose workloads, use an engine that saves a single untagged image with both OCI and Docker manifests. The receiver removes the project's labels from the staged image and container request, preserving the saved point and user labels. An unsupported image layout stops the restore before import. After recovery, confirm that `docker compose ls -a` still lists only the original projects and inspect the copy before connecting it to a network.
+
+A disposable Linux VM tested Docker Engine 29.7.2 and Compose 2.40.3 with both the containerd and classic overlay2 image stores. The test captured a stopped container, changed the source volume, read the encrypted point back, and restored a new stopped copy. It checked the writable layer, two volumes, permissions, owners, symlinks, network isolation, project membership and refusal to overwrite an existing name. The test did not run a production application.
+
 ## Additional vCenter and standalone ESXi
 
 Install a [govc release with snapshot export](https://github.com/vmware/govmomi/releases/tag/v0.56.2) on the backup server. Configure a secondary VMware connection with a dedicated account and a CA bundle. Airgap uses that server's inventory identity, VM managed-object reference, and VM UUID. The provider account needs to read the VM and snapshot properties, export the VM, and create and remove its backup snapshot. Restore also needs rights to import into the configured folder, resource pool, and datastore, use the isolated port group, and disconnect the new VM's virtual adapters.
