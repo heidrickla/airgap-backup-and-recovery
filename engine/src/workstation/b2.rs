@@ -714,6 +714,7 @@ mod tests {
     use crate::workstation::staging::Owner;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -1667,7 +1668,14 @@ mount='{}'
 case "$1" in
   get) echo "$mount" ;;
   list) for p in "$mount"/.zfs/snapshot/*; do test -d "$p" && echo "pool/files@${{p##*/}}"; done; exit 0 ;;
-  snapshot) test "$#" -eq 2; snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount"/* "$mount/.zfs/snapshot/$snap/" ;;
+  snapshot)
+    test "$#" -eq 2
+    cd "$mount"
+    snap=".zfs/snapshot/${{2#*@}}"
+    mkdir -p "$snap"
+    # Some cp implementations bind Unix sockets at the destination pathname.
+    cp -a ./* "$snap/"
+    ;;
   holds) : ;;
   hold|release) : ;;
   destroy) snap="${{2#*@}}"; rm -r "$mount/.zfs/snapshot/$snap" ;;
@@ -1686,13 +1694,18 @@ esac
             txn::{self, Config, Root},
         };
         let t = TempDir::new("tree");
-        let mount = t.join("mount");
+        // Exercise Unix socket capture even with a long CI scratch directory.
+        let mount = t.join("mount".repeat(22));
         std::fs::create_dir(&mount).unwrap();
         std::fs::create_dir(mount.join("data")).unwrap();
         std::fs::create_dir(mount.join("app-copy")).unwrap();
         std::fs::create_dir(mount.join("out-of-scope")).unwrap();
         std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(mount.join("data/s")).unwrap();
+        // Keep the bind path short without moving the socket out of the source tree.
+        let data = std::fs::File::open(mount.join("data")).unwrap();
+        let _socket =
+            std::os::unix::net::UnixListener::bind(format!("/proc/self/fd/{}/s", data.as_raw_fd()))
+                .unwrap();
         std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
         std::fs::write(mount.join("data/file"), fixture_bytes(source_mib << 20)).unwrap();
         let server = Server::start();
