@@ -2,6 +2,25 @@ use super::*;
 use crate::testdir::TempDir;
 
 #[test]
+fn a_reviewed_root_must_keep_its_path_mount_and_directory_identity() {
+    let tmp = TempDir::new("primary-volume-change");
+    let working = tmp.join("working");
+    fs::create_dir(&working).unwrap();
+    let before = [repository::pin_test(&working).unwrap()];
+    same_roots(&before, &[repository::pin_test(&working).unwrap()]).unwrap();
+    assert!(same_roots(&before, &[]).is_err());
+    let mut changed_path = repository::pin_test(&working).unwrap();
+    changed_path.path = tmp.join("other");
+    assert!(same_roots(&before, &[changed_path]).is_err());
+    let mut changed_mount = repository::pin_test(&working).unwrap();
+    changed_mount.mount_id = None;
+    assert!(same_roots(&before, &[changed_mount]).is_err());
+    fs::rename(&working, tmp.join("old")).unwrap();
+    fs::create_dir(&working).unwrap();
+    assert!(same_roots(&before, &[repository::pin_test(&working).unwrap()]).is_err());
+}
+
+#[test]
 fn transfer_verifies_and_resumes_before_publish() {
     let source = TempDir::new("primary-from");
     let target = TempDir::new("primary-to");

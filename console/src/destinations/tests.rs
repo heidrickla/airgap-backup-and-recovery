@@ -128,11 +128,9 @@ fn capacity_validates_both_revisions_volume_roles_reserve_and_health() {
         reserve_gib: reserve,
         confirm: id.into(),
     };
-    assert!(
-        task(CapacityOperation::Add, &candidate, 15)
-            .check(&state)
-            .is_ok()
-    );
+    let add = task(CapacityOperation::Add, &candidate, 15);
+    assert!(add.changes_settings());
+    assert!(add.check(&state).is_ok());
     assert!(
         task(CapacityOperation::Pause, &active, 0)
             .check(&state)
@@ -182,6 +180,11 @@ fn capacity_validates_both_revisions_volume_roles_reserve_and_health() {
     action["reserve_gib"] = json!(15.5);
     assert!(serde_json::from_value::<Task>(action).is_err());
 
+    for size in [json!(0), Value::Null] {
+        state.network["capacity"]["pack_bytes"] = size;
+        assert!(add.check(&state).is_err());
+    }
+    state.network["capacity"]["pack_bytes"] = json!(pack);
     state.network["capacity"]["volumes"][3]["free_bytes"] = json!(free - 1);
     assert!(
         task(CapacityOperation::Add, &candidate, 15)
@@ -207,6 +210,16 @@ fn capacity_validates_both_revisions_volume_roles_reserve_and_health() {
             .check(&state)
             .is_err()
     );
+    assert!(
+        task(CapacityOperation::Consolidate, "local", 0)
+            .check(&state)
+            .is_err()
+    );
+    state.network["capacity"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    assert!(switch.check(&state).is_ok());
     assert!(
         task(CapacityOperation::Consolidate, "local", 0)
             .check(&state)
@@ -283,6 +296,7 @@ fn parser_rejects_bad_results_and_canonical_task_shape_contains_no_extra_confirm
         serde_json::from_value(json!({"op":"stage","revision":"r","id":B2,"set":"archive-1"}))
             .unwrap();
     assert!(task.stages_restore());
+    assert!(!task.changes_settings());
     assert!(
         serde_json::from_value::<Task>(
             json!({"op":"stage","revision":"r","id":B2,"set":"archive-1","destination":"/anywhere"})

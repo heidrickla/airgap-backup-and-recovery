@@ -180,7 +180,23 @@ fn label(target: &Target) -> String {
 
 impl Report {
     fn row(&mut self, id: &str, label: &str, role: &str, reserve: u64, pinned: Result<Pinned>) {
-        let measured = pinned.and_then(|root| space(&root));
+        self.record(
+            id,
+            label,
+            role,
+            reserve,
+            pinned.and_then(|root| space(&root)),
+        );
+    }
+
+    fn record(
+        &mut self,
+        id: &str,
+        label: &str,
+        role: &str,
+        reserve: u64,
+        measured: Result<(u64, u64)>,
+    ) {
         let candidate = role == "candidate";
         let mut reason = measured.as_ref().err().cloned();
         if !candidate && let Some(ref message) = reason {

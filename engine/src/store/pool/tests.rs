@@ -40,6 +40,59 @@ fn set(free: &FreeSpace, path: &Path, bytes: u64) {
 }
 
 #[test]
+fn pack_opens_require_one_real_filename_inside_its_volume() {
+    let root = TempDir::new("pool-basename");
+    let repo = small_repo(&root);
+    let packs = directory(&root.join("packs")).unwrap();
+    fs::create_dir(root.join("packs/sub")).unwrap();
+    fs::write(root.join("packs/sub/other"), b"other").unwrap();
+    fs::write(root.join("packs/data"), b"pack").unwrap();
+    symlink("data", root.join("packs/link")).unwrap();
+    for name in ["link", "sub", "sub/other", "../config.json", ".", "..", ""] {
+        assert!(regular(&packs, Path::new(name)).is_err(), "{name}");
+    }
+    assert_eq!(
+        regular(&packs, Path::new("data"))
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(repo.relative(&root).is_err());
+    assert!(repo.relative(&root.join("packs/../config.json")).is_err());
+    assert!(repo.relative(Path::new("/an-unrelated-volume")).is_err());
+    assert_eq!(
+        repo.relative(&root.join("packs/data")).unwrap(),
+        Path::new("packs/data")
+    );
+}
+
+#[test]
+fn pack_placement_honors_exact_reserves_and_has_stable_ties() {
+    let primary = TempDir::new("primary-near-reserve");
+    let second = TempDir::new("extent-near-reserve");
+    let mut repo = small_repo(&primary);
+    repo.space.ingest_floor = 512;
+    repo.add_test_volume(&second, 128, true);
+    let free = capacity(&mut repo, &[(&primary, 512 + 2048), (&second, 128 + 2048)]);
+    assert_eq!(repo.packing_volume(2048, true).unwrap().root, primary.0);
+    set(&free, &primary, 512 + 2047);
+    assert_eq!(repo.packing_volume(2048, true).unwrap().root, second.0);
+    set(&free, &second, 128 + 2047);
+    assert!(repo.packing_volume(2048, true).is_err());
+    set(&free, &primary, 511);
+    set(&free, &second, 127);
+    assert!(repo.packing_volume(0, false).is_err());
+    set(&free, &primary, 512);
+    assert_eq!(repo.packing_volume(0, false).unwrap().root, primary.0);
+    set(&free, &second, 129);
+    assert_eq!(repo.packing_volume(1, true).unwrap().root, second.0);
+    repo.volumes[1].enabled = false;
+    assert!(repo.packing_volume(1, true).is_err());
+}
+
+#[test]
 fn placement_uses_usable_space_and_rechecks_after_pause_and_resume() {
     let root = TempDir::new("pool-primary");
     let more_usable = TempDir::new("pool-best");

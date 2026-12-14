@@ -226,6 +226,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn switching_requires_an_unambiguous_healthy_working_pool() {
+        let candidate = "a".repeat(64);
+        let report = json!({"current": LOCAL_ID, "capacity": {
+            "revision":"b".repeat(64),
+            "volumes":[
+                {"id":LOCAL_ID, "role":"primary", "available":true},
+                {"id":candidate, "role":"candidate", "available":false}
+            ]
+        }});
+        assert!(check_working_switch(&report).is_ok());
+        for (path, value) in [
+            ("/capacity/revision", json!("incomplete")),
+            ("/capacity/volumes/1/id", json!(LOCAL_ID)),
+            ("/capacity/volumes/1/id", json!("unknown")),
+            ("/capacity/volumes/0/available", json!(false)),
+            ("/current", json!(candidate)),
+        ] {
+            let mut changed = report.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(check_working_switch(&changed).is_err(), "{path}");
+        }
+        let mut changed = report;
+        changed["capacity"]["error"] = json!("cannot measure repository");
+        assert!(check_working_switch(&changed).is_err());
+    }
+
+    #[test]
     fn capacity_commands_address_the_working_engine_with_exact_parameters() {
         let id = "a".repeat(64);
         let revision = "b".repeat(64);

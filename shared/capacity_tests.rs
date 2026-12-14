@@ -61,6 +61,23 @@ fn selection_preserves_existing_repositories_and_bounds_expansion() {
 }
 
 #[test]
+fn network_primary_needs_its_own_valid_id_and_absolute_location() {
+    let mut selection = pool();
+    selection.id = extra(2).id;
+    selection.generation = extra(2).generation;
+    selection.location = "/mnt/repository/primary".into();
+    selection.extents[0].id = LOCAL_ID.into();
+    validate_selection(&selection).unwrap();
+    for path in ["relative", "/mnt/repository/../other"] {
+        let mut invalid = selection.clone();
+        invalid.location = path.into();
+        assert!(validate_selection(&invalid).is_err());
+    }
+    selection.id = "not-a-target".into();
+    assert!(validate_selection(&selection).is_err());
+}
+
+#[test]
 fn member_identity_reserve_and_duplicate_checks() {
     let mut selection = pool();
     for (reserve, valid) in [
@@ -175,6 +192,36 @@ fn incomplete_or_untrusted_repository_config_cannot_size_the_pool() {
     fs::rename(&config_path, root.join("external")).unwrap();
     symlink("external", &config_path).unwrap();
     assert!(config(&pin).is_err());
+}
+
+#[test]
+fn report_accepts_exactly_one_pack_after_reserve() {
+    let mut report = Report {
+        volumes: vec![],
+        usable: 0,
+        error: None,
+        pack: Some(256 << 20),
+        revision: String::new(),
+    };
+    let reserve = 15 << 30;
+    let remaining = 256 << 20;
+    let free = reserve + remaining;
+    for (index, role) in ["candidate", "active"].into_iter().enumerate() {
+        report.record("short", "Short", role, reserve, Ok((free - 1, free * 2)));
+        report.record("exact", "Exact", role, reserve, Ok((free, free * 2)));
+        let short = &report.volumes[index * 2];
+        let exact = &report.volumes[index * 2 + 1];
+        assert!(short["reason"].is_string());
+        assert_eq!(short["available"], role == "active");
+        assert_eq!(short["usable_bytes"], 0);
+        assert!(exact["reason"].is_null());
+        assert_eq!(exact["available"], true);
+        assert_eq!(
+            exact["usable_bytes"],
+            if role == "active" { remaining } else { 0 }
+        );
+    }
+    assert_eq!(report.usable, remaining);
 }
 
 #[test]

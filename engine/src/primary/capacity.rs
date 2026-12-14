@@ -294,6 +294,26 @@ mod tests {
     }
 
     #[test]
+    fn capacity_command_round_trips_all_supported_operations() {
+        for (name, action, arg, expected) in [
+            ("add", Operation::Add, "15", 15),
+            ("add", Operation::Add, "65536", 65_536),
+            ("pause", Operation::Pause, "0", 0),
+            ("resume", Operation::Resume, "0", 0),
+            ("consolidate", Operation::Consolidate, "0", 0),
+        ] {
+            let (parsed, reserve) = Operation::parse(name, arg).unwrap();
+            assert!(parsed == action);
+            assert_eq!(reserve, expected);
+        }
+        for arg in ["", "000015", "+15", "15.0", "-1", " 15"] {
+            assert!(matches!(Operation::parse("add", arg), Err(e) if e.contains("whole number")));
+        }
+        assert!(Operation::parse("replace", "0").is_err());
+        assert!(require_pack(u64::MAX, 15, u64::MAX).is_err());
+    }
+
+    #[test]
     fn reserve_must_leave_one_complete_pack() {
         let pack = 256 * 1024 * 1024;
         assert!(require_pack(15 * GIB + pack, 15, pack).is_ok());
