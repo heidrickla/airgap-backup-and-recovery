@@ -85,8 +85,16 @@ async function act(action, title, body, expect, labels) {
   const typed = await ask(title, body, expect, labels);
   if (typed == null) return;
   const {kind,task} = action;
-  if (expect && kind !== "destination" && kind !== "protection") action.confirm = typed;
   try {
+    if (kind === "workstation" && task.op === "full") {
+      const source = D?.infrastructure?.sources?.find(s=>s.id===action.source);
+      if (!workstationFullReady(source,task.after)) {
+        throw new Error("The workstation report changed. Review the current backup point again.");
+      }
+      task.confirmation = typed;
+    } else if (expect && kind !== "destination" && kind !== "protection") {
+      action.confirm = typed;
+    }
     if (kind === "destination" && task.revision !== D?.destinations?.revision) {
       throw new Error("Storage settings changed. Review the current settings before continuing.");
     }

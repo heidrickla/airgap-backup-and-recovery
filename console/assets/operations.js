@@ -115,7 +115,7 @@ function operationEntries(d) {
   for(const s of d.infrastructure?.sources || []) {
     if(!s.report) continue;
     entries.push({key:JSON.stringify(["workstation",s.id]),group:"Jobs",label:s.label,action:"View in Inventory",
-      detail:"Workstation backup, scrub and recovery",search:s.address,
+      detail:"Workstation backup, scrub and recovery",search:s.address+" independent baseline",
       run:()=>{go("inventory");ivNavigate(s.id);}});
   }
   return entries.toSorted((a,b)=>Number(b.group==="Jobs")-Number(a.group==="Jobs") || a.group.localeCompare(b.group));

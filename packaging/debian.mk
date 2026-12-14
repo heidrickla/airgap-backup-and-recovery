@@ -42,7 +42,7 @@ deb:
 	done
 	for unit in etc/systemd/system/airgap-*.{service,timer}; do
 		case "$$unit" in
-			*/airgap-engine-tree-*|*/airgap-workstation-request@.service) dest="$$share/workstation" ;;
+			*/airgap-engine-tree-*|*/airgap-workstation-request@.service|*/airgap-workstation-full@.service) dest="$$share/workstation" ;;
 			*) dest="$$units" ;;
 		esac
 		install -m644 "$$unit" "$$dest/"

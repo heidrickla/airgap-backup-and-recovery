@@ -866,6 +866,14 @@ pub fn workstation(source: &str, task: &crate::workstation_ops::Task) -> Res<Str
     let p = s.profile(&profiles)?;
     let alias = control_alias(p)?;
     let status = crate::progress::host_status(&p.address, now());
+    workstation_report_ok(task, &status)?;
+    Ok(alias)
+}
+
+fn workstation_report_ok(
+    task: &crate::workstation_ops::Task,
+    status: &serde_json::Value,
+) -> Res<()> {
     if status["fresh"] != true || status["busy"] != false {
         return Err("Wait for a current, idle workstation report".into());
     }
@@ -876,7 +884,18 @@ pub fn workstation(source: &str, task: &crate::workstation_ops::Task) -> Res<Str
     {
         return Err("This workstation did not report that recovery point".into());
     }
-    Ok(alias)
+    if let crate::workstation_ops::Task::Full { after, .. } = task {
+        if status["full_requests"] != true {
+            return Err(
+                "Upgrade this workstation's receiver before requesting an independent backup"
+                    .into(),
+            );
+        }
+        if status["full_after"].as_str() != Some(after) {
+            return Err("The workstation's latest committed point changed. Review it again before starting an independent backup".into());
+        }
+    }
+    Ok(())
 }
 
 fn probe_profile<'a>(id: &str, profiles: &'a Profiles) -> Res<&'a Profile> {
@@ -916,6 +935,37 @@ pub fn probe(id: &str) -> Res<String> {
         *counts.entry(o.kind).or_insert(0usize) += 1;
     }
     Ok(json!(counts).to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn independent_backup_requires_current_idle_capability_and_exact_committed_head() {
+    use crate::workstation_ops::Task;
+    let after = "20261214-013000-0123abcd";
+    let task = Task::Full {
+        after: after.into(),
+        confirmation: after.into(),
+    };
+    let status =
+        serde_json::json!({"fresh":true,"busy":false,"full_requests":true,"full_after":after});
+    workstation_report_ok(&task, &status).unwrap();
+    for (field, value) in [
+        ("fresh", serde_json::json!(false)),
+        ("busy", serde_json::json!(true)),
+        ("full_requests", serde_json::Value::Null),
+        ("full_after", serde_json::json!("20261214-023000-1234abcd")),
+    ] {
+        let mut changed = status.clone();
+        changed[field] = value;
+        assert!(workstation_report_ok(&task, &changed).is_err());
+    }
+    assert!(
+        workstation_report_ok(
+            &Task::Backup {},
+            &serde_json::json!({"fresh":true,"busy":false})
+        )
+        .is_ok()
+    );
 }
 
 #[cfg(test)]

@@ -102,6 +102,8 @@ struct Report {
     committed_points: Vec<CommittedPoint>,
     #[serde(default, skip_serializing_if = "is_false")]
     request_receipts: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    full_requests: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receipts: Vec<RequestReceipt>,
 }
@@ -369,8 +371,22 @@ pub fn host_status(key: &str, t: i64) -> serde_json::Value {
     r.committed_points
         .sort_unstable_by_key(|p| std::cmp::Reverse(p.time));
     r.committed_points.truncate(MAX_POINTS);
+    let full_after = r
+        .full_requests
+        .then(|| latest_commit(&r.committed_points))
+        .flatten();
     serde_json::json!({"observed_at":r.observed_at,"fresh":fresh(t,r.observed_at),"busy":r.job.is_some(),
-        "points":r.committed_points,"request_receipts":r.request_receipts,"receipts":r.receipts})
+        "points":r.committed_points,"request_receipts":r.request_receipts,"receipts":r.receipts,
+        "full_requests":r.full_requests,"full_after":full_after})
+}
+
+fn latest_commit(points: &[CommittedPoint]) -> Option<&str> {
+    points.iter().map(|point| point.run.as_str()).max()
+}
+
+pub(crate) fn latest_workstation_commit() -> Option<String> {
+    let report = observe(&["airgap-engine-tree-backup.service".into()]).ok()?;
+    latest_commit(&report.committed_points).map(str::to_owned)
 }
 
 fn fresh(t: i64, observed_at: i64) -> bool {
@@ -435,15 +451,16 @@ fn valid_run(run: &str) -> bool {
 
 // An indexed slice match also finds request instances after they unload. Expanding
 // a unit glob enumerates the entire journal on every workstation heartbeat.
-fn commit_matches(services: &[String], request_slice: Option<&str>) -> Vec<String> {
+fn commit_matches(services: &[String], request_slices: &[String]) -> Vec<String> {
     let mut filters = vec!["_UID=0".to_string()];
     filters.extend(services.iter().map(|unit| format!("_SYSTEMD_UNIT={unit}")));
-    if let Some(slice) = request_slice {
-        filters.extend([
-            "+".into(),
-            "_UID=0".into(),
-            format!("_SYSTEMD_SLICE={slice}"),
-        ]);
+    if !request_slices.is_empty() {
+        filters.extend(["+".into(), "_UID=0".into()]);
+        filters.extend(
+            request_slices
+                .iter()
+                .map(|slice| format!("_SYSTEMD_SLICE={slice}")),
+        );
     }
     filters
 }
@@ -468,6 +485,9 @@ fn journal_point(line: &str, services: &[String], requests: bool) -> Option<Comm
         return None;
     }
     let run = line.message.strip_prefix(COMMIT_PREFIX)?;
+    if crate::workstation_ops::full_request_baseline(line.unit).is_some_and(|after| run <= after) {
+        return None;
+    }
     let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
     (time > 0 && valid_run(run)).then(|| CommittedPoint {
         run: run.into(),
@@ -475,10 +495,7 @@ fn journal_point(line: &str, services: &[String], requests: bool) -> Option<Comm
     })
 }
 
-fn committed_points(
-    services: &[String],
-    request_slice: Option<&str>,
-) -> Option<Vec<CommittedPoint>> {
+fn committed_points(services: &[String], request_slices: &[String]) -> Option<Vec<CommittedPoint>> {
     let output = crate::sys::cmd("journalctl")
         .ok()?
         .args([
@@ -491,7 +508,7 @@ fn committed_points(
             "--grep",
             &format!("^{COMMIT_PREFIX}"),
         ])
-        .args(commit_matches(services, request_slice))
+        .args(commit_matches(services, request_slices))
         .output()
         .ok()?;
     if !output.status.success() || output.stdout.len() as u64 > MAX_REPORT * MAX_POINTS as u64 {
@@ -501,7 +518,7 @@ fn committed_points(
         std::str::from_utf8(&output.stdout)
             .ok()?
             .lines()
-            .filter_map(|line| journal_point(line, services, request_slice.is_some()))
+            .filter_map(|line| journal_point(line, services, !request_slices.is_empty()))
             .take(MAX_POINTS)
             .collect(),
     )
@@ -534,6 +551,11 @@ fn journal_receipt(line: &str, observed: i64) -> Option<RequestReceipt> {
     let request = crate::workstation_ops::backup_request_id(line.unit)?.to_owned();
     let proof =
         serde_json::from_str::<Proof>(line.message.strip_prefix(REQUEST_RECEIPT_PREFIX)?).ok()?;
+    if crate::workstation_ops::full_request_baseline(line.unit)
+        .is_some_and(|after| proof.run.as_str() <= after)
+    {
+        return None;
+    }
     let receipt = RequestReceipt {
         request,
         invocation: line.invocation.to_owned(),
@@ -544,14 +566,17 @@ fn journal_receipt(line: &str, observed: i64) -> Option<RequestReceipt> {
     receipt.valid(observed).then_some(receipt)
 }
 
-fn request_receipts(t: i64, slice: &str) -> Vec<RequestReceipt> {
+fn request_receipts(t: i64, slices: &[String]) -> Vec<RequestReceipt> {
+    if slices.is_empty() {
+        return Vec::new();
+    }
     let output = crate::sys::cmd("journalctl")
         .and_then(|mut cmd| cmd.args([
             "--quiet", "--no-pager", "--output=json",
             "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,__REALTIME_TIMESTAMP",
             "--since=-2days", "--lines=12", "--reverse",
-            "--grep", "^tree backup receipt: ", "_UID=0", &format!("_SYSTEMD_SLICE={slice}"),
-        ]).output().map_err(|e| e.to_string()))
+            "--grep", "^tree backup receipt: ", "_UID=0",
+        ]).args(slices.iter().map(|slice| format!("_SYSTEMD_SLICE={slice}"))).output().map_err(|e| e.to_string()))
         .ok();
     let Some(output) = output.filter(|o| o.status.success() && o.stdout.len() <= 64 * 1024) else {
         return Vec::new();
@@ -725,8 +750,9 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
         return Err("specify one or more system service names".into());
     }
     let request_receipts_enabled = crate::workstation_ops::backup_request_template_installed();
+    let full_probe = crate::workstation_ops::full_request_template();
     let mut services = services.to_vec();
-    if request_receipts_enabled {
+    if request_receipts_enabled || full_probe.is_some() {
         services.extend(crate::workstation_ops::active_backup_request_units());
     }
     // Inspect the template's configured slice without launching a request.
@@ -743,20 +769,32 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
             "show",
             "--timestamp=unix",
             "-p",
-            "Id,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup,InvocationID,Slice",
+            "Id,LoadState,ActiveState,SubState,ExecMainStartTimestamp,ControlGroup,InvocationID,Slice",
         ])
         .args(&services)
         .args(&probe)
+        .args(&full_probe)
         .output()?;
     let units = crate::parse::systemctl_show(std::str::from_utf8(&out.stdout)?);
-    let request_slice = probe.as_ref().and_then(|id| {
+    let slice = |id: &String| {
         units
             .iter()
-            .find(|u| u.get("Id") == Some(id))?
+            .find(|u| {
+                u.get("Id") == Some(id) && u.get("LoadState").is_some_and(|state| state == "loaded")
+            })?
             .get("Slice")
-            .map(String::as_str)
-            .filter(|s| s.ends_with(".slice"))
-    });
+            .filter(|name| name.ends_with(".slice"))
+            .cloned()
+    };
+    let full_slice = full_probe.as_ref().and_then(slice);
+    let mut request_slices = probe
+        .as_ref()
+        .and_then(slice)
+        .into_iter()
+        .chain(full_slice.clone())
+        .collect::<Vec<_>>();
+    request_slices.sort();
+    request_slices.dedup();
     let t = now();
     let mut job = None;
     for service in &services {
@@ -793,15 +831,14 @@ fn observe(services: &[String]) -> Result<Report, Box<dyn std::error::Error>> {
     Ok(Report {
         observed_at: t,
         job,
-        committed_points: committed_points(&services, request_slice)
+        committed_points: committed_points(&services, &request_slices)
             .unwrap_or_default()
             .into_iter()
             .filter(|point| point.time <= t)
             .collect(),
         request_receipts: request_receipts_enabled,
-        receipts: request_slice
-            .map(|slice| request_receipts(t, slice))
-            .unwrap_or_default(),
+        full_requests: full_slice.is_some(),
+        receipts: request_receipts(t, &request_slices),
     })
 }
 
@@ -863,7 +900,7 @@ mod tests {
     fn journal_matches_are_indexed_and_require_root_in_both_branches() {
         let units = ["tree.service".into(), "resume.service".into()];
         assert_eq!(
-            commit_matches(&units, None),
+            commit_matches(&units, &[]),
             [
                 "_UID=0",
                 "_SYSTEMD_UNIT=tree.service",
@@ -871,7 +908,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            commit_matches(&units, Some("backup.slice")),
+            commit_matches(&units, &["backup.slice".into()]),
             [
                 "_UID=0",
                 "_SYSTEMD_UNIT=tree.service",
@@ -925,6 +962,19 @@ mod tests {
         });
         let receipt = journal_receipt(&line.to_string(), 1300).unwrap();
         assert_eq!(receipt.request, request);
+        let normal = line["_SYSTEMD_UNIT"].clone();
+        line["_SYSTEMD_UNIT"] = serde_json::json!(format!(
+            "airgap-workstation-full@{request}.20261213-000000-abcdffff.service"
+        ));
+        assert_eq!(
+            journal_receipt(&line.to_string(), 1300).unwrap().request,
+            request
+        );
+        line["_SYSTEMD_UNIT"] = serde_json::json!(format!(
+            "airgap-workstation-full@{request}.20261213-010203-abcdef12.service"
+        ));
+        assert!(journal_receipt(&line.to_string(), 1300).is_none());
+        line["_SYSTEMD_UNIT"] = normal;
         let saved = serde_json::json!({"receipts":[receipt.clone()],"observed_at":1300});
         assert!(request_receipt(&saved, request, 1200).is_some());
         assert!(request_receipt(&saved, "20261213T010203-ffffff", 1199).is_none());
@@ -979,6 +1029,7 @@ mod tests {
         let report = Report {
             observed_at: i64::MAX,
             request_receipts: true,
+            full_requests: true,
             receipts: receipts.clone(),
             committed_points: (0..MAX_POINTS)
                 .map(|n| CommittedPoint {
@@ -996,6 +1047,7 @@ mod tests {
         };
         let mut legacy_progress = report.clone();
         legacy_progress.request_receipts = false;
+        legacy_progress.full_requests = false;
         legacy_progress.receipts.clear();
         let legacy_work = legacy_progress.job.as_mut().unwrap().work.as_mut().unwrap();
         legacy_work.phase = WorkPhase::Committed;

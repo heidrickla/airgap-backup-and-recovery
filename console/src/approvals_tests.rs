@@ -1,4 +1,29 @@
 use super::*;
+
+#[test]
+fn one_time_workstation_backup_preserves_existing_approval_categories() {
+    use crate::workstation_ops::Task;
+    let operation = |task| Action::Workstation {
+        source: "synthetic".into(),
+        task,
+    };
+    let after = "20261214-013000-0123abcd";
+    assert_eq!(category(&operation(Task::Backup {})), None);
+    assert_eq!(
+        category(&operation(Task::Full {
+            after: after.into(),
+            confirmation: after.into()
+        })),
+        None
+    );
+    assert_eq!(
+        category(&operation(Task::Restore {
+            run: after.into(),
+            paths: vec!["root".into()]
+        })),
+        Some(Category::LiveRecovery)
+    );
+}
 use crate::{destinations, maintenance, testdir::TempDir};
 use std::{
     os::unix::fs::{PermissionsExt, symlink},

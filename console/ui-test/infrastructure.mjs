@@ -166,6 +166,46 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
     expect(r.stale && r.reportOnly,JSON.stringify(r));
   });
 
+  await check("independent backup confirms the exact idle workstation and latest committed point",async()=>{
+    const before=posted.length;
+    const open=await js(()=>{
+      const source=D.infrastructure.sources[2];
+      const prior=source.status.points[0].run;
+      ivNavigate(source.id);
+      const full=()=>document.querySelector('[data-iv="tree-full"]');
+      const disabled=full().disabled && !document.querySelector('[data-iv="tree-backup"]').disabled;
+      source.status.full_requests=true;
+      source.status.full_after=prior;
+      renderInventory(D);
+      full().click();
+      const review=$("dlg").open && $("dlg-t").textContent.includes(source.label) && $("dlg-w").textContent===prior &&
+        $("dlg-b").textContent.includes("fresh set of packs") && $("dlg-ok").disabled && document.activeElement===$("dlg-in");
+      $("dlg-in").value="wrong point";$("dlg-in").dispatchEvent(new Event("input"));
+      const wrong=$("dlg-ok").disabled;
+      $("dlg-in").value=prior;$("dlg-in").dispatchEvent(new Event("input"));
+      source.status.full_after="20261117-023000-6000e756";
+      $("dlg-ok").click();
+      return {disabled,review,wrong,id:source.id,after:source.status.full_after};
+    });
+    await sleep(80);
+    expect(open.disabled && open.review && open.wrong && posted.length===before,JSON.stringify(open));
+    const pending=await js(()=>{
+      const source=D.infrastructure.sources[2];
+      source.status.busy=true;renderInventory(D);
+      const disabled=document.querySelector('[data-iv="tree-full"]').disabled;
+      source.status.busy=false;renderInventory(D);
+      document.querySelector('[data-iv="tree-full"]').click();
+      $("dlg-in").value=source.status.full_after;$("dlg-in").dispatchEvent(new Event("input"));
+      $("dlg-ok").click();
+      return disabled;
+    });
+    await sleep(140);
+    const action=posted[before];
+    expect(pending && posted.length===before+1 && action?.kind==="workstation" && action.source===open.id &&
+      action.task.op==="full" && action.task.after===open.after && action.task.confirmation===open.after,
+      JSON.stringify([pending,action]));
+  });
+
   await check("workstation restore keeps its reported run and separate paths",async()=>{
     const n=posted.length;
     await js(()=>{

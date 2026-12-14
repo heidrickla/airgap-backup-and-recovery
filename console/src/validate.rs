@@ -477,6 +477,11 @@ impl Action {
                 use crate::workstation_ops::Task;
                 let op = match task {
                     Task::Backup { .. } => "backup",
+                    Task::Full { after, .. } => {
+                        return format!(
+                            "request independent workstation backup for {source} after {after}"
+                        );
+                    }
                     Task::Check { .. } => "check",
                     Task::Scrub { .. } => "scrub",
                     Task::Restore { .. } => "restore",

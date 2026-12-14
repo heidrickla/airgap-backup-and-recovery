@@ -361,9 +361,13 @@ function ivActions(r) {
   if (!r.workload) buttons+=btn("children","View workloads");
   if (s.report) {
     const locked = !s.control || !s.status?.fresh || s.status.busy;
-    buttons+=btn("tree-backup","Back up now",locked,"ir-primary")+btn("tree-scrub","Scrub latest",locked);
+    buttons+=btn("tree-backup","Back up now",locked,"ir-primary")+
+      btn("tree-full","Start independent backup",!workstationFullReady(s,s.status?.full_after))+
+      btn("tree-scrub","Scrub latest",locked);
     if (!s.control) note="Status only. Enroll a workstation control channel to start backups, scrub data and stage restores.";
     else if (locked) note="Waiting for a current, idle workstation report.";
+    else if (!s.status?.full_requests) note="Upgrade the workstation receiver to start an independent backup.";
+    else if (!s.status.full_after) note="An independent backup needs a reported committed recovery point.";
   } else if (o.backup_token) {
     buttons+=btn("backup",busy?"Requested":"Back up now",busy,"ir-primary");
   } else if (!s.current) note="Rescan this source before starting a backup.";
@@ -578,8 +582,22 @@ function ivExport() {
   setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 
+function workstationFullReady(source,after) {
+  const status = source?.status;
+  return !!(source?.control && status?.fresh && !status.busy && status.full_requests &&
+    typeof after === "string" && /^\d{8}-\d{6}-[0-9a-f]{8}$/.test(after) && status.full_after === after);
+}
+
 function workstationAction(s,op,point) {
   const action={kind:"workstation",source:s.id,task:{op}};
+  if (op === "full") {
+    const after = s.status?.full_after;
+    if (!workstationFullReady(s,after)) return toast("Wait for a current, idle workstation report with a committed point.",true);
+    action.task.after = after;
+    return act(action, "Start independent backup on "+s.label,
+      "Latest committed point "+after+". Airgap will read the source again and store a fresh set of packs. Allow extra storage and transfer time. Existing recovery points keep their retention, and scheduled backups stay enabled.",
+      after, {ok:"Queue independent backup"});
+  }
   if(op==="restore") return irDialog("Restore files on "+s.label,
     `<p>Recovery point ${esc(point.run)}. Each selection is staged in a new private directory on this host. Originals stay unchanged.</p>
       <label>One path per line, including the backup root<textarea rows="5" id="ir-paths" required placeholder="home/owner/Documents/report.pdf"></textarea></label><p>Use up to 16 relative paths. Select a root by entering its name alone.</p>`,

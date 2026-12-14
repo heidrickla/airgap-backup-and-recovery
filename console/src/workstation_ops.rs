@@ -1,5 +1,8 @@
 //! Dispatch workstation jobs through an administrator-installed SSH forced command.
 
+mod full;
+pub(crate) use full::launch as launch_full;
+
 use crate::{sys, validate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -20,6 +23,10 @@ pub(crate) fn backup_request_template_installed() -> bool {
     crate::maintenance::unit_file_exists(REQUEST_UNIT_PREFIX)
 }
 
+pub(crate) fn full_request_template() -> Option<String> {
+    full::installed().then(|| format!("{}observer.service", full::PREFIX))
+}
+
 pub(crate) fn active_backup_request_units() -> Vec<String> {
     system_command(SYSTEMCTL)
         .and_then(|mut cmd| {
@@ -33,6 +40,7 @@ pub(crate) fn active_backup_request_units() -> Vec<String> {
                 "--type=service",
                 "--state=active,activating,reloading,deactivating",
                 "airgap-workstation-request@*.service",
+                "airgap-workstation-full@*.service",
             ]))
         })
         .ok()
@@ -49,10 +57,15 @@ pub(crate) fn active_backup_request_units() -> Vec<String> {
 }
 
 pub(crate) fn backup_request_id(unit: &str) -> Option<&str> {
-    unit.strip_prefix(REQUEST_UNIT_PREFIX)?
-        .strip_suffix(".service")
+    unit.strip_prefix(REQUEST_UNIT_PREFIX)
+        .and_then(|suffix| suffix.strip_suffix(".service"))
         .filter(|id| validate::id_ok(id))
+        .or_else(|| full::unit_binding(unit).map(|(id, _)| id))
 }
+pub(crate) fn full_request_baseline(unit: &str) -> Option<&str> {
+    full::unit_binding(unit).map(|(_, after)| after)
+}
+
 const RESTORE_ROOT: &str = "/var/lib/airgap-engine/workstation-restores";
 const DISPATCH_ROOT: &str = "/run/airgap-workstation-requests";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -64,6 +77,7 @@ const MAX_REPLY: u64 = 1024;
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Task {
     Backup {},
+    Full { after: String, confirmation: String },
     Check {},
     Scrub {},
     Restore { run: String, paths: Vec<String> },
@@ -71,6 +85,17 @@ pub enum Task {
 
 impl Task {
     pub fn validate(&self) -> Result<(), String> {
+        if let Self::Full {
+            after,
+            confirmation,
+        } = self
+        {
+            return if valid_run(after) && confirmation == after {
+                Ok(())
+            } else {
+                Err("Type the exact latest committed workstation run to confirm an independent backup".into())
+            };
+        }
         let Self::Restore { run, paths } = self else {
             return Ok(());
         };
@@ -135,6 +160,7 @@ impl Request {
 #[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
 enum Receipt {
     Queued { id: String },
+    FullQueued { id: String, after: String },
     Available { id: String },
     Refused { reason: Refusal },
 }
@@ -146,6 +172,9 @@ enum Refusal {
     Invalid,
     Busy,
     Duplicate,
+    BaselineReserved,
+    UnsupportedFull,
+    StaleBaseline,
     Unavailable,
     Unconfirmed,
 }
@@ -157,6 +186,13 @@ impl Refusal {
             Self::Invalid => "Workstation refused the request format",
             Self::Busy => "A workstation operation is already active or queued",
             Self::Duplicate => "This workstation request was already submitted",
+            Self::BaselineReserved => {
+                "An independent backup was already requested after this point"
+            }
+            Self::UnsupportedFull => "This workstation does not support independent backups yet",
+            Self::StaleBaseline => {
+                "The workstation has a different latest committed point. Refresh and review it again"
+            }
             Self::Unavailable => "Workstation request prerequisites are unavailable",
             Self::Unconfirmed => "Could not confirm workstation queueing",
         }
@@ -244,9 +280,15 @@ fn interpret(
         (Some(0), Ok(Receipt::Available { id: saved })) if saved == id && matches!(task, Task::Check {}) => {
             Ok("The restricted command accepted the access check. The backup service and sealed credential files are present.".into())
         }
-        (Some(0), Ok(Receipt::Queued { id: saved })) if saved == id && !matches!(task, Task::Check {}) => {
+        (Some(0), Ok(Receipt::FullQueued { id: saved, after })) if saved == id
+            && matches!(task, Task::Full { after: expected, .. } if expected == &after) => {
+            Ok(format!("Independent workstation backup queued after {after}. Completion is pending."))
+        }
+        (Some(0), Ok(Receipt::Queued { id: saved })) if saved == id && !matches!(task, Task::Check {} | Task::Full { .. }) => {
             Ok("Workstation queued the request. Completion is pending.".into())
         }
+        (Some(1), Ok(Receipt::Refused { reason: Refusal::Invalid }))
+            if matches!(task, Task::Full { .. }) => Err(DispatchError::NotQueued(Refusal::UnsupportedFull.message().into())),
         // A duplicate ID or a lost systemd acknowledgement may mean the request already ran.
         (Some(1), Ok(Receipt::Refused { reason })) if !matches!(reason, Refusal::Unconfirmed | Refusal::Duplicate) => {
             Err(DispatchError::NotQueued(reason.message().into()))
@@ -292,7 +334,10 @@ pub fn receive() -> ExitCode {
                     }
                     Ok(Receipt::Available { id })
                 } else {
-                    enqueue(&request).map(|()| Receipt::Queued { id })
+                    enqueue(&request).map(|()| match request.task {
+                        Task::Full { after, .. } => Receipt::FullQueued { id, after },
+                        _ => Receipt::Queued { id },
+                    })
                 }
             })
     } else {
@@ -451,6 +496,32 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
     ensure_idle()?;
     let mut command = match &request.task {
         Task::Check {} => return Err(Refusal::Invalid),
+        Task::Full { after, .. } => {
+            if !full::installed() {
+                return Err(Refusal::UnsupportedFull);
+            }
+            let unit = full::unit(&request.id, after);
+            let mut check = system_command(SYSTEMCTL)?;
+            if system_output(check.args(["show", "-p", "LoadState", "--value", &unit]))?
+                != b"loaded\n"
+            {
+                return Err(Refusal::UnsupportedFull);
+            }
+            if crate::progress::latest_workstation_commit().as_deref() != Some(after) {
+                return Err(Refusal::StaleBaseline);
+            }
+            ensure_idle()?;
+            let mut command = system_command(SYSTEMCTL)?;
+            command.args([
+                "--system",
+                "--no-ask-password",
+                "--no-block",
+                "--job-mode=fail",
+                "start",
+                &unit,
+            ]);
+            command
+        }
         Task::Backup {} | Task::Scrub {} => {
             let mut command = system_command(SYSTEMCTL)?;
             let unit = if matches!(request.task, Task::Scrub {}) {
@@ -490,6 +561,9 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
             Refusal::Unavailable
         }
     })?;
+    if let Task::Full { after, .. } = &request.task {
+        full::reserve(&request.id, after)?;
+    }
     system_output(&mut command)
         .map(|_| ())
         .map_err(|_| Refusal::Unconfirmed)

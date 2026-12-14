@@ -29,7 +29,7 @@ The first disk run reads all bytes. Supply the prior Airgap snapshot name to req
 
 ### Workstation options
 
-To build an independent baseline once, set the workstation pack target if needed and run `airgap-engine tree-backup --full-after LAST_RUN` with the normal credentials and writer options. Replace `LAST_RUN` with the latest committed workstation run ID. This reads every source file again and stores a fresh set of deduplicated packs. Allow space and transfer time for both generations. Previous points and their retention remain intact. The next ordinary backup can reuse the new baseline.
+To build an independent baseline once, set the workstation pack target if needed and run `airgap-engine tree-backup --full-after LAST_RUN` with the normal credentials and writer options. Replace `LAST_RUN` with the latest committed workstation run ID. This reads every source file again and stores a fresh set of deduplicated packs. Allow space and transfer time for both generations. Previous points and their retention remain intact. The next ordinary backup can reuse the new baseline. An enrolled workstation can also start a [one-time independent backup from the console](WORKSTATION-INDEPENDENT-BACKUP.md).
 
 A different pending checkpoint blocks this request. If the new backup is interrupted, the ordinary service resumes its saved mode, pack size and receipts. A stale run ID cannot start a second baseline. Keep this option out of recurring schedules. Use the same or a newer writer to resume a baseline.
 
