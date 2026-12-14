@@ -824,7 +824,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             }
             Ok(())
         }
-        Action::ApplicationRecovery { task } => task.validate(r, inv),
+        Action::ApplicationRecovery { task } => task.validate(inv),
         Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
         Action::Protection { task } => task.validate(),
@@ -893,26 +893,14 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             snapshot,
             disk,
             path,
-        }
-        | Action::EngineFetch {
+        } => engine_guest_path(inv, snapshot, disk, path),
+        Action::EngineFetch {
             snapshot,
             disk,
             path,
         } => {
-            vm_snapshot(inv, snapshot)?;
-            if !disk_ok(disk) {
-                return Err("disk must be disk0, disk1, ...".into());
-            }
-            if let Some(d) = inv.engine.disks.get(snapshot)
-                && !d.is_empty()
-                && !d.contains(disk)
-            {
-                return Err(format!("{snapshot} has no {disk}"));
-            }
-            if !crate::browse::guest_path_ok(path) {
-                return Err("guest path must be absolute, without . or .. parts".into());
-            }
-            if matches!(r.action, Action::EngineFetch { .. }) && path == "/" {
+            engine_guest_path(inv, snapshot, disk, path)?;
+            if path == "/" {
                 return Err("name a file to copy out".into());
             }
             Ok(())
@@ -992,6 +980,28 @@ fn covered_vm(inv: &Inventory, vm: &str) -> Result<(), String> {
     } else {
         Err(format!("{vm} is not a VM the backups cover"))
     }
+}
+
+pub(crate) fn engine_guest_path(
+    inv: &Inventory,
+    snapshot: &str,
+    disk: &str,
+    path: &str,
+) -> Result<(), String> {
+    vm_snapshot(inv, snapshot)?;
+    if !disk_ok(disk) {
+        return Err("disk must be disk0, disk1, ...".into());
+    }
+    if let Some(disks) = inv.engine.disks.get(snapshot)
+        && !disks.is_empty()
+        && !disks.iter().any(|part| part == disk)
+    {
+        return Err(format!("{snapshot} has no {disk}"));
+    }
+    if !crate::browse::guest_path_ok(path) {
+        return Err("guest path must be absolute, without . or .. parts".into());
+    }
+    Ok(())
 }
 
 fn vm_snapshot(inv: &Inventory, s: &str) -> Result<(), String> {
@@ -1475,6 +1485,66 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn sqlite_engine_stage_requires_a_listed_vm_snapshot_disk_and_guest_file_path() {
+        use crate::application::{Guest, Task};
+
+        let mut inventory = inv();
+        let snapshot = "20261116-005413_CertManager";
+        let missing = "20261116-005230_CertManager";
+        let media = "20261116-005413_cephfs-example";
+        inventory.engine.snapshots.push(media.into());
+        inventory
+            .engine
+            .disks
+            .insert(snapshot.into(), vec!["disk0".into()]);
+        let stage = |snapshot: &str, disk: &str, path: &str| {
+            validate(
+                &req(Action::ApplicationRecovery {
+                    task: Task::Stage {
+                        guest: Guest::Engine {
+                            snapshot: snapshot.into(),
+                            disk: disk.into(),
+                            path: path.into(),
+                        },
+                    },
+                }),
+                &inventory,
+            )
+        };
+        let database = "/var/lib/app/state.sqlite";
+        assert!(stage(snapshot, "disk0", database).is_ok());
+        assert_eq!(
+            stage(missing, "disk0", database).unwrap_err(),
+            format!("no engine snapshot {missing} in the store")
+        );
+        assert_eq!(
+            stage(media, "disk0", database).unwrap_err(),
+            "Choose a VMware snapshot for this operation"
+        );
+        assert_eq!(
+            stage(snapshot, "disk1", database).unwrap_err(),
+            format!("{snapshot} has no disk1")
+        );
+        assert_eq!(
+            stage(snapshot, "disk0/../disk1", database).unwrap_err(),
+            "disk must be disk0, disk1, ..."
+        );
+        for path in [
+            "/",
+            "var/lib/app/state.sqlite",
+            "/var//state.sqlite",
+            "/var/../state.sqlite",
+            "/var/state.sqlite/",
+        ] {
+            assert_eq!(
+                stage(snapshot, "disk0", path).unwrap_err(),
+                "Choose a regular file in the selected guest disk.",
+                "{path:?}"
+            );
+        }
     }
 
     #[test]

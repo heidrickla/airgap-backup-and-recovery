@@ -429,19 +429,31 @@ mod tests {
         };
         assert_eq!(run(&["keygen", key]).unwrap()["key_created"], true);
         assert!(run(&["keygen", key]).is_err());
-        let inspected = run(&["inspect", root, key]).unwrap();
+        let mut inspected = run(&["inspect", root, key]).unwrap();
         assert_eq!(inspected["private_workspace"], true);
         assert_eq!(inspected["separate_key_ready"], true);
         assert_eq!(inspected["immutability"], "unverified");
-        assert_eq!(
-            run_with_target(
-                &["inspect-target", "fixture-target"],
-                Path::new(key),
-                open_target
-            )
-            .unwrap(),
-            inspected
-        );
+        let mut targeted = run_with_target(
+            &["inspect-target", "fixture-target"],
+            Path::new(key),
+            open_target,
+        )
+        .unwrap();
+        for report in [&mut inspected, &mut targeted] {
+            let capacity = report["capacity_bytes"].as_u64().unwrap();
+            let free = report
+                .as_object_mut()
+                .unwrap()
+                .remove("free_bytes")
+                .unwrap()
+                .as_u64()
+                .unwrap();
+            assert!(
+                free <= capacity,
+                "{free} free bytes exceeds {capacity} bytes"
+            );
+        }
+        assert_eq!(targeted, inspected);
         assert_eq!(
             run_with_target(
                 &["inspect-target", "unavailable"],

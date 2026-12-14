@@ -12,7 +12,7 @@ use crate::{
     repository::checksum,
     staged_vm, sys,
     timefmt::now,
-    validate::{self, Action, RecoveryPoint, Request},
+    validate::{self, RecoveryPoint},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -129,7 +129,7 @@ impl Task {
         }
     }
 
-    pub fn validate(&self, request: &Request, inv: &Inventory) -> Res<()> {
+    pub fn validate(&self, inv: &Inventory) -> Res<()> {
         match self {
             Self::Stage { guest } => {
                 let path = guest.path();
@@ -141,17 +141,7 @@ impl Task {
                         snapshot,
                         disk,
                         path,
-                    } => validate::validate(
-                        &Request {
-                            action: Action::EngineFetch {
-                                snapshot: snapshot.clone(),
-                                disk: disk.clone(),
-                                path: path.clone(),
-                            },
-                            ..request.clone()
-                        },
-                        inv,
-                    ),
+                    } => validate::engine_guest_path(inv, snapshot, disk, path),
                     Guest::VmExport {
                         stage,
                         vm,
