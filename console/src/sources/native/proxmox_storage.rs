@@ -1068,21 +1068,11 @@ fn piped<T>(
     output
 }
 
-pub(super) fn lock(spool: &Path, guest: &Guest<'_>) -> Res<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(spool.join(format!(".{}-{}.lock", guest.kind.name(), guest.id)))
-        .map_err(|_| "Cannot open the native Proxmox guest lock")?;
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err("The native Proxmox guest lock must be a regular file".into());
-    }
-    file.try_lock()
-        .map_err(|_| "This Proxmox guest already has a native backup in progress")?;
-    Ok(file)
+pub(super) fn lock(spool: &Path, guest: &Guest<'_>) -> Res<super::OperationLock> {
+    super::OperationLock::acquire(
+        &spool.join(format!(".{}-{}.lock", guest.kind.name(), guest.id)),
+        "This Proxmox guest already has a native backup in progress",
+    )
 }
 
 pub(super) fn capture(spool: &Path, guest: &Guest<'_>, subject: &Subject) -> Res<()> {
@@ -1464,6 +1454,8 @@ mod tests {
 
     #[test]
     fn per_guest_capture_lock_releases_without_removing_the_lock_file() -> Res<()> {
+        use std::os::unix::fs::MetadataExt;
+
         let spool = crate::testdir::TempDir::new("vm-storage-lock");
         let first = Guest {
             kind: Kind::Qemu,
@@ -1472,10 +1464,18 @@ mod tests {
         };
         let second = Guest { id: "311", ..first };
         let taken = lock(&spool, &first)?;
+        // Model a child holding the same open file description between fork and exec.
+        let inherited = taken.0.try_clone().unwrap();
         assert!(lock(&spool, &first).is_err());
         let _other = lock(&spool, &second)?;
         drop(taken);
-        let _retaken = lock(&spool, &first)?;
+        let retaken = lock(&spool, &first)?;
+        assert_eq!(
+            retaken.0.metadata().unwrap().ino(),
+            inherited.metadata().unwrap().ino()
+        );
+        drop(inherited);
+        assert!(lock(&spool, &first).is_err());
         Ok(())
     }
 }

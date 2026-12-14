@@ -1,8 +1,7 @@
 //! Restricted Proxmox actions for stopped copies, private drills and fenced promotion.
 use super::*;
 use serde::Serialize;
-use std::fs::{File, OpenOptions};
-use std::os::unix::{fs::OpenOptionsExt, process::ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -205,17 +204,11 @@ fn bridge_available(node: &str, bridge: &str) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn site_lock(spool: &Path) -> Res<File> {
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(spool.join(".replication.lock"))
-        .map_err(|_| "Cannot open the site's replication lock")?;
-    lock.try_lock()
-        .map_err(|_| "The Proxmox node is running another replica operation")?;
-    Ok(lock)
+pub(super) fn site_lock(spool: &Path) -> Res<OperationLock> {
+    OperationLock::acquire(
+        &spool.join(".replication.lock"),
+        "The Proxmox node is running another replica operation",
+    )
 }
 
 pub(super) fn check_stopped(guest: &Guest<'_>, subject: &Subject, owner: &str) -> Res<()> {
