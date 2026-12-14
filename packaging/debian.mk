@@ -98,6 +98,11 @@ check: deb
 	for exe in engine console; do
 		cmp "$(bin)/airgap-$$exe" "$$dir/usr/bin/airgap-$$exe"
 	done
+	# Both workstation probes require successful help on stdout from the installed engine.
+	"$$dir/usr/bin/airgap-engine" --help > "$$dir/commands"
+	grep -qF 'airgap-engine tree-backup [--full-after LAST_RUN]' "$$dir/commands"
+	grep -qF 'airgap-engine tree-rollup <run> <days>' "$$dir/commands"
+	grep -qF 'airgap-engine tree-audit <run>' "$$dir/commands"
 	AIRGAP_STATE_DIR="$$dir" AIRGAP_WORKERS_CONF="$$dir/workers.json" RAYON_NUM_THREADS=2 "$$dir/usr/bin/airgap-engine" bench-hash
 	now=$$(date +%s)
 	printf '{"observed_at":%s,"job":{"phase":"running","started":%s,"read_bytes":333}}\n' "$$now" "$$now" | "$$dir/usr/bin/airgap-console" backup-progress receive "$$dir/readback.json"

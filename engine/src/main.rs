@@ -296,6 +296,10 @@ fn dispatch(args: &[String]) -> Res<bool> {
         println!("{USAGE}");
         return Ok(false);
     };
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{USAGE}");
+        return Ok(true);
+    }
     if cmd == "tree-rollup" {
         let [_, run, days] = args else {
             return Err("tree-rollup requires an exact run ID and 30, 90 or 365 days".into());
