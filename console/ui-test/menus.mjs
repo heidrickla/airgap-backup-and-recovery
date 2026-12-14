@@ -16,13 +16,9 @@ export async function testMenus({evaluate, check, expect, s, sleep, posted}) {
       item:focus.getAttribute("role") === "menuitem"
     };
   });
-  const engine = () => js(() => {
+  const engine = () => js(async () => {
     go("home","engine");
-    const point = (vm,snapshot,time,extra={}) => ({vm,snapshot,time,in_store:true,...extra});
-    renderEngine({...D, engine:{...D.engine, points:[
-      point("Menu VM","menu-new",D.now-10), point("Menu VM","menu-old",D.now-20),
-      point("Menu storage","menu-media",D.now-30,{media:true,mounted:true})
-    ]}});
+    await load();
     document.querySelector('[data-snap="menu-new"] [data-menu-trigger]').scrollIntoView({block:"center"});
   });
   const inventory = () => js(() => {
@@ -156,6 +152,8 @@ export async function testMenus({evaluate, check, expect, s, sleep, posted}) {
       await s("Emulation.setDeviceMetricsOverride",{width:390,height:740,deviceScaleFactor:1,mobile:true});
       await s("Emulation.setTouchEmulationEnabled",{enabled:true});
       await engine();
+      // Exercise a real overview refresh while the phone layout settles.
+      await evaluate("load()");
       await sleep(100);
       const point = await js(() => {
         const button = document.querySelector('[data-snap="menu-new"] [data-menu-trigger]');

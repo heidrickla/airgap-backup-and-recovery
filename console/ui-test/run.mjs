@@ -895,7 +895,20 @@ async function main() {
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testRefreshFocus(controls);
-  await testMenus(controls);
+  // Serve the same points to both the initial and periodic overview requests.
+  const restoreMenus = serve(d => {
+    const point = (vm,snapshot,time,extra={}) => ({vm,snapshot,time,in_store:true,...extra});
+    d.engine.points = [
+      point("Menu VM","menu-new",d.now-10), point("Menu VM","menu-old",d.now-20),
+      point("Menu storage","menu-media",d.now-30,{media:true,mounted:true})
+    ];
+  });
+  try {
+    await testMenus(controls);
+  } finally {
+    restoreMenus();
+    await evaluate("load()");
+  }
   await testPoints(controls);
   await testRestoreUx(controls);
   await testRestoreHa(controls);
