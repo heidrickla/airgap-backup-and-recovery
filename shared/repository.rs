@@ -1,5 +1,8 @@
 //! Primary repository selection and Linux mount identity shared by the engine and Console.
 
+#[path = "capacity.rs"]
+pub(crate) mod capacity;
+use capacity::Extent;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +29,8 @@ pub(crate) struct Selection {
     pub generation: String,
     pub config_digest: String,
     pub location: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extents: Vec<Extent>,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +47,8 @@ pub(crate) struct Pinned {
     file: Option<File>,
     pub path: PathBuf,
     pub mount_id: Option<String>,
+    pub reserve_bytes: u64,
+    pub enabled: bool,
 }
 
 impl Pinned {
@@ -62,6 +69,8 @@ impl Pinned {
             file: Some(file),
             path,
             mount_id: self.mount_id.clone(),
+            reserve_bytes: self.reserve_bytes,
+            enabled: self.enabled,
         })
     }
 }
@@ -135,11 +144,14 @@ pub(crate) fn selection() -> Result<Option<Selection>> {
 }
 
 pub(crate) fn validate_selection(entry: &Selection) -> Result<()> {
-    if entry.version != 1
-        || (entry.id != LOCAL_ID && !safe_hex(&entry.id, 64))
+    let legacy_root = entry.id == LOCAL_ID
+        && entry.generation.is_empty()
+        && entry.location == Path::new(DEFAULT_ROOT);
+    if (entry.id != LOCAL_ID && !safe_hex(&entry.id, 64))
         || !absolute(&entry.location)
-        || !safe_hex(&entry.generation, 32)
+        || !(safe_hex(&entry.generation, 32) || (legacy_root && entry.version == 2))
         || !safe_hex(&entry.config_digest, 64)
+        || !capacity::valid_members(entry)
     {
         return Err("primary repository selection is invalid".into());
     }
@@ -168,6 +180,11 @@ pub(crate) enum Purpose {
     Setup,
 }
 
+fn is_root() -> bool {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
     let mut targets = Vec::new();
     for line in text.lines() {
@@ -179,11 +196,8 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
         let (Some(kind), Some(source)) = (fs.next(), fs.next()) else {
             continue;
         };
-        if kind == "nfs"
-            && fs
-                .next()
-                .is_some_and(|opts| opts.split(',').any(|opt| opt == "vers=2"))
-        {
+        let options = fs.next().unwrap_or_default();
+        if kind == "nfs" && options.split(',').any(|opt| opt == "vers=2") {
             continue;
         }
         let Some(target) = fields.get(4).and_then(|s| unescape(s)).map(PathBuf::from) else {
@@ -192,7 +206,11 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
         if !absolute(&target) || fields.len() < 6 {
             continue;
         }
-        let writable = fields[5].split(',').any(|option| option == "rw");
+        // The Console service has a separate, read-only mount namespace.
+        // Its view of the backing filesystem is advisory. The root writer
+        // checks its own mount flags and runs a durable write probe.
+        let writable = options.split(',').any(|o| o == "rw")
+            && (fields[5].split(',').any(|o| o == "rw") || !is_root());
         let (id, base) = if target == Path::new(LOCAL_MOUNT)
             && !matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
         {
@@ -271,6 +289,8 @@ impl Target {
             file: Some(file),
             path: self.mount.clone(),
             mount_id: Some(self.mount_id.clone()),
+            reserve_bytes: capacity::PRIMARY_RESERVE,
+            enabled: true,
         })
     }
 }
@@ -292,26 +312,41 @@ pub(crate) fn find_for(id: &str, purpose: Purpose) -> Result<Target> {
 }
 
 pub(crate) fn pin_active() -> Result<Pinned> {
-    let Some(entry) = selection()? else {
+    pin_all()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "missing primary repository".into())
+}
+
+fn pin_primary(selection: Option<&Selection>) -> Result<Pinned> {
+    let Some(entry) = selection else {
         return Ok(Pinned {
             file: None,
             path: PathBuf::from(DEFAULT_ROOT),
             mount_id: None,
+            reserve_bytes: capacity::PRIMARY_RESERVE,
+            enabled: true,
         });
     };
+    validate_selection(entry)?;
     let target = find(&entry.id)?;
-    if target.base != entry.location {
-        return Err("the selected primary target mount identity changed".into());
-    }
     let mount = target.pin_mount()?;
-    let base = mount.directory(
-        target
-            .base
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("invalid primary target path")?,
-    )?;
-    let root = base.directory(&entry.generation)?;
+    let root = if entry.generation.is_empty() {
+        // Enrolling extra capacity must not rename the original local store.
+        mount.directory("airgap-store")?
+    } else {
+        if target.base != entry.location {
+            return Err("the selected primary target mount identity changed".into());
+        }
+        let base = mount.directory(
+            target
+                .base
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("invalid primary target path")?,
+        )?;
+        base.directory(&entry.generation)?
+    };
     if config_digest(&root.io_path())? != entry.config_digest {
         return Err("the selected primary repository identity changed".into());
     }
@@ -319,6 +354,24 @@ pub(crate) fn pin_active() -> Result<Pinned> {
         root.directory(name)?;
     }
     Ok(root)
+}
+
+pub(crate) fn pin_all() -> Result<Vec<Pinned>> {
+    let current = selection()?;
+    capacity::pins(current.as_ref())
+}
+
+#[cfg(test)]
+pub(crate) fn pin_test(path: &Path) -> Result<Pinned> {
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let file = open_directory(&path, &path, None)?;
+    Ok(Pinned {
+        mount_id: Some(mount_id(file.as_raw_fd())?),
+        file: Some(file),
+        path,
+        reserve_bytes: capacity::PRIMARY_RESERVE,
+        enabled: true,
+    })
 }
 
 pub(crate) fn configured_path() -> Result<PathBuf> {
@@ -369,7 +422,8 @@ pub fn choices() -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"current": current, "targets": targets, "setup_targets": setup_targets, "error": active.err()}),
+        json!({"current": current, "targets": targets, "setup_targets": setup_targets, "error": active.err(),
+            "capacity": capacity::view(selection.as_ref())}),
     )
 }
 
