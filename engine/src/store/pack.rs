@@ -26,6 +26,10 @@ const ENTRY: usize = 32 + 8 + 4 + 4;
 const MAX_INDEX_BYTES: usize = 16 << 20;
 const MAX_ENTRIES: usize = (MAX_INDEX_BYTES - super::crypto::NONCE - super::crypto::TAG) / ENTRY;
 
+pub const fn index_bytes(entries: usize) -> usize {
+    entries * ENTRY + super::crypto::NONCE + super::crypto::TAG
+}
+
 /// New repositories and workstation plans share a target. Existing plans keep their value.
 pub const fn default_pack_target() -> u64 {
     256 << 20

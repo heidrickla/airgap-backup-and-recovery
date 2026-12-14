@@ -29,6 +29,10 @@ The first disk run reads all bytes. Supply the prior Airgap snapshot name to req
 
 ### Workstation options
 
+To build an independent baseline once, set the workstation pack target if needed and run `airgap-engine tree-backup --full-after LAST_RUN` with the normal credentials and writer options. Replace `LAST_RUN` with the latest committed workstation run ID. This reads every source file again and stores a fresh set of deduplicated packs. Allow space and transfer time for both generations. Previous points and their retention remain intact. The next ordinary backup can reuse the new baseline.
+
+A different pending checkpoint blocks this request. If the new backup is interrupted, the ordinary service resumes its saved mode, pack size and receipts. A stale run ID cannot start a second baseline. Keep this option out of recurring schedules. Use the same or a newer writer to resume a baseline.
+
 Set `zfs_incremental` to true in workstation.json to retain one coordinated ZFS snapshot set after commit. Budget pool space for changed blocks. The first run builds the baseline. Subsequent runs walk the tree and reuse eligible large, single-link files only when the authenticated root mapping, held snapshot GUIDs, ZFS diff and file metadata agree. Missing or ambiguous change evidence causes reads. Turning the option off retires the owned base after the next successful backup.
 
 Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for identical pack versions and identical ordered chunk extents. Each pack still requires a fresh retention check, except where the existing same-run verification journal applies. The default checks indexes again. Run `airgap-engine tree-scrub` independently to read every pack in the latest committed workstation tree, compare full digests and authenticate indexes. The optional monthly systemd units in etc/systemd/system use the workstation credentials. Review download costs and bandwidth before enabling the timer.

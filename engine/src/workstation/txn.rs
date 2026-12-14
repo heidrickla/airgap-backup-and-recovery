@@ -168,6 +168,8 @@ struct Pending {
 struct Checkpoint {
     schema: u32,
     plan: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_after: Option<String>,
     run: String,
     snapshot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,15 +242,22 @@ impl Checkpoint {
         };
         let checkpoint: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("checkpoint: {e}"))?;
-        let supported = match checkpoint.schema {
-            2 => checkpoint.receipt_bytes == 0 && checkpoint.pending_packs.is_empty(),
-            3 => checkpoint.receipts.is_empty() && checkpoint.pending_packs.is_empty(),
-            4 => {
+        let idle = checkpoint.pending_packs.is_empty();
+        let queued = !idle
+            && checkpoint.pending.is_none()
+            && checkpoint.pending_packs.len() <= MAX_UPLOAD_JOBS
+            && checkpoint.pending_packs.iter().all(|p| p.kind == "pack");
+        // Schema 5 prevents an older writer silently resuming an independent run as incremental.
+        let supported = match (checkpoint.schema, &checkpoint.full_after) {
+            (2, None) => checkpoint.receipt_bytes == 0 && idle,
+            (3, None) => checkpoint.receipts.is_empty() && idle,
+            (4, None) => checkpoint.receipts.is_empty() && queued,
+            (5, Some(prev)) => {
                 checkpoint.receipts.is_empty()
-                    && checkpoint.pending.is_none()
-                    && !checkpoint.pending_packs.is_empty()
-                    && checkpoint.pending_packs.len() <= MAX_UPLOAD_JOBS
-                    && checkpoint.pending_packs.iter().all(|p| p.kind == "pack")
+                    && (idle || queued)
+                    && valid_run(prev)
+                    && valid_run(&checkpoint.run)
+                    && prev < &checkpoint.run
             }
             _ => false,
         };
@@ -281,7 +290,9 @@ impl Checkpoint {
 
     fn queue_pack(&mut self, stage: &Owner, pack: Pending) -> Res<()> {
         self.pending_packs.push(pack);
-        self.schema = 4;
+        if self.full_after.is_none() {
+            self.schema = 4;
+        }
         self.save(stage)
     }
 
@@ -298,7 +309,7 @@ impl Checkpoint {
             .ok_or("pack receipt has no matching queued object")?;
         let pending = self.pending_packs.remove(index);
         self.record_receipt(stage, receipt)?;
-        if self.pending_packs.is_empty() {
+        if self.pending_packs.is_empty() && self.full_after.is_none() {
             self.schema = 3;
         }
         self.save(stage)?;
@@ -324,6 +335,31 @@ impl Checkpoint {
         stage.remove_journal(Journal::Receipts)?;
         stage.remove("checkpoint")
     }
+}
+
+fn valid_run(run: &str) -> bool {
+    run.rsplit_once('-').is_some_and(|(stamp, suffix)| {
+        crate::util::valid_stamp(stamp)
+            && suffix.len() == 8
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// A normal invocation resumes the saved mode. A requested baseline cannot take over another run.
+pub(super) fn check_request(stage: &Owner, after: Option<&str>) -> Res<()> {
+    if let Some(run) = after {
+        if !valid_run(run) {
+            return Err("--full-after requires a workstation run ID".into());
+        }
+        if let Some(cp) = Checkpoint::load(stage)?
+            && cp.full_after.as_deref() != Some(run)
+        {
+            return Err(
+                "finish the existing workstation checkpoint before starting a full backup".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn planned_config(stage: &Owner, current: &Config) -> Res<Config> {
@@ -643,7 +679,7 @@ fn pack_receipt(pending: &Pending, verified: PackVersion) -> Res<Receipt> {
     })
 }
 
-fn progress(run: &str, message: std::fmt::Arguments<'_>) {
+pub(super) fn progress(run: &str, message: std::fmt::Arguments<'_>) {
     let _ = writeln!(
         std::io::stderr().lock(),
         "workstation backup {run}: {message}"
@@ -1135,6 +1171,7 @@ const PREPARE_WORKERS: usize = 12;
 const LARGE_BATCH: usize = 8;
 
 pub(super) struct Preparation {
+    pub(super) full_after: Option<String>,
     pub(super) workers: rayon::ThreadPool,
     gpu: Option<Box<dyn HashBackend>>,
     cpu_budget: Mutex<CpuBudget>,
@@ -1173,6 +1210,7 @@ impl Preparation {
             gpu,
             cpu_budget: Mutex::new(CpuBudget::new(threads)),
             upload_mode: UploadMode::Auto,
+            full_after: None,
         })
     }
 
@@ -1479,12 +1517,15 @@ fn scan(
     Ok(())
 }
 
-pub(super) fn previous(
-    publisher: &Publisher,
-    keys: &Keys,
-    repository: &str,
-) -> Res<Option<Manifest>> {
-    let mut runs = publisher
+fn check_full_parent(expected: &str, run: &str, latest: Option<&str>, publishing: bool) -> Res<()> {
+    if latest == Some(expected) || (publishing && latest == Some(run)) {
+        return Ok(());
+    }
+    Err("latest recovery point changed during the independent backup".into())
+}
+
+fn latest_run(publisher: &Publisher) -> Res<Option<String>> {
+    Ok(publisher
         .list_keys("runs/")?
         .into_iter()
         .filter_map(|k| {
@@ -1492,9 +1533,15 @@ pub(super) fn previous(
                 .and_then(|s| s.strip_prefix("runs/"))
                 .map(str::to_string)
         })
-        .collect::<Vec<_>>();
-    runs.sort();
-    let Some(run) = runs.pop() else {
+        .max())
+}
+
+pub(super) fn previous(
+    publisher: &Publisher,
+    keys: &Keys,
+    repository: &str,
+) -> Res<Option<Manifest>> {
+    let Some(run) = latest_run(publisher)? else {
         return Ok(None);
     };
     let (record, _) = commit_point::read(publisher, repository, &run)?;
@@ -1537,6 +1584,7 @@ pub fn backup(
     stage: &Owner,
     preparation: &Preparation,
 ) -> Res<(String, Option<String>)> {
+    check_request(stage, preparation.full_after.as_deref())?;
     if let Some(run) = finish_done(zfs, stage)? {
         return Ok((run, None));
     }
@@ -1566,8 +1614,21 @@ pub fn backup(
             crate::util::stamp(unix_now()),
             to_hex(&random::<4>())
         );
+        if let Some(expected) = &preparation.full_after {
+            if expected >= &run || latest_run(publisher)?.as_ref() != Some(expected) {
+                return Err(
+                    "--full-after must name the latest committed run, earlier than this run".into(),
+                );
+            }
+            commit_point::read(publisher, &cfg.repository, expected)?;
+        }
         let cp = Checkpoint {
-            schema: 3,
+            schema: if preparation.full_after.is_some() {
+                5
+            } else {
+                3
+            },
+            full_after: preparation.full_after.clone(),
             plan: cfg.clone(),
             snapshot: format!("airgap-{run}"),
             source_owner: cfg.zfs_incremental.then(|| to_hex(&random::<16>())),
@@ -1589,6 +1650,15 @@ pub fn backup(
         cp.save(stage)?;
         cp
     };
+    progress(
+        &cp.run,
+        format_args!(
+            "pack target bytes={} independent={} resumed={}",
+            cp.plan.pack_target,
+            cp.full_after.is_some(),
+            !fresh_run
+        ),
+    );
     let plan = cp.plan.clone();
     let other_publisher = (cfg != &plan)
         .then(|| plan.publisher(Access::Backup))
@@ -1662,7 +1732,7 @@ pub fn backup(
     let mut reuse = zfs::Reuse::default();
     let mut prior_checks = BTreeMap::new();
     let previous = match previous(publisher, &keys, &cfg.repository) {
-        Err(_) if needs_source_scan && cfg.zfs_incremental => {
+        Err(_) if needs_source_scan && cfg.zfs_incremental && cp.full_after.is_none() => {
             progress(
                 &cp.run,
                 format_args!("prior manifest unavailable, reading all files"),
@@ -1671,16 +1741,31 @@ pub fn backup(
         }
         result => result?,
     };
-    if let Some(prev) = previous {
-        prior_checks = commit_point::proofs(&prev)?;
-        for p in prev.packs {
-            packs.insert(p.name.clone(), p);
-        }
+    if let Some(expected) = &cp.full_after {
+        check_full_parent(
+            expected,
+            &cp.run,
+            previous.as_ref().map(|prev| prev.run.as_str()),
+            cp.terminal.is_some(),
+        )?;
+    }
+    if let Some(mut prev) = previous {
         if needs_source_scan {
             cp.previous_sources = prev
                 .sources
+                .take()
                 .filter(|s| prev.run != cp.run && s.belongs_to(&prev.run));
             cp.save(stage)?;
+        }
+        // Keep only the ownership information for eventual ZFS cleanup on a new baseline.
+        // Same-run receipts below are the sole source of pack and chunk identities in that case.
+        if cp.full_after.is_none() {
+            prior_checks = commit_point::proofs(&prev)?;
+            for p in prev.packs {
+                packs.insert(p.name.clone(), p);
+            }
+        }
+        if needs_source_scan && cp.full_after.is_none() {
             if let (Some(old), Some(current)) = (&cp.previous_sources, &cp.sources) {
                 match zfs::Reuse::between(zfs, old, current) {
                     Ok(base) => reuse = base,
@@ -1882,6 +1967,14 @@ pub fn backup(
         &preparation.workers,
         |done| meter.packs_verified(done as u64),
     )?;
+    if let Some(expected) = &cp.full_after {
+        check_full_parent(
+            expected,
+            &cp.run,
+            latest_run(publisher)?.as_deref(),
+            cp.terminal.is_some(),
+        )?;
+    }
     meter.report(Phase::Publishing);
     let success_rel = format!("runs/{}/success.json", cp.run);
     if cp.terminal.is_none() {
@@ -2039,6 +2132,7 @@ mod tests {
         };
         let mut cp = Checkpoint {
             schema: 2,
+            full_after: None,
             plan: cfg.clone(),
             run: "run".into(),
             source_owner: None,
@@ -2291,6 +2385,31 @@ mod tests {
     }
 
     #[test]
+    fn independent_parent_accepts_only_the_bound_point_or_its_own_published_retry() {
+        for invalid in [
+            "",
+            "-",
+            "../20261213-002714-00000000",
+            "20261213-002714-0000000",
+            "20261213-002714-1234567z",
+        ] {
+            assert!(!valid_run(invalid));
+        }
+        let expected = "20261213-002714-54ed2ce3";
+        let run = "20261214-002714-12345678";
+        assert!(valid_run(expected));
+        for publishing in [true, false] {
+            assert!(check_full_parent(expected, run, None, publishing).is_err());
+            assert!(check_full_parent(expected, run, Some("other"), publishing).is_err());
+            assert!(check_full_parent(expected, run, Some(expected), publishing).is_ok());
+            assert_eq!(
+                check_full_parent(expected, run, Some(run), publishing).is_ok(),
+                publishing
+            );
+        }
+    }
+
+    #[test]
     fn run_plan_survives_a_configuration_change() {
         let t = TempDir::new("durable-run-plan");
         let stage = Owner::open(&t.join("stage"), "fixture").unwrap();
@@ -2313,6 +2432,7 @@ mod tests {
         };
         let cp = Checkpoint {
             schema: 2,
+            full_after: None,
             plan: original.clone(),
             run: "run".into(),
             source_owner: None,
@@ -2333,6 +2453,9 @@ mod tests {
         };
         cp.save(&stage).unwrap();
         let mut current = original.clone();
+        current.pack_target = 256 << 20;
+        assert!(check_request(&stage, Some("20261213-002714-54ed2ce3")).is_err());
+        assert!(check_request(&stage, None).is_ok());
         current.bucket = "new-bucket".into();
         current.roots[0].path = t.join("new-root");
         assert!(planned_config(&stage, &current).unwrap() == original);
@@ -2379,6 +2502,7 @@ mod tests {
         };
         let mut checkpoint = Checkpoint {
             schema: 2,
+            full_after: None,
             plan: cfg,
             run: "fixture-run".into(),
             source_owner: None,
@@ -2464,6 +2588,7 @@ mod tests {
         drop(stage.create_named(&name).unwrap());
         let old = Checkpoint {
             schema: 2,
+            full_after: None,
             plan: cfg.clone(),
             run: "old".into(),
             source_owner: None,

@@ -1612,6 +1612,21 @@ mod tests {
 
     #[test]
     fn pack_identity_and_index_only_commit_survive_shared_pack_extension() {
+        shared_or_independent(false, 9);
+    }
+
+    #[test]
+    fn independent_baseline_survives_interruptions_and_supplies_the_next_incremental() {
+        shared_or_independent(true, 9);
+    }
+
+    #[test]
+    #[ignore = "allocates a multi-pack source and both complete generations on loopback"]
+    fn independent_256_mib_rollover_restores_both_generations() {
+        shared_or_independent(true, 268);
+    }
+
+    fn shared_or_independent(independent: bool, source_mib: usize) {
         use crate::testdir::stub;
         use crate::workstation::{
             key::StoreKey,
@@ -1627,7 +1642,7 @@ mod tests {
         std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(mount.join("data/s")).unwrap();
         std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
-        let mut bytes = vec![0u8; 9 << 20];
+        let mut bytes = vec![0u8; source_mib << 20];
         let mut seed = 1u64;
         for byte in &mut bytes {
             seed ^= seed << 13;
@@ -1689,8 +1704,9 @@ esac
                 },
             ],
             retention_days: 14,
-            pack_target: 1 << 20,
+            pack_target: if source_mib >= 256 { 32 << 20 } else { 1 << 20 },
         };
+        let explicit_target = cfg.pack_target;
         let config_path = t.join("workstation.json");
         let mut defaults = serde_json::to_value(&cfg).unwrap();
         defaults.as_object_mut().unwrap().remove("pack_target");
@@ -1705,7 +1721,7 @@ esac
         );
         std::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let mut cfg = Config::load(&config_path).unwrap();
-        assert_eq!(cfg.pack_target, 1 << 20);
+        assert_eq!(cfg.pack_target, explicit_target);
         cfg.staging = t.join("stage");
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);
@@ -1752,6 +1768,109 @@ esac
             .filter(|(k, _, _, _)| k.starts_with("prefix/packs/"))
             .count();
         assert!(packs >= 5, "expected many packs, got {packs}");
+        if independent {
+            use crate::workstation::{commit_point, fault};
+            use std::time::Duration;
+            // Run IDs use second-resolution timestamps and a random suffix.
+            std::thread::sleep(Duration::from_secs(1));
+            let mut full = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+            let mut new_cfg = cfg.clone();
+            new_cfg.pack_target = crate::store::pack::default_pack_target();
+            full.full_after = Some("20000101-000000-11111111".into());
+            let start = |prep: &txn::Preparation| {
+                txn::backup(&new_cfg, &zfs, &publisher, &key, &stage, prep)
+            };
+            assert!(start(&full).unwrap_err().contains("latest committed"));
+            assert!(stage.checkpoint_bytes().unwrap().is_none());
+            full.full_after = Some(run.clone());
+            fault::arm(Some(("receipt_after", 1)));
+            let interrupted = start(&full);
+            fault::arm(None);
+            assert!(interrupted.unwrap_err().contains("receipt_after"));
+            let saved = stage.checkpoint_bytes().unwrap().unwrap();
+            let cp: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(cp["schema"], 5);
+            assert_eq!(cp["full_after"], run);
+            assert_eq!(cp["plan"]["pack_target"], 256 << 20);
+            assert!(!cp["pending_packs"].as_array().unwrap().is_empty());
+            assert!(txn::check_request(&stage, Some("20000101-000000-11111111")).is_err());
+            assert_eq!(stage.checkpoint_bytes().unwrap().unwrap(), saved);
+            fault::arm(Some(("commit_after", 1)));
+            let interrupted = start(&preparation);
+            fault::arm(None);
+            assert!(interrupted.unwrap_err().contains("commit_after"));
+            let (new_run, proof) = start(&preparation).unwrap();
+            assert!(proof.is_none());
+            assert_eq!(cp["run"], new_run);
+            assert!(stage.checkpoint_bytes().unwrap().is_none());
+            let (fresh, _) = commit_point::read(&publisher, "fixture", &new_run).unwrap();
+            if source_mib >= 256 {
+                assert_eq!(fresh.packs.len(), 2);
+                let largest = fresh.packs.iter().map(|p| p.size).max().unwrap();
+                assert!((256 << 20..261 << 20).contains(&largest));
+            } else {
+                assert_eq!(fresh.packs.len(), 1);
+            }
+            assert!(
+                fresh
+                    .packs
+                    .iter()
+                    .all(|p| point.packs.iter().all(|old| old.name != p.name))
+            );
+            assert!(start(&full).unwrap_err().contains("latest committed"));
+            assert!(stage.checkpoint_bytes().unwrap().is_none());
+            for (n, (id, record)) in [(&run, &point), (&new_run, &fresh)].into_iter().enumerate() {
+                let tree = crate::workstation::manifest::Manifest::read(
+                    publisher.object_reader(
+                        format!("runs/{id}/tree.manifest"),
+                        &record.manifest.version,
+                        record.manifest.size,
+                    ),
+                    &key.keys(),
+                    "fixture",
+                    id,
+                )
+                .unwrap();
+                let dest = t.join(format!("restored-{n}"));
+                crate::workstation::restore::restore(
+                    &tree,
+                    std::ffi::OsStr::new("files"),
+                    &dest,
+                    &key.keys(),
+                    |chunk, _| {
+                        let p = record
+                            .packs
+                            .iter()
+                            .find(|p| p.name == chunk.pack)
+                            .ok_or("missing pack")?;
+                        publisher.read_range(
+                            &format!("packs/{}.pack", p.name),
+                            &p.version,
+                            chunk.offset,
+                            chunk.sealed_len as usize,
+                        )
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    std::fs::read(dest.join("file")).unwrap(),
+                    std::fs::read(mount.join("data/file")).unwrap()
+                );
+            }
+            let (inc, _) = start(&preparation).unwrap();
+            let (next, _) = commit_point::read(&publisher, "fixture", &inc).unwrap();
+            assert!(next.packs == fresh.packs);
+            let state = server.state.lock().unwrap();
+            assert_eq!(
+                state
+                    .objects
+                    .iter()
+                    .filter(|(k, _, _, _)| k.starts_with("prefix/packs/"))
+                    .count(),
+                packs + fresh.packs.len()
+            );
+            return;
+        }
         let mut later = cfg;
         later.retention_days += 8;
         let (second, _) =

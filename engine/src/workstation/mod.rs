@@ -88,6 +88,7 @@ pub fn scrub() -> Res<()> {
 }
 
 pub fn backup(
+    full_after: Option<&str>,
     jobs: Option<&str>,
     uploads: Option<&str>,
     backend: &str,
@@ -99,11 +100,13 @@ pub fn backup(
     let cfg = txn::Config::load(Path::new(CONFIG))?;
     let stage = staging::Owner::open(&cfg.staging, &cfg.repository)?;
     let zfs = zfs::Owner::system();
+    txn::check_request(&stage, full_after)?;
     if let Some(run) = txn::finish_done(&zfs, &stage)? {
         println!("tree backup committed: {run}");
         return Ok(());
     }
     let mut preparation = txn::Preparation::new(jobs, backend, adapter)?;
+    preparation.full_after = full_after.map(str::to_owned);
     if let Some(uploads) = uploads {
         preparation.set_upload_jobs(uploads)?;
     }

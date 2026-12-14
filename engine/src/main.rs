@@ -117,7 +117,7 @@ airgap-engine proxy-serve                 the proxy's side, on stdin and stdout 
 airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
                                           copy new packs and manifests to B2 (S3 API), verify each,
                                           lock them when the bucket has Object Lock; never deletes
-airgap-engine tree-backup [--jobs 1-12] [--upload-jobs auto|1-4] [--backend cpu|gpu] [--adapter NAME]
+airgap-engine tree-backup [--full-after LAST_RUN] [--jobs 1-12] [--upload-jobs auto|1-4] [--backend cpu|gpu] [--adapter NAME]
                                          back up configured ZFS trees to the workstation B2 prefix
 airgap-engine tree-restore <run> <path> <new-dir> [<path> <new-dir> ...]
                                          restore paths using one verified recovery point
@@ -277,6 +277,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--confirm",
     "--jobs",
     "--upload-jobs",
+    "--full-after",
 ];
 
 fn dispatch(args: &[String]) -> Res<bool> {
@@ -290,6 +291,23 @@ fn dispatch(args: &[String]) -> Res<bool> {
         return Ok(true);
     }
     let a = split(&args[1..], VALUE_FLAGS);
+    if cmd == "tree-backup" {
+        if !a.pos.is_empty()
+            || !a.switches.is_empty()
+            || args.len() != 1 + 2 * a.opts.len()
+            || a.opts.iter().enumerate().any(|(i, (k, v))| {
+                !matches!(
+                    *k,
+                    "--jobs" | "--upload-jobs" | "--backend" | "--adapter" | "--full-after"
+                ) || v.starts_with("--")
+                    || a.opts[..i].iter().any(|(prev, _)| prev == k)
+            })
+        {
+            return Err("tree-backup expects each supported option once with its value".into());
+        }
+    } else if args.iter().any(|arg| arg == "--full-after") {
+        return Err("--full-after is only valid with tree-backup".into());
+    }
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
     match (cmd.as_str(), a.pos.as_slice()) {
@@ -337,6 +355,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
         }
         ("tree-scrub", []) => workstation::scrub().map(|_| true),
         ("tree-backup", []) => workstation::backup(
+            a.opt("--full-after"),
             a.opt("--jobs"),
             a.opt("--upload-jobs"),
             a.opt("--backend").unwrap_or("cpu"),
@@ -725,6 +744,24 @@ mod tests {
                 VALUE_FLAGS.contains(&f),
                 "{f} is read by a.opt but not in VALUE_FLAGS"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_full_backup_requests_never_start_a_regular_backup() {
+        for args in [
+            "tree-backup --full-after",
+            "tree-backup --full-after x --full-after y",
+            "tree-backup --full-after --jobs 4",
+            "tree-backup --full-after=x",
+            "tree-backup --jobs --full-after",
+            "tree-scrub --full-after x",
+        ] {
+            let args = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(dispatch(&args).unwrap_err().contains("tree-backup"));
         }
     }
 

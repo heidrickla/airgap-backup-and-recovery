@@ -241,15 +241,16 @@ pub fn build(
     }
 
     let pack_deadline = super::txn::pack_deadline(deadline)?;
-    let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<Retained> {
+    let verify = |(p, chunks): &(&PackRef, Vec<&Chunk>)| -> Res<(Retained, Option<usize>)> {
         let rel = format!("packs/{}.pack", p.name);
         let verified = publisher.verify_existing(&rel, p, &pack_deadline)?;
         if let Some(previous) = prior_checks.get(&p.name)
             && *previous == proof(p, chunks)?
         {
-            return Ok(verified.retained());
+            return Ok((verified.retained(), None));
         }
         let entries = publisher.read_index(p, keys)?;
+        let bytes = crate::store::pack::index_bytes(entries.len());
         let index: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
         for c in chunks {
             let entry = index
@@ -262,7 +263,7 @@ pub fn build(
                 return Err("manifest extent differs from authenticated pack index".into());
             }
         }
-        Ok(verified.retained())
+        Ok((verified.retained(), Some(bytes)))
     };
 
     let mut retained = vec![None; checks.len()];
@@ -270,7 +271,10 @@ pub fn build(
     if let Some(journal) = &verification {
         journal.load(|batch| batch.restore(manifest, &m.packs, required_until, &mut retained))?;
     }
-    let mut completed = retained.iter().flatten().count();
+    let resumed = retained.iter().flatten().count();
+    let mut completed = resumed;
+    let mut index_reused = 0usize;
+    let mut largest_index = 0usize;
     report_verified(completed);
     // Persist successful siblings even when a different read in the same batch fails.
     const BATCH: usize = 32;
@@ -296,7 +300,14 @@ pub fn build(
         let mut failure = None;
         for (index, result) in results {
             match result {
-                Ok(proof) => saved.packs.push((index, proof)),
+                Ok((proof, read)) => {
+                    if let Some(bytes) = read {
+                        largest_index = largest_index.max(bytes);
+                    } else {
+                        index_reused += 1;
+                    }
+                    saved.packs.push((index, proof));
+                }
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
@@ -320,6 +331,18 @@ pub fn build(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or("pack verification is incomplete")?;
+    super::txn::progress(
+        &m.run,
+        format_args!(
+            "verified packs={} journal={} prior indexes={} indexes read={} max index bytes={} max pack bytes={}",
+            retained.len(),
+            resumed,
+            index_reused,
+            completed - resumed - index_reused,
+            largest_index,
+            m.packs.iter().map(|p| p.size).max().unwrap_or_default()
+        ),
+    );
     Ok(Success {
         record: Record {
             schema: 1,
