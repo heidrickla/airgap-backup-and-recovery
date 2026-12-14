@@ -1626,23 +1626,8 @@ mod tests {
         shared_or_independent(true, 268);
     }
 
-    fn shared_or_independent(independent: bool, source_mib: usize) {
-        use crate::testdir::stub;
-        use crate::workstation::{
-            key::StoreKey,
-            txn::{self, Config, Root},
-            zfs,
-        };
-        let t = TempDir::new("tree");
-        let mount = t.join("mount");
-        std::fs::create_dir(&mount).unwrap();
-        std::fs::create_dir(mount.join("data")).unwrap();
-        std::fs::create_dir(mount.join("app-copy")).unwrap();
-        std::fs::create_dir(mount.join("out-of-scope")).unwrap();
-        std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(mount.join("data/s")).unwrap();
-        std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
-        let mut bytes = vec![0u8; source_mib << 20];
+    fn fixture_bytes(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
         let mut seed = 1u64;
         for byte in &mut bytes {
             seed ^= seed << 13;
@@ -1650,7 +1635,11 @@ mod tests {
             seed ^= seed << 17;
             *byte = seed as u8;
         }
-        std::fs::write(mount.join("data/file"), bytes).unwrap();
+        bytes
+    }
+
+    fn tree_snapshot_stub(t: &TempDir, mount: &std::path::Path) -> crate::workstation::zfs::Owner {
+        use crate::testdir::stub;
         let script = t.join("zfs");
         stub(
             &script,
@@ -1661,7 +1650,7 @@ mount='{}'
 case "$1" in
   get) echo "$mount" ;;
   list) for p in "$mount"/.zfs/snapshot/*; do test -d "$p" && echo "pool/files@${{p##*/}}"; done; exit 0 ;;
-  snapshot) test "$#" -eq 2; snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount/data" "$mount/app-copy" "$mount/out-of-scope" "$mount/.zfs/snapshot/$snap/" ;;
+  snapshot) test "$#" -eq 2; snap="${{2#*@}}"; mkdir -p "$mount/.zfs/snapshot/$snap"; cp -a "$mount"/* "$mount/.zfs/snapshot/$snap/" ;;
   holds) : ;;
   hold|release) : ;;
   destroy) snap="${{2#*@}}"; rm -r "$mount/.zfs/snapshot/$snap" ;;
@@ -1671,6 +1660,24 @@ esac
                 mount.display()
             ),
         );
+        crate::workstation::zfs::Owner::stub(&script)
+    }
+
+    fn shared_or_independent(independent: bool, source_mib: usize) {
+        use crate::workstation::{
+            key::StoreKey,
+            txn::{self, Config, Root},
+        };
+        let t = TempDir::new("tree");
+        let mount = t.join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::create_dir(mount.join("data")).unwrap();
+        std::fs::create_dir(mount.join("app-copy")).unwrap();
+        std::fs::create_dir(mount.join("out-of-scope")).unwrap();
+        std::fs::write(mount.join("app-copy/application"), b"selected app backup").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(mount.join("data/s")).unwrap();
+        std::fs::write(mount.join("out-of-scope/excluded"), b"unselected material").unwrap();
+        std::fs::write(mount.join("data/file"), fixture_bytes(source_mib << 20)).unwrap();
         let server = Server::start();
         let stage = Owner::open(&t.join("stage"), "fixture").unwrap();
         let publisher = Publisher::new(
@@ -1724,7 +1731,7 @@ esac
         assert_eq!(cfg.pack_target, explicit_target);
         cfg.staging = t.join("stage");
         let key = StoreKey::fixture([3; 32]);
-        let zfs = zfs::Owner::stub(&script);
+        let zfs = tree_snapshot_stub(&t, &mount);
         let preparation = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
         let (run, proof) = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &preparation).unwrap();
         let (point, version) =
@@ -2059,6 +2066,198 @@ esac
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn latest_tree_restores_with_only_its_exact_pack_versions() {
+        use crate::util::stamp;
+        use crate::workstation::{
+            commit_point,
+            key::StoreKey,
+            restore,
+            txn::{self, Config, Root},
+        };
+        use std::collections::{BTreeSet, HashSet};
+        use std::ffi::OsStr;
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let t = TempDir::new("synthetic-tree");
+        let mount = t.join("mount");
+        let data = mount.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("changed"), b"initial contents").unwrap();
+        fs::write(data.join("deleted"), b"removed contents").unwrap();
+        fs::write(data.join("old-name"), b"renamed contents").unwrap();
+        fs::write(data.join("stable"), b"same contents").unwrap();
+        fs::hard_link(data.join("stable"), data.join("stable-link")).unwrap();
+
+        let zfs = tree_snapshot_stub(&t, &mount);
+        let server = Server::start();
+        let cfg = Config {
+            zfs_incremental: false,
+            repository: "fixture".into(),
+            bucket: "bucket".into(),
+            prefix: "prefix/".into(),
+            endpoint: format!("http://{}", server.addr),
+            app_key_file: t.join("unused"),
+            store_key_file: t.join("unused"),
+            staging: t.join("stage"),
+            roots: vec![Root {
+                name: "files".into(),
+                dataset: "pool/files".into(),
+                path: data.clone(),
+            }],
+            retention_days: 14,
+            pack_target: 1 << 20,
+        };
+        let connect = |access| {
+            Publisher::new(
+                &cfg.endpoint,
+                &cfg.bucket,
+                &cfg.prefix,
+                "id",
+                "secret",
+                access,
+            )
+            .unwrap()
+        };
+        let publisher = connect(Access::Backup);
+        let stage = Owner::open(&cfg.staging, &cfg.repository).unwrap();
+        let key = StoreKey::fixture([3; 32]);
+        let prep = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+        let backup = |previous: Option<&str>| {
+            // Run IDs use second-resolution timestamps as their sort key.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            if previous.is_some_and(|run| run.starts_with(&stamp(now.as_secs()))) {
+                let fraction = Duration::from_nanos(u64::from(now.subsec_nanos()));
+                std::thread::sleep(Duration::from_secs(1) - fraction);
+            }
+            let (run, _) = txn::backup(&cfg, &zfs, &publisher, &key, &stage, &prep).unwrap();
+            assert!(previous.is_none_or(|id| run.as_str() > id));
+            commit_point::read(&publisher, &cfg.repository, &run).unwrap()
+        };
+
+        let (first, _) = backup(None);
+        // Scan the large temporary contents before the retained addition so they fill a pack.
+        fs::write(data.join("changed"), fixture_bytes(2 << 20)).unwrap();
+        fs::write(data.join("retained"), b"added in the second generation").unwrap();
+        fs::remove_file(data.join("deleted")).unwrap();
+        fs::rename(data.join("old-name"), data.join("middle-name")).unwrap();
+        let (second, _) = backup(Some(&first.run));
+        fs::write(data.join("changed"), b"final contents").unwrap();
+        fs::rename(data.join("middle-name"), data.join("new-name")).unwrap();
+        let (last, terminal_version) = backup(Some(&second.run));
+
+        let shared = first
+            .packs
+            .iter()
+            .find(|p| second.packs.contains(p) && last.packs.contains(p))
+            .expect("both incrementals must reference an exact initial pack version");
+        assert!(
+            last.packs
+                .iter()
+                .any(|p| second.packs.contains(p) && !first.packs.contains(p))
+        );
+        assert!(last.packs.iter().any(|p| !second.packs.contains(p)));
+        assert!(second.packs.iter().any(|p| !last.packs.contains(p)));
+
+        let manifest_name = format!("runs/{}/tree.manifest", last.run);
+        let terminal_name = format!("runs/{}/success.json", last.run);
+        let mut needed = BTreeSet::from([
+            (
+                format!("prefix/{manifest_name}"),
+                last.manifest.version.clone(),
+            ),
+            (format!("prefix/{terminal_name}"), terminal_version),
+            (
+                "prefix/repository.json".into(),
+                last.descriptor.version.clone(),
+            ),
+        ]);
+        needed.extend(
+            last.packs
+                .iter()
+                .map(|p| (format!("prefix/packs/{}.pack", p.name), p.version.clone())),
+        );
+        {
+            // Apply simulated expiry to the fixture's object versions.
+            let mut state = server.state.lock().unwrap();
+            state
+                .objects
+                .retain(|(k, v, _, _)| needed.remove(&(k.clone(), v.clone())));
+            assert!(
+                needed.is_empty(),
+                "every retained object version must exist"
+            );
+        }
+        let publisher = connect(Access::Restore);
+        let keys = key.keys();
+        let restore_last = |dest: &Path| {
+            let (record, _) = commit_point::read(&publisher, &cfg.repository, &last.run)?;
+            let descriptor = publisher.verify(
+                "repository.json",
+                &record.descriptor.version,
+                record.descriptor.size,
+                &record.descriptor.sha256,
+                &record.deadline,
+            )?;
+            let bytes = publisher.read("repository.json", descriptor.version())?;
+            txn::check_descriptor(&bytes, &keys, &cfg.repository)?;
+            let tree = commit_point::read_restore_manifest(&publisher, &record, &keys)?;
+            assert!(tree.packs == record.packs);
+            let until = txn::pack_deadline(&record.deadline)?;
+            let mut checked = HashSet::new();
+            restore::restore_validated(&tree, OsStr::new("files"), dest, &keys, |chunk, pack| {
+                let rel = format!("packs/{}.pack", pack.name);
+                if checked.insert(pack.name.clone()) {
+                    publisher.verify_existing(&rel, pack, &until)?;
+                }
+                publisher.read_range(&rel, &pack.version, chunk.offset, chunk.sealed_len as usize)
+            })
+        };
+        assert_eq!(
+            publisher.list_keys("runs/").unwrap(),
+            [terminal_name, manifest_name]
+        );
+        let dest = t.join("restored");
+        restore_last(&dest).unwrap();
+        let paths = fs::read_dir(&dest)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<BTreeSet<_>>();
+        let expected: [(&str, &[u8]); 5] = [
+            ("changed", b"final contents"),
+            ("new-name", b"renamed contents"),
+            ("retained", b"added in the second generation"),
+            ("stable", b"same contents"),
+            ("stable-link", b"same contents"),
+        ];
+        assert_eq!(
+            paths,
+            expected.iter().map(|(name, _)| name.to_string()).collect()
+        );
+        for (name, bytes) in expected {
+            assert_eq!(fs::read(dest.join(name)).unwrap(), bytes, "{name}");
+        }
+        assert_eq!(
+            fs::metadata(dest.join("stable")).unwrap().ino(),
+            fs::metadata(dest.join("stable-link")).unwrap().ino()
+        );
+
+        let shared_key = format!("prefix/packs/{}.pack", shared.name);
+        server
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .retain(|(k, v, _, _)| (k, v) != (&shared_key, &shared.version));
+        let incomplete = t.join("incomplete");
+        let error = restore_last(&incomplete).unwrap_err();
+        assert!(error.contains("read retention: HTTP 404"), "{error}");
+        assert!(!incomplete.exists());
     }
 
     #[test]
