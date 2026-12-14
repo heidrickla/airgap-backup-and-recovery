@@ -320,12 +320,10 @@ pub(super) fn accept_bundle(
 }
 
 pub(super) fn provider_command(program: &str, timeout: &str) -> Command {
-    let mut command = Command::new("/usr/bin/timeout");
+    let mut command = crate::sys::isolated_cmd("/usr/bin/timeout");
     command
-        .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("HOME", "/")
-        .env("LC_ALL", "C")
         .args(["--kill-after=10s", timeout, program])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -369,5 +367,62 @@ mod tests {
         copy_exact(&mut with_tail, &mut bytes, 3).unwrap();
         assert_eq!(bytes, b"abc");
         assert!(no_extra(&mut with_tail).is_err());
+    }
+
+    fn subject() -> Subject {
+        Subject {
+            instance: Some("test-cluster".into()),
+            object: "qemu:310".into(),
+            identity: "w5qczgiem26qnwzwsoil".into(),
+            node: Some("pve-1".into()),
+        }
+    }
+
+    #[test]
+    fn ssh_transport_requires_provider_success_and_preserves_binary_payloads() -> Res<()> {
+        let stage = crate::testdir::TempDir::new("native-ssh");
+        let path = stage.join("bundle");
+        let mut capture = Command::new("/bin/sh");
+        capture.args([
+            "-c",
+            "read -r header && printf 'vma\\000guest-config\\377data'",
+        ]);
+        exchange(
+            capture,
+            Operation::Capture { subject: subject() },
+            None,
+            Some(&path),
+        )?;
+        let payload = b"vma\0guest-config\xffdata";
+        assert_eq!(fs::read(&path).unwrap(), payload);
+
+        let mut restore = Command::new("/bin/sh");
+        restore.args(["-c", r#"read -r header && cmp - "$1" && printf '%s\n' '{"status":"restored","identity":"different-guest"}'"#, "fixture"]).arg(&path);
+        let backup = File::open(&path).unwrap();
+        let operation = Operation::Restore {
+            subject: subject(),
+            destination: "311".into(),
+            storage: Some("local".into()),
+            bytes: payload.len() as u64,
+        };
+        assert_eq!(
+            exchange(restore, operation, Some(backup), None)?,
+            Some(Reply::Restored {
+                identity: "different-guest".into()
+            })
+        );
+
+        let mut truncated = Command::new("/bin/sh");
+        truncated.args(["-c", "read -r header && printf 'partial' && exit 1"]);
+        assert!(
+            exchange(
+                truncated,
+                Operation::Capture { subject: subject() },
+                None,
+                Some(&stage.join("truncated"))
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

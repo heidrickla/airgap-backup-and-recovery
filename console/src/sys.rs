@@ -148,6 +148,14 @@ pub fn cmd(prog: &str) -> Result<Command, String> {
     Ok(c)
 }
 
+/// Provider hosts have their own tools and no backup-server credential file.
+/// A child in this path inherits no environment variables.
+pub(crate) fn isolated_cmd(prog: &str) -> Command {
+    let mut command = Command::new(prog);
+    command.env_clear().env("LC_ALL", "C");
+    command
+}
+
 /// `cmd` for the async server code.
 pub fn tokio_cmd(prog: &str) -> Result<tokio::process::Command, String> {
     let mut c = tokio::process::Command::new(prog);
