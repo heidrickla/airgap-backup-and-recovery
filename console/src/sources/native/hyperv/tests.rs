@@ -158,7 +158,8 @@ fn hyperv_native_inventory_rejects_blank_host_and_normalizes_guids() {
         ]})
     };
     let scan = crate::sources::platforms::hyperv_with_identity(|command| {
-        assert!(command.contains("Win32_ComputerSystemProduct") && command.contains("Get-VM"));
+        assert!(command.contains("Win32_ComputerSystemProduct"));
+        assert!(command.contains("Machines=@(Get-VM | Select-Object "));
         Ok(input(HOST.to_ascii_uppercase()).to_string())
     })
     .unwrap();

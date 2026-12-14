@@ -56,17 +56,18 @@ const HYPERV_COMMAND: &str = concat!(
     "(Get-Variable InventoryOutput -ValueOnly).Dispose()\"",
 );
 
+// Build the array inline. Windows PowerShell 5.1 wraps a Get-Variable array
+// in a {value, Count} object when serializing the outer inventory record.
 const HYPERV_NATIVE_COMMAND: &str = concat!(
     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"",
     "Set-Variable ErrorActionPreference Stop; ",
     "Set-Variable HostIdentity ([string](Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID); ",
-    "Set-Variable VmRows @(Get-VM | Select-Object ",
-    "@{Name='Id';Expression={[string]((Get-Variable _ -ValueOnly).Id)}},",
-    "Name,@{Name='State';Expression={[string]((Get-Variable _ -ValueOnly).State)}},",
-    "ProcessorCount,MemoryStartup); ",
     "Set-Variable InventoryOutput ([IO.StreamWriter]::new([Console]::OpenStandardOutput())); ",
     "(Get-Variable InventoryOutput -ValueOnly).Write((ConvertTo-Json -Depth 5 -Compress -InputObject ",
-    "@{Instance=(Get-Variable HostIdentity -ValueOnly); Machines=(Get-Variable VmRows -ValueOnly)})); ",
+    "@{Instance=(Get-Variable HostIdentity -ValueOnly); Machines=@(Get-VM | Select-Object ",
+    "@{Name='Id';Expression={[string]((Get-Variable _ -ValueOnly).Id)}},",
+    "Name,@{Name='State';Expression={[string]((Get-Variable _ -ValueOnly).State)}},",
+    "ProcessorCount,MemoryStartup)})); ",
     "(Get-Variable InventoryOutput -ValueOnly).Dispose()\"",
 );
 
