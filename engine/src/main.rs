@@ -702,7 +702,7 @@ fn init() -> Res<()> {
         log("repository exists and opens with the key");
         return Ok(());
     }
-    store::Repo::init(root, &key, 1 << 20, 64 << 20)?;
+    store::Repo::init(root, &key, 1 << 20, store::pack::default_pack_target())?;
     log(&format!("repository created at {}", root.display()));
     Ok(())
 }

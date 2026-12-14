@@ -32,6 +32,30 @@ pub use crate::testdir::TempDir;
 
 const KEY: [u8; 32] = [42; 32];
 
+#[test]
+fn pack_writer_stops_at_the_last_readable_index_entry() {
+    let t = TempDir::new("bounded-pack-index");
+    let mut w = pack::PackWriter::create(&t.0).unwrap();
+    let max = ((16 << 20) - 24 - 16) / 48;
+    let target = pack::default_pack_target();
+    assert_eq!(target, 268_435_456);
+    assert!(w.has_room_for(max));
+    assert!(!w.has_room_for(max + 1));
+    for i in 0..max {
+        assert!(!w.full(target));
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        w.append(id, 1, &[0u8; 41]).unwrap();
+    }
+    assert!(w.full(target));
+    assert!(w.append([1; 32], 1, &[0; 41]).is_err());
+    let keys = crypto::Keys::new(&KEY);
+    let p = w.finish(&keys, &t.0).unwrap();
+    let (entries, bytes) = pack::read_index(&p.path, &p.name, &keys).unwrap();
+    assert_eq!(entries.len(), max);
+    assert_eq!(bytes, p.bytes);
+}
+
 /// A small-chunk repository so tests cross many chunk and pack boundaries.
 pub fn small_repo(t: &TempDir) -> Repo {
     Repo::init(&t.0, &KEY, 16 * 1024, 256 * 1024).unwrap();

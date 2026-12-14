@@ -23,6 +23,13 @@ pub const MAGIC: &[u8; 8] = b"AGSTPK01";
 pub const END: &[u8; 8] = b"AGSTEND1";
 const FOOTER: usize = 8 + 4 + 8;
 const ENTRY: usize = 32 + 8 + 4 + 4;
+const MAX_INDEX_BYTES: usize = 16 << 20;
+const MAX_ENTRIES: usize = (MAX_INDEX_BYTES - super::crypto::NONCE - super::crypto::TAG) / ENTRY;
+
+/// New repositories and workstation plans share a target. Existing plans keep their value.
+pub const fn default_pack_target() -> u64 {
+    256 << 20
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PackEntry {
@@ -76,6 +83,9 @@ impl PackWriter {
     }
 
     pub fn append(&mut self, id: Id, plain_len: u32, sealed: &[u8]) -> Res<()> {
+        if !self.has_room_for(1) {
+            return Err("pack index would exceed 16 MiB".into());
+        }
         self.out
             .write_all(sealed)
             .map_err(|e| format!("write pack {}: {e}", self.name))?;
@@ -90,8 +100,13 @@ impl PackWriter {
         Ok(())
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.pos
+    /// Tiny chunks can exhaust the reader's index limit before reaching the byte target.
+    pub fn full(&self, target: u64) -> bool {
+        self.pos >= target || !self.has_room_for(1)
+    }
+
+    pub(super) fn has_room_for(&self, entries: usize) -> bool {
+        entries <= MAX_ENTRIES.saturating_sub(self.count())
     }
 
     pub fn name(&self) -> &str {
@@ -218,7 +233,7 @@ pub fn read_index_from(
     }
     let off = u64::from_le_bytes(foot[0..8].try_into().expect("8 bytes"));
     let ilen = u32::from_le_bytes(foot[8..12].try_into().expect("4 bytes")) as u64;
-    if ilen > 16 << 20 {
+    if ilen > MAX_INDEX_BYTES as u64 {
         return Err(bad(format!("pack {name}: index exceeds 16 MiB")));
     }
     if off

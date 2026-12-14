@@ -1692,6 +1692,10 @@ esac
             pack_target: 1 << 20,
         };
         let config_path = t.join("workstation.json");
+        let mut defaults = serde_json::to_value(&cfg).unwrap();
+        defaults.as_object_mut().unwrap().remove("pack_target");
+        std::fs::write(&config_path, serde_json::to_vec(&defaults).unwrap()).unwrap();
+        assert_eq!(Config::load(&config_path).unwrap().pack_target, 256 << 20);
         let mut overlap = cfg.clone();
         overlap.roots[1].path = mount.join("data/child");
         std::fs::write(&config_path, serde_json::to_vec(&overlap).unwrap()).unwrap();
@@ -1701,6 +1705,7 @@ esac
         );
         std::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let mut cfg = Config::load(&config_path).unwrap();
+        assert_eq!(cfg.pack_target, 1 << 20);
         cfg.staging = t.join("stage");
         let key = StoreKey::fixture([3; 32]);
         let zfs = zfs::Owner::stub(&script);

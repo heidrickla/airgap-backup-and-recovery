@@ -81,13 +81,15 @@ Example `/etc/airgap-engine/workstation.json` for the [systemd writer](../etc/sy
 {
   "repository": "workstation-demo",
   "bucket": "example-backups",
-  "prefix": "workstation-demo",
+  "prefix": "workstation-demo/",
   "endpoint": "https://s3.<region>.backblazeb2.com",
   "roots": [{"name": "files", "dataset": "tank/workstation", "path": "/srv/workstation"}],
   "retention_days": 14,
-  "pack_target": 67108864
+  "pack_target": 268435456
 }
 ```
+
+The optional `pack_target` sets the target in bytes. New workstation backups default to 256 MiB. Existing settings and saved packs stay in effect. Leave the settings unchanged until any interrupted backup has finished.
 
 ## Troubleshooting
 

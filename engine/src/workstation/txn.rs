@@ -57,6 +57,7 @@ pub struct Config {
     pub zfs_incremental: bool,
     pub roots: Vec<Root>,
     pub retention_days: u64,
+    #[serde(default = "crate::store::pack::default_pack_target")]
     pub pack_target: u64,
 }
 
@@ -678,7 +679,7 @@ impl Ingest<'_> {
         };
         chunks.push(c.clone());
         self.known.insert(id, c.clone());
-        if writer.bytes() >= self.cfg.pack_target {
+        if writer.full(self.cfg.pack_target) {
             self.flush()?;
         }
         Ok(c)

@@ -855,6 +855,13 @@ impl Repo {
         let mut w: Option<PackWriter> = None;
         let mut group: Vec<usize> = Vec::new();
         for (pi, ids) in sources {
+            // Never split a source across unsynced groups. Each readable source fits by itself.
+            if w.as_ref()
+                .is_some_and(|writer| !writer.has_room_for(ids.len()))
+                && !self.seal_group(&mut w, &mut group, report)
+            {
+                return;
+            }
             if w.is_none() {
                 if let Err(e) = self.space.require(&self.root, target.saturating_mul(2), 0) {
                     report.compaction_skipped = Some(e);
@@ -892,7 +899,7 @@ impl Repo {
             if whole {
                 group.push(*pi);
             }
-            if writer.bytes() >= target && !self.seal_group(&mut w, &mut group, report) {
+            if writer.full(target) && !self.seal_group(&mut w, &mut group, report) {
                 return;
             }
         }
@@ -1171,7 +1178,7 @@ impl Writer<'_> {
             stats.new_chunks += 1;
             stats.new_bytes += u64::from(plain_len);
             stats.stored_bytes += s.len() as u64;
-            if w.bytes() >= self.repo.cfg.pack_target {
+            if w.full(self.repo.cfg.pack_target) {
                 self.seal_open()?;
             }
         }
