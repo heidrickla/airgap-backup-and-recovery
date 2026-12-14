@@ -35,6 +35,8 @@ const KEY: [u8; 32] = [42; 32];
 #[test]
 fn pack_writer_stops_at_the_last_readable_index_entry() {
     let t = TempDir::new("bounded-pack-index");
+    fs::create_dir(t.join("packs")).unwrap();
+    fs::create_dir(t.join("tmp")).unwrap();
     let mut w = pack::PackWriter::create(&t.0).unwrap();
     let max = ((16 << 20) - 24 - 16) / 48;
     let target = pack::default_pack_target();
@@ -54,7 +56,7 @@ fn pack_writer_stops_at_the_last_readable_index_entry() {
     assert!(w.full(target));
     assert!(w.append([1; 32], 1, &[0; 41]).is_err());
     let keys = crypto::Keys::new(&KEY);
-    let p = w.finish(&keys, &t.0).unwrap();
+    let p = w.finish(&keys).unwrap();
     let (entries, bytes) = pack::read_index(&p.path, &p.name, &keys).unwrap();
     assert_eq!(entries.len(), max);
     assert_eq!(bytes, p.bytes);
@@ -658,7 +660,7 @@ fn pack_after(repo: &Repo, after: &Path, ids: &[Id], extra: &[Vec<u8>]) -> PathB
             let s = repo.keys.seal_compressed(c, &id, ZSTD_LEVEL).unwrap();
             w.append(id, c.len() as u32, &s).unwrap();
         }
-        let p = w.finish(&repo.keys, &repo.root).unwrap();
+        let p = w.finish(&repo.keys).unwrap();
         if p.path.as_path() > after {
             return p.path;
         }

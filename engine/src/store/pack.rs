@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::PackInfo;
@@ -55,10 +56,16 @@ pub fn pack_path(root: &Path, name: &str) -> PathBuf {
 
 pub struct PackWriter {
     name: String,
-    tmp: Option<PathBuf>,
+    local: Option<LocalWrite>,
     out: BufWriter<fs::File>,
     pos: u64,
     entries: Vec<PackEntry>,
+}
+
+struct LocalWrite {
+    path: PathBuf,
+    root: fs::File,
+    tmp: fs::File,
 }
 
 impl PackWriter {
@@ -67,7 +74,7 @@ impl PackWriter {
         out.write_all(MAGIC).map_err(|e| e.to_string())?;
         Ok(Self {
             name,
-            tmp: None,
+            local: None,
             out,
             pos: MAGIC.len() as u64,
             entries: Vec::new(),
@@ -77,12 +84,20 @@ impl PackWriter {
     /// A new pack in `tmp/`. The caller has checked the space (`Space::require`).
     pub fn create(root: &Path) -> Res<Self> {
         let name = to_hex(&random::<16>());
-        let dir = root.join("tmp");
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        let tmp = dir.join(format!("{name}.pack"));
-        let f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let directory = super::pool::directory(root)?;
+        let tmp = super::pool::child_directory(&directory, Path::new("tmp"))?;
+        let path = super::pool::fd_path(&tmp).join(format!("{name}.pack"));
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("create {}: {e}", path.display()))?;
         let mut writer = Self::on_file(name, f)?;
-        writer.tmp = Some(tmp);
+        writer.local = Some(LocalWrite {
+            path: root.into(),
+            root: directory,
+            tmp,
+        });
         Ok(writer)
     }
 
@@ -148,33 +163,30 @@ impl PackWriter {
     }
 
     /// Writes the index and footer, syncs, and renames the pack into `packs/`.
-    pub fn finish(self, keys: &Keys, root: &Path) -> Res<PackInfo> {
-        let tmp = self.tmp.clone().ok_or("pack has no local path")?;
-        let (name, f, entries, bytes) = self.seal(keys)?;
-        drop(f);
-        let dst = pack_path(root, &name);
-        if let Some(d) = dst.parent() {
-            fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
-        }
-        fs::rename(&tmp, &dst).map_err(|e| format!("rename pack: {e}"))?;
-        if let Some(d) = dst.parent()
-            && let Ok(dir) = fs::File::open(d)
-        {
-            let _ = dir.sync_all();
-        }
+    pub fn finish(mut self, keys: &Keys) -> Res<PackInfo> {
+        let local = self.local.take().ok_or("pack has no local path")?;
+        let (name, file, entries, bytes) = self.seal(keys)?;
+        drop(file);
+        let packs = super::pool::child_directory(&local.root, Path::new("packs"))?;
+        let shard = super::pool::ensure_directory(&packs, Path::new(&name[..2]))?;
+        let leaf = format!("{name}.pack");
+        super::pool::rename_new(&local.tmp, Path::new(&leaf), &shard, Path::new(&leaf))?;
+        packs
+            .sync_all()
+            .map_err(|e| format!("sync packs directory: {e}"))?;
         Ok(PackInfo {
+            path: pack_path(&local.path, &name),
             name,
-            path: dst,
             entries,
             bytes,
         })
     }
 
-    pub fn abandon(self) {
-        let tmp = self.tmp.clone();
-        drop(self);
-        if let Some(tmp) = tmp {
-            let _ = fs::remove_file(tmp);
+    pub fn abandon(mut self) {
+        if let Some(local) = self.local.take() {
+            let name = format!("{}.pack", self.name);
+            drop(self);
+            let _ = fs::remove_file(super::pool::fd_path(&local.tmp).join(name));
         }
     }
 }
@@ -196,18 +208,20 @@ impl PackError {
 }
 
 /// The pack's entries and its size, from its sealed index.
+#[cfg(test)]
 pub fn read_index(path: &Path, name: &str, keys: &Keys) -> Res<(Vec<PackEntry>, u64)> {
     read_index_checked(path, name, keys).map_err(|e| e.text().to_string())
 }
 
 /// `read_index`, telling an unreadable file from a damaged one.
-pub fn read_index_checked(
+#[cfg(test)]
+fn read_index_checked(
     path: &Path,
     name: &str,
     keys: &Keys,
 ) -> Result<(Vec<PackEntry>, u64), PackError> {
     let io = |e: std::io::Error| PackError::Io(format!("pack {name}: {e}"));
-    let mut f = fs::File::open(path).map_err(io)?;
+    let mut f = open_regular(path).map_err(io)?;
     read_index_from(&mut f, name, keys)
 }
 
@@ -279,9 +293,20 @@ pub fn read_index_from(
     Ok((entries, len))
 }
 
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular pack"));
+    }
+    Ok(file)
+}
+
 pub fn read_at(path: &Path, offset: u64, len: usize) -> Res<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    let f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f = open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut buf = vec![0u8; len];
     f.read_exact_at(&mut buf, offset)
         .map_err(|e| format!("{}: {e}", path.display()))?;

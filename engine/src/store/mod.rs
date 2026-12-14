@@ -15,6 +15,7 @@
 
 pub mod crypto;
 pub mod pack;
+mod pool;
 pub mod retention;
 pub mod snapshot;
 
@@ -75,7 +76,7 @@ pub struct PackInfo {
 
 pub struct Repo {
     pub root: PathBuf,
-    pinned_root: Option<crate::repository::Pinned>,
+    volumes: Vec<pool::Volume>,
     pub cfg: Config,
     keys: Keys,
     pub index: HashMap<Id, Loc>,
@@ -183,11 +184,9 @@ impl Repo {
 
     /// Opens just the authenticated manifest reader. Chunk reads require `open`.
     pub(crate) fn open_manifests(root: &Path, master: &[u8; 32]) -> Res<Self> {
-        let cfg: Config = serde_json::from_slice(
-            &fs::read(root.join("config.json"))
-                .map_err(|e| format!("no repository at {}: {e}", root.display()))?,
-        )
-        .map_err(|e| format!("config.json: {e}"))?;
+        let cfg: Config =
+            serde_json::from_slice(&read_repository_file(root, Path::new("config.json"))?)
+                .map_err(|e| format!("config.json: {e}"))?;
         if cfg.format != FORMAT || cfg.version != VERSION {
             return Err(format!(
                 "unsupported repository {} v{}",
@@ -202,7 +201,7 @@ impl Repo {
         }
         Ok(Repo {
             root: root.to_path_buf(),
-            pinned_root: None,
+            volumes: vec![pool::Volume::direct(root)],
             cfg,
             keys,
             index: HashMap::new(),
@@ -213,37 +212,59 @@ impl Repo {
         })
     }
 
-    pub fn logical_root(&self) -> &Path {
-        self.pinned_root
-            .as_ref()
-            .map_or(self.root.as_path(), |root| root.path.as_path())
-    }
-
     fn pack_paths(&self) -> Res<Vec<PathBuf>> {
         let mut paths = Vec::new();
-        let base = self.root.join("packs");
-        for d in fs::read_dir(&base).map_err(|e| format!("{}: {e}", base.display()))? {
-            let entry = d.map_err(|e| e.to_string())?;
-            let typ = entry.file_type().map_err(|e| e.to_string())?;
-            let d = entry.path();
-            if typ.is_symlink() {
-                return Err("the repository contains a symlink in its packs directory".into());
-            }
-            if typ.is_dir() {
-                for f in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
-                    let f = f.map_err(|e| e.to_string())?;
-                    let p = f.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("pack") {
-                        if !f.file_type().map_err(|e| e.to_string())?.is_file() {
-                            return Err("the repository contains a non-file pack".into());
-                        }
-                        paths.push(p);
+        let mut names = HashSet::new();
+        for volume in self.roots() {
+            let root = pool::directory(&volume)?;
+            let packs = pool::child_directory(&root, Path::new("packs"))?;
+            let mut next = Vec::new();
+            for shard in fs::read_dir(pool::fd_path(&packs)).map_err(|e| e.to_string())? {
+                let shard = shard.map_err(|e| e.to_string())?;
+                let kind = shard.file_type().map_err(|e| e.to_string())?;
+                if kind.is_symlink() {
+                    return Err("the repository contains a symlink in its packs directory".into());
+                }
+                if !kind.is_dir() {
+                    continue;
+                }
+                let shard_name = shard.file_name();
+                let directory = pool::child_directory(&packs, Path::new(&shard_name))?;
+                for entry in fs::read_dir(pool::fd_path(&directory)).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let basename = entry.file_name();
+                    let name = Path::new(&basename);
+                    if name.extension().and_then(|e| e.to_str()) != Some("pack") {
+                        continue;
                     }
+                    if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                        return Err("the repository contains a non-file pack".into());
+                    }
+                    let id = name
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .ok_or("invalid pack name")?;
+                    if !names.insert(id.to_owned()) {
+                        return Err(format!("duplicate repository pack ID {id}"));
+                    }
+                    next.push(volume.join("packs").join(&shard_name).join(name));
                 }
             }
+            next.sort();
+            paths.extend(next);
         }
-        paths.sort();
         Ok(paths)
+    }
+
+    fn read_pack_index(
+        &self,
+        path: &Path,
+        name: &str,
+    ) -> Result<(Vec<PackEntry>, u64), pack::PackError> {
+        let mut file = self
+            .open_pack(path)
+            .map_err(|e| pack::PackError::Io(format!("pack {name}: {e}")))?;
+        pack::read_index_from(&mut file, name, &self.keys)
     }
 
     /// Loads every pack's index. A pack that fails is skipped and listed in `bad_packs`, so one
@@ -255,7 +276,7 @@ impl Repo {
             .par_iter()
             .map(|p| {
                 let name = pack_name(p);
-                let (entries, bytes) = pack::read_index_checked(p, &name, &self.keys)?;
+                let (entries, bytes) = self.read_pack_index(p, &name)?;
                 Ok(PackInfo {
                     name,
                     path: p.clone(),
@@ -264,6 +285,10 @@ impl Repo {
                 })
             })
             .collect();
+        self.index.clear();
+        self.copies.clear();
+        self.packs.clear();
+        self.bad_packs.clear();
         for (p, info) in paths.iter().zip(loaded) {
             let info = match info {
                 Ok(i) => i,
@@ -301,32 +326,39 @@ impl Repo {
     }
 
     fn reload(&mut self) -> Res<()> {
-        self.index.clear();
-        self.copies.clear();
-        self.packs.clear();
-        self.bad_packs.clear();
         self.load_packs()
     }
 
     /// Moves every damaged pack the open skipped into `quarantine/`, with a record beside it.
     /// Only GC calls this, holding the engine lock and the GC lock exclusively. Returns the names.
     pub fn quarantine_bad_packs(&mut self) -> Res<Vec<String>> {
-        let dir = self.root.join("quarantine");
         let mut moved = Vec::new();
-        for b in self.bad_packs.iter().filter(|b| b.damaged) {
-            fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-            let to = dir.join(format!("{}.pack", b.name));
-            fs::rename(&b.path, &to).map_err(|e| format!("quarantine pack {}: {e}", b.name))?;
-            let rec = serde_json::json!({"name": b.name, "from": b.path, "path": to,
-                                          "error": b.error, "time": rfc3339(unix_now())});
+        for bad in self.bad_packs.iter().filter(|b| b.damaged) {
+            let (volume, parent) = self.pack_parent(&bad.path)?;
+            let root = pool::directory(&volume.root)?;
+            let quarantined = pool::ensure_directory(&root, Path::new("quarantine"))?;
+            let tmp = pool::child_directory(&root, Path::new("tmp"))?;
+            let member = Path::new(bad.path.file_name().ok_or("pack has no name")?);
+            pool::regular(&parent, member)?;
+            let saved = format!("{}.pack", bad.name);
+            pool::rename_new(&parent, member, &quarantined, Path::new(&saved))?;
+            let rec = serde_json::json!({
+                "name": bad.name,
+                "from": volume.logical.join(self.relative(&bad.path)?),
+                "path": volume.logical.join("quarantine").join(&saved),
+                "error": bad.error, "time": rfc3339(unix_now())
+            });
             let body = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
             write_synced(
-                &dir.join(format!("{}.json", b.name)),
+                &pool::fd_path(&quarantined).join(format!("{}.json", bad.name)),
                 &body,
-                &self.root.join("tmp"),
+                &pool::fd_path(&tmp),
             )?;
-            log(&format!("store: pack {} quarantined: {}", b.name, b.error));
-            moved.push(b.name.clone());
+            log(&format!(
+                "store: pack {} quarantined: {}",
+                bad.name, bad.error
+            ));
+            moved.push(bad.name.clone());
         }
         self.bad_packs.retain(|b| !b.damaged);
         Ok(moved)
@@ -335,49 +367,57 @@ impl Repo {
     /// The records of every quarantined pack.
     pub fn quarantined(&self) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
-        if let Ok(rd) = fs::read_dir(self.root.join("quarantine")) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                    out.push(
-                        fs::read(&p)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice(&b).ok())
-                            .unwrap_or_else(|| {
-                                serde_json::json!({"name": pack_name(&p), "error": "record unreadable"})
-                            }),
-                    );
+        for volume in &self.volumes {
+            let Ok(dir) = pool::directory(&volume.root)
+                .and_then(|root| pool::child_directory(&root, Path::new("quarantine")))
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(pool::fd_path(&dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let basename = entry.file_name();
+                let name = Path::new(&basename);
+                if name.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
                 }
+                out.push(read_from_dir(&dir, name).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_else(|| serde_json::json!({"name":pack_name(name),"error":"record unreadable"})));
             }
         }
         out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         out
     }
 
-    /// Removes files in `tmp/` older than `max_age`: what interrupted writes left. Only GC calls
-    /// this, under the engine lock, so no writer is mid-file. Returns how many went.
+    /// Removes files in each volume's tmp/ older than max_age, under the engine lock.
     pub fn sweep_tmp(&self, max_age: std::time::Duration) -> u64 {
-        let Ok(rd) = fs::read_dir(self.root.join("tmp")) else {
-            return 0;
-        };
         let now = std::time::SystemTime::now();
         let mut n = 0;
-        for e in rd.flatten() {
-            let old = e
-                .metadata()
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age > max_age);
-            if old && fs::remove_file(e.path()).is_ok() {
-                n += 1;
+        for volume in &self.volumes {
+            let Ok(dir) = pool::directory(&volume.root)
+                .and_then(|root| pool::child_directory(&root, Path::new("tmp")))
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(pool::fd_path(&dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age > max_age);
+                if old && fs::remove_file(entry.path()).is_ok() {
+                    n += 1;
+                }
             }
         }
         if n > 0 {
-            log(&format!(
-                "store: {n} leftover file(s) older than a day removed from tmp/"
-            ));
+            log(&format!("store: {n} expired temporary file(s) removed"));
         }
         n
     }
@@ -452,7 +492,9 @@ impl Repo {
 
     fn read_chunk_at(&self, id: &Id, loc: &Loc) -> Res<Vec<u8>> {
         let p = &self.packs[loc.pack];
-        let sealed = pack::read_at(&p.path, loc.offset, loc.sealed_len as usize)?;
+        let (_, parent) = self.pack_parent(&p.path)?;
+        let file = pool::fd_path(&parent).join(p.path.file_name().ok_or("pack has no name")?);
+        let sealed = pack::read_at(&file, loc.offset, loc.sealed_len as usize)?;
         authenticate_chunk(&self.keys, id, loc.plain_len, &sealed)
             .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))
     }
@@ -465,7 +507,9 @@ impl Repo {
 
     fn read_frame_at(&self, id: &Id, loc: &Loc) -> Res<(Vec<u8>, u32)> {
         let p = &self.packs[loc.pack];
-        let sealed = pack::read_at(&p.path, loc.offset, loc.sealed_len as usize)?;
+        let (_, parent) = self.pack_parent(&p.path)?;
+        let file = pool::fd_path(&parent).join(p.path.file_name().ok_or("pack has no name")?);
+        let sealed = pack::read_at(&file, loc.offset, loc.sealed_len as usize)?;
         let z = self
             .keys
             .open(&sealed, id)
@@ -481,13 +525,14 @@ impl Repo {
         }
     }
 
-    fn snapshot_path(&self, name: &str) -> PathBuf {
-        self.root.join("snapshots").join(format!("{name}.snap"))
+    fn snapshot_dir(&self) -> Res<fs::File> {
+        pool::child_directory(&pool::directory(&self.root)?, Path::new("snapshots"))
     }
 
     pub fn list_snapshots(&self) -> Res<Vec<String>> {
         let mut v = Vec::new();
-        for e in fs::read_dir(self.root.join("snapshots")).map_err(|e| e.to_string())? {
+        let dir = self.snapshot_dir()?;
+        for e in fs::read_dir(pool::fd_path(&dir)).map_err(|e| e.to_string())? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.extension().and_then(|e| e.to_str()) == Some("snap")
                 && let Some(s) = p.file_stem().and_then(|s| s.to_str())
@@ -500,8 +545,8 @@ impl Repo {
     }
 
     pub fn load_snapshot(&self, name: &str) -> Res<Snapshot> {
-        let sealed =
-            fs::read(self.snapshot_path(name)).map_err(|e| format!("snapshot {name}: {e}"))?;
+        let sealed = read_from_dir(&self.snapshot_dir()?, Path::new(&format!("{name}.snap")))
+            .map_err(|e| format!("snapshot {name}: {e}"))?;
         let plain = self
             .keys
             .open_compressed(&sealed, &snapshot::aad(name), 1 << 30)
@@ -515,11 +560,21 @@ impl Repo {
             .keys
             .seal_compressed(&s.encode()?, &snapshot::aad(&name), ZSTD_LEVEL)?;
         self.space.require(&self.root, sealed.len() as u64, 0)?;
-        write_synced(&self.snapshot_path(&name), &sealed, &self.root.join("tmp"))
+        let dir = self.snapshot_dir()?;
+        let tmp = pool::child_directory(&pool::directory(&self.root)?, Path::new("tmp"))?;
+        write_synced(
+            &pool::fd_path(&dir).join(format!("{name}.snap")),
+            &sealed,
+            &pool::fd_path(&tmp),
+        )
     }
 
     pub fn delete_snapshot(&self, name: &str) -> Res<()> {
-        fs::remove_file(self.snapshot_path(name)).map_err(|e| format!("delete {name}: {e}"))
+        let filename = format!("{name}.snap");
+        let dir = self.snapshot_dir()?;
+        pool::regular(&dir, Path::new(&filename))?;
+        fs::remove_file(pool::fd_path(&dir).join(filename))
+            .map_err(|e| format!("delete {name}: {e}"))
     }
 
     /// Streams one file of a snapshot to `out`, every chunk authenticated and re-hashed.
@@ -551,9 +606,9 @@ impl Repo {
             .map(|p| {
                 let mut errs = Vec::new();
                 let mut bytes = 0u64;
-                let open = || -> std::io::Result<_> {
-                    let file = fs::File::open(&p.path)?;
-                    let size = file.metadata()?.len();
+                let open = || -> Res<_> {
+                    let file = self.open_pack(&p.path)?;
+                    let size = file.metadata().map_err(|e| e.to_string())?.len();
                     Ok((file, size))
                 };
                 let (file, size) = match open() {
@@ -659,9 +714,9 @@ impl Repo {
         match self.pack_paths() {
             Ok(paths) => {
                 for p in paths.iter().filter(|p| !known.contains(p.as_path())) {
-                    match pack::read_index(p, &pack_name(p), &self.keys) {
+                    match self.read_pack_index(p, &pack_name(p)) {
                         Ok((entries, _)) => ids.extend(entries.iter().map(|e| e.id)),
-                        Err(e) => errors.push(e),
+                        Err(e) => errors.push(e.text().into()),
                     }
                 }
             }
@@ -695,6 +750,7 @@ impl Repo {
     /// rewrite is reclaimed. That copy must read back whole (`settle_copies`): GC never deletes
     /// the last copy of a live chunk that reads.
     pub fn gc_pinned(&mut self, mounted: &[String]) -> Res<GcReport> {
+        self.check_pack_layout()?;
         let mut report = GcReport {
             tmp_swept: self.sweep_tmp(TMP_MAX_AGE),
             ..GcReport::default()
@@ -777,7 +833,7 @@ impl Repo {
         // Fully dead packs first: this frees space and writes nothing.
         for pi in dead {
             let p = &self.packs[pi];
-            match fs::remove_file(&p.path) {
+            match self.unlink_pack(p) {
                 Ok(()) => {
                     report.bytes_freed += p.bytes;
                     report.packs_deleted += 1;
@@ -863,11 +919,7 @@ impl Repo {
                 return;
             }
             if w.is_none() {
-                if let Err(e) = self.space.require(&self.root, target.saturating_mul(2), 0) {
-                    report.compaction_skipped = Some(e);
-                    break;
-                }
-                match PackWriter::create(&self.root) {
+                match self.create_pack(target.saturating_mul(2), false) {
                     Ok(x) => w = Some(x),
                     Err(e) => {
                         report.compaction_skipped = Some(e);
@@ -919,7 +971,7 @@ impl Repo {
         if writer.count() == 0 {
             writer.abandon();
         } else {
-            match writer.finish(&self.keys, &self.root) {
+            match writer.finish(&self.keys) {
                 Ok(_) => report.packs_written += 1,
                 Err(e) => {
                     report.compaction_skipped = Some(format!("writing a compacted pack: {e}"));
@@ -930,7 +982,7 @@ impl Repo {
         }
         for pi in group.drain(..) {
             let p = &self.packs[pi];
-            match fs::remove_file(&p.path) {
+            match self.unlink_pack(p) {
                 Ok(()) => {
                     report.bytes_freed += p.bytes;
                     report.packs_deleted += 1;
@@ -1167,10 +1219,7 @@ impl Writer<'_> {
     ) -> Res<()> {
         for (id, plain_len, s) in sealed {
             if self.open.is_none() {
-                let r = &self.repo;
-                r.space
-                    .require(&r.root, r.cfg.pack_target, r.space.ingest_floor)?;
-                self.open = Some(PackWriter::create(&self.repo.root)?);
+                self.open = Some(self.repo.create_pack(self.repo.cfg.pack_target, true)?);
             }
             let w = self.open.as_mut().expect("open pack");
             w.append(id, plain_len, &s)?;
@@ -1191,7 +1240,7 @@ impl Writer<'_> {
                 w.abandon();
                 return Ok(());
             }
-            let done = w.finish(&self.repo.keys, &self.repo.root)?;
+            let done = w.finish(&self.repo.keys)?;
             let i = self.repo.packs.len();
             for e in &done.entries {
                 self.repo.index.entry(e.id).or_insert(Loc {
@@ -1240,16 +1289,19 @@ impl Writer<'_> {
 /// The production repository with the key from `/etc/airgap-engine/store.key`.
 pub fn open_default() -> Res<Repo> {
     let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
-    let root = crate::repository::pin_active()?;
-    let mut r = Repo::open(&root.io_path(), &key)?;
-    r.space.label = if root.path == Path::new(crate::repository::DEFAULT_ROOT) {
-        crate::space::STORE.label.to_string()
-    } else {
-        format!("store disk {}", root.path.display())
-    };
-    r.pinned_root = Some(root);
-    r.space.ingest_floor = crate::space::STORE.floor;
-    Ok(r)
+    Repo::open_active(&key)
+}
+
+fn read_from_dir(dir: &fs::File, path: &Path) -> Res<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pool::regular(dir, path)?
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn read_repository_file(root: &Path, file: &Path) -> Res<Vec<u8>> {
+    read_from_dir(&pool::directory(root)?, file)
 }
 
 /// Writes through a file in `tmp`, syncs it, renames it into place and syncs the directory.

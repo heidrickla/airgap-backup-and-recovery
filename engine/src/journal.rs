@@ -164,6 +164,9 @@ pub fn allowed(r: &Resource) -> Res<()> {
         }
         Resource::StoreTmp { dir, .. } => {
             Path::new(dir) == crate::repository::configured_path()?.join("tmp")
+                || crate::repository::pin_all()?
+                    .iter()
+                    .any(|volume| store_tmp_matches(&volume.path, dir))
         }
         Resource::LocalPath { path } => path
             .strip_prefix(SEED_DIR_PREFIX)
@@ -1058,6 +1061,10 @@ impl GovcRemover {
     }
 }
 
+fn store_tmp_matches(root: &Path, dir: &str) -> bool {
+    root.join("tmp") == Path::new(dir)
+}
+
 /// Deletes the regular files in `dir` modified at or after `since` (a dead writer's packs).
 pub fn remove_tmp_files(dir: &Path, since: u64) -> Removal {
     let rd = match fs::read_dir(dir) {
@@ -1166,16 +1173,13 @@ impl Remover for GovcRemover {
                     )))
                 }
                 Resource::StoreTmp { dir, since } => {
-                    let root = crate::repository::pin_active()?;
-                    if root.path.join("tmp") != Path::new(dir) {
-                        return Err("the journaled store is no longer selected".into());
-                    }
-                    if root.mount_id.is_some() {
-                        let tmp = root.directory("tmp")?;
-                        Ok(remove_tmp_files(&tmp.io_path(), *since))
-                    } else {
-                        Ok(remove_tmp_files(Path::new(dir), *since))
-                    }
+                    let pool = crate::repository::pin_all()?;
+                    let volume = pool
+                        .iter()
+                        .find(|volume| store_tmp_matches(&volume.path, dir))
+                        .ok_or("the journaled repository volume is no longer selected")?;
+                    let tmp = volume.directory("tmp")?;
+                    Ok(remove_tmp_files(&tmp.io_path(), *since))
                 }
                 Resource::LocalPath { path } => {
                     let p = Path::new(path);

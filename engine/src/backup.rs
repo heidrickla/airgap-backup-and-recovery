@@ -170,11 +170,16 @@ fn run_locked(
 ) -> Res<bool> {
     // Packs being written live in the store's tmp/ until they are renamed into place.
     let mut repo = crate::store::open_default()?;
-    let tmp = Resource::StoreTmp {
-        dir: repo.logical_root().join("tmp").display().to_string(),
-        since: started,
-    };
-    journal::acquire(tmp.clone())?;
+    let temporary: Vec<_> = repo
+        .temporary_directories()
+        .map(|dir| Resource::StoreTmp {
+            dir: dir.display().to_string(),
+            since: started,
+        })
+        .collect();
+    for resource in &temporary {
+        journal::acquire(resource.clone())?;
+    }
     let g = Govc::from_creds()?;
     // The inventory always covers the default list, so a run of a few VMs keeps the others' rows.
     let mut listed = crate::paths::default_vms()?;
@@ -299,7 +304,9 @@ fn run_locked(
         log(&format!("vCenter inventory not re-read after the run: {e}"));
     }
     let pruned = apply_retention(&mut repo);
-    journal::release(&tmp, "every writer finished");
+    for resource in &temporary {
+        journal::release(resource, "every writer finished");
+    }
     // Anything this run still holds (a removal that failed earlier) gets one more try.
     job.sweep();
     let mut cleanup_errors: Vec<String> = results
@@ -806,9 +813,7 @@ fn backup_vm(
 ) -> Res<(String, IngestStats, f64)> {
     // A full store disk fails every transport the same way: refused here, and never retried
     // through the full-clone fallback.
-    repo.space
-        .require(&repo.root, repo.cfg.pack_target, repo.space.ingest_floor)
-        .map_err(|e| exec::tag(LOCAL, e))?;
+    repo.preflight_pack().map_err(|e| exec::tag(LOCAL, e))?;
     if o.transport != Transport::Clone {
         match backup_vadp(g, repo, vm, run, plan, o, proxies) {
             Ok(r) => return Ok(r),
