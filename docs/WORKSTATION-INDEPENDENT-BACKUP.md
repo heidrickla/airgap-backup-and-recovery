@@ -6,6 +6,8 @@ The console requires a current, idle report that advertises support. The worksta
 
 An independent request reserves both its request ID and its baseline on persistent workstation storage. A lost acknowledgment, repeated button click or restarted instance cannot launch another independent backup after the same point. If a run leaves a saved checkpoint, start the regular backup or let its timer run. The regular writer resumes the saved mode. If the first request left no checkpoint, a regular backup can commit a newer point for a fresh independent request.
 
+To keep an existing capture longer without rereading its source, choose [Roll up](SYNTHETIC-FULLS.md#choose-an-operation) instead.
+
 ## Provision an existing workstation
 
 1. Upgrade the backup server's console and report receiver first. Upgrade the workstation's forced-command receiver and progress reporter to the same release. Keep the existing restricted SSH key and report identity.

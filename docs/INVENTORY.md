@@ -149,7 +149,9 @@ Add the short host ID and label to `/etc/airgap-console/console.json` on the bac
 
 On the workstation, periodically run `airgap-console backup-progress observe airgap-engine-tree-backup.service`. Deliver its output through a site-managed authenticated channel to `airgap-console backup-progress receive /var/lib/airgap-backup-progress/workstation-a/status.json` on the backup server. Allow the receiving account to write only its source directory. Add the resulting `report-workstation-a` connection under `Physical server or workstation` in `Inventory`.
 
-To submit backups, scrubs, and restores from the Console, add a separate control alias for that host under `console.workstation_controls` in `/etc/airgap/site.json`.
+For the current receiver, use `backup-progress observe-rollup` to include [verified map and retention evidence](SYNTHETIC-FULLS.md#upgrade-an-existing-workstation). Upgrade the server first.
+
+To submit backups, scrubs, roll-ups and restores from the Console, add a separate control alias for that host under `console.workstation_controls` in `/etc/airgap/site.json`.
 
 ```json
 {

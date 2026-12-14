@@ -53,6 +53,7 @@ Import vCenter, standalone ESXi, Proxmox VE, Hyper-V, Docker and individual serv
 - [Jobs](docs/INVENTORY.md#schedule-and-run-a-backup-job) keep running when a member is offline. A returning system can catch up inside the backup window.
 - [Back up](docs/INVENTORY.md#vm-snapshot-consistency) lets you enable changed block tracking (CBT) and see whether the VM was powered off, quiesced or crash-consistent. [Storage snapshots](docs/INVENTORY.md#native-storage-sources) cover Ceph RBD, CephFS, thin LVM and ZFS.
 - [Workstations](docs/INVENTORY.md#workstation) resume encrypted ZFS backups from checkpoints. Track throughput and estimated finish time on desktop or mobile.
+- [Synthetic fulls](docs/SYNTHETIC-FULLS.md) in the source build let you roll up a VM or workstation recovery point without reading the source again. See shared storage and verified retention for the original capture.
 - [Storage](docs/INVENTORY.md#primary-storage-and-archive-copies) supports local disks, NFS, SMB and Backblaze B2 with a working copy. Schedule B2 or Azure Blob Archive copies independently.
 - [B2 archive](docs/INVENTORY.md#review-old-backups-in-b2) flags systems missing from inventory and exports a review without deleting data.
 - [Restore](docs/INVENTORY.md#find-a-system-and-recover-a-point) opens the exact point you choose. Browse guest files, verify a snapshot, boot in isolation or export to KVM.
