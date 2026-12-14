@@ -424,9 +424,11 @@ function ivRecoveryButtons(r,p,latest=false) {
     const blocked=workstationRollupUnavailable(r.src,p.run);
     return restore+`<button type="button" class="g" data-iv="tree-rollup"${blocked?' disabled aria-describedby="iv-rollup-unavailable"':""}>Roll up</button>`;
   }
+  const rollup=p.kind==="engine" && !latest ? engineRollupActionLabel(p.raw,D?.now) : "";
   return `<button data-iv="recover">${latest?"Latest recovery options":"Recovery options"}</button>`+
     (p.kind==="engine"?`<button class="g" data-iv="verify">${latest?"Verify latest point":"Verify"}</button>
-      <button class="g" data-iv="files">${latest?"Browse latest point":"Browse files"}</button>`:"");
+      <button class="g" data-iv="files">${latest?"Browse latest point":"Browse files"}</button>`:"")+
+    (rollup ? `<button type="button" class="g" data-iv="engine-rollup">${esc(rollup)}</button>` : "");
 }
 
 function ivRecovery() {
@@ -436,10 +438,11 @@ function ivRecovery() {
   $("iv-point").value=IV.point;
   $("iv-recover").innerHTML=ivRecoveryButtons(r,p);
   const unavailable=p.kind==="tree" && workstationRollupUnavailable(r.src,p.run);
+  const vmRollup=p.kind==="engine" ? engineRollupFacts(p.raw,D?.now) : [];
   $("iv-point-info").innerHTML=p.kind==="tree" ? (
     ivFacts([["Run",p.run],...workstationRollupFacts(p)])+
     (unavailable ? `<p id="iv-rollup-unavailable">${esc(unavailable)}</p>` : "")
-  ) : "";
+  ) : vmRollup.length ? `<div class="vm-rollup-facts">${ivFacts(vmRollup)}</div>` : "";
 }
 
 function ivPreferredRow(rows) {
@@ -597,19 +600,11 @@ function workstationFullReady(source,after) {
     typeof after === "string" && /^\d{8}-\d{6}-[0-9a-f]{8}$/.test(after) && status.full_after === after);
 }
 
-const WORKSTATION_ROLLUP_DAYS=[30,90,365];
-const workstationUtc=new Intl.DateTimeFormat("en-US",{
-  timeZone:"UTC",year:"numeric",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23",timeZoneName:"short"
-});
-const workstationRollupDate=seconds=>workstationUtc.format(seconds*1000);
+const workstationRollupDate=retentionDate;
 
 function workstationRunTime(run) {
-  const match=/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-[0-9a-f]{8}$/.exec(run);
-  if (!match) return null;
-  const [,year,month,day,hour,minute,second]=match;
-  const iso=`${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
-  const date=new Date(iso);
-  return Number.isFinite(date.getTime()) && date.toISOString()===iso ? date.getTime()/1000 : null;
+  const match=/^(\d{8}-\d{6})-[0-9a-f]{8}$/.exec(run);
+  return match ? backupCaptureTime(match[1]) : null;
 }
 
 function workstationRollupFacts(point) {
@@ -633,10 +628,7 @@ function workstationRollupFacts(point) {
 }
 
 function workstationRollupOptions(run) {
-  const capture=workstationRunTime(run);
-  const now=D?.now;
-  if (capture===null || !Number.isFinite(now)) return [];
-  return WORKSTATION_ROLLUP_DAYS.map(days=>({days,until:capture+days*DAY})).filter(option=>option.until>now);
+  return retentionOptions(workstationRunTime(run),D?.now);
 }
 
 function workstationRollupUnavailable(source,run,days) {
@@ -1022,6 +1014,7 @@ $("v-inventory").addEventListener("click",ev=>{
       act(action,"Run backup job",`Rescan ${s.label} and request the configured job for ${o.name} once. Check the job history for its result.`,null,{ok:"Run job"});
   }
   if(iv.startsWith("tree-")) return workstationAction(s,iv.slice(5),point);
+  if(iv==="engine-rollup" && point?.kind==="engine") return engineRollupDialog(point.key);
   if(iv==="native-recover" && point) return ivNativeRecovery(r.history.filter(p=>p.kind==="native"),point.key);
   if(iv==="recover" || iv==="files") {
     if(!point) return;

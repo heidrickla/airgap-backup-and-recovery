@@ -15,6 +15,26 @@ const fmtDay = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, weekday: "short"
 const fmtHM = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
 const when = (t) => (t ? fmt.format(new Date(t * 1000)) : "never");
 const gb = (b) => (b == null ? "size unknown" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " kB");
+const retentionUtc = new Intl.DateTimeFormat("en-US", {
+  timeZone: "UTC", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short"
+});
+const retentionDate = (seconds) => retentionUtc.format(seconds * 1000);
+const ROLLUP_DAYS = [30, 90, 365];
+
+function backupCaptureTime(run) {
+  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(run);
+  if (!match) return null;
+  const [,year,month,day,hour,minute,second] = match;
+  const iso = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) && date.toISOString() === iso ? date.getTime()/1000 : null;
+}
+
+function retentionOptions(capture, now) {
+  if (capture === null || !Number.isFinite(now)) return [];
+  return ROLLUP_DAYS.map(days=>({days,until:capture+days*DAY})).filter(option=>option.until>now);
+}
+
 const ratio = (r) => (r ? r.toFixed(1) + ":1" : "n/a");
 function ago(t, now) {
   const s = now - t;
@@ -97,6 +117,9 @@ async function act(action, title, body, expect, labels) {
     } else if (expect && kind !== "destination" && kind !== "protection") {
       action.confirm = typed;
     }
+    if (kind === "engine-rollup" && !engineRollupOptions(currentEnginePoint(action.snapshot),D?.now).some(o=>o.days===action.days)) {
+      throw new Error("The recovery point or retention options changed. Review the point again.");
+    }
     if (kind === "destination" && task.revision !== D?.destinations?.revision) {
       throw new Error("Storage settings changed. Review the current settings before continuing.");
     }
@@ -104,6 +127,7 @@ async function act(action, title, body, expect, labels) {
     if (kind === "protection") jobConfirmCurrent(task);
     const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
     toast(r.approval_required ? "Sent for second approval. Open Configuration to review." :
+      kind === "engine-rollup" ? "Roll-up request queued. Check this point for verified local and offsite retention." :
       rollup ? "Roll-up request queued. Verification is pending." : "Started: " + r.summary);
     OPEN.add("act:" + r.id);
     load();
@@ -623,6 +647,81 @@ const sz = (b) => (b < 1e3 ? b + " B" : gb(b));
 const enginePoints = (d) => ((d.engine && d.engine.points) || []).filter((p) => p.in_store);
 const newestPointFirst = (a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? "");
 
+function currentEnginePoint(snapshot) {
+  const matches = D ? enginePoints(D).filter(p=>p.snapshot===snapshot) : [];
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function engineRollupProof(point) {
+  return point?.in_store && !point.media && !point.workstation ? point.rollup : null;
+}
+
+function engineRollupOptions(point, now) {
+  const proof = engineRollupProof(point);
+  if (!["eligible","active","expired"].includes(proof?.status) || !point.snapshot?.startsWith(point.run+"_")) return [];
+  const capture = backupCaptureTime(point.run);
+  return capture > now ? [] : retentionOptions(capture,now);
+}
+
+function engineRollupActionLabel(point, now) {
+  if (!engineRollupProof(point)) return "";
+  return engineRollupOptions(point,now).length ? "Roll up" : "Roll-up status";
+}
+
+function engineRollupFacts(point, now) {
+  const proof = engineRollupProof(point);
+  if (!proof) return [];
+  const stamp = value=>Number.isFinite(value) && value>0 ? retentionDate(value) : "";
+  const expires = stamp(proof.until ?? proof.requested_until);
+  const term = Number.isFinite(proof.days) ? ` · ${proof.days} days from capture` : "";
+  const local = {
+    eligible:"No local hold reported",
+    active:expires ? `Locked through ${expires}${term}` : "Unknown expiration",
+    expired:expires ? `Expired ${expires}${term}` : "Expired"
+  }[proof.status] || "Unknown";
+  const offsite = stamp(proof.offsite_until);
+  const pending = proof.status==="active" && (!offsite || proof.offsite_until<proof.until);
+  const remote = offsite ? `${proof.offsite_until>now?"Locked through":"Expired"} ${offsite}` : "Unverified";
+  const cbt = point.transport?.startsWith("vadp: cbt");
+  const inheritance = proof.inherited_bytes ?? (cbt ? proof.original_cbt_reused_bytes : null);
+  const verified = stamp(proof.verified_at);
+  return [
+    ["Local roll-up",local],
+    ["Offsite Object Lock",remote+(pending ? ". Recheck after the next production mirror." : "")],
+    ["Original CBT reuse",inheritance==null ? (cbt ? "Unreported" : null) : gb(inheritance)],
+    ["Shared with older VM points",proof.logical_bytes_shared_with_older_vm_points==null ?
+      (proof.verified_at ? "Unreported" : null) : gb(proof.logical_bytes_shared_with_older_vm_points)],
+    ["Local verification",verified ? `${verified} · ${proof.verification_scope || "Scope unreported"}` : null]
+  ];
+}
+
+function engineRollupDialog(snapshot) {
+  const point = currentEnginePoint(snapshot);
+  const facts = engineRollupFacts(point,D?.now);
+  if (!facts.length) return toast("This VMware recovery point is no longer available for roll-up.",true);
+  const options = engineRollupOptions(point,D.now);
+  const title = "Roll up recovery point for "+point.vm;
+  const explanation = "Airgap holds the full map in the local repository. The next successful production Object Lock mirror extends retention for the required packs, config, and manifest.";
+  const warning = "Longer existing locks stay in effect. Offsite lock extensions are irreversible until expiry and may increase storage costs.";
+  const captured = backupCaptureTime(point.run);
+  const details = `<div class="vm-rollup-facts">${ivFacts([
+    ["Snapshot",snapshot],["Original capture",captured===null ? null : retentionDate(captured)],...facts
+  ])}</div>`;
+  if (!options.length) return irDialog("Roll-up status for "+point.vm,details);
+  irDialog(title,details+
+    irField("vm-rollup-days","Retention from original capture",options.map(({days,until})=>[days,`${days} days · ${retentionDate(until)}`]))+
+    `<p>${explanation} ${warning}</p>`,
+    "Review roll-up",()=>{
+      const days = Number($("vm-rollup-days").value);
+      const selected = engineRollupOptions(currentEnginePoint(snapshot),D?.now).find(option=>option.days===days);
+      if (!selected) throw new Error("The recovery point or retention options changed. Review the point again.");
+      return ()=>act({kind:"engine-rollup",snapshot,days},title,
+        `Keep ${snapshot} for ${days} days from capture, through ${retentionDate(selected.until)}. ${explanation} ${warning}`,
+        snapshot,{ok:"Queue roll-up"});
+    });
+  $("vm-rollup-days").focus();
+}
+
 const LEGACY_UNQUIESCED = ["Not quiesced", "a", "Guest writes were not quiesced. This point does not record the VM power or VMware Tools state."];
 const POINT_CONSISTENCY = new Map([
   ["powered-off", ["Powered off", "t", "The VM was powered off when this snapshot was taken."]],
@@ -685,8 +784,10 @@ function enginePointRows(p, name = "") {
     return `<tr class="ptmain" data-snap="${esc(p.snapshot)}" data-menu-row="${esc(p.snapshot)}"><td><div class="row-menu-cell">${menu}${name}</div></td><td></td><td>${esc(iso(p.time))}</td><td colspan="6">${esc(p.transport || "Disk or file snapshot")} · ${esc(gb(p.stored_bytes))} stored</td></tr>`;
   }
   const boot=`<button class="g" data-eng="boot" data-vm="${esc(p.vm)}" data-snap="${esc(p.snapshot)}">Boot check</button>`;
+  const rollup = engineRollupActionLabel(p,D?.now);
   const actions=`<button class="g" data-eng="verify" data-snap="${esc(p.snapshot)}">Verify</button>
     <button class="g" data-eng="browse" data-snap="${esc(p.snapshot)}">Browse files</button>${boot}
+    ${rollup ? `<button class="g" data-eng="rollup" data-snap="${esc(p.snapshot)}">${esc(rollup)}</button>` : ""}
     <button class="d" data-pt="${esc(JSON.stringify({ snapshot: p.snapshot }))}" title="Open this snapshot on the Restore page">Restore</button>`;
   const menu=rowActionMenu(`Actions for ${p.vm} recovery point ${p.snapshot}`,actions);
   const tagOk = (v) => (v === "pass" ? "t" : v === "fail" ? "x" : "g");
@@ -988,6 +1089,7 @@ async function runAndWait(action, {active, onStart, location="Archive activity"}
 
 function engineClick(t) {
   const s = t.dataset.snap, vm = t.dataset.vm;
+  if (t.dataset.eng === "rollup") return engineRollupDialog(s);
   if (t.dataset.eng === "verify") act({ kind: "engine-verify", snapshot: s }, "Verify engine snapshot", `Restore every file of ${s} to a hash and compare it with the hash recorded when it was read; every chunk is authenticated and re-hashed. About a minute per 40 GB.`);
   else if (t.dataset.eng === "browse") {
     if (!currentSource(D,s)) return toast("This snapshot is no longer available.",true);

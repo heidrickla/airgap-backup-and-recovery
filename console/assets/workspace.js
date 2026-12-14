@@ -480,6 +480,8 @@ function actionsFor(d, kind, p) {
   } else if (kind === "engine") {
     const inst = instantOf(d, r.vm);
     const busy = instantBusy(d, r.vm);
+    const rollup = engineRollupActionLabel(r,d.now);
+    const rollupBody = rollup ? `<div class="actx vm-rollup-facts">${ivFacts(engineRollupFacts(r,d.now))}${btn("rollup",rollup,"g")}</div>` : "";
     const instBody = inst
       ? actx("Instant recovery", instantDescription(inst), inst.run===r.run ? instantButtons(d,r.vm) : '<p class="calm">Open that run in Engine to manage its recovery.</p>')
       : actx("Instant recovery", `Run ${r.vm} straight from this snapshot in about half a minute, isolated, while the backup stays read-only. Keep it afterwards to move it onto a host datastore while it runs.`, `<button data-inst="start" data-vm="${esc(r.vm)}" data-snap="${esc(r.snapshot)}"${busy ? " disabled" : ""}>Run from backup</button>`);
@@ -487,7 +489,7 @@ function actionsFor(d, kind, p) {
       actx("Verify", "Restore every file of the snapshot to a hash and compare it with the hash recorded when it was read. About a minute per 40 GB. Changes nothing.", btn("everify", "Verify snapshot", "g")) +
       actx("Boot check", `Test ${r.snapshot} on the isolated network. Check for a VMware Tools heartbeat, then remove the temporary VM.`, btn("boot", "Boot check", "")) +
       actx("Single files", "Mount this snapshot read-only and browse its guest file system.", `<button data-ra="files">Browse files</button>`) +
-      instBody + snapshotTools(r) +
+      rollupBody + instBody + snapshotTools(r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
   } else if (kind === "files") {
     const note=r.stage
@@ -558,6 +560,7 @@ function restoreAction(a) {
   const r = p.raw;
   if (a === "verify" || a === "stage" || a === "deploy") return vmActions(r.vm, r.point)[a]();
   if (a === "everify") return engineClick({ dataset: { eng: "verify", snap: r.snapshot } });
+  if (a === "rollup" && W.kind==="engine") return engineRollupDialog(r.snapshot);
   if(a==="tree")return workstationAction(r.source,"restore",r.point);
   if (a === "erestore") return act({ kind: "engine-restore", snapshot: r.snapshot }, "Restore to ESXi", `Restore ${r.snapshot} as a new VM ${r.vm}-restored-<time>: powered off, its network card on airgap-isolated, beside the original, which is not touched. Every disk is read back against the snapshot.`, null, { ok: "Restore", no: "Cancel" });
   if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm, snap:r.snapshot } });

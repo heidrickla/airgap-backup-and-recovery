@@ -1,5 +1,5 @@
-// Verify the point the operator actually chose. No restore or boot request leaves the browser.
-export async function testRestoreUx({evaluate,check,expect,s,posted}) {
+// Verify the point the operator actually chose with fixture-only requests.
+export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
   const before=posted.length;
   const js=fn=>evaluate("("+fn.toString()+")()");
   await check("Overview opens points for exactly one VM. A refresh cannot retarget a selection or its log",async()=>{
@@ -133,4 +133,139 @@ export async function testRestoreUx({evaluate,check,expect,s,posted}) {
       expect(Object.values(state).every(Boolean) && posted.length===before,JSON.stringify(state));
     } finally { await s("Emulation.clearDeviceMetricsOverride"); }
   });
+
+  const old="20261001-013500_Netbox";
+  const recent="20261116-010000_Netbox";
+  const legacy="20261114-010000_Netbox";
+  const unknown="20261115-010000_Netbox";
+  const fixture=()=>evaluate(`(()=>{
+    const vm="Netbox";
+    const pt=(snapshot,time,rollup,extra={})=>({
+      vm,run:snapshot.split("_")[0],snapshot,time,in_store:true,disks:["disk0"],rollup,...extra
+    });
+    const utc=iso=>Date.parse(iso)/1000;
+    D=structuredClone(D);
+    D.engine.points=[
+      pt(${JSON.stringify(recent)},D.now-100,{status:"eligible",original_cbt_reused_bytes:8_000_000}),
+      pt(${JSON.stringify(old)},D.now-200,{
+        status:"active",days:90,until:utc("2026-12-30T01:35:00Z"),offsite_until:utc("2026-12-01T01:30:00Z"),
+        verified_at:D.now-300,verification_scope:"manifest and pack indexes",
+        original_cbt_reused_bytes:2_000_000, logical_bytes_shared_with_older_vm_points:3_000_000
+      },{transport:"vadp: cbt + snapshot + nbdssl"}),
+      pt(${JSON.stringify(unknown)},D.now-300,{status:"unknown"}),
+      pt(${JSON.stringify(legacy)},D.now-400,undefined),
+      pt("20261001-013500_volume",D.now-500,{status:"eligible"},{vm:"volume",media:true})
+    ];
+    D.actions=[];
+  })()`);
+
+  await check("Engine history offers roll-up for the exact stored VMware point and status for unknown holds",async()=>{
+    const start=posted.length;
+    try {
+      await fixture();
+      const first=await evaluate(`(()=>{
+        go("home","engine");
+        renderEnginePoints(D);
+        const table=$("eng-points");
+        const toggle=table.querySelector('[data-point-system="vm:Netbox"]');
+        if (toggle.getAttribute("aria-expanded")==="false") toggle.click();
+        const row=snapshot=>table.querySelector('[data-snap="'+snapshot+'"]');
+        const item=r=>r.querySelector("template[data-row-menu-items]").content.querySelector('[data-eng="rollup"]');
+        const old=row(${JSON.stringify(old)});
+        const unknown=row(${JSON.stringify(unknown)});
+        const noLegacy=!item(row(${JSON.stringify(legacy)}));
+        const noMedia=!item(row("20261001-013500_volume"));
+        const oldAction=item(old).textContent;
+        const statusAction=item(unknown).textContent;
+        old.querySelector("[data-menu-trigger]").click();
+        old.querySelector('[data-row-menu] [data-eng="rollup"]').click();
+        const form=$("ir-dialog").innerText;
+        const options=[...$("vm-rollup-days").options].map(o=>o.value);
+        $("ir-cancel").click();
+        unknown.querySelector("[data-menu-trigger]").click();
+        unknown.querySelector('[data-row-menu] [data-eng="rollup"]').click();
+        const status=$("ir-dialog").innerText;
+        const readOnly=$("ir-ok").hidden && !$("vm-rollup-days");
+        return {noLegacy,noMedia,oldAction,statusAction,form,options,status,readOnly};
+      })()`);
+      expect(first.noLegacy && first.noMedia && first.oldAction==="Roll up" && first.statusAction==="Roll-up status" &&
+        first.form.includes(old) && !first.form.includes(recent) && first.form.includes("Dec 30, 2026") &&
+        first.form.includes("Dec 1, 2026") && first.form.includes("Recheck after the next production mirror") &&
+        first.form.includes("Original capture") && first.form.includes("Oct 1, 2026") &&
+        first.form.includes("2.0 MB") && first.form.includes("3.0 MB") && first.form.includes("manifest and pack indexes") &&
+        JSON.stringify(first.options)===JSON.stringify(["90","365"]) && first.status.includes("Unknown") &&
+        first.readOnly && posted.length===start,JSON.stringify(first));
+    } finally {
+      await evaluate('if ($("ir-dialog").open) $("ir-dialog").close(); load().then(()=>go("home","summary"))');
+    }
+  });
+
+  for (const [surface,width] of [["Restore",1400],["Inventory",390]]) {
+    await check(`${surface} rolls up only the selected VMware point at ${width}px`,async()=>{
+      const start=posted.length;
+      await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+      await s("Emulation.setTouchEmulationEnabled",{enabled:width===390});
+      try {
+        await fixture();
+        const pickPoint=async()=>evaluate(`(()=>{
+          const surface=${JSON.stringify(surface)};
+          const selected=${JSON.stringify(old)};
+          const inventory=surface==="Inventory";
+          if (inventory) {
+            go("inventory");
+            const source=D.infrastructure.sources.find(s=>s.primary);
+            ivNavigate(source.id);
+            const vm=IV.rows.find(row=>row.src.id===source.id && row.obj.engine_vm==="Netbox");
+            $("iv-list").querySelector('[data-row="'+CSS.escape(vm.key)+'"]').click();
+            const picker=$("iv-point");
+            picker.value=selected;
+            picker.dispatchEvent(new Event("change",{bubbles:true}));
+          } else {
+            pick("engine",selected,"Netbox");
+            go("restore");
+          }
+          const root=$(inventory?"iv-detail":"rs-act");
+          const button=root.querySelector(inventory?'[data-iv="engine-rollup"]':'[data-ra="rollup"]');
+          const state={height:button.getBoundingClientRect().height,proof:root.querySelector(".vm-rollup-facts").textContent};
+          button.click();
+          const modal=$("ir-dialog");
+          const fits=modal.scrollWidth<=modal.clientWidth && modal.getBoundingClientRect().width<=innerWidth;
+          const options=[...$("vm-rollup-days").options].map(o=>o.textContent);
+          const focus=document.activeElement.id;
+          $("vm-rollup-days").value="365";
+          $("ir-ok").click();
+          return {...state,fits,options,focus,token:$("dlg-w").textContent,body:$("dlg-b").textContent};
+        })()`);
+        const details=await pickPoint();
+        expect(details.proof.includes("Local roll-up") && details.proof.includes("Offsite Object Lock") && details.fits &&
+          (width!==390 || details.height>=44) && details.focus==="vm-rollup-days" && details.token===old &&
+          details.body.includes("365 days from capture") && details.body.includes("packs, config, and manifest") &&
+          details.body.includes("storage costs") && details.body.includes("Longer existing locks") &&
+          details.body.includes("irreversible"),JSON.stringify(details));
+        const type=token=>evaluate(`(()=>{
+          $("dlg-in").value=${JSON.stringify(token)};
+          $("dlg-in").dispatchEvent(new Event("input"));
+          return !$("dlg-ok").disabled;
+        })()`);
+        expect(!(await type(recent)) && await type(old),"only the exact selected snapshot should enable confirmation");
+        await evaluate(`D.engine.points.find(p=>p.snapshot===${JSON.stringify(old)}).rollup=null; $("dlg-ok").click()`);
+        await sleep(120);
+        expect(posted.length===start && await evaluate('$("toast").textContent.includes("changed")'),"a vanished roll-up authorization was sent");
+        await fixture();
+        await pickPoint();
+        expect(await type(old),"review refused the exact point");
+        await evaluate('$("dlg-ok").click()');
+        await sleep(180);
+        const action=posted[start];
+        expect(posted.length===start+1 && JSON.stringify(action)===JSON.stringify({
+          kind:"engine-rollup",snapshot:old,days:365,confirm:old
+        }) && await evaluate('$("toast").textContent.includes("queued")'),JSON.stringify(action));
+      } finally {
+        await evaluate('document.querySelectorAll("dialog[open]").forEach(d=>d.close())');
+        await s("Emulation.setTouchEmulationEnabled",{enabled:false});
+        await s("Emulation.clearDeviceMetricsOverride");
+        await evaluate('load().then(()=>go("home","summary"))');
+      }
+    });
+  }
 }
