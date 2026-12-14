@@ -1,7 +1,7 @@
 //! Inspect or prepare an inactive repository under an explicitly provisioned workspace.
 use crate::{
     repository,
-    store::{Repo, crypto},
+    store::{Repo, crypto, pack},
     util::Res,
 };
 use serde::Serialize;
@@ -225,7 +225,7 @@ impl Workspace {
             .create(&pending)
             .map_err(|_| "Cannot reserve a private repository directory.")?;
         let result = (|| {
-            Repo::init(&pending, &key, 1 << 20, 64 << 20)?;
+            Repo::init(&pending, &key, 1 << 20, pack::default_pack_target())?;
             verify_repository(&pending, &key)?;
             if self.inspect(key_path)?["review"].as_str() != Some(expected) {
                 return Err("Repository setup conditions changed during initialization.".into());
@@ -508,13 +508,39 @@ mod tests {
         assert_eq!(config.chunk_min, 256 << 10);
         assert_eq!(config.chunk_avg, 1 << 20);
         assert_eq!(config.chunk_max, 4 << 20);
-        assert_eq!(config.pack_target, 64 << 20);
+        assert_eq!(config.pack_target, 256 << 20);
         assert_eq!(run(&["verify", root, key]).unwrap()["verified"], true);
         let other = keys.join("other.key");
         let other = other.to_str().unwrap();
         run(&["keygen", other]).unwrap();
         assert!(run(&["verify", root, other]).is_err());
         assert!(run(&["prepare", root, key, review]).is_err());
+    }
+
+    #[test]
+    fn direct_prepare_publishes_a_reviewed_repository_with_the_default_pack_target() {
+        let workspace = TempDir::new("repository-setup-direct");
+        let keys = alternate_keys();
+        fs::set_permissions(&*workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        let absolute = workspace.canonicalize().unwrap();
+        let root = absolute.to_str().unwrap();
+        let key = keys.join("recovery.key");
+        let key = key.to_str().unwrap();
+        run(&["keygen", key]).unwrap();
+
+        let inspected = run(&["inspect", root, key]).unwrap();
+        if !inspected["restricted_identity"].as_bool().unwrap() {
+            assert!(inspected["review"].is_null());
+            return;
+        }
+        let review = inspected["review"].as_str().unwrap();
+        let prepared = run(&["prepare", root, key, review]).unwrap();
+        assert_eq!(prepared["verified"], true);
+        let config: crate::store::Config =
+            serde_json::from_slice(&fs::read(workspace.join(STORE).join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config.pack_target, 256 << 20);
+        assert_eq!(run(&["verify", root, key]).unwrap()["verified"], true);
     }
 
     #[test]

@@ -230,6 +230,7 @@ pub(super) struct UploadBudget {
 struct Trial {
     previous_workers: usize,
     previous_rate: f64,
+    minimum_rate: f64,
 }
 
 #[derive(Default)]
@@ -341,13 +342,7 @@ impl UploadBudget {
         let rate = window.bytes as f64 / window.seconds;
         let last_rate = self.last_rate.replace(rate);
         if let Some(trial) = self.trial.take() {
-            let increasing = self.workers > trial.previous_workers;
-            let target = if increasing {
-                PROBE_GAIN
-            } else {
-                DOWNSHIFT_RATE
-            };
-            if rate < trial.previous_rate * target {
+            if rate < trial.minimum_rate {
                 self.workers = trial.previous_workers;
                 self.last_rate = Some(trial.previous_rate);
                 self.probe_after = Some(now + TRIAL_RECOVERY);
@@ -359,6 +354,7 @@ impl UploadBudget {
             self.trial = Some(Trial {
                 previous_workers: self.workers,
                 previous_rate: rate,
+                minimum_rate: rate * DOWNSHIFT_RATE,
             });
             self.workers -= 1;
             return Some("measuring lower concurrency after throughput fell");
@@ -366,6 +362,7 @@ impl UploadBudget {
             self.trial = Some(Trial {
                 previous_workers: self.workers,
                 previous_rate: rate,
+                minimum_rate: rate * PROBE_GAIN,
             });
             self.workers += 1;
             return Some("measuring additional upload concurrency");
@@ -497,6 +494,55 @@ mod tests {
     }
 
     #[test]
+    fn repeated_limits_report_each_worker_reduction_and_each_new_reason() {
+        let mut run = Timeline::new();
+        assert!(run.window(16).is_some());
+        assert_eq!(run.workers(), 3);
+        assert_eq!(
+            run.sample(2, 16, true, CLEAN),
+            Some("storage request retried")
+        );
+        assert_eq!(run.workers(), 2);
+        assert_eq!(
+            run.sample(2, 16, true, CLEAN),
+            Some("storage request retried")
+        );
+        assert_eq!(run.workers(), 1);
+        assert!(run.sample(2, 16, true, CLEAN).is_none());
+
+        let low_memory = Load {
+            low_memory: true,
+            ..CLEAN
+        };
+        assert_eq!(
+            run.sample(2, 16, false, low_memory),
+            Some("low available host memory")
+        );
+        assert_eq!(run.workers(), 1);
+        assert!(run.sample(2, 16, false, low_memory).is_none());
+    }
+
+    #[test]
+    fn competing_traffic_must_exceed_both_thresholds() {
+        for (seconds, wire_mib) in [(2, 48), (5, 52)] {
+            let mut run = Timeline::new();
+            let load = Load {
+                network_bytes: Some(wire_mib * MIB),
+                ..CLEAN
+            };
+            assert!(run.sample(seconds, 16, false, load).is_none());
+            assert_eq!(run.workers(), 2);
+        }
+        let mut run = Timeline::new();
+        let load = Load {
+            network_bytes: Some(53 * MIB),
+            ..CLEAN
+        };
+        assert_eq!(run.sample(5, 16, false, load), Some("competing traffic"));
+        assert_eq!(run.workers(), 1);
+    }
+
+    #[test]
     fn short_and_separated_memory_stalls_do_not_reduce_upload_workers() {
         let mut run = Timeline::new();
         let brief = Load {
@@ -589,6 +635,11 @@ mod tests {
         assert!(run.window(24).is_none());
         assert!(run.window(24).is_some());
         assert!(run.window(30).is_none());
+        assert_eq!(run.workers(), 4);
+        assert!(
+            run.window(30).is_none(),
+            "steady throughput at the upload limit"
+        );
         assert_eq!(run.workers(), 4);
         assert_eq!(
             run.window(12),
