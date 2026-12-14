@@ -35,7 +35,7 @@ For a server build with systemd units and the polkit rule, [build the Debian pac
 
 ### Check either installation
 
-Run a local hash benchmark without a VM, cloud account or backup credentials.
+Run a local hash benchmark without a VM, cloud account or backup credentials. The CPU result measures BLAKE3 on the same 48 MiB of memory each time. It excludes disk reads, chunking, compression, upload checksums and network transfers.
 
 ```sh
 demo=$(mktemp -d)

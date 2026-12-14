@@ -19,6 +19,7 @@ use crate::util::{Res, append_jsonl, log, rfc3339, unix_now, write_json_atomic};
 /// Benchmark batch: 48 chunks of 1 MiB, the production chunk size.
 const BENCH_CHUNKS: usize = 48;
 const BENCH_CHUNK: usize = 1 << 20;
+const CPU_HOST: &str = "local";
 
 /// Whether a VM's chunks may be hashed off the backups VM.
 pub fn may_leave_vm(vm: &str) -> bool {
@@ -315,7 +316,7 @@ pub fn cpu_entry(bench: Option<Bench>) -> Entry {
     Entry {
         id: "cpu".into(),
         kind: "cpu".into(),
-        host: "backups".into(),
+        host: CPU_HOST.into(),
         gpu: None,
         available: true,
         status: "free".into(),
@@ -376,7 +377,7 @@ impl Session {
         let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
         let cpu = bench_cpu(&refs).ok();
         if let Some(b) = &cpu {
-            record_bench("cpu", "backups", None, b, None);
+            record_bench("cpu", CPU_HOST, None, b, None);
         }
         let mut entries = vec![cpu_entry(cpu.clone())];
         let mut chosen: Option<(usize, Arc<RemoteBackend>)> = None;
@@ -454,7 +455,7 @@ impl Session {
 
     pub fn plan_for(&self, vm: &str) -> Plan {
         if !may_leave_vm(vm) {
-            return Plan::cpu("local-only VM: its chunks are hashed on the backups VM only");
+            return Plan::cpu("local-only VM: its chunks stay on the local CPU");
         }
         match &self.chosen {
             Some((_, r)) if !r.is_bad() => Plan {
@@ -509,10 +510,11 @@ pub fn bench_command() -> Res<()> {
     let old = read_old();
     let ingest = old["ingest_mb_per_s"].as_f64().map(|m| m * 1e6);
     let cpu = bench_cpu(&refs)?;
-    record_bench("cpu", "backups", None, &cpu, ingest);
+    record_bench("cpu", CPU_HOST, None, &cpu, ingest);
     println!(
-        "cpu (backups VM, {} threads): {:.2} GB/s",
+        "cpu ({CPU_HOST}, {} threads, BLAKE3 on a repeated {} MiB memory batch): {:.2} GB/s",
         rayon::current_num_threads(),
+        (BENCH_CHUNKS * BENCH_CHUNK) >> 20,
         cpu.hash / 1e9
     );
     let mut entries = vec![cpu_entry(Some(cpu.clone()))];
@@ -799,6 +801,13 @@ mod tests {
         assert_eq!(m["gpu"], "not opened: gate busy");
         #[cfg(not(feature = "gpu"))]
         assert!(worker_backend("gpu", None, true).is_err());
+    }
+
+    #[test]
+    fn the_cpu_entry_is_local_on_any_machine() {
+        let entry = cpu_entry(None).json();
+        assert_eq!(entry["id"], "cpu");
+        assert_eq!(entry["host"], "local");
     }
 
     #[test]
