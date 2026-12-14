@@ -1,6 +1,7 @@
 //! Verify the working repository before publishing changes to its storage topology.
 
 mod capacity;
+mod retry;
 
 use crate::repository::{self, LOCAL_ID, Pinned, SELECTION_PATH, Selection};
 use crate::store::{Config, Repo, crypto};
@@ -141,16 +142,19 @@ fn same_roots(first: &[Pinned], next: &[Pinned]) -> Res<()> {
         return Err("the working repository volume list changed".into());
     }
     for (before, after) in first.iter().zip(next) {
-        let old = fs::metadata(before.io_path()).map_err(io_error)?;
-        let live = fs::metadata(after.io_path()).map_err(io_error)?;
         if before.path != after.path
             || before.mount_id != after.mount_id
-            || (old.dev(), old.ino()) != (live.dev(), live.ino())
+            || directory_identity(before)? != directory_identity(after)?
         {
             return Err("a working repository mount or generation changed".into());
         }
     }
     Ok(())
+}
+
+fn directory_identity(root: &Pinned) -> Res<(u64, u64)> {
+    let metadata = fs::metadata(root.io_path()).map_err(io_error)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 fn verified_config(repo: Repo) -> Res<Config> {
@@ -209,10 +213,10 @@ fn activate(id: &str, expected: &str) -> Res<Value> {
         return repository::choices();
     }
     quiescent()?;
-    migrate(selection.as_ref(), id, false)
+    migrate(selection.as_ref(), id)
 }
 
-fn migrate(selection: Option<&Selection>, id: &str, fresh: bool) -> Res<Value> {
+fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
     let sources = source_roots(selection)?;
     let source = sources
         .first()
@@ -234,13 +238,23 @@ fn migrate(selection: Option<&Selection>, id: &str, fresh: bool) -> Res<Value> {
         .ok_or("invalid primary target path")?;
     make_dir(&mount.io_path().join(base_name))?;
     let base = mount.directory(base_name)?;
-    let fresh = fresh || sources.len() > 1;
-    let generation = if fresh {
-        random_name()
+    let attempt = if sources.len() > 1 {
+        Some(retry::Attempt::new(
+            selection,
+            id,
+            &base,
+            &sources,
+            &files,
+            &config_digest,
+        )?)
     } else {
-        generation_id(&config_digest, &sizes(&files))
+        None
     };
-    let destination = prepare_generation(&base, &generation, fresh)?;
+    let destination = prepare_generation(
+        &base,
+        &generation_id(&config_digest, &sizes(&files)),
+        attempt.as_ref(),
+    )?;
     let copied_bytes = copy_verified(
         &sources,
         &files,
@@ -250,12 +264,14 @@ fn migrate(selection: Option<&Selection>, id: &str, fresh: bool) -> Res<Value> {
         &key,
         crate::space::free_bytes,
     )?;
-    let verified = repository::find(id)?
-        .pin_mount()?
-        .directory(base_name)?
-        .directory(&generation)?;
+    let live_base = repository::find(id)?.pin_mount()?.directory(base_name)?;
     same_roots(
-        std::slice::from_ref(&destination),
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&live_base),
+    )?;
+    let verified = live_base.directory(&destination.generation)?;
+    same_roots(
+        std::slice::from_ref(&destination.root),
         std::slice::from_ref(&verified),
     )?;
     if repository::config_digest(&verified.io_path())? != config_digest {
@@ -269,14 +285,23 @@ fn migrate(selection: Option<&Selection>, id: &str, fresh: bool) -> Res<Value> {
         return Err("the source repository changed during verification".into());
     }
     let selected_path = verified.path.clone();
+    // Expire the old primary's retry marker before it can become a retained generation.
+    retry::retire(source)?;
     commit(&Selection {
         version: 1,
         id: id.into(),
-        generation,
+        generation: destination.generation,
         config_digest,
         location: target.base,
         extents: Vec::new(),
     })?;
+    if attempt.is_some()
+        && let Err(error) = retry::retire(&verified)
+    {
+        crate::util::log(&format!(
+            "could not retire the selected primary's retry marker: {error}"
+        ));
+    }
     Ok(
         json!({"ok":true,"current":id,"path":selected_path,"copied_bytes":copied_bytes,"verified":true}),
     )
@@ -312,8 +337,19 @@ fn owned(path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn prepare_generation(base: &Pinned, name: &str, fresh: bool) -> Res<Pinned> {
+struct Destination {
+    generation: String,
+    root: Pinned,
+    staging: Option<Pinned>,
+}
+
+fn prepare_generation(
+    base: &Pinned,
+    legacy_name: &str,
+    attempt: Option<&retry::Attempt>,
+) -> Res<Destination> {
     let root = base.io_path();
+    let mut resumable = None;
     for entry in fs::read_dir(&root).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let filename = entry.file_name();
@@ -323,11 +359,29 @@ fn prepare_generation(base: &Pinned, name: &str, fresh: bool) -> Res<Pinned> {
             .ok_or("unrelated data in the dedicated primary target directory")?;
         let dir = base.directory(filename)?;
         owned(&dir.io_path())?;
+        if let Some(attempt) = attempt
+            && let Some(staging) = attempt.resume(&dir)?
+        {
+            if resumable.is_some() {
+                return Err(
+                    "more than one primary generation matches this interrupted operation".into(),
+                );
+            }
+            resumable = Some(Destination {
+                generation: filename.to_owned(),
+                root: dir,
+                staging: Some(staging),
+            });
+        }
     }
-    let path = root.join(name);
+    if let Some(resumable) = resumable {
+        return Ok(resumable);
+    }
+    let name = attempt.map_or_else(|| legacy_name.to_owned(), |_| random_name());
+    let path = root.join(&name);
     match fs::create_dir(&path) {
         Ok(()) => {
-            let dir = base.directory(name)?;
+            let dir = base.directory(&name)?;
             let dir_path = dir.io_path();
             let mut marker = open_new(&dir_path.join(OWNER))?;
             marker
@@ -340,16 +394,23 @@ fn prepare_generation(base: &Pinned, name: &str, fresh: bool) -> Res<Pinned> {
             sync_dir(&dir_path)?;
             sync_dir(&root)?;
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && !fresh => (),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt.is_none() => (),
         Err(e) => return Err(e.to_string()),
     }
-    let pinned = base.directory(name)?;
+    let pinned = base.directory(&name)?;
     owned(&pinned.io_path())?;
     for child in ["packs", "snapshots", "tmp"] {
         make_dir(&pinned.io_path().join(child))?;
         pinned.directory(child)?;
     }
-    Ok(pinned)
+    let staging = attempt
+        .map(|attempt| attempt.remember(&pinned))
+        .transpose()?;
+    Ok(Destination {
+        generation: name,
+        root: pinned,
+        staging,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -393,38 +454,50 @@ fn sizes(files: &SourceFiles) -> BTreeMap<PathBuf, u64> {
         .collect()
 }
 
-fn source_file(root: &Pinned, relative: &Path) -> Res<File> {
-    let file = relative
+fn entry_parent(root: &Pinned, relative: &Path, create: bool) -> Res<Option<Pinned>> {
+    let parent = relative.parent().ok_or("repository entry has no parent")?;
+    let mut pinned = None;
+    for part in parent {
+        let directory = pinned.as_ref().unwrap_or(root);
+        let name = part.to_str().ok_or("invalid repository directory")?;
+        if create {
+            make_dir(&directory.io_path().join(name))?;
+        }
+        pinned = Some(directory.directory(name)?);
+    }
+    Ok(pinned)
+}
+
+fn entry_file(directory: &Pinned, relative: &Path) -> Res<File> {
+    let name = relative
         .file_name()
         .ok_or("repository entry has no filename")?;
-    let parent = relative.parent().ok_or("repository entry has no parent")?;
-    if parent.as_os_str().is_empty() {
-        return checked_file(&root.io_path().join(file));
+    let file = checked_file(&directory.io_path().join(name))?;
+    if let Some(id) = &directory.mount_id
+        && repository::mount_id(file.as_raw_fd())? != *id
+    {
+        return Err("repository entry is on a different mount".into());
     }
-    let mut parts = parent.iter();
-    let first = parts
-        .next()
-        .and_then(|part| part.to_str())
-        .ok_or("invalid repository directory")?;
-    let mut pinned = root.directory(first)?;
-    for part in parts {
-        pinned = pinned.directory(part.to_str().ok_or("invalid repository directory")?)?;
-    }
-    checked_file(&pinned.io_path().join(file))
+    Ok(file)
+}
+
+fn source_file(root: &Pinned, relative: &Path) -> Res<File> {
+    let parent = entry_parent(root, relative, false)?;
+    entry_file(parent.as_ref().unwrap_or(root), relative)
 }
 
 fn copy_verified(
     sources: &[Pinned],
     files: &SourceFiles,
-    destination: &Pinned,
+    destination: &Destination,
     config: &Config,
     config_digest: &str,
     key: &[u8; 32],
     free: impl FnOnce(&Path) -> Res<u64>,
 ) -> Res<u64> {
-    let target = destination.io_path();
+    let target = destination.root.io_path();
     let wanted = sizes(files);
-    let present = inventory(destination, Contents::Destination)?;
+    let present = inventory(&destination.root, Contents::Destination)?;
     let copied = transfer(
         |name| {
             let file = files
@@ -432,12 +505,13 @@ fn copy_verified(
                 .ok_or("repository file is missing from the source inventory")?;
             source_file(&sources[file.volume], name)
         },
-        &target,
+        &destination.root,
         &wanted,
         &present,
+        destination.staging.as_ref(),
         free,
     )?;
-    if inventory(destination, Contents::Destination)? != wanted {
+    if inventory(&destination.root, Contents::Destination)? != wanted {
         return Err("the copied repository inventory does not match the selected source".into());
     }
     if verified_config(Repo::open(&target, key)?)? != *config
@@ -445,6 +519,8 @@ fn copy_verified(
     {
         return Err("the copied repository has a different identity".into());
     }
+    sync_dir(&destination.root.directory("packs")?.io_path())?;
+    sync_dir(&target)?;
     Ok(copied)
 }
 
@@ -538,17 +614,21 @@ fn digest(mut file: File) -> Res<blake3::Hash> {
 
 fn transfer(
     source: impl Fn(&Path) -> Res<File>,
-    target: &Path,
+    target: &Pinned,
     wanted: &BTreeMap<PathBuf, u64>,
     present: &BTreeMap<PathBuf, u64>,
+    staging: Option<&Pinned>,
     free: impl FnOnce(&Path) -> Res<u64>,
 ) -> Res<u64> {
     for (name, bytes) in present {
+        let parent = entry_parent(target, name, false)?;
+        let parent = parent.as_ref().unwrap_or(target);
         if wanted.get(name) != Some(bytes)
-            || digest(source(name)?)? != digest(checked_file(&target.join(name))?)?
+            || digest(source(name)?)? != digest(entry_file(parent, name)?)?
         {
             return Err("the target contains an extra or conflicting repository file".into());
         }
+        sync_dir(&parent.io_path())?;
     }
     let needed = wanted
         .iter()
@@ -557,9 +637,18 @@ fn transfer(
             sum.checked_add(*bytes)
                 .ok_or("repository transfer is too large")
         })?;
+    let live_tmp = target.directory("tmp")?;
+    if let Some(staging) = staging {
+        same_roots(
+            std::slice::from_ref(staging),
+            std::slice::from_ref(&live_tmp),
+        )?;
+    }
+    let tmp = staging.unwrap_or(&live_tmp);
+    let scratch = staging.map(retry::reclaim_scratch).transpose()?;
     crate::space::require(
         "primary target",
-        free(target)?,
+        free(&target.io_path())?,
         needed,
         crate::space::STORE.floor,
     )?;
@@ -567,17 +656,14 @@ fn transfer(
         .iter()
         .filter(|(name, _)| !present.contains_key(*name))
     {
-        let output = target.join(name);
-        let parent = output.parent().ok_or("repository entry has no parent")?;
-        make_dir(parent)?;
-        if parent != target && !parent.symlink_metadata().map_err(io_error)?.is_dir() {
-            return Err("target repository parent is not a directory".into());
-        }
-        let temp = target
-            .join("tmp")
-            .join(format!("primary-{}", random_name()));
+        let parent_pin = entry_parent(target, name, true)?;
+        let parent = parent_pin.as_ref().unwrap_or(target).io_path();
+        let output = parent.join(name.file_name().ok_or("repository entry has no filename")?);
+        let temp = scratch
+            .clone()
+            .unwrap_or_else(|| tmp.io_path().join(format!("primary-{}", random_name())));
+        let mut out = open_new(&temp)?;
         let result = (|| {
-            let mut out = open_new(&temp)?;
             out.set_permissions(fs::Permissions::from_mode(0o644))
                 .map_err(io_error)?;
             let copied = io::copy(&mut source(name)?, &mut out).map_err(io_error)?;
@@ -586,7 +672,7 @@ fn transfer(
                 return Err("copied repository file did not match its source".into());
             }
             fs::hard_link(&temp, &output).map_err(io_error)?;
-            sync_dir(parent)?;
+            sync_dir(&parent)?;
             fs::remove_file(&temp).map_err(io_error)
         })();
         if result.is_err() {

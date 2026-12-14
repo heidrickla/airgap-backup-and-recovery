@@ -90,7 +90,7 @@ pub(super) fn run(operation: &str, id: &str, expected: &str, reserve: &str) -> R
         if id != active_id(previous.as_ref()) || roots.len() < 2 {
             return Err("consolidate requires a pool and its current working primary".into());
         }
-        let mut receipt = migrate(previous.as_ref(), id, true)?;
+        let mut receipt = migrate(previous.as_ref(), id)?;
         receipt
             .as_object_mut()
             .expect("migration receipt is an object")

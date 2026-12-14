@@ -25,6 +25,7 @@ fn transfer_verifies_and_resumes_before_publish() {
     let source = TempDir::new("primary-from");
     let target = TempDir::new("primary-to");
     fs::create_dir(target.join("tmp")).unwrap();
+    let target_pin = repository::pin_test(&target).unwrap();
     fs::write(source.join("config.json"), b"cfg").unwrap();
     fs::write(source.join("other"), b"point").unwrap();
     let wanted = BTreeMap::from([
@@ -35,17 +36,17 @@ fn transfer_verifies_and_resumes_before_publish() {
     let read = |name: &Path| checked_file(&source.join(name));
     fs::write(target.join("config.json"), b"cfg").unwrap();
     assert_eq!(
-        transfer(read, &target.0, &wanted, &present, |_| Ok(u64::MAX)),
+        transfer(read, &target_pin, &wanted, &present, None, |_| Ok(u64::MAX)),
         Ok(5)
     );
     assert_eq!(fs::read(target.join("other")).unwrap(), b"point");
     assert_eq!(
-        transfer(read, &target.0, &wanted, &wanted, |_| Ok(u64::MAX)),
+        transfer(read, &target_pin, &wanted, &wanted, None, |_| Ok(u64::MAX)),
         Ok(0)
     );
     fs::write(target.join("other"), b"wrong").unwrap();
     assert!(
-        transfer(read, &target.0, &wanted, &wanted, |_| panic!(
+        transfer(read, &target_pin, &wanted, &wanted, None, |_| panic!(
             "conflict reached write preflight"
         ))
         .is_err()
@@ -59,14 +60,16 @@ fn a_short_copy_never_publishes_its_final_filename() {
     let source = TempDir::new("primary-short-from");
     let target = TempDir::new("primary-short-to");
     fs::create_dir(target.join("tmp")).unwrap();
+    let target_pin = repository::pin_test(&target).unwrap();
     fs::write(source.join("config.json"), b"x").unwrap();
     let wanted = BTreeMap::from([(PathBuf::from("config.json"), 3)]);
     assert!(
         transfer(
             |name| checked_file(&source.join(name)),
-            &target.0,
+            &target_pin,
             &wanted,
             &BTreeMap::new(),
+            None,
             |_| Ok(u64::MAX)
         )
         .is_err()
@@ -95,7 +98,7 @@ fn selection_publication_uses_private_atomic_replacement() {
 }
 
 #[test]
-fn pool_consolidation_preserves_source_and_restores_packs_from_both_volumes() {
+fn pool_consolidation_resumes_with_only_remaining_space_and_restores_both_volumes() {
     use crate::{
         hash::Cpu,
         store::{IngestStats, snapshot::Snapshot},
@@ -161,8 +164,85 @@ fn pool_consolidation_preserves_source_and_restores_packs_from_both_volumes() {
     let files = source_files(&pinned).unwrap();
     assert_eq!(sizes(&files), first_inventory);
     assert_eq!(files[second_pack].volume, 1);
-    let target_name = "a".repeat(32);
-    let destination = prepare_generation(&target_pin, &target_name, true).unwrap();
+    let attempt =
+        retry::Attempt::new(None, LOCAL_ID, &target_pin, &pinned, &files, &digest).unwrap();
+    let destination = prepare_generation(&target_pin, "", Some(&attempt)).unwrap();
+    let read = |name: &Path| {
+        if name == Path::new("config.json") {
+            return source_file(&pinned[0], name);
+        }
+        Err("interrupted after copying config.json".into())
+    };
+    let error = transfer(
+        read,
+        &destination.root,
+        &first_inventory,
+        &BTreeMap::new(),
+        destination.staging.as_ref(),
+        |_| Ok(u64::MAX),
+    )
+    .unwrap_err();
+    assert_eq!(error, "interrupted after copying config.json");
+
+    let config_path = destination.root.path.join("config.json");
+    let original = config_path.metadata().unwrap();
+    let scratch_path = destination.root.path.join("tmp/primary-transfer");
+    fs::write(&scratch_path, b"interrupted bytes").unwrap();
+    let owned_generation = destination.generation;
+    let destination = prepare_generation(&target_pin, "", Some(&attempt)).unwrap();
+    assert_eq!(destination.generation, owned_generation);
+    let remaining = first_inventory.values().sum::<u64>() - original.len();
+    let config_bytes = fs::read(&config_path).unwrap();
+    let mut corrupt = config_bytes.clone();
+    corrupt[0] ^= 1;
+    for conflicting in [&corrupt[..], &config_bytes[..1]] {
+        fs::write(&config_path, conflicting).unwrap();
+        assert!(
+            copy_verified(
+                &pinned,
+                &files,
+                &destination,
+                &config,
+                &digest,
+                &key,
+                |_| panic!("conflicting committed data reached the space check"),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), conflicting);
+        assert_eq!(fs::read(&scratch_path).unwrap(), b"interrupted bytes");
+    }
+    fs::write(&config_path, &config_bytes).unwrap();
+    let unexpected = destination.root.path.join("tmp/foreign");
+    fs::write(&unexpected, b"untouched").unwrap();
+    assert!(
+        copy_verified(
+            &pinned,
+            &files,
+            &destination,
+            &config,
+            &digest,
+            &key,
+            |_| panic!("foreign temporary data reached the space check"),
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&unexpected).unwrap(), b"untouched");
+    fs::remove_file(&unexpected).unwrap();
+    assert!(matches!(
+        copy_verified(
+            &pinned,
+            &files,
+            &destination,
+            &config,
+            &digest,
+            &key,
+            |_| Ok(crate::space::STORE.floor + remaining - 1),
+        ),
+        Err(error) if error.starts_with(crate::space::SPACE_MARK),
+    ));
+    assert!(!scratch_path.exists());
+    fs::write(&scratch_path, b"interrupted bytes").unwrap();
     let copied = copy_verified(
         &pinned,
         &files,
@@ -170,11 +250,15 @@ fn pool_consolidation_preserves_source_and_restores_packs_from_both_volumes() {
         &config,
         &digest,
         &key,
-        |_| Ok(u64::MAX),
+        |_| {
+            assert!(!scratch_path.exists());
+            Ok(crate::space::STORE.floor + remaining)
+        },
     )
     .unwrap();
-    assert_eq!(copied, first_inventory.values().sum::<u64>());
-    let restored = Repo::open(&destination.io_path(), &key).unwrap();
+    assert_eq!(copied, remaining);
+    assert_eq!(config_path.metadata().unwrap().ino(), original.ino());
+    let restored = Repo::open(&destination.root.io_path(), &key).unwrap();
     for (name, contents) in names.iter().zip(data) {
         let snapshot = restored.load_snapshot(name).unwrap();
         let mut output = vec![];
@@ -185,12 +269,120 @@ fn pool_consolidation_preserves_source_and_restores_packs_from_both_volumes() {
     }
     assert!(extra.join(second_pack).exists());
     assert!(!primary.join(second_pack).exists());
-    assert!(prepare_generation(&target_pin, &target_name, true).is_err());
+    fs::hard_link(&config_path, &scratch_path).unwrap();
+    assert_eq!(
+        copy_verified(
+            &pinned,
+            &files,
+            &destination,
+            &config,
+            &digest,
+            &key,
+            |_| Ok(crate::space::STORE.floor)
+        ),
+        Ok(0)
+    );
+    assert!(!scratch_path.exists());
+    assert_eq!(config_path.metadata().unwrap().ino(), original.ino());
+    retry::retire(&destination.root).unwrap();
+    let next = prepare_generation(&target_pin, "", Some(&attempt)).unwrap();
+    assert_ne!(next.generation, destination.generation);
+    assert_eq!(
+        inventory(&destination.root, Contents::Destination).unwrap(),
+        first_inventory
+    );
     fs::copy(extra.join(second_pack), primary.join(second_pack)).unwrap();
     assert_eq!(
         source_files(&pinned).err().as_deref(),
         Some("the same logical repository file exists on more than one volume"),
     );
+}
+
+#[test]
+fn pooled_retry_requires_its_original_source_and_destination_and_keeps_the_active_copy() {
+    let target = TempDir::new("retry-target");
+    let source = TempDir::new("retry-source");
+    let extra = source.join("extra");
+    fs::create_dir(&extra).unwrap();
+    let target = repository::pin_test(&target).unwrap();
+    let roots = [
+        repository::pin_test(&source).unwrap(),
+        repository::pin_test(&extra).unwrap(),
+    ];
+    let files = SourceFiles::new();
+    let attempt = retry::Attempt::new(None, "target", &target, &roots, &files, "digest").unwrap();
+    let previous = prepare_generation(&target, &"a".repeat(32), None).unwrap();
+    let destination = prepare_generation(&target, "", Some(&attempt)).unwrap();
+    let marker = Path::new("tmp/.airgap-primary-retry");
+    fs::copy(
+        destination.root.path.join(marker),
+        previous.root.path.join(marker),
+    )
+    .unwrap();
+    assert!(attempt.resume(&previous.root).unwrap().is_none());
+    assert_eq!(
+        prepare_generation(&target, "", Some(&attempt))
+            .unwrap()
+            .generation,
+        destination.generation
+    );
+    let staged_tmp = destination.root.path.join("tmp");
+    let moved_tmp = source.join("original-tmp");
+    fs::rename(&staged_tmp, &moved_tmp).unwrap();
+    fs::create_dir(&staged_tmp).unwrap();
+    let foreign_scratch = staged_tmp.join("primary-transfer");
+    fs::write(&foreign_scratch, b"foreign").unwrap();
+    assert!(
+        transfer(
+            |_| panic!("a replaced temporary directory reached the source"),
+            &destination.root,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            destination.staging.as_ref(),
+            |_| panic!("a replaced temporary directory reached the space check"),
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&foreign_scratch).unwrap(), b"foreign");
+    fs::remove_file(foreign_scratch).unwrap();
+    fs::remove_dir(&staged_tmp).unwrap();
+    fs::rename(moved_tmp, staged_tmp).unwrap();
+
+    fs::rename(&extra, source.join("original-extra")).unwrap();
+    fs::create_dir(&extra).unwrap();
+    let roots = [
+        repository::pin_test(&source).unwrap(),
+        repository::pin_test(&extra).unwrap(),
+    ];
+    let changed = retry::Attempt::new(None, "target", &target, &roots, &files, "digest").unwrap();
+    assert!(changed.resume(&destination.root).unwrap().is_none());
+    assert_ne!(
+        prepare_generation(&target, "", Some(&changed))
+            .unwrap()
+            .generation,
+        destination.generation
+    );
+
+    let active = prepare_generation(&target, &"b".repeat(32), None).unwrap();
+    let active_roots = [
+        repository::pin_test(&active.root.path).unwrap(),
+        repository::pin_test(&extra).unwrap(),
+    ];
+    let active_attempt =
+        retry::Attempt::new(None, "target", &target, &active_roots, &files, "digest").unwrap();
+    active_attempt.remember(&active.root).unwrap();
+    assert!(active_attempt.resume(&active.root).unwrap().is_none());
+    assert_ne!(
+        prepare_generation(&target, "", Some(&active_attempt))
+            .unwrap()
+            .generation,
+        active.generation
+    );
+    let unrelated = target.path.join("foreign");
+    fs::write(&unrelated, b"untouched").unwrap();
+    assert!(prepare_generation(&target, "", Some(&changed)).is_err());
+    assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
+    assert!(previous.root.path.join(marker).is_file());
 }
 
 #[test]
