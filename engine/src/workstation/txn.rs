@@ -2053,11 +2053,18 @@ pub fn backup(
         publisher.put(&intent.rel, &sealed, &cp.deadline)?;
         super::fault::hit("commit_after")?;
     }
-    let (published, _) = commit_point::read(publisher, &cfg.repository, &cp.run)?;
+    let (published, _, observed) =
+        commit_point::read_with_lock(publisher, &cfg.repository, &cp.run)?;
     if published.packs != manifest.packs || published.deadline != cp.deadline {
         return Err("published workstation dependencies differ from the verified set".into());
     }
-    let rollup = super::rollup::Report::new(&published, inherited.as_ref(), &cp.deadline)?;
+    let confirmed = rfc3339(observed);
+    if crate::offsite::parse_rfc3339(&cp.deadline) != Some(observed) {
+        // A recovered terminal can carry a longer provider lock. Bring its
+        // complete dependency set forward before reporting a verified point.
+        super::rollup::protect(publisher, &keys, &cfg.repository, &cp.run, observed)?;
+    }
+    let rollup = super::rollup::Report::new(&published, inherited.as_ref(), &confirmed)?;
     let terminal_sha256 = fresh_run.then(|| intent.sha256.clone());
     cp.phase = "done".into();
     cp.save(stage)?;

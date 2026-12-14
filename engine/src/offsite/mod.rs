@@ -3,7 +3,7 @@
 //! Packs and manifests are immutable once renamed into place, so each is PUT once and never
 //! rewritten. The bucket listing under the prefix decides what is missing; each upload carries
 //! `Content-MD5` and its signed SHA-256, and is checked afterwards by size and B2's ETag (or a
-//! read-back of its first and last 64 KiB when the ETag is not an MD5). Object Lock headers
+//! full read-back of locked versions with opaque ETags, sampling for unlocked copies). Object Lock headers
 //! (compliance, 14 days) are set only when the bucket reports Object Lock enabled. Each managed
 //! manifest waits for its config and pack retention to be verified. Nothing is ever deleted
 //! remotely. Progress: `/var/lib/airgap-engine/offsite.json`; one line per run in
@@ -380,9 +380,23 @@ fn verify_ranges(
     if size == 0 {
         return Ok("size");
     }
-    let mut ranges = vec![(0, SAMPLE.min(size) - 1)];
-    if size > SAMPLE {
-        ranges.push((size - SAMPLE, size - 1));
+    let full = version.is_some();
+    let mut ranges = Vec::new();
+    if full {
+        // Multipart or opaque ETags carry no content digest. Compare all bytes of a
+        // managed version in bounded reads before relying on that version for expiry.
+        let step = s3::MAX_GET_BYTES as u64;
+        let mut start = 0;
+        while start < size {
+            let last = (size - start).min(step) + start - 1;
+            ranges.push((start, last));
+            start = last + 1;
+        }
+    } else {
+        ranges.push((0, SAMPLE.min(size) - 1));
+        if size > SAMPLE {
+            ranges.push((size - SAMPLE, size - 1));
+        }
     }
     for (start, end) in ranges {
         let reply = c.get_range(key, start, end, version)?;
@@ -398,7 +412,11 @@ fn verify_ranges(
             return Err(format!("read-back of bytes {start}-{end} differs"));
         }
     }
-    Ok("size and read-back of the first and last 64 KiB")
+    Ok(if full {
+        "size and full version read-back"
+    } else {
+        "size and read-back of the first and last 64 KiB"
+    })
 }
 
 fn verify(
@@ -434,6 +452,7 @@ struct LockBucket<'a> {
     prefix: &'a str,
     objects: &'a BTreeMap<String, Obj>,
     versions: std::sync::Mutex<BTreeMap<String, String>>,
+    digests: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl LockBucket<'_> {
@@ -465,25 +484,42 @@ impl rollup::Storage for LockBucket<'_> {
             .get(&object.rel)
             .filter(|stamp| stamp.verified.is_some())
             .and_then(|stamp| stamp.md5.as_deref());
-        // A config or manifest can be replaced under the same name and size.
-        // Bind it to today's authenticated local bytes instead of a cached ETag.
-        let local_md5 = if object.kind != Kind::Pack {
-            Some(to_hex(&digest::reader(object.open()?)?.md5))
-        } else {
-            None
-        };
-        match local_md5.as_deref().or(verified_md5).filter(|_| is_md5) {
-            Some(expected) if etag.eq_ignore_ascii_case(expected) => {}
-            Some(_) => return Err("ETag differs from the verified MD5".into()),
-            None => {
-                verify_ranges(
-                    self.client,
-                    &key,
-                    &object.open()?,
-                    object.size,
-                    Some(version),
-                )?;
+        // Config and manifests can change under a stable filename. A pack name
+        // is immutable, so only the first verification needs to hash legacy packs.
+        if is_md5 {
+            let expected = if object.kind == Kind::Pack
+                && let Some(expected) = verified_md5
+            {
+                expected.to_owned()
+            } else {
+                let cached = self
+                    .digests
+                    .lock()
+                    .map_err(|_| "digest tracking interrupted")?
+                    .get(&object.rel)
+                    .cloned();
+                if let Some(digest) = cached {
+                    digest
+                } else {
+                    let digest = to_hex(&digest::reader(object.open()?)?.md5);
+                    self.digests
+                        .lock()
+                        .map_err(|_| "digest tracking interrupted")?
+                        .insert(object.rel.clone(), digest.clone());
+                    digest
+                }
+            };
+            if !etag.eq_ignore_ascii_case(&expected) {
+                return Err("ETag differs from the verified MD5".into());
             }
+        } else {
+            verify_ranges(
+                self.client,
+                &key,
+                &object.open()?,
+                object.size,
+                Some(version),
+            )?;
         }
         Ok(compliance_until(&head))
     }
@@ -669,22 +705,31 @@ pub fn run(o: &Options) -> Res<bool> {
                         repo.map_fingerprint(&name)?,
                     );
                 }
-                rollup::protect(
-                    &LockBucket {
-                        client: &c,
-                        prefix: &o.prefix,
-                        objects: &st.objects,
-                        versions: Default::default(),
-                    },
-                    &dependencies,
-                    &local,
-                    &batch,
-                    jobs,
-                    started,
-                )
+                let bucket = LockBucket {
+                    client: &c,
+                    prefix: &o.prefix,
+                    objects: &st.objects,
+                    versions: Default::default(),
+                    digests: Default::default(),
+                };
+                let protected =
+                    rollup::protect(&bucket, &dependencies, &local, &batch, jobs, started)?;
+                let digests = bucket
+                    .digests
+                    .into_inner()
+                    .map_err(|_| "digest tracking interrupted")?;
+                Ok::<_, String>((protected, digests))
             })();
             match checked {
-                Ok(protected) => {
+                Ok((protected, digests)) => {
+                    for (path, md5) in digests {
+                        let stamp = st
+                            .objects
+                            .get_mut(&path)
+                            .ok_or("checked object is absent")?;
+                        stamp.md5 = Some(md5);
+                        stamp.verified = Some(format!("{} size and MD5 ETag", rfc3339(unix_now())));
+                    }
                     publish = protected.publish;
                     extended = protected.extended;
                     log(&format!(
@@ -965,6 +1010,7 @@ mod tests {
             prefix: "copy/",
             objects: &BTreeMap::new(),
             versions: Default::default(),
+            digests: Default::default(),
         };
         assert_eq!(bucket.retained(&item).unwrap(), None);
         bucket.extend(&item, 1_794_700_800).unwrap();

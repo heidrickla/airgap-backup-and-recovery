@@ -1110,11 +1110,16 @@ fn map_protection(point: &Value, mirror: &Value, snapshot: &str) -> Option<Value
         && latest["dependency_locks_verified"] == true
         && mirror["lock"] == "enabled";
     let key = format!("snapshots/{snapshot}.snap");
-    let until = time(&latest["verified_maps"], &key)
-        .filter(|t| verified && Some(*t) == time(&mirror["objects"][&key], "retain_until"));
+    let matching_map = point["map_fingerprint"]
+        .as_str()
+        .is_some_and(|digest| !digest.is_empty() && latest["map_fingerprints"][&key] == digest);
+    let until = time(&latest["verified_maps"], &key).filter(|t| {
+        verified && matching_map && Some(*t) == time(&mirror["objects"][&key], "retain_until")
+    });
     Some(serde_json::json!({
         "status":status,"reason":s(r,"reason"),
-        "until":u(r,"until"), "requested_until":u(r,"requested_until"),
+        "until":u(r,"until"), "requested_until":u(r,"requested_until"), "days":u(r,"days"),
+        "original_cbt_reused_bytes":u(r,"original_cbt_reused_bytes"),
         "verified_at":u(r,"verified_at"),"verification_scope":s(r,"verification_scope"),
         "authenticated_pack_indexes":u(r,"authenticated_pack_indexes"),
         "inherited_bytes":u(r,"inherited_bytes"),
@@ -2333,10 +2338,14 @@ mod tests {
 
     #[test]
     fn rollup_offsite_requires_a_matching_managed_copy_and_proof() {
-        let point = serde_json::json!({"rollup":{"status":"active","until":1800000000u64,"inherited_bytes":17}});
+        let point = serde_json::json!({"map_fingerprint":"selected","rollup":{"status":"active","until":1800000000u64,"inherited_bytes":17}});
         let mut mirror = serde_json::json!({"lock":"enabled","objects":{"snapshots/s.snap":{"retain_until":"2026-11-15T00:00:00Z"}},
             "last_run":{"production":true,"ok":true,"dependency_locks_verified":true,
+             "map_fingerprints":{"snapshots/s.snap":"selected"},
              "verified_maps":{"snapshots/s.snap":"2026-11-15T00:00:00Z"}}});
+        let mut replaced = point.clone();
+        replaced["map_fingerprint"] = serde_json::json!("old");
+        assert!(map_protection(&replaced, &mirror, "s").unwrap()["offsite_until"].is_null());
         let proof = map_protection(&point, &mirror, "s").unwrap();
         assert_eq!(proof["inherited_bytes"], 17);
         assert_eq!(proof["offsite_until"], 1794700800);

@@ -483,7 +483,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
             continue;
         };
         // An unreadable manifest is left out here and reported in `health.unreadable_snapshots`.
-        let (s, hold) = match repo.load_snapshot_and_hold(&n) {
+        let (s, hold, fingerprint) = match repo.load_snapshot_and_hold(&n) {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 log(&format!("backups.json: {e}"));
@@ -508,6 +508,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
             "stats": s.meta["stats"],
             "ingest_bytes_per_s": s.meta["ingest_bytes_per_s"],
             "hash_backend": s.meta["hash_backend"],
+            "map_fingerprint": fingerprint,
             "rollup": crate::store::rollup::status(&s, hold, now),
         });
         vms.entry(vm.to_string())

@@ -166,8 +166,18 @@ pub(super) fn protect(
     if version != current {
         return Err("the terminal version changed during roll-up".into());
     }
-    publisher.ensure_retention(&terminal, &version, &until)?;
+    let held = publisher.ensure_retention(&terminal, &version, &until)?;
     super::fault::hit("rollup_after_terminal")?;
+    let (_, latest, observed) = commit_point::read_with_lock(publisher, repository, run)?;
+    if latest != version
+        || parse_rfc3339(&held) != Some(requested.max(actual))
+        || observed != requested.max(actual)
+    {
+        return Err(
+            "terminal version or deadline changed during roll-up, retry to check all dependencies"
+                .into(),
+        );
+    }
     report.publish()
 }
 

@@ -201,11 +201,18 @@ impl Repo {
             .map(|h| h.until))
     }
 
-    pub(crate) fn load_snapshot_and_hold(&self, name: &str) -> Res<(Snapshot, Res<Option<Hold>>)> {
+    pub(crate) fn load_snapshot_and_hold(
+        &self,
+        name: &str,
+    ) -> Res<(Snapshot, Res<Option<Hold>>, String)> {
         let dir = self.snapshot_dir()?;
         let sealed = Self::read_snapshot(&dir, name)?;
         let snapshot = self.open_snapshot(name, &sealed)?;
-        Ok((snapshot, self.read_hold(&dir, name, Some(&sealed))))
+        Ok((
+            snapshot,
+            self.read_hold(&dir, name, Some(&sealed)),
+            blake3::hash(&sealed).to_hex().to_string(),
+        ))
     }
 
     pub(super) fn check_rollup_deletion(&self, dir: &File, name: &str, now: u64) -> Res<()> {

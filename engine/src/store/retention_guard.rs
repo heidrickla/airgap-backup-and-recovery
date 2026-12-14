@@ -126,7 +126,7 @@ impl Plan {
                     "snapshot is awaiting deletion by reconciliation".into(),
                 ));
             }
-            let (snapshot, hold) = repo
+            let (snapshot, hold, _) = repo
                 .load_snapshot_and_hold(&name)
                 .map_err(|e| Pause::blocked(&name, format!("read snapshot manifest: {e}")))?;
             if snapshot.name() != name {
