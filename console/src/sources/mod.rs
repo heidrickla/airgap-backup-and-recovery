@@ -7,6 +7,7 @@ pub(crate) mod native;
 mod platforms;
 pub(crate) mod portable;
 mod privileges;
+pub(crate) mod replicas;
 pub(crate) mod storage;
 mod vmware;
 
@@ -615,11 +616,13 @@ pub fn view() -> Value {
         (Ok(c), Ok(p)) => {
             let mut v = document(&c, &p, now());
             v["native_points"] = json!(native::history(&c, &p));
+            v["replication"] = replicas::view(&c, &p);
             v
         }
         (Ok(c), Err(e)) => {
             let mut v = document(&c, &Profiles::new(), now());
             v["native_points"] = json!(native::history(&c, &Profiles::new()));
+            v["replication"] = replicas::view(&c, &Profiles::new());
             v["error"] = json!(e);
             v
         }

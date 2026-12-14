@@ -111,6 +111,16 @@ pub(super) enum Operation {
     Capture {
         subject: Subject,
     },
+    CaptureStopped {
+        subject: Subject,
+        owner: String,
+    },
+    Replica {
+        subject: Subject,
+        bridge: String,
+        storage: String,
+        command: proxmox::replica::Command,
+    },
     Restore {
         subject: Subject,
         destination: String,
@@ -123,7 +133,15 @@ pub(super) enum Operation {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Reply {
     Ready,
-    Restored { identity: String },
+    Replica {
+        guest: Option<proxmox::replica::State>,
+    },
+    ReplicaRejected {
+        message: String,
+    },
+    Restored {
+        identity: String,
+    },
 }
 
 fn copy_exact(input: &mut dyn Read, output: &mut dyn Write, bytes: u64) -> Res<()> {
@@ -174,6 +192,24 @@ pub(super) fn capture(alias: &str, subject: Subject, bundle: &Path) -> Res<()> {
     call(alias, Operation::Capture { subject }, None, Some(bundle)).map(|_| ())
 }
 
+pub(super) fn capture_stopped(
+    alias: &str,
+    subject: Subject,
+    owner: &str,
+    bundle: &Path,
+) -> Res<()> {
+    call(
+        alias,
+        Operation::CaptureStopped {
+            subject,
+            owner: owner.into(),
+        },
+        None,
+        Some(bundle),
+    )
+    .map(|_| ())
+}
+
 pub(super) fn restore(
     alias: &str,
     subject: Subject,
@@ -195,6 +231,42 @@ pub(super) fn restore(
     match call(alias, op, Some(file), None)? {
         Some(Reply::Restored { identity }) => Ok(identity),
         _ => Err("Native restore did not confirm a stopped copy".into()),
+    }
+}
+
+pub(super) fn replica(
+    alias: &str,
+    subject: Subject,
+    settings: &super::Settings,
+    command: proxmox::replica::Command,
+    bundle: Option<&Path>,
+) -> Res<Option<proxmox::replica::State>> {
+    let upload = bundle
+        .map(File::open)
+        .transpose()
+        .map_err(|_| "Cannot open the verified replica bundle")?;
+    let bridge = settings
+        .replica_bridge
+        .clone()
+        .ok_or("Missing Proxmox replica bridge")?;
+    let storage = settings
+        .restore_storage
+        .clone()
+        .ok_or("Missing Proxmox replica storage")?;
+    match call(
+        alias,
+        Operation::Replica {
+            subject,
+            bridge,
+            storage,
+            command,
+        },
+        upload,
+        None,
+    )? {
+        Some(Reply::Replica { guest }) => Ok(guest),
+        Some(Reply::ReplicaRejected { message }) => Err(message),
+        _ => Err("The Proxmox site did not return a replica receipt".into()),
     }
 }
 
@@ -290,9 +362,13 @@ pub(super) fn receive(provider: &str, spool: &Path, extra: &[String]) -> Res<()>
     let mut input = stdin.lock();
     let op = line(&mut input)?;
     let reply = match provider {
-        "proxmox" if extra.len() <= 1 => {
-            proxmox::receive(spool, extra.first().map(String::as_str), op, &mut input)
-        }
+        "proxmox" if extra.len() <= 2 => proxmox::receive(
+            spool,
+            extra.first().map(String::as_str),
+            extra.get(1).map(String::as_str),
+            op,
+            &mut input,
+        ),
         "docker" if extra.len() == 1 => docker::receive(spool, &extra[0], op, &mut input),
         _ => Err("Invalid configured native provider".into()),
     }?;
@@ -376,6 +452,50 @@ mod tests {
             identity: "w5qczgiem26qnwzwsoil".into(),
             node: Some("pve-1".into()),
         }
+    }
+
+    #[test]
+    fn replica_transfer_pins_site_and_checks_binary_bundle_and_typed_receipt() -> Res<()> {
+        let stage = crate::testdir::TempDir::new("replica-wire");
+        let path = stage.join("vma.zst");
+        let payload = b"\x28\xb5\x2f\xfd\0guest-config\xffdisk-data";
+        fs::write(&path, payload).unwrap();
+        let mut process = Command::new("/bin/sh");
+        process.args([
+            "-c",
+            r#"read -r header && case "$header" in
+              *'"bridge":"vmbr7","storage":"fast","command":{"action":"import","owner":"20261214T030000-aaaaaa","bytes":27}'*) ;;
+              *) exit 42;;
+            esac
+            cmp - "$1" && printf '%s\n' '{"status":"replica","guest":{"identity":"bbbbbbbbbbbbbbbbbbbb","running":false,"fenced":false,"isolated":true}}'"#,
+            "fixture",
+        ]).arg(&path);
+        let command = proxmox::replica::Command::Import {
+            owner: "20261214T030000-aaaaaa".into(),
+            bytes: payload.len() as u64,
+        };
+        assert_eq!(
+            exchange(
+                process,
+                Operation::Replica {
+                    subject: subject(),
+                    bridge: "vmbr7".into(),
+                    storage: "fast".into(),
+                    command,
+                },
+                Some(File::open(path).unwrap()),
+                None
+            )?,
+            Some(Reply::Replica {
+                guest: Some(proxmox::replica::State {
+                    identity: "bbbbbbbbbbbbbbbbbbbb".into(),
+                    running: false,
+                    fenced: false,
+                    isolated: true,
+                }),
+            })
+        );
+        Ok(())
     }
 
     #[test]

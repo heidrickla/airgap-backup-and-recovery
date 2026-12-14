@@ -1,4 +1,6 @@
 //! PVE snapshots and restore commands operate on native VMIDs and verified guest UIDs.
+pub(in crate::sources) mod replica;
+
 use super::{
     Res, Target,
     wire::{self, Operation, Reply, Stage, Subject},
@@ -15,20 +17,20 @@ const PCT: &str = "/usr/sbin/pct";
 const ZSTD: &str = "/usr/bin/zstd";
 const METADATA_LIMIT: u64 = 32 << 20;
 
-pub(super) fn valid_uid(v: &str) -> bool {
+pub(in crate::sources) fn valid_uid(v: &str) -> bool {
     v.len() == 20
         && v.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-pub(super) fn valid_destination(v: &str) -> bool {
+pub(in crate::sources) fn valid_destination(v: &str) -> bool {
     !v.starts_with('0')
         && v.bytes().all(|b| b.is_ascii_digit())
         && v.parse::<u32>()
             .is_ok_and(|n| (100..=999_999_999).contains(&n))
 }
 
-fn source(target: &Target) -> Res<(&str, Subject)> {
+pub(super) fn source(target: &Target) -> Res<(&str, Subject)> {
     let config = target
         .profile
         .native
@@ -47,9 +49,13 @@ pub(super) fn preflight(target: &Target) -> Res<()> {
     wire::check(alias, subject)
 }
 
-pub(super) fn capture(target: &Target, bundle: &Path) -> Res<()> {
+pub(super) fn capture(target: &Target, bundle: &Path, stopped: Option<&str>) -> Res<()> {
     let (alias, subject) = source(target)?;
-    wire::capture(alias, subject, bundle)?;
+    if let Some(owner) = stopped {
+        wire::capture_stopped(alias, subject, owner, bundle)?;
+    } else {
+        wire::capture(alias, subject, bundle)?;
+    }
     wire::run(
         wire::provider_command(ZSTD, "4h")
             .args(["-q", "-t"])
@@ -426,11 +432,36 @@ fn isolated_config(config: &Value) -> Res<Vec<String>> {
 pub(super) fn receive(
     spool: &Path,
     allowed_storage: Option<&str>,
+    replica_bridge: Option<&str>,
     op: Operation,
     input: &mut dyn Read,
 ) -> Res<Option<Reply>> {
     let node = local_node()?;
     match op {
+        Operation::Replica {
+            subject,
+            bridge,
+            storage,
+            command,
+        } => {
+            let reply = match replica::receive(
+                spool,
+                allowed_storage,
+                replica_bridge,
+                &node,
+                &subject,
+                replica::Request {
+                    bridge,
+                    storage,
+                    command,
+                },
+                input,
+            ) {
+                Ok(guest) => Reply::Replica { guest },
+                Err(message) => Reply::ReplicaRejected { message },
+            };
+            Ok(Some(reply))
+        }
         Operation::Check { subject } => {
             wire::no_extra(input)?;
             let guest = bind(&subject, &node, &get)?;
@@ -439,6 +470,22 @@ pub(super) fn receive(
                 return Err("Proxmox vzdump is unavailable".into());
             }
             Ok(Some(Reply::Ready))
+        }
+        Operation::CaptureStopped { subject, owner } => {
+            wire::no_extra(input)?;
+            if replica_bridge.is_none() {
+                return Err("Replica actions are not enabled for this Proxmox key".into());
+            }
+            let _lock = replica::site_lock(spool)?;
+            let guest = bind(&subject, &node, &get)?;
+            replica::check_stopped(&guest, &subject, &owner)?;
+            wire::run(
+                wire::provider_command(VZDUMP, "4h")
+                    .args(guest.backup_args())
+                    .stdout(Stdio::inherit()),
+            )?;
+            replica::check_stopped(&guest, &subject, &owner)?;
+            Ok(None)
         }
         Operation::Capture { subject } => {
             wire::no_extra(input)?;

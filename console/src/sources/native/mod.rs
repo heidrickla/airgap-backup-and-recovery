@@ -1,7 +1,7 @@
 //! Native workload protection uses a provisioned provider and the encrypted engine store.
 mod docker;
 pub(super) mod hyperv;
-mod proxmox;
+pub(super) mod proxmox;
 mod vmware;
 mod wire;
 
@@ -16,6 +16,8 @@ pub(super) struct Settings {
     pub(super) nodes: BTreeMap<String, String>,
     pub(super) restore_node: Option<String>,
     pub(super) restore_storage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) replica_bridge: Option<String>,
     vmware: Option<vmware::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) hyperv: Option<hyperv::Settings>,
@@ -31,6 +33,9 @@ impl Settings {
                 .any(|(node, alias)| !key(node) || !key(alias))
             || self.ssh.as_deref().is_some_and(|v| !key(v))
             || self.restore_storage.as_deref().is_some_and(|v| !key(v))
+            || self.replica_bridge.as_deref().is_some_and(|v| {
+                !key(v) || self.restore_node.is_none() || platform != Platform::Proxmox
+            })
         {
             return Err("Invalid native provider connection settings".into());
         }
@@ -189,14 +194,22 @@ impl Target {
     }
 
     pub(crate) fn capture_point(&self, log: &mut Log) -> Res<Point> {
+        self.capture(log, None)
+    }
+
+    pub(super) fn capture(&self, log: &mut Log, stopped: Option<&str>) -> Res<Point> {
         let _lock = local_lock()?;
         let stage = wire::Stage::new(Path::new(RESTORE))?;
         let bundle = stage.path().join(BUNDLE);
         log.line(&format!("Collect {} from {}", self.name, self.label));
         let consistency = match self.profile.platform {
-            Platform::Proxmox => {
-                proxmox::capture(self, &bundle).map(|()| Consistency::ProviderSnapshot)
-            }
+            Platform::Proxmox => proxmox::capture(self, &bundle, stopped).map(|()| {
+                if stopped.is_some() {
+                    Consistency::PoweredOff
+                } else {
+                    Consistency::ProviderSnapshot
+                }
+            }),
             Platform::Docker => docker::capture(self, &bundle).map(|()| Consistency::PoweredOff),
             Platform::Vcenter | Platform::Esxi => vmware::capture(self, &bundle),
             Platform::Hyperv => {
@@ -286,7 +299,7 @@ fn points_at(state: &Path) -> Vec<Point> {
         .collect()
 }
 
-fn points() -> Vec<Point> {
+pub(super) fn points() -> Vec<Point> {
     points_at(&Path::new(ENGINE_STATE).join("backups.json"))
 }
 
@@ -454,26 +467,100 @@ impl Task {
                 point.bytes, point.workload.name
             ));
         };
-        let _lock = local_lock()?;
-        let stage = wire::Stage::new(Path::new(RESTORE))?;
-        stage.require(point.bytes)?;
-        let bundle = stage.path().join(BUNDLE);
-        let read = engine(&["native-read", &point.snapshot], &[&bundle])?;
-        if read != point {
-            return Err("Repository returned a different native workload".into());
-        }
         log.line(&format!(
             "Restore a stopped copy to {}",
             restore_label(&target).unwrap_or_default()
         ));
-        match target.profile.platform {
-            Platform::Proxmox => proxmox::restore(&target, &bundle, &destination),
-            Platform::Docker => docker::restore(&target, &bundle, &destination),
-            Platform::Vcenter | Platform::Esxi => vmware::restore(&target, &bundle, &destination),
-            Platform::Hyperv => hyperv::restore(&target, &bundle, &destination),
+        with_verified_bundle(&point, |bundle| match target.profile.platform {
+            Platform::Proxmox => proxmox::restore(&target, bundle, &destination),
+            Platform::Docker => docker::restore(&target, bundle, &destination),
+            Platform::Vcenter | Platform::Esxi => vmware::restore(&target, bundle, &destination),
+            Platform::Hyperv => hyperv::restore(&target, bundle, &destination),
             _ => Err("No native restore adapter is available for this platform".into()),
-        }
+        })
     }
+}
+
+pub(super) fn replica_target(
+    source: &Source,
+    profiles: &Profiles,
+    node: &str,
+    vmid: &str,
+    uid: &str,
+) -> Res<Target> {
+    let profile = source.profile(profiles)?;
+    let config = profile.native.as_ref().ok_or("No native Proxmox profile")?;
+    if source.platform != Platform::Proxmox
+        || source.instance.is_none()
+        || !config.nodes.contains_key(node)
+        || config.replica_bridge.is_none()
+        || !proxmox::valid_destination(vmid)
+        || !proxmox::valid_uid(uid)
+    {
+        return Err(
+            "The replica requires a pinned Proxmox QEMU VM and replica-enabled profile".into(),
+        );
+    }
+    Ok(Target {
+        profile: profile.clone(),
+        source: source.id.clone(),
+        instance: source.instance.clone(),
+        object: format!("qemu:{vmid}"),
+        identity: uid.into(),
+        name: format!("VM {vmid}"),
+        node: Some(node.into()),
+        label: source.label.clone(),
+    })
+}
+
+impl Target {
+    pub(super) fn replica(
+        &self,
+        command: proxmox::replica::Command,
+    ) -> Res<Option<proxmox::replica::State>> {
+        let (alias, subject) = proxmox::source(self)?;
+        wire::replica(alias, subject, self.replica_settings()?, command, None)
+    }
+
+    fn replica_settings(&self) -> Res<&Settings> {
+        self.profile
+            .native
+            .as_ref()
+            .ok_or("Missing Proxmox replica settings".into())
+    }
+
+    pub(super) fn import_replica(
+        &self,
+        point: &Point,
+        owner: &str,
+    ) -> Res<proxmox::replica::State> {
+        let (alias, subject) = proxmox::source(self)?;
+        let settings = self.replica_settings()?;
+        with_verified_bundle(point, |bundle| {
+            wire::replica(
+                alias,
+                subject,
+                settings,
+                proxmox::replica::Command::Import {
+                    owner: owner.into(),
+                    bytes: point.bytes,
+                },
+                Some(bundle),
+            )?
+            .ok_or("Proxmox did not return a replica identity".into())
+        })
+    }
+}
+
+fn with_verified_bundle<T>(point: &Point, run: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
+    let _lock = local_lock()?;
+    let stage = wire::Stage::new(Path::new(RESTORE))?;
+    stage.require(point.bytes)?;
+    let bundle = stage.path().join(BUNDLE);
+    if engine(&["native-read", &point.snapshot], &[&bundle])? != *point {
+        return Err("Repository returned a different native workload".into());
+    }
+    run(&bundle)
 }
 
 pub(crate) fn receive(args: &[String]) -> ExitCode {

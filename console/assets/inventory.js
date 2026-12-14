@@ -698,6 +698,143 @@ function ivNativeRestore(p) {
     });
 }
 
+function ivReplication() {
+  const data=D.infrastructure?.replication || {sites:[],plans:[]};
+  const sites=data.sites;
+  irDialog("Cross-site replication",
+    (data.error ? `<p role="status">${esc(data.error)}</p>` : "") +
+    (data.plans.length ? irField("rp-plan","Replica plan",data.plans.map(p=>[p.id,p.label])) :
+      "<p>No replica plans are saved.</p>") +
+    '<div id="rp-details"></div>' +
+    (sites.length>=2 && sites.some(site=>site.vms.length) ? '<button type="button" class="g" id="rp-add">New replica plan</button>' :
+      '<p>Enroll two Proxmox VE sites with replica-enabled access and import a VM to create a plan.</p>'));
+  if ($("rp-add")) $("rp-add").onclick=()=>{
+    $("ir-dialog").close();
+    ivReplicaCreate(sites);
+  };
+  const picker=$("rp-plan");
+  if (!picker) return;
+  const paint=()=>ivReplicaPlan(data.plans.find(p=>p.id===picker.value));
+  picker.onchange=paint;
+  paint();
+}
+
+function ivReplicaCreate(sites) {
+  const origins=sites.filter(s=>s.vms.length);
+  const options=groups=>groups.map(s=>[s.id,s.label]);
+  irDialog("New replica plan",
+    '<label>Plan name<input id="rp-name" maxlength="96" required autofocus></label>' +
+    irField("rp-origin","Origin site",options(origins)) +
+    irField("rp-object","Original virtual machine",[]) +
+    irField("rp-recovery","Recovery site",[]),
+    "Review plan",()=>{
+      const label=$("rp-name").value.trim(), origin=$("rp-origin").value, recovery=$("rp-recovery").value;
+      if (!label) throw new Error("Enter a plan name.");
+      const object=$("rp-object").value;
+      const vm=origins.find(s=>s.id===origin).vms.find(v=>v.id===object);
+      const target=sites.find(s=>s.id===recovery);
+      return ()=>act({kind:"replica",task:{op:"create",label,origin,object,recovery,
+        origin_selection:vm.selection,recovery_selection:target.selection}},
+        "Save replica plan",`Check the site identities and save a plan for ${vm.name} with recovery at ${target.label}.`,
+        null,{ok:"Save plan"});
+    });
+  const paint=()=>{
+    const source=origins.find(s=>s.id===$("rp-origin").value);
+    $("rp-object").innerHTML=irOptions(source.vms.map(vm=>[vm.id,vm.name]));
+    $("rp-recovery").innerHTML=irOptions(options(sites.filter(s=>s.id!==source.id)));
+  };
+  $("rp-origin").onchange=paint;
+  paint();
+  $("rp-name").focus();
+}
+
+function ivReplicaPlan(plan) {
+  const site=loc=>plan[loc.side];
+  const last=plan.copies.at(-1);
+  const point=last?.point;
+  const active=plan.active;
+  const candidate=active.side==="origin" && last?.location.side==="recovery" &&
+    point?.workload.lineage.identity===active.guest.uid;
+  const pending=plan.pending;
+  const title={"replicate":"Prepare replica","drill":"Start isolated drill","stop-drill":"Stop isolated drill",
+    "cutover":"Cut over","return":"Return with changes"};
+  const button=(op,label)=>`<button type="button" class="g" data-rp-action="${op}">${esc(label)}</button>`;
+  const history=plan.copies.slice().reverse().map(c=>`<li>${esc(site(c.location).label)} VM ${esc(c.location.guest.vmid)} ·
+    ${esc(when(Date.parse(c.point.time)/1000))} · ${esc(c.point.snapshot)}</li>`).join("");
+  const drills=plan.drills.slice().reverse().map(d=>`<li>VM ${esc(d.copy.location.guest.vmid)} · ${d.running?"Running isolated":"Stopped"}
+    ${d.running && !pending ? `<button type="button" class="g" data-rp-drill="${esc(d.copy.operation)}">Stop drill</button>` : ""}</li>`).join("");
+  const fenced=plan.fenced.map(loc=>`<li>${esc(site(loc).label)} VM ${esc(loc.guest.vmid)}</li>`).join("");
+  const buttons=pending ? button("resume","Resume operation") : active.side==="origin"
+    ? button("replicate","Prepare replica")+(candidate ? button("drill","Run isolated drill")+button("cutover","Cut over") : "")
+    : button("return","Return with changes");
+  $("rp-details").innerHTML=ivFacts([
+    ["Origin",plan.origin.label],["Recovery site",plan.recovery.label],
+    [pending?"Last confirmed serving VM":"Serving VM",`${site(active).label} · VM ${active.guest.vmid}`],
+    ["Prepared recovery VM",candidate ? `${last.location.guest.vmid} · ${when(Date.parse(point.time)/1000)}` : ""],
+    ["Pending operation",pending ? title[pending.step.op] : ""],
+    ["Final captured point",pending?.point?.snapshot]
+  ])+
+    (pending?.error ? `<p role="status">${esc(pending.error)}</p>` : "") +
+    (pending?.activation_authorized ? "<p>The source fence was checked before activation. Resume to verify which VM is serving.</p>" : "") +
+    `<div class="infra-tools">${buttons}</div>`+
+    (drills ? `<details open><summary>Isolated drills</summary><ul>${drills}</ul></details>` : "")+
+    (history ? `<details><summary>Verified copies (${plan.copies.length})</summary><ul>${history}</ul></details>` : "")+
+    (fenced ? `<details><summary>Stopped and fenced VMs (${plan.fenced.length})</summary><ul>${fenced}</ul></details>` : "");
+  for (const control of $("rp-details").querySelectorAll("[data-rp-action],[data-rp-drill]")) {
+    control.onclick=()=>{
+      $("ir-dialog").close();
+      ivReplicaAction(plan,control.dataset.rpAction || "stop-drill",last,control.dataset.rpDrill);
+    };
+  }
+}
+
+function ivReplicaAction(plan, op, copy, drill) {
+  const request=(step, title, body, expect=null)=>act({kind:"replica",task:{
+    op:"run",plan:plan.id,revision:plan.revision,step}}, title, body, expect,{ok:title});
+  if (op==="resume") {
+    const submit=vmid=>act({kind:"replica",task:{op,plan:plan.id,revision:plan.revision,vmid}},
+      "Resume replica operation","Recheck both sites and continue the saved operation from its verified state.",
+      "RESUME "+plan.id,{ok:"Resume operation"});
+    if (plan.pending.materialized || plan.pending.activation_authorized || !plan.pending.step.vmid) return submit(null);
+    return irDialog("Resume replica operation",
+      `<label>Unused Proxmox VMID<input id="rp-vmid" value="${esc(plan.pending.step.vmid)}" required autofocus maxlength="9" inputmode="numeric"></label>
+       <p>Keep the requested VMID or choose another if that slot is occupied. Airgap retains any previous copy.</p>`,
+      "Review",()=>{
+        const vmid=$("rp-vmid").value.trim();
+        if (!/^[1-9][0-9]{2,8}$/.test(vmid)) throw new Error("Enter an unused VMID from 100 through 999999999.");
+        return ()=>submit(vmid===plan.pending.step.vmid ? null : vmid);
+      });
+  }
+  if (op==="stop-drill") {
+    return request({op,drill},"Stop isolated drill","Ask the guest to shut down gracefully and retain the stopped VM.");
+  }
+  if (op==="cutover") {
+    return request({op,replica:copy.operation},"Cut over",
+      `Shut down the current original VM in Proxmox before continuing. Airgap will disconnect and fence it before starting recovery VM ${copy.location.guest.vmid} at ${plan.recovery.label} from the point captured ${when(Date.parse(copy.point.time)/1000)}. Changes after that point will stay on the fenced source.`,
+      "CUTOVER "+plan.id);
+  }
+  const vmidField='<label>Unused Proxmox VMID<input id="rp-vmid" required autofocus maxlength="9" inputmode="numeric"></label>';
+  const available=op==="replicate" ? ivNativePoints(D).filter(p=>p.source===plan.origin.source &&
+    p.instance===plan.origin.instance && p.object==="qemu:"+plan.active.guest.vmid && p.identity===plan.active.guest.uid) : [];
+  const hint={
+    replicate:`Create a stopped, disconnected copy at ${plan.recovery.label}.`,
+    drill:`Boot a separate copy at ${plan.recovery.label} with no network adapter. The prepared replica is retained.`,
+    return:`Airgap disconnects and gracefully shuts down the recovery VM, captures its final changes, fences it, and starts a fresh VM at ${plan.origin.label}. Previous VMs are retained.`
+  }[op];
+  const label={replicate:"Prepare replica",drill:"Start isolated drill",return:"Return with changes"}[op];
+  irDialog(label,`<p>${esc(hint)}</p>`+vmidField+
+    (available.length ? irField("rp-snapshot","Recovery point",[["","Capture a fresh point"],...available.map(p=>[p.key,when(p.time)+" · "+p.key])]) : ""),
+    "Review",()=>{
+      const vmid=$("rp-vmid").value.trim();
+      if (!/^[1-9][0-9]{2,8}$/.test(vmid)) throw new Error("Enter an unused VMID from 100 through 999999999.");
+      const step={op,vmid};
+      if (op==="replicate") step.snapshot=$("rp-snapshot")?.value || null;
+      if (op==="drill") step.replica=copy.operation;
+      return ()=>request(step,label,hint,op==="return" ? "RETURN "+plan.id : null);
+    });
+}
+
+$("iv-replication").onclick=ivReplication;
 $("iv-storage").onclick=()=>storageDialog();
 $("iv-native").onclick=()=>ivNativeRecovery(ivNativePoints(D));
 $("iv-export").onclick=ivExport;
