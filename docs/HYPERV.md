@@ -4,7 +4,7 @@ Airgap captures a Hyper-V VM through `Export-VM`. A running VM uses the producti
 
 ## Provision the host
 
-Use a Windows Hyper-V host with Windows PowerShell, the Hyper-V module, OpenSSH Server and a valid SMBIOS UUID. Give the dedicated SSH receiver account Hyper-V management access. Keep the script and SSH configuration writable only by host administrators. Give that account and Hyper-V write access to dedicated, private staging and recovery directories on local storage. Use separate directories and leave room for the export, and for both the extracted bundle and the copied VM during recovery.
+Use a Windows Hyper-V host with Windows PowerShell, the Hyper-V module, OpenSSH Server and a valid SMBIOS UUID. The receiver uses `Add-Type` to open the [standard input handle](https://learn.microsoft.com/windows/win32/api/processenv/nf-processenv-getstdhandle) as a binary stream. Check your PowerShell policy supports this before scheduling a backup. Give the dedicated SSH receiver account Hyper-V management access. Keep the script and SSH configuration writable only by host administrators. Give that account and Hyper-V write access to dedicated, private staging and recovery directories on local storage. Use separate directories and leave room for the export, and for both the extracted bundle and the copied VM during recovery.
 
 Install [hyperv-native.ps1](../tools/hyperv-native.ps1) from the source tree or `/usr/share/airgap/hyperv-native.ps1` from a package that includes the receiver. Save it as `C:\ProgramData\Airgap\hyperv-native.ps1`. Restrict the dedicated account to public-key authentication and the following forced command. Grant that account's key access from the backup host. Use a separate SSH profile for the existing `Get-VM` inventory connection. [OpenSSH server configuration](https://learn.microsoft.com/windows-server/administration/OpenSSH/openssh-server-configuration)
 
@@ -15,6 +15,8 @@ Match User airgap-native
     DisableForwarding yes
     PermitTTY no
 ```
+
+If your SSH configuration uses `AllowGroups`, include the receiver in an allowed group. The test account was a member of OpenSSH Users and Hyper-V Administrators. Verify that its key can run only the forced command. Upgrade the receiver on the Windows host when updating Airgap. An older script can stall during import over SSH even after the access test succeeds.
 
 For a capture-only host, omit `-RestoreRoot` and keep `restore` disabled in the site connection. Verify the host keys for both SSH aliases through the normal inventory SSH setup on the backup server.
 
@@ -46,4 +48,6 @@ Open the restored copy in Hyper-V Manager using the ID from the receipt. If a re
 
 ## Tested scope
 
-PowerShell tests use simulated Hyper-V cmdlets to check export, disk-chain handling, stopped copy import, network disconnection and rollback. The Rust tests check host identity, disk references and bundle handling. Rehearse with a disposable VM on your Windows host to verify production checkpoints, host permissions and storage paths before protecting a service.
+The Windows Server 2025 test used Windows PowerShell 5.1, OpenSSH and a Linux guest with two virtual disks on a private switch. Both a stopped export and a production-checkpoint export restored as new, disconnected, stopped copies with automatic startup disabled. The running guest stayed up. Its restored data disk contained the write made after startup. The live round trip also passed with the dedicated forced-command account and the encrypted repository.
+
+The automated tests cover host and VM identity, multi-buffer binary transfers, disk chains, truncated or corrupt requests and rollback. Rehearse with a disposable VM on your host to check its production-checkpoint support, account permissions and storage paths. The test did not exercise clustered Hyper-V hosts or application-specific recovery inside a Windows guest.

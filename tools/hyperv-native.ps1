@@ -14,6 +14,22 @@ $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $separator = [IO.Path]::DirectorySeparatorChar
 $comparison = [StringComparison]::OrdinalIgnoreCase
 
+function Open-RequestStream {
+    # Windows PowerShell can stall inside Console.OpenStandardInput on a long
+    # OpenSSH pipe. Read the redirected handle as a file, without owning it.
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        return [IO.BufferedStream]::new([Console]::OpenStandardInput())
+    }
+    if (-not [Console]::IsInputRedirected) { throw 'Expected redirected SSH input' }
+    Add-Type -Namespace Airgap -Name Stdin -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern System.IntPtr GetStdHandle(int nStdHandle);
+'@
+    $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([Airgap.Stdin]::GetStdHandle(-10), $false)
+    if ($handle.IsInvalid) { throw 'No SSH input handle' }
+    return [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 64KB, $false)
+}
+
 function Test-Id([string] $Id) {
     return $Id -cmatch '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z' -and
         $Id -cne '00000000-0000-0000-0000-000000000000' -and $Id -cne 'ffffffff-ffff-ffff-ffff-ffffffffffff'
@@ -448,10 +464,12 @@ function Invoke-AirgapHyperv([IO.Stream] $InputStream, [IO.Stream] $OutputStream
 try {
     if ($env:SSH_ORIGINAL_COMMAND -cne 'airgap-native') { throw 'The request requires the restricted Hyper-V SSH key' }
     Import-Module Hyper-V -ErrorAction Stop
-    $inputBytes = [IO.BufferedStream]::new([Console]::OpenStandardInput())
+    $inputBytes = Open-RequestStream
     $outputBytes = [Console]::OpenStandardOutput()
-    Invoke-AirgapHyperv $inputBytes $outputBytes
-    $outputBytes.Flush()
+    try {
+        Invoke-AirgapHyperv $inputBytes $outputBytes
+        $outputBytes.Flush()
+    } finally { $inputBytes.Dispose() }
 } catch {
     [Console]::Error.WriteLine('Hyper-V native request failed. Check the Hyper-V event log, host identity, storage and disk compatibility.')
     exit 1

@@ -22,7 +22,7 @@ function invoke(request,{bundle=Buffer.alloc(0),mode="",command="airgap-native",
   const args = ["-NoLogo","-NoProfile","-NonInteractive","-File",path.join(toolRoot,"hyperv-native.ps1"),"-Spool",spool];
   if (restore) args.push("-RestoreRoot",copies);
   const result = spawnSync(powerShell,args,{
-    input:Buffer.concat([Buffer.from(JSON.stringify(request)+"\n"),bundle]),timeout:12000,maxBuffer:1<<20,
+    input:Buffer.concat([Buffer.from(JSON.stringify(request)+"\n"),bundle]),timeout:12000,maxBuffer:5<<20,
     env:{...process.env,SSH_ORIGINAL_COMMAND:command,PSModulePath:path.join(import.meta.dirname,"fixtures"),
       HYPERV_FIXTURE_MODE:mode,HYPERV_FIXTURE_TRACE:trace,POWERSHELL_TELEMETRY_OPTOUT:"1",
       XDG_CACHE_HOME:fixture,XDG_CONFIG_HOME:fixture}
@@ -107,7 +107,23 @@ try {
       assert.deepEqual(fs.readdirSync(copies),keep,mode);
     }
   });
-  console.log("6 Hyper-V receiver tests passed");
+  test("restores binary data beyond the SSH pipe and copy buffer boundaries",()=>{
+    const capture = invoke({op:"capture",subject},{mode:"large-disk"});
+    assert.equal(capture.status,0,capture.stderr.toString());
+    const payload = capture.stdout;
+    const keep = fs.readdirSync(copies);
+    const restored = invoke({...operation(),bytes:payload.length},{bundle:payload});
+    assert.equal(restored.status,0,restored.stderr.toString());
+    const fresh = fs.readdirSync(copies).filter(name=>!keep.includes(name));
+    assert.equal(fresh.length,1);
+    const disk = fs.readFileSync(path.join(copies,fresh[0],"Data.vhdx"));
+    const expected = Buffer.alloc((3<<20)+79);
+    expected[0] = 255;
+    expected[1<<20] = 26;
+    expected[expected.length-1] = 128;
+    assert.ok(disk.equals(expected));
+  });
+  console.log("7 Hyper-V receiver tests passed");
 } finally {
   fs.rmSync(fixture,{recursive:true,force:true});
 }

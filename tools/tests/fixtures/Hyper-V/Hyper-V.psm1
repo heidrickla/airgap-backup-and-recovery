@@ -49,7 +49,17 @@ function Export-VM($VM, [string] $Path, [string] $CaptureLiveState) {
     [IO.File]::WriteAllText((Join-Path $root 'Snapshots/point.vmcx'), 'Synthetic checkpoint configuration')
     foreach ($name in @('OS.avhdx','Base.vhdx','Data.vhdx')) {
         if ($env:HYPERV_FIXTURE_MODE -ne 'missing-disk' -or $name -ne 'Data.vhdx') {
-            [IO.File]::WriteAllText((Join-Path $root ('Virtual Hard Disks/' + $name)), $name + ': file content')
+            $file = Join-Path $root ('Virtual Hard Disks/' + $name)
+            if ($name -eq 'Data.vhdx' -and $env:HYPERV_FIXTURE_MODE -eq 'large-disk') {
+                # Cross pipe and copy buffer boundaries. Keep a non-aligned tail.
+                $bytes = [byte[]]::new(3MB + 79)
+                $bytes[0] = 255
+                $bytes[1MB] = 26
+                $bytes[-1] = 128
+                [IO.File]::WriteAllBytes($file, $bytes)
+            } else {
+                [IO.File]::WriteAllText($file, $name + ': file content')
+            }
         }
     }
 }
