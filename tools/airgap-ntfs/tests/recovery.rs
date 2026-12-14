@@ -134,9 +134,16 @@ impl Snapshot for Fixture {
     }
 }
 
+fn expected_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn restore_fixture(base: &Path, delta: &Path, expected: &str, output: &Path) -> Result<Manifest> {
     let bytes = fs::read(delta.join("manifest.json"))?;
-    ensure!(format!("{:x}", Sha256::digest(&bytes)) == expected);
+    ensure!(expected_hash(&bytes) == expected);
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     let mut links = HashMap::new();
     for (relative, entry) in &manifest.entries {
@@ -154,7 +161,7 @@ fn restore_fixture(base: &Path, delta: &Path, expected: &str, output: &Path) -> 
             let object = Path::new("objects").join(hash);
             let data = fs::read(delta.join(&object)).or_else(|_| fs::read(base.join(&object)))?;
             ensure!(data.len() as u64 == entry.metadata.lengths[key]);
-            ensure!(format!("{:x}", Sha256::digest(&data)) == *hash);
+            ensure!(expected_hash(&data) == *hash);
             let target = if key.is_empty() {
                 path.clone()
             } else {
@@ -165,6 +172,26 @@ fn restore_fixture(base: &Path, delta: &Path, expected: &str, output: &Path) -> 
         links.insert(id, path);
     }
     Ok(manifest)
+}
+
+#[test]
+fn object_and_manifest_ids_match_the_v1_snapshot_format() -> Result<()> {
+    let mut f = Fixture::new();
+    f.node("file", 2, Some("abc"));
+    f.event(2, CLOSE);
+    let (path, digest) = f.baseline();
+
+    // Generated with the v0.1.0 writer and checked against sha256sum.
+    assert_eq!(
+        digest,
+        "96b929cbbd8af690fcc6a739ecbcf96f3a5a182e5c02f905a9b955c0b73a6999"
+    );
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(
+        manifest.entries["file"].sha256[""],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    Ok(())
 }
 
 #[test]

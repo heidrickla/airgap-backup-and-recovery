@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
+#[path = "../../../shared/hex.rs"]
+mod hex;
 pub mod journal;
 #[cfg(windows)]
 pub mod windows;
@@ -98,7 +100,7 @@ pub struct Report {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::to_hex(&Sha256::digest(bytes))
 }
 
 fn verified(previous: Option<(&Path, &str)>, source: &Identity) -> Option<Manifest> {
@@ -179,7 +181,7 @@ fn store(mut input: File, length: u64, objects: &Path, buffer: &mut [u8]) -> Res
     ensure!(total == length, "snapshot stream length mismatch");
     output.sync_all()?;
     drop(output);
-    let id = format!("{:x}", hash.finalize());
+    let id = hex::to_hex(&hash.finalize());
     let object = objects.join(&id);
     if object.try_exists()? {
         fs::remove_file(temporary)?;
