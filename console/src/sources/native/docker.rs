@@ -622,12 +622,12 @@ fn new_volume(stage: &Stage, index: usize) -> Res<String> {
 }
 
 fn confirm_clone(
-    id: &str,
+    container: &Container,
     destination: &str,
     header: &Header,
     volumes: &BTreeMap<String, String>,
 ) -> Res<()> {
-    let container = Container::open(id)?;
+    let mut observed = BTreeSet::new();
     if container.name.strip_prefix('/') != Some(destination)
         || container.state.status != "created"
         || container.state.running
@@ -635,12 +635,14 @@ fn confirm_clone(
         || container.host_config["RestartPolicy"]["Name"] != "no"
         || container.mounts.len() != header.container.mounts.len()
         || container.mounts.iter().any(|mounted| {
-            !header.container.mounts.iter().any(|original| {
-                original.destination == mounted.destination
-                    && original.writable == mounted.writable
-                    && volumes.get(&original.name) == Some(&mounted.name)
-                    && mounted.kind == "volume"
-            })
+            mounted.kind != "volume"
+                || mounted.driver.as_deref() != Some("local")
+                || !observed.insert(&mounted.destination)
+                || !header.container.mounts.iter().any(|original| {
+                    original.destination == mounted.destination
+                        && original.writable == mounted.writable
+                        && volumes.get(&original.name) == Some(&mounted.name)
+                })
         })
     {
         return Err(
@@ -707,7 +709,7 @@ fn restore_bundle(
             .as_str()
             .filter(|id| container_id(id) && *id != subject.identity)
             .ok_or("No distinct Docker container ID returned")?;
-        confirm_clone(id, destination, &header, &volumes)?;
+        confirm_clone(&Container::open(id)?, destination, &header, &volumes)?;
         Ok(id.into())
     })();
     if restored.is_err() {
@@ -803,6 +805,93 @@ mod tests {
         assert_eq!(config["HostConfig"]["Mounts"][0]["Target"], "/var/data");
         assert_eq!(config["HostConfig"]["NetworkMode"], "none");
         assert_eq!(config["HostConfig"]["RestartPolicy"]["Name"], "no");
+        Ok(())
+    }
+
+    #[test]
+    fn docker_names_and_absolute_mount_paths_have_closed_boundaries() {
+        assert!(valid_destination("clone-1.data_2"));
+        assert!(valid_destination(&"a".repeat(128)));
+        for invalid in [
+            "",
+            "-flag",
+            "name/child",
+            "web&other=1",
+            "clone\n",
+            "über",
+            &"a".repeat(64),
+            &"z".repeat(129),
+        ] {
+            assert!(!valid_destination(invalid), "{invalid:?}");
+        }
+        for valid in ["/data", "/var/lib/shared space", "/État/.local"] {
+            assert!(valid_mount_target(valid), "{valid}");
+        }
+        assert!(valid_mount_target(&format!("/{}", "x".repeat(4095))));
+        assert!(!valid_mount_target(&format!("/{}", "x".repeat(4096))));
+        for invalid in [
+            "",
+            "/",
+            "//data",
+            "data",
+            "/data/",
+            "/./data",
+            "/data/../etc",
+            "/data/.",
+            "/data//child",
+            "/data/evil\x00",
+            "/data/evil\n",
+        ] {
+            assert!(!valid_mount_target(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn docker_restore_receipt_requires_an_isolated_clone_and_all_local_mounts() -> Res<()> {
+        let mut header = checked_header();
+        let mut cache = header.container.mounts[0].clone();
+        cache.name = "cache".into();
+        cache.destination = "/var/cache".into();
+        cache.writable = false;
+        header.container.mounts.push(cache);
+        let volumes: BTreeMap<String, String> = BTreeMap::from([
+            ("store-vol".into(), "airgap-data-copy".into()),
+            ("cache".into(), "airgap-cache-copy".into()),
+        ]);
+        let mut clone = header.container.clone();
+        clone.id = "c".repeat(64);
+        clone.name = "/isolated".into();
+        clone.state.status = "created".into();
+        clone.host_config = json!({"NetworkMode":"none","RestartPolicy":{"Name":"no"}});
+        for mount in &mut clone.mounts {
+            mount.name = volumes.get(&mount.name).unwrap().clone();
+        }
+        clone.mounts.reverse();
+        confirm_clone(&clone, "isolated", &header, &volumes)?;
+        assert!(confirm_clone(&clone, "wrong-name", &header, &volumes).is_err());
+
+        let cases: &[fn(&mut Container)] = &[
+            |v| v.state.running = true,
+            |v| v.state.status = "exited".into(),
+            |v| v.host_config["NetworkMode"] = json!("bridge"),
+            |v| v.host_config["RestartPolicy"]["Name"] = json!("always"),
+            |v| v.mounts.clear(),
+            |v| v.mounts[0].name = "cache".into(),
+            |v| v.mounts[0].writable = true,
+            |v| v.mounts[0].kind = "bind".into(),
+            |v| v.mounts[0].driver = Some("nfs".into()),
+            |v| v.mounts[0].driver = None,
+            |v| v.mounts[0].destination = "/var/elsewhere".into(),
+            |v| v.mounts[1] = v.mounts[0].clone(),
+        ];
+        for (case, modify) in cases.iter().enumerate() {
+            let mut bad = clone.clone();
+            modify(&mut bad);
+            assert!(
+                confirm_clone(&bad, "isolated", &header, &volumes).is_err(),
+                "case {case}"
+            );
+        }
         Ok(())
     }
 

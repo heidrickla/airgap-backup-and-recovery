@@ -546,19 +546,7 @@ fn isolated_copy(
         return Err("VMware did not confirm a new powered-off virtual machine".into());
     }
     let types = devices(target, reference)?;
-    let mut nics = BTreeSet::new();
-    for device in &types {
-        if device.name.starts_with("ethernet-")
-            && (!object_ref(&device.name) || !nics.insert(device.name.as_str()))
-        {
-            return Err("VMware did not report stable restored network device IDs".into());
-        }
-    }
-    if types.iter().filter(|v| v.kind == "VirtualDisk").count() != expected.disks
-        || nics.len() != expected.network
-    {
-        return Err("VMware did not restore every exported disk and network adapter".into());
-    }
+    let nics = restored_nics(&types, expected)?;
     if !nics.is_empty() {
         let mut command = command(target, "2m", &["device.disconnect", "-vm", reference])?;
         wire::run(command.args(nics))?;
@@ -572,14 +560,35 @@ fn isolated_copy(
             "config.hardware.device",
         ],
     )?;
-    let all = hardware(&after)?;
+    confirm_disconnected(&after, &props["config.uuid"], expected.network)
+}
+
+fn restored_nics<'a>(types: &'a [Device], expected: &ovf::Shape) -> Res<BTreeSet<&'a str>> {
+    let mut nics = BTreeSet::new();
+    for device in types {
+        if device.name.starts_with("ethernet-")
+            && (!object_ref(&device.name) || !nics.insert(device.name.as_str()))
+        {
+            return Err("VMware did not report stable restored network device IDs".into());
+        }
+    }
+    if types.iter().filter(|v| v.kind == "VirtualDisk").count() != expected.disks
+        || nics.len() != expected.network
+    {
+        return Err("VMware did not restore every exported disk and network adapter".into());
+    }
+    Ok(nics)
+}
+
+fn confirm_disconnected(after: &Value, uid: &Value, expected_adapters: usize) -> Res<()> {
+    let all = hardware(after)?;
     let connections: Vec<_> = all
         .iter()
         .filter(|dev| dev["macAddress"].as_str().is_some())
         .collect();
-    if after["config.uuid"] != props["config.uuid"]
+    if &after["config.uuid"] != uid
         || after["runtime.powerState"] != "poweredOff"
-        || connections.len() != expected.network
+        || connections.len() != expected_adapters
         || connections.iter().any(|dev| {
             dev["connectable"]["startConnected"] != false
                 || dev["connectable"]["connected"] != false
@@ -658,6 +667,146 @@ mod tests {
             name: name.into(),
             kind: kind.into(),
         }
+    }
+
+    #[test]
+    fn vmware_uses_exact_managed_object_references_and_safe_destination_names() {
+        for good in [
+            "VirtualMachine:vm-23",
+            "VirtualMachine:107",
+            "VirtualMachine:MOR_32.2",
+        ] {
+            assert!(valid_reference(good, "VirtualMachine"), "{good}");
+        }
+        assert!(valid_reference("HostSystem:ha-host", "HostSystem"));
+        for bad in [
+            "",
+            ":vm-2",
+            "vm-2",
+            "VirtualMachine:",
+            "virtualmachine:vm-2",
+            "HostSystem:vm-2",
+            "VirtualMachine:vm:2",
+            "VirtualMachine:-vm-2",
+            "VirtualMachine:vm-2/other",
+            "VirtualMachine:*",
+            "VirtualMachine:vm-2\n",
+            "VirtualMachine: vm-2",
+        ] {
+            assert!(!valid_reference(bad, "VirtualMachine"), "{bad:?}");
+        }
+        assert!(valid_reference(
+            &format!("VirtualMachine:{}", "v".repeat(128)),
+            "VirtualMachine"
+        ));
+        assert!(!valid_reference(
+            &format!("VirtualMachine:{}", "v".repeat(129)),
+            "VirtualMachine"
+        ));
+        assert!(valid_uuid(UUID));
+        assert!(valid_uuid(&UUID.to_uppercase()));
+        for bad in [
+            "",
+            "72b63402-5903-4af0-b556-bc8ff8eea4bz",
+            "72b6340-25903-4af0-b556-bc8ff8eea4be",
+            "72b63402-5903-4af0-b556-bc8ff8eea4be0",
+            "{72b63402-5903-4af0-b556-bc8ff8eea4be}",
+        ] {
+            assert!(!valid_uuid(bad), "{bad:?}");
+        }
+        assert!(valid_destination("recovered-VM_01.example"));
+        assert!(valid_destination(&"v".repeat(80)));
+        for bad in [
+            "",
+            "-vm",
+            "_vm",
+            "other/vm",
+            "clone*",
+            "clone[1]",
+            "clone\n",
+            "clône",
+            &"v".repeat(81),
+        ] {
+            assert!(!valid_destination(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn vmware_restore_refuses_incomplete_device_inventory_or_any_unproven_isolation() -> Res<()> {
+        let shape = ovf::Shape {
+            disks: 1,
+            network: 2,
+        };
+        let devices = [
+            device("disk-200-0", "VirtualDisk"),
+            device("ethernet-0", "VirtualVmxnet3"),
+            device("ethernet-1", "VirtualE1000"),
+        ];
+        assert_eq!(
+            restored_nics(&devices, &shape)?,
+            BTreeSet::from(["ethernet-0", "ethernet-1"])
+        );
+        assert!(restored_nics(&devices[1..], &shape).is_err());
+        assert!(restored_nics(&devices[..2], &shape).is_err());
+        assert!(
+            restored_nics(
+                &[
+                    device("disk-200-0", "VirtualDisk"),
+                    device("ethernet-0", "VirtualE1000"),
+                    device("ethernet-0", "VirtualE1000"),
+                ],
+                &shape
+            )
+            .is_err()
+        );
+        assert!(
+            restored_nics(
+                &[
+                    device("disk-200-0", "VirtualDisk"),
+                    device("ethernet-0/other", "VirtualE1000"),
+                    device("ethernet-1", "VirtualE1000"),
+                ],
+                &shape
+            )
+            .is_err()
+        );
+
+        let uid = json!(UUID);
+        let mut good = json!({
+            "config.uuid": uid,
+            "runtime.powerState":"poweredOff",
+            "config.hardware.device":{"_value":[
+                {"capacityInBytes":2048},
+                {"macAddress":"02:00:00:00:00:01","connectable":{"connected":false,"startConnected":false}},
+                {"macAddress":"02:00:00:00:00:02","connectable":{"connected":false,"startConnected":false}}
+            ]}
+        });
+        confirm_disconnected(&good, &uid, shape.network)?;
+        assert!(
+            confirm_disconnected(
+                &good,
+                &json!("72b63402-5903-4af0-b556-bc8ff8eea4bf"),
+                shape.network
+            )
+            .is_err()
+        );
+        assert!(confirm_disconnected(&good, &uid, 1).is_err());
+        for (field, value) in [
+            ("connected", json!(true)),
+            ("startConnected", json!(true)),
+            ("connected", Value::Null),
+            ("startConnected", json!("false")),
+        ] {
+            let mut after = good.clone();
+            after["config.hardware.device"]["_value"][2]["connectable"][field] = value;
+            assert!(
+                confirm_disconnected(&after, &uid, shape.network).is_err(),
+                "{field}"
+            );
+        }
+        good["runtime.powerState"] = json!("poweredOn");
+        assert!(confirm_disconnected(&good, &uid, shape.network).is_err());
+        Ok(())
     }
 
     #[test]

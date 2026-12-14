@@ -263,10 +263,13 @@ fn engine(args: &[&str], paths: &[&Path]) -> Res<Point> {
 }
 
 fn valid_point(point: &Point) -> bool {
-    validate::snapshot_ok(&point.snapshot)
-        && crate::engine::split_snapshot(&point.snapshot)
-            .is_some_and(|(_, vm)| point.workload.lineage.slot().as_deref() == Ok(vm))
-        && point.bytes > 0
+    point.bytes > 0
+        && crate::engine::split_snapshot(&point.snapshot).is_some_and(|(run, vm)| {
+            point.workload.lineage.slot().as_deref() == Ok(vm)
+                && crate::timefmt::parse_stamp(run).is_some_and(|time| {
+                    crate::timefmt::stamp(time) == run && crate::timefmt::iso(time) == point.time
+                })
+        })
 }
 
 fn points_at(state: &Path) -> Vec<Point> {
@@ -487,5 +490,106 @@ pub(crate) fn receive(args: &[String]) -> ExitCode {
             eprintln!("airgap native: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point() -> Res<Point> {
+        let lineage = Lineage {
+            platform: "proxmox".into(),
+            source: "east-pve".into(),
+            instance: Some("pve-east".into()),
+            object: "qemu:310".into(),
+            identity: "a1b2c3d4e5f6a7b8c9d0".into(),
+        };
+        Ok(Point {
+            snapshot: format!("20280229-235959_{}", lineage.slot()?),
+            time: "2028-02-29T23:59:59Z".into(),
+            bytes: 1,
+            workload: Workload {
+                lineage,
+                label: "East PVE".into(),
+                name: "Ledger".into(),
+                consistency: Some(Consistency::PoweredOff),
+            },
+        })
+    }
+
+    #[test]
+    fn native_points_require_positive_bytes_exact_lineage_and_canonical_time() -> Res<()> {
+        let point = point()?;
+        assert!(valid_point(&point));
+
+        for invalid in [
+            Point {
+                bytes: 0,
+                ..point.clone()
+            },
+            Point {
+                snapshot: point.snapshot.replace("20280229", "20270229"),
+                time: "2027-02-29T23:59:59Z".into(),
+                ..point.clone()
+            },
+            Point {
+                snapshot: point.snapshot.replace("20280229", "20270229"),
+                time: "2027-03-01T23:59:59Z".into(),
+                ..point.clone()
+            },
+            Point {
+                snapshot: point.snapshot.replace("235959", "245959"),
+                ..point.clone()
+            },
+            Point {
+                snapshot: point.snapshot.replace("20280229", "2028-229"),
+                ..point.clone()
+            },
+            Point {
+                time: "2028-02-29T23:59:58Z".into(),
+                ..point.clone()
+            },
+            Point {
+                time: "2028-02-29T23:59:59Zextra".into(),
+                ..point.clone()
+            },
+            Point {
+                time: "2028-02-29T23:59:éZ".into(),
+                ..point.clone()
+            },
+            Point {
+                snapshot: format!("{}_suffix", point.snapshot),
+                ..point.clone()
+            },
+        ] {
+            assert!(!valid_point(&invalid), "{invalid:?}");
+        }
+
+        let mut wrong_instance = point.clone();
+        wrong_instance.workload.lineage.instance = Some("replaced-cluster".into());
+        assert!(!valid_point(&wrong_instance));
+        let mut wrong_uid = point.clone();
+        wrong_uid.workload.lineage.identity = "00000000000000000000".into();
+        assert!(!valid_point(&wrong_uid));
+        let mut wrong_platform = point;
+        wrong_platform.workload.lineage.platform = "physical".into();
+        assert!(!valid_point(&wrong_platform));
+        Ok(())
+    }
+
+    #[test]
+    fn native_history_ignores_invalid_receipts_without_hiding_valid_ones() -> Res<()> {
+        let point = point()?;
+        let invalid = Point {
+            bytes: 0,
+            ..point.clone()
+        };
+        let dir = crate::testdir::TempDir::new("native-invalid-points");
+        let state = dir.join("state.json");
+        let rows = json!({"native":[invalid, {"snapshot":"incomplete"}, point]});
+        fs::write(&state, rows.to_string()).map_err(|e| e.to_string())?;
+        assert_eq!(points_at(&state), [point]);
+        Ok(())
     }
 }

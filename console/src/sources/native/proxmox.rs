@@ -512,6 +512,65 @@ mod tests {
     }
 
     #[test]
+    fn pve_uid_and_vmid_enforce_exact_provider_boundaries() {
+        for good in [
+            "00000000000000000000",
+            "abcdefghijklmnopqrst",
+            "a1b2c3d4e5f6a7b8c9d0",
+        ] {
+            assert!(valid_uid(good), "{good}");
+        }
+        for bad in [
+            "",
+            "a1b2c3d4e5f6a7b8c9d",
+            "a1b2c3d4e5f6a7b8c9d00",
+            "A1b2c3d4e5f6a7b8c9d0",
+            "a1b2c3d4e5f6a7b8c9d-",
+            "a1b2c3d4e5f6a7b8c9d\n",
+            "a1b2c3d4e5f6a7b8c9é",
+        ] {
+            assert!(!valid_uid(bad), "{bad:?}");
+        }
+        for good in ["100", "101", "999999998", "999999999"] {
+            assert!(valid_destination(good), "{good}");
+        }
+        for bad in [
+            "",
+            "0",
+            "99",
+            "0100",
+            "+100",
+            "-100",
+            "1e2",
+            "100 ",
+            "１００",
+            "1000000000",
+            "4294967296",
+        ] {
+            assert!(!valid_destination(bad), "{bad:?}");
+        }
+        let qemu = guest("qemu:310");
+        let qemu = Guest::read(&qemu).unwrap();
+        let (tool, args) = qemu.restore_args("/backup.vma.zst", "fast");
+        assert_eq!(tool, QMRESTORE);
+        assert_eq!(
+            args,
+            [
+                "/backup.vma.zst",
+                "310",
+                "--storage",
+                "fast",
+                "--unique",
+                "1",
+                "--force",
+                "0",
+                "--live-restore",
+                "0"
+            ]
+        );
+    }
+
+    #[test]
     fn pve_guests_are_bound_to_node_cluster_and_current_uid() {
         let qemu = guest("qemu:310");
         let response = |path: &str, _: &[&str]| match path {
