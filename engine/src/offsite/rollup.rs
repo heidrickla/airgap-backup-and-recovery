@@ -337,6 +337,160 @@ mod tests {
     }
 
     #[test]
+    fn rolled_up_vm_restores_from_mirror_after_short_lock_retry_and_expiry() {
+        use crate::{
+            hash::pseudo_random,
+            offsite::{archive_closure, plan},
+            store::tests::{backup, reopen, small_repo},
+            testdir::TempDir,
+            util::{rfc3339, stamp},
+        };
+        use std::{fs, io};
+
+        let source = TempDir::new("rollup-source");
+        let mirror = TempDir::new("rollup-mirror");
+        let mut repo = small_repo(&source);
+        let mut remote = Remote::default();
+        let upload = |remote: &Remote, object: &Local, until| {
+            let path = mirror.join(&object.rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut destination = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            assert_eq!(
+                io::copy(&mut object.open().unwrap(), &mut destination).unwrap(),
+                object.size
+            );
+            assert!(
+                remote
+                    .held
+                    .lock()
+                    .unwrap()
+                    .insert(object.rel.clone(), until)
+                    .is_none()
+            );
+        };
+        let capture = |repo: &mut Repo, when, disk: &[u8]| {
+            let mut point = backup(repo, "mirror-vm", &stamp(when), &[("disk0.raw", disk)]);
+            point.time = rfc3339(when);
+            point.meta = serde_json::json!({
+                "source_host":"fixture-host", "source_datastore":"fixture-storage",
+                "hardware":{"disks":[{"part":"disk0","capacity":disk.len()}]},
+            });
+            repo.save_snapshot(&point).unwrap();
+            point.name()
+        };
+
+        let common = pseudo_random(204, 128 << 10);
+        let old_disk = [&common[..], &pseudo_random(205, 512 << 10)].concat();
+        let retained_disk = [&common[..], &pseudo_random(206, 512 << 10)].concat();
+        let short = retain_until(NOW);
+        let older = capture(&mut repo, NOW - 2 * DAY, &old_disk);
+        let older_manifest = format!("snapshots/{older}.snap");
+        for object in archive_closure(&repo).unwrap() {
+            upload(&remote, &object, short);
+        }
+
+        let kept = capture(&mut repo, NOW - DAY, &retained_disk);
+        let kept_manifest = format!("snapshots/{kept}.snap");
+        let until = NOW + 89 * DAY;
+        assert_eq!(repo.promote_rollup(&kept, 90, NOW).unwrap()["until"], until);
+        let closure = dependencies(&repo).unwrap();
+        let old_packs = &closure[&older_manifest].packs;
+        let kept_packs = &closure[&kept_manifest].packs;
+        let shared = old_packs
+            .intersection(kept_packs)
+            .next()
+            .expect("shared disk blocks");
+        let old_only: Vec<_> = old_packs.difference(kept_packs).collect();
+        assert!(!old_only.is_empty() && kept_packs.difference(old_packs).next().is_some());
+
+        let local = archive_closure(&repo).unwrap();
+        let present = remote
+            .held
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|path| (path.clone(), fs::metadata(mirror.join(path)).unwrap().len()))
+            .collect();
+        let uploads = plan(&local, &present);
+        let mut pending = Vec::new();
+        for object in &uploads.upload {
+            if object.kind == Kind::Manifest {
+                pending.push(object);
+            } else {
+                upload(&remote, object, short);
+            }
+        }
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].rel, kept_manifest);
+        let attempt = |remote: &Remote| -> Res<()> {
+            let protected = protect(remote, &closure, &local, &pending, 1, NOW)?;
+            assert_eq!(protected.publish[&kept_manifest], until);
+            upload(remote, pending[0], protected.publish[&kept_manifest]);
+            Ok(())
+        };
+
+        remote.unchanged = Some(shared.clone());
+        let failure = attempt(&remote).unwrap_err();
+        assert!(
+            failure.contains(shared.as_str()) && failure.contains("readback is below"),
+            "{failure}"
+        );
+        assert!(!mirror.join(&kept_manifest).exists());
+        assert_eq!(remote.held.lock().unwrap()[shared], short);
+        assert_eq!(remote.held.lock().unwrap()[&older_manifest], short);
+
+        remote.unchanged = None;
+        attempt(&remote).unwrap();
+        assert_eq!(
+            protect(&remote, &closure, &local, &[], 1, NOW)
+                .unwrap()
+                .extended,
+            0
+        );
+        let calls = remote.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(name, date)| name == "config.json" && *date == Some(until))
+                .count(),
+            1
+        );
+        drop(calls);
+
+        let mut held = remote.held.lock().unwrap();
+        let expiry = short + 1;
+        for expired in std::iter::once(&older_manifest).chain(old_only) {
+            assert!(held.remove(expired).unwrap() < expiry);
+            fs::remove_file(mirror.join(expired)).unwrap();
+        }
+        for name in std::iter::once("config.json")
+            .chain(std::iter::once(kept_manifest.as_str()))
+            .chain(kept_packs.iter().map(String::as_str))
+        {
+            assert_eq!(held[name], until, "{name}");
+        }
+        drop(held);
+        drop(repo);
+
+        let restored = reopen(&mirror);
+        assert_eq!(
+            restored.list_snapshots().unwrap().as_slice(),
+            std::slice::from_ref(&kept)
+        );
+        assert_eq!(restored.packs.len(), kept_packs.len());
+        let snapshot = restored.load_snapshot(&kept).unwrap();
+        let mut bytes = Vec::new();
+        restored
+            .restore_file(snapshot.file("disk0.raw").unwrap(), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, retained_disk);
+    }
+
+    #[test]
     fn a_successful_retention_put_with_a_short_readback_blocks_manifests() {
         let (files, deps) = fixture();
         let remote = Remote {
