@@ -148,10 +148,10 @@ impl Entry {
         }
     }
 
-    fn retryable(&self, job: &Job) -> bool {
+    fn retryable(&self, members: &[Member]) -> bool {
         matches!(self.state, State::Missing | State::Failed)
             && self.receipt.is_none()
-            && job.members.contains(&self.member)
+            && members.contains(&self.member)
     }
 }
 
@@ -165,6 +165,10 @@ pub(super) struct Batch {
     pub results: Vec<Entry>,
     pub issue: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_membership: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outstanding: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_retry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_worker: Option<Worker>,
@@ -174,16 +178,31 @@ pub(super) struct Batch {
 
 impl Batch {
     pub fn start(job: &Job, scheduled: bool, started: i64, previous: Option<&Self>) -> Self {
+        Self::with_members(job, &job.members, scheduled, started, previous)
+    }
+
+    pub fn with_members(
+        job: &Job,
+        members: &[Member],
+        scheduled: bool,
+        started: i64,
+        previous: Option<&Self>,
+    ) -> Self {
         let same_window = scheduled && previous.is_some_and(|b| b.in_window(started));
-        let results = job
-            .members
+        let outstanding = |r: &&Entry| {
+            (r.receipt.is_some() && matches!(r.state, State::Queued | State::Failed))
+                || (same_window && r.state == State::Unconfirmed)
+        };
+        let previous_rows = || {
+            previous
+                .into_iter()
+                .flat_map(|b| b.results.iter().chain(&b.outstanding))
+        };
+        let results = members
             .iter()
             .map(|m| {
-                let previous = previous.and_then(|b| b.results.iter().find(|r| r.member == *m));
-                if let Some(row) = previous.filter(|r| {
-                    (r.receipt.is_some() && matches!(r.state, State::Queued | State::Failed))
-                        || (same_window && r.state == State::Unconfirmed)
-                }) {
+                let previous = previous_rows().find(|r| r.member == *m);
+                if let Some(row) = previous.filter(outstanding) {
                     return row.clone();
                 }
                 Entry {
@@ -206,6 +225,12 @@ impl Batch {
             scheduled,
             results,
             issue: None,
+            pending_membership: None,
+            outstanding: previous_rows()
+                .filter(outstanding)
+                .filter(|row| !members.contains(&row.member))
+                .cloned()
+                .collect(),
             manual_retry: None,
             manual_worker: None,
             worker: None,
@@ -258,14 +283,25 @@ impl Batch {
         self.started <= t && t < self.until
     }
 
-    pub fn due(&self, t: i64) -> bool {
+    pub fn queued(&self) -> bool {
         self.results
             .iter()
-            .any(|e| e.state == State::Queued || (e.state == State::Missing && self.in_window(t)))
+            .chain(&self.outstanding)
+            .any(|e| e.state == State::Queued)
     }
 
-    pub fn eligible(&self, job: &Job, retry: bool, t: i64) -> Vec<usize> {
-        if retry && !self.in_window(t) {
+    pub fn awaiting_membership(&self, t: i64) -> bool {
+        self.in_window(t)
+            && (self.pending_membership.is_some()
+                || self.results.iter().any(|e| e.state == State::Missing))
+    }
+
+    pub fn due(&self, t: i64) -> bool {
+        self.queued() || self.awaiting_membership(t)
+    }
+
+    pub fn eligible(&self, members: &[Member], retry: bool, t: i64) -> Vec<usize> {
+        if self.pending_membership.is_some() || (retry && !self.in_window(t)) {
             return vec![];
         }
         self.results
@@ -273,7 +309,7 @@ impl Batch {
             .enumerate()
             .filter(|(_, e)| {
                 if retry {
-                    e.state == State::Missing && e.retryable(job)
+                    e.state == State::Missing && e.retryable(members)
                 } else {
                     e.state == State::Waiting
                 }
@@ -282,11 +318,14 @@ impl Batch {
             .collect()
     }
 
-    pub fn retry_members(&self, job: &Job) -> Vec<usize> {
+    pub fn retry_members(&self, members: &[Member]) -> Vec<usize> {
+        if self.pending_membership.is_some() {
+            return vec![];
+        }
         self.results
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| e.retryable(job).then_some(i))
+            .filter_map(|(i, e)| e.retryable(members).then_some(i))
             .collect()
     }
 
@@ -294,11 +333,11 @@ impl Batch {
         digest(&json!(self))
     }
 
-    pub fn reviewed(&self, job: &Job, run: &str, members: &[usize]) -> Res<()> {
+    pub fn reviewed(&self, scope: &[Member], run: &str, members: &[usize]) -> Res<()> {
         if run != self.retry_token() {
             return Err("The backup run changed. Review the latest result before retrying.".into());
         }
-        let eligible = self.retry_members(job);
+        let eligible = self.retry_members(scope);
         let selections: BTreeSet<_> = members.iter().copied().collect();
         if selections.is_empty()
             || selections.len() != members.len()
@@ -357,11 +396,11 @@ impl Batch {
         Ok(doc)
     }
 
-    pub fn alerts(&self, id: &str, job: &Job) -> Vec<crate::model::Alert> {
+    pub fn alerts(&self, id: &str, job: &Job, members: &[Member]) -> Vec<crate::model::Alert> {
         let mut alerts = Vec::new();
         for e in self.results.iter().filter(|e| {
             (e.missed || matches!(e.state, State::Failed | State::Unconfirmed))
-                && job.members.contains(&e.member)
+                && members.contains(&e.member)
         }) {
             let name = &e.member.name;
             let title = if e.state == State::Unconfirmed {

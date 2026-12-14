@@ -2,6 +2,7 @@
 //! Resolve that binding at the same boundary for a manual run and a scheduled run.
 use super::*;
 use crate::workstation_ops;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -348,41 +349,170 @@ fn member(s: &Source, m: &Member, p: &Profiles, mode: &Resolution<'_>) -> Res<Ro
     Ok(choice.route.clone())
 }
 
-/// Resolve from a single catalog generation. Rescan once per source for an actual run.
-/// Failed members are reported individually. A missing VM never turns into 'all VMs'.
-pub(crate) fn resolve(members: &[Member], mode: Resolution<'_>) -> Res<Vec<Res<Route>>> {
-    let refresh = matches!(mode, Resolution::Run);
-    let _lock = if refresh { Some(lock()?) } else { None };
-    let mut c = load(Path::new(CATALOG))?;
-    let p = connections(&c)?;
-    if refresh {
-        for s in &mut c.sources {
-            if members.iter().any(|m| m.source == s.id) {
-                let scan = s.profile(&p).and_then(collect::scan);
+/// Rules and routes use one inventory generation. Execution refreshes each source once.
+pub(crate) struct Snapshot {
+    catalog: Catalog,
+    profiles: Profiles,
+}
+
+impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn membership_fixture(mut document: Value) -> Self {
+        let now = now();
+        let mut profiles = Profiles::new();
+        for s in document["sources"].as_array_mut().unwrap() {
+            let connection = s["connection"].as_str().unwrap().to_owned();
+            let profile = Profile {
+                platform: Platform::Vcenter,
+                primary: connection == "primary",
+                address: s["address"].as_str().unwrap().into(),
+                credential: (connection != "primary").then(|| "TEST_CONNECTION".into()),
+                ca_bundle: None,
+                ssh: None,
+                jobs: BTreeMap::new(),
+                report: None,
+                storage: None,
+            };
+            profiles.insert(connection, profile);
+            s["scanned"] = json!(now - s["age_seconds"].as_i64().unwrap_or_default());
+            s["attempted"] = s["scanned"].clone();
+        }
+        let catalog = serde_json::from_value(document).unwrap();
+        Self { catalog, profiles }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_targets(&self, source: &str) -> Vec<membership::Target> {
+        membership::targets(self.catalog.get(source).unwrap())
+    }
+
+    pub(crate) fn read() -> Res<Self> {
+        let catalog = load(Path::new(CATALOG))?;
+        let profiles = connections(&catalog)?;
+        Ok(Self { catalog, profiles })
+    }
+
+    pub(crate) fn refresh(sources: &BTreeSet<&str>) -> Res<Self> {
+        let _guard = lock()?;
+        let mut snapshot = Self::read()?;
+        for s in &mut snapshot.catalog.sources {
+            if sources.contains(s.id.as_str()) {
+                let scan = s.profile(&snapshot.profiles).and_then(collect::scan);
                 let _ = s.scan(scan);
             }
         }
-        save(&c)?;
+        save(&snapshot.catalog)?;
+        Ok(snapshot)
     }
-    Ok(members
-        .iter()
-        .map(|m| {
-            let s = c.get(&m.source)?;
-            let route = member(s, m, &p, &mode)?;
-            if refresh {
-                match &route {
-                    Route::Workstation(..) => {
-                        workstation(&s.id, &workstation_ops::Task::Backup {})?;
+
+    pub(crate) fn matches(
+        &self,
+        source: &str,
+        target: &membership::Target,
+        exclude: bool,
+    ) -> Res<BTreeSet<String>> {
+        let s = self.catalog.get(source)?;
+        s.profile(&self.profiles)?;
+        membership::resolve(s, target, exclude, now())
+    }
+
+    pub(crate) fn rule_members(
+        &self,
+        source: &str,
+        ids: &BTreeSet<String>,
+    ) -> Res<Vec<(Member, bool)>> {
+        let s = self.catalog.get(source)?;
+        Ok(s.objects
+            .iter()
+            .filter(|o| o.kind == "vm" && ids.contains(&o.id))
+            .map(|o| {
+                let verified = o.identity.is_some();
+                (
+                    Member {
+                        source: source.into(),
+                        object: o.id.clone(),
+                        selection: if verified {
+                            token(s, o, "system")
+                        } else {
+                            String::new()
+                        },
+                        name: o.name.clone(),
+                    },
+                    verified,
+                )
+            })
+            .collect())
+    }
+
+    pub(crate) fn same_identity(&self, previous: &Member, current: &Member) -> bool {
+        if previous.source != current.source || previous.object != current.object {
+            return false;
+        }
+        if previous.selection == current.selection {
+            return true;
+        }
+        let Ok(source) = self.catalog.get(&current.source) else {
+            return false;
+        };
+        if source.platform != Platform::Vcenter || previous.name == current.name {
+            return false;
+        }
+        source
+            .objects
+            .iter()
+            .find(|object| object.id == current.object)
+            .is_some_and(|object| {
+                let mut renamed = object.clone();
+                renamed.name.clone_from(&previous.name);
+                current.selection == token(source, object, "system")
+                    && previous.selection == token(source, &renamed, "system")
+            })
+    }
+
+    pub(crate) fn label<'a>(&'a self, source: &'a str) -> &'a str {
+        self.catalog
+            .get(source)
+            .map_or(source, |s| s.label.as_str())
+    }
+
+    pub(crate) fn route(&self, m: &Member, mode: &Resolution<'_>) -> Res<Route> {
+        let s = self.catalog.get(&m.source)?;
+        member(s, m, &self.profiles, mode)
+    }
+
+    pub(crate) fn routes(&self, members: &[Member], mode: &Resolution<'_>) -> Vec<Res<Route>> {
+        members
+            .iter()
+            .map(|m| {
+                let route = self.route(m, mode)?;
+                if matches!(mode, Resolution::Run) {
+                    match &route {
+                        Route::Workstation(..) => {
+                            workstation(&m.source, &workstation_ops::Task::Backup {})?;
+                        }
+                        Route::Service(_) => {
+                            verify_service_target(
+                                self.catalog.get(&m.source)?,
+                                &m.object,
+                                &self.profiles,
+                            )?;
+                        }
+                        _ => {}
                     }
-                    Route::Service(_) => {
-                        verify_service_target(s, &m.object, &p)?;
-                    }
-                    _ => {}
                 }
-            }
-            Ok(route)
-        })
-        .collect())
+                Ok(route)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn resolve(members: &[Member], mode: Resolution<'_>) -> Res<Vec<Res<Route>>> {
+    let snapshot = if matches!(mode, Resolution::Run) {
+        Snapshot::refresh(&members.iter().map(|m| m.source.as_str()).collect())?
+    } else {
+        Snapshot::read()?
+    };
+    Ok(snapshot.routes(members, &mode))
 }
 
 pub(super) fn verify_service_target(s: &Source, id: &str, profiles: &Profiles) -> Res<()> {

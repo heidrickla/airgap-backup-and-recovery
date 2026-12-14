@@ -33,6 +33,8 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/jobs.js"),
     "\n",
+    include_str!("../../assets/job-rules.js"),
+    "\n",
     include_str!("../../assets/storage.js"),
     "\n",
     include_str!("../../assets/menus.js"),
@@ -236,6 +238,10 @@ async fn serve(cfg: Config) -> Result<(), String> {
         .route("/auth/logout", get(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/status", get(api::status))
+        .route(
+            "/api/jobs/membership-preview",
+            post(api::membership_preview),
+        )
         .route("/api/actions", get(api::actions).post(api::create_action))
         .route("/api/approvals", get(api::approvals))
         .route("/api/actions/{id}", get(api::action_result))

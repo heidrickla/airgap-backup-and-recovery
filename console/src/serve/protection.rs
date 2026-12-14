@@ -34,7 +34,9 @@ pub(super) fn summary(jobs: &Value, storage: &Value) -> Value {
             json!({
                 "id":row["id"].as_str(),"kind":row["kind"].as_str(),
                 "running":row["running"].as_bool(),"enabled":row["timer"]["enabled"].as_bool(),
-                "members":row["members"].as_array().map(Vec::len),
+                "members":if row["membership_error"].is_string() { None } else {
+                    row["effective_members"].as_array().or_else(|| row["members"].as_array()).map(Vec::len)
+                },
                 "last":last["time"].as_u64().map(|time| json!({
                     "time":time, "ok":last["ok"].as_bool(), "completed":last["completed"].as_u64(),
                     "missing":last["missing"].as_array().map(Vec::len),

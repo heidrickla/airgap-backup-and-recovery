@@ -104,18 +104,23 @@ function jbJobDetail(job, admin, systems) {
   if (!job) return '<div class="ir-empty"><h3>Select a job</h3><p>Its schedule, systems, and latest result appear here.</p></div>';
   const timer = job.timer || {};
   const outcomes = new Map((job.last?.results || []).map(r => [jobKey(r.member.source,r.member.object),r]));
-  const members = (job.members || []).map(member => {
+  const current = jobEffective(job);
+  const renderedMember = (member, entry) => {
     const row = systems.get(jobKey(member.source, member.object));
     const available = jobAllows(job.kind, row);
-    const result = outcomes.get(jobKey(member.source,member.object));
-    const entry = result?.member.selection === member.selection ? result : null;
     const state = entry?.state === "unconfirmed" ? ["Outcome unknown","warn"] : entry?.missed ? ["Missing","bad"]
       : ({done:["Backed up","good"],running:["Running","live"],queued:["Queued","warn"],
           waiting:["Waiting",""],failed:["Failed","bad"],missing:["Missing","bad"]})[entry?.state];
     return `<li><div><strong>${esc(row?.object.name || member.name || member.object)}</strong><small>${esc(row?.source.label || member.source)}${row?.object.job_type === "storage" ? " · Storage media" : ""}</small>
         ${entry?.message ? `<small>${esc(entry.message)}</small>` : ""}${jobOutcome(entry)}</div>
       ${state ? jobStatus(...state) : available ? "" : jobStatus("Unavailable","warn")}</li>`;
+  };
+  const members = current.map(member => {
+    const result = outcomes.get(jobKey(member.source,member.object));
+    return renderedMember(member,result?.member.selection === member.selection ? result : null);
   });
+  const earlier = (job.last?.results || []).filter(row => !current.some(m =>
+    jobKey(m.source,m.object) === jobKey(row.member.source,row.member.object) && m.selection === row.member.selection));
   const schedule = timer.schedule
     ? `<p>${esc(jobScheduleLabel(timer.schedule))}</p>${jobDays(timer.schedule.days || [])}`
     : `<p>${esc(timer.calendar || "No schedule")}</p>`;
@@ -135,11 +140,13 @@ function jbJobDetail(job, admin, systems) {
       ${timer.jitter ? `<dt>Start delay</dt><dd>${esc(timer.jitter)}</dd>` : ""}</dl>
       ${timer.error ? `<p class="jb-warning">${esc(timer.error)}</p>` : ""}
     </section>
-    ${job.kind === "service" ? "" : `<section class="jb-section"><h3>Systems <small>${members.length}</small></h3>
-      ${members.length ? `<ul class="jb-members">${members.join("")}</ul>` : "<p>No systems assigned.</p>"}
+    ${jobRulesDetail(job)}
+    ${job.kind === "service" ? "" : `<section class="jb-section"><h3>Systems <small>${job.membership_error ? "Unknown" : members.length}</small></h3>
+      ${members.length ? `<ul class="jb-members">${members.join("")}</ul>` : `<p>${job.membership_error ? "Current membership is unavailable." : "No systems match this job."}</p>`}
     </section>`}
     <section class="jb-section"><h3>Latest result</h3>
       ${jobLatest(job)}
+      ${earlier.length ? `<details><summary>Systems outside current membership (${earlier.length})</summary><ul class="jb-members">${earlier.map(r => renderedMember(r.member,r)).join("")}</ul></details>` : ""}
       ${admin && job.retry?.members?.length && !job.running ? jobAction("retry","Retry unsuccessful systems") : ""}
     </section>`;
 }
@@ -205,15 +212,16 @@ function renderJobs(d) {
   const query = $("jb-search").value.trim().toLowerCase();
   const filter = $("jb-filter").value;
   const rows = jobs.filter(job => (filter === "all" || job.kind === filter) &&
-    [job.name,job.description,JOB_KINDS[job.kind],...(job.members || []).map(m => m.name)]
+    [job.name,job.description,JOB_KINDS[job.kind],...jobEffective(job).map(m => m.name),...(job.rules || []).map(r => r.label)]
       .some(value => (value || "").toLowerCase().includes(query)));
   const selected = rows.find(job => job.id === JOBS_UI.selected) || rows[0];
   if (selected && !jobs.some(job => job.id === JOBS_UI.selected)) JOBS_UI.selected = selected.id;
   $("jb-count").textContent = `${rows.length} ${rows.length === 1 ? "job" : "jobs"}${rows.length !== jobs.length ? " of " + jobs.length : ""}${jobs.some(job => job.running) ? " · " + jobs.filter(job => job.running).length + " running" : ""}`;
   jobReplace($("jb-list"), rows.length ? rows.map(job => {
     const result = jobResultState(job);
+    const size = jobEffective(job).length;
     return `<button type="button" class="jb-job${job.id === selected?.id ? " current" : ""}" aria-pressed="${job.id === selected?.id}" data-jb-job="${esc(job.id)}">
-      <span><strong>${esc(job.name)}</strong><small>${esc(JOB_KINDS[job.kind] || job.kind)}${job.kind === "service" ? "" : ` · ${job.members?.length || 0} ${job.members?.length === 1 ? "system" : "systems"}`}</small></span>
+      <span><strong>${esc(job.name)}</strong><small>${esc(JOB_KINDS[job.kind] || job.kind)}${job.kind === "service" ? "" : ` · ${job.membership_error ? "Membership unavailable" : `${size} ${size === 1 ? "system" : "systems"}`}`}</small></span>
       <span class="jb-badges">${job.running ? jobStatus("Running","live") : ""}${result ? jobStatus("Latest: " + result[0],result[1]) : ""}${jobStatus(...jobScheduleState(job))}</span><span class="jb-next"><small>Next run</small>${esc(jobDate(job.timer?.next))}</span></button>`;
   }).join("") : `<div class="ir-empty"><h3>${jobs.length ? "No matching jobs" : "No backup jobs available"}</h3>
     <p>${jobs.length ? "Change the search or job type." : admin ? "Create a job to schedule backups for inventory systems." : "Backup job administration is limited to site admins."}</p></div>`);
@@ -259,7 +267,7 @@ function jobClick(op) {
   if (op === "edit" || op === "clone") return jobEdit(job,{clone:op === "clone"});
   if (op === "retry") return jobRetry(job);
   const task = {op,id:job.id,revision:job.revision};
-  if (op === "run") return jobSubmit(task,"Run backup job",`Start ${job.name} now.`,"Run now");
+  if (op === "run") return jobSubmit(task,"Run backup job",`Start ${job.name} now.${job.rules?.length ? " Airgap will refresh inventory before applying the membership rules." : ""}`,"Run now");
   if (op === "toggle") {
     task.enabled = !job.timer?.enabled;
     return jobSubmit(task,task.enabled ? "Resume schedule" : "Pause schedule",task.enabled
@@ -339,7 +347,7 @@ function jobReadSchedule() {
   return {days,time:$("jb-time").value,zone:$("jb-timezone").value,every_hours:Number($("jb-repeat").value)};
 }
 
-function jobEdit(job = null, {clone = false, member = null, include = true} = {}) {
+function jobEdit(job = null, {clone = false, member = null, include = true, rule = null} = {}) {
   if (!jobAdmin()) return;
   const kind = clone || !job ? "managed" : job.kind;
   const service = kind === "service";
@@ -350,6 +358,21 @@ function jobEdit(job = null, {clone = false, member = null, include = true} = {}
     if (include) selected.set(key,member);
     else selected.delete(key);
   }
+  const rules = (job?.rules || []).filter(r => !rule || jobRuleKey(r) !== jobRuleKey(rule));
+  if (rule && !include) rules.push(rule);
+  let ruleEditor;
+  const readMembers = () => {
+    const current = jobSystems();
+    return service ? [] : [...selected].map(([key,item]) => {
+      const row = current.get(key);
+      const retained = !clone && job?.members.some(m => m.source === item.source &&
+        m.object === item.object && m.selection === item.selection && m.name === item.name);
+      if (!jobAllows(kind,row,retained)) throw new Error("Remove unavailable systems before saving.");
+      if (item.selection !== row.object.selection || item.name !== row.object.name)
+        throw new Error("Inventory identity changed. Remove and reselect the intended system.");
+      return item;
+    });
+  };
   const name = clone ? `${job.name.slice(0,91)} copy` : job?.name || "";
   irDialog(clone ? "Clone backup job" : job ? "Edit backup job" : "New backup job",
     `<div class="jb-editor"><label>Job name<input id="jb-name" type="text" maxlength="96" value="${esc(name)}" required${service ? " readonly" : ""}></label>
@@ -362,6 +385,7 @@ function jobEdit(job = null, {clone = false, member = null, include = true} = {}
         <div class="jb-picker" id="jb-systems"></div>
         <div class="jb-picker-foot" id="jb-picker-foot"></div>
         <p class="jb-help">Removing a system from this job keeps its existing backups.</p></fieldset>`}
+      ${!service && (rules.length || job?.rules?.length || jobRuleSources().length) ? jobRulesFields() : ""}
       ${jobScheduleFields(job,clone)}
       ${showOptions ? `<fieldset class="jb-field"><legend>Backup options</legend>
         <div class="jb-form-grid">${irField("jb-transport","Backup transport",JOB_TRANSPORTS)}${irField("jb-reader","Disk reader",JOB_READERS)}</div>
@@ -369,19 +393,10 @@ function jobEdit(job = null, {clone = false, member = null, include = true} = {}
     </div>`,
     "Review changes", () => {
       if (job && !clone) jobCurrent(job);
-      const current = jobSystems();
-      const members = service ? [] : [...selected].map(([key,item]) => {
-        const row = current.get(key);
-        const retained = !clone && job?.members.some(m => m.source === item.source &&
-          m.object === item.object && m.selection === item.selection && m.name === item.name);
-        if (!jobAllows(kind,row,retained)) throw new Error("Remove unavailable systems before saving.");
-        if (item.selection !== row.object.selection || item.name !== row.object.name)
-          throw new Error("Inventory identity changed. Remove and reselect the intended system.");
-        return item;
-      });
+      const members = readMembers();
       const jobName = service ? job.name : $("jb-name").value.trim();
       if (!jobName) throw new Error("Enter a job name.");
-      if (!service && !members.length) throw new Error(job && !clone && kind === "managed"
+      if (!service && !members.length && !rules.some(r => !r.exclude)) throw new Error(job && !clone && kind === "managed"
         ? "Choose a replacement system or remove this managed job." : "Choose at least one system.");
       const schedule = jobReadSchedule();
       const enabled = !!schedule && $("jb-enabled").checked;
@@ -391,12 +406,19 @@ function jobEdit(job = null, {clone = false, member = null, include = true} = {}
         verify_full:showOptions ? $("jb-verify").checked : !!job?.options?.verify_full,
       };
       const task = {op:"save",id:job && !clone ? job.id : "",revision:job && !clone ? job.revision : "",name:jobName,members,schedule,enabled,options};
+      const preview = ruleEditor?.review(members);
+      if (preview) {
+        task.rules = rules;
+        task.membership_review = preview.token;
+      }
       if (!service) task.window_minutes = $("jb-window").valueAsNumber;
       const timing = enabled ? `Schedule enabled. ${jobScheduleLabel(schedule)}.` : schedule ? "Schedule paused." : "Manual runs only.";
-      const systems = service ? "" : ` with ${members.length} ${members.length === 1 ? "system" : "systems"}`;
+      const count = preview?.members.length ?? members.length;
+      const systems = service ? "" : ` with ${count} ${count === 1 ? "system" : "systems"}`;
+      const policy = rules.length ? " Membership refreshes before each run." : "";
       const resume = enabled && job && !clone && !job.timer?.enabled
         ? " If the timer is persistent, a missed run may start automatically." : "";
-      return () => jobSubmit(task,"Save backup job",`Save ${jobName}${systems}. ${timing}${resume}`,"Save job");
+      return () => jobSubmit(task,"Save backup job",`Save ${jobName}${systems}. ${timing}${resume}${policy}`,"Save job");
     });
   const syncSchedule = () => {
     const active = $("jb-scheduled").checked;
@@ -417,11 +439,12 @@ function jobEdit(job = null, {clone = false, member = null, include = true} = {}
     };
     $("jb-transport").onchange();
   }
-  if (!service) jobPicker(kind,selected);
+  if ($("jb-rules")) ruleEditor = jobRuleEditor(job,clone,rules,readMembers);
+  if (!service) jobPicker(kind,selected,() => ruleEditor?.invalidate());
   $("jb-name").focus();
 }
 
-function jobPicker(kind, selected) {
+function jobPicker(kind, selected, changed) {
   let page = 0;
   const pageSize = 50;
   const search = $("jb-system-search");
@@ -459,6 +482,7 @@ function jobPicker(kind, selected) {
     const row = jobSystems().get(key);
     if (event.target.checked && jobAllows(kind,row)) selected.set(key,jobMember(row));
     else selected.delete(key);
+    changed();
     const scroll = systems.scrollTop;
     draw();
     systems.scrollTop = scroll;
@@ -468,6 +492,7 @@ function jobPicker(kind, selected) {
     const key = event.target.closest("button")?.dataset.jbUnpick;
     if (!key) return;
     selected.delete(key);
+    changed();
     draw();
     search.focus({preventScroll:true});
   };
@@ -490,7 +515,7 @@ function jobMembership(source, object) {
   if (!jobAdmin() || !object.selection) return;
   const key = jobKey(source.id,object.id);
   const live = jobSystems().get(key);
-  const has = job => job.members?.some(item => jobKey(item.source,item.object) === key);
+  const has = job => jobEffective(job).some(item => jobKey(item.source,item.object) === key);
   const canCreate = jobAllows("managed",live);
   const jobs = (jobTeam().jobs || []).filter(job => job.kind !== "service" && (has(job) || jobAllows(job.kind,live)));
   const label = job => `${job.name}${has(job) ? " (member)" : ""}`;
@@ -504,11 +529,14 @@ function jobMembership(source, object) {
       if (!job || (!has(job) && !jobAllows(job.kind,row))) throw new Error("This inventory system is unavailable. Reopen membership after a refresh.");
       jobCurrent(job);
       const item = has(job) ? {source:source.id,object:object.id} : jobMember(row);
-      return () => jobEdit(job,{member:item,include:!has(job)});
+      const rule = job.rules?.length && row?.object.membership_exclusion
+        ? {source:source.id,...row.object.membership_exclusion,exclude:true} : null;
+      return () => jobEdit(job,{member:item,include:!has(job),rule});
     } : null);
   const update = () => {
     const job = jobs.find(job => job.id === $("jb-membership-job")?.value);
     $("jb-membership-note").textContent = !job ? "" : !has(job) ? "Continue to add this system to the job."
+      : job.rules?.length && object.membership_exclusion ? "Continue to exclude this VM from the job."
       : job.members.length > 1 ? "Continue to remove this system from the job."
       : job.kind === "managed" ? "Replace the last system or remove the managed job."
       : "Choose a replacement before removing this job's last system.";

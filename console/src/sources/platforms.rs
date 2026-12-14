@@ -62,6 +62,7 @@ pub(super) fn collect(
     Ok(super::collect::Scan {
         instance: None,
         objects,
+        rule_inventory: None,
     })
 }
 
@@ -198,6 +199,7 @@ fn parse_proxmox(output: &str) -> Result<super::collect::Scan, String> {
     Ok(super::collect::Scan {
         instance: inventory.cluster_id,
         objects,
+        rule_inventory: None,
     })
 }
 

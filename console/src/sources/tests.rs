@@ -29,6 +29,7 @@ fn guest() -> Object {
 fn scan(rows: Vec<Object>) -> Res<Scan> {
     Ok(Scan {
         instance: Some("a".into()),
+        rule_inventory: None,
         objects: rows,
     })
 }
@@ -140,6 +141,7 @@ fn replacement_advice_keeps_the_existing_schedule_and_history() {
     let error = s
         .scan(Ok(Scan {
             instance: Some("replacement".into()),
+            rule_inventory: None,
             objects: vec![],
         }))
         .unwrap_err();
@@ -157,6 +159,7 @@ fn refreshed_inventory_replaces_rows_but_a_failure_keeps_the_last_good_scan() {
     assert!(
         s.scan(Ok(Scan {
             instance: Some("impersonator".into()),
+            rule_inventory: None,
             objects: vec![]
         }))
         .is_err()

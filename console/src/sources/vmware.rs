@@ -1,5 +1,7 @@
 //! Import the entire property view, including VMs with no backup. Never fetch guest
 //! environment, extraConfig, annotations or other unrelated VM properties.
+mod membership;
+
 use super::{Object, Platform, Res, collect::Scan};
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,9 +69,9 @@ fn text(v: &Value) -> Option<String> {
         .map(String::from)
 }
 
-fn item(r: Reference, v: &Value, kind: &str, parent: Option<String>) -> Res<Object> {
+fn item(r: &Reference, v: &Value, kind: &str, parent: Option<String>) -> Res<Object> {
     Ok(Object {
-        id: r.value,
+        id: r.value.clone(),
         kind: kind.into(),
         parent,
         name: text(&v["name"]).ok_or("Unnamed VMware object")?,
@@ -104,24 +106,31 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
     };
     let mut objects = Vec::new();
     let mut parents = BTreeMap::new();
-    if platform == Platform::Vcenter {
-        for (r, v) in get("d", &[])? {
-            objects.push(item(r, &v, "datacenter", None)?);
+    let vcenter = platform == Platform::Vcenter;
+    let (centers, folders, compute) = if vcenter {
+        let centers = get("d", &["vmFolder"])?;
+        let folders = get("f", &["parent"])?;
+        let compute = get("r", &["parent", "resourcePool"])?;
+        for (r, v) in &centers {
+            objects.push(item(r, v, "datacenter", None)?);
         }
-        for (r, v) in get("f", &["parent"])? {
+        for (r, v) in &folders {
             if let Some(p) = text(&v["parent"]["value"]) {
-                parents.insert(r.value, p);
+                parents.insert(r.value.clone(), p);
             }
         }
-        for (r, v) in get("r", &["parent"])? {
+        for (r, v) in &compute {
             let p = datacenter(text(&v["parent"]["value"]), &parents)?;
             if r.kind == "ClusterComputeResource" {
-                objects.push(item(r, &v, "cluster", p)?);
+                objects.push(item(r, v, "cluster", p)?);
             } else if let Some(p) = p {
-                parents.insert(r.value, p);
+                parents.insert(r.value.clone(), p);
             }
         }
-    }
+        (centers, folders, compute)
+    } else {
+        (vec![], vec![], vec![])
+    };
     let hosts = get(
         "h",
         &[
@@ -142,7 +151,7 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         } else {
             datacenter(text(&v["parent"]["value"]), &parents)?
         };
-        let mut host = item(r, &v, "host", p)?;
+        let mut host = item(&r, &v, "host", p)?;
         host.state = text(&v["runtime.connectionState"]);
         host.identity = text(&v["hardware.systemInfo.uuid"]);
         host.os = text(&v["summary.config.product.fullName"]);
@@ -153,27 +162,29 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         }
         objects.push(host);
     }
-    for (r, v) in get(
-        "m",
-        &[
-            "runtime.host",
-            "runtime.powerState",
-            "runtime.connectionState",
-            "config.uuid",
-            "config.template",
-            "summary.config.numCpu",
-            "summary.config.memorySizeMB",
-            "summary.config.guestFullName",
-            "summary.guest.ipAddress",
-            "summary.storage.committed",
-        ],
-    )? {
+    let mut vm_props = vec![
+        "runtime.host",
+        "runtime.powerState",
+        "runtime.connectionState",
+        "config.uuid",
+        "config.template",
+        "summary.config.numCpu",
+        "summary.config.memorySizeMB",
+        "summary.config.guestFullName",
+        "summary.guest.ipAddress",
+        "summary.storage.committed",
+    ];
+    if vcenter {
+        vm_props.extend(["parent", "parentVApp", "resourcePool"]);
+    }
+    let vms = get("m", &vm_props)?;
+    for (r, v) in &vms {
         let kind = match v["config.template"].as_bool() {
             Some(false) => "vm",
             Some(true) => "template",
             None => "vm",
         };
-        let mut vm = item(r, &v, kind, text(&v["runtime.host"]["value"]))?;
+        let mut vm = item(r, v, kind, text(&v["runtime.host"]["value"]))?;
         vm.state = text(&v["runtime.connectionState"])
             .filter(|state| state != "connected")
             .or_else(|| text(&v["runtime.powerState"]));
@@ -189,5 +200,28 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         vm.disk_bytes = v["summary.storage.committed"].as_u64();
         objects.push(vm);
     }
-    Ok(Scan { instance, objects })
+    let rule_inventory = vcenter.then(|| {
+        let vapps = get("VirtualApp", &["parentFolder", "parentVApp", "owner"]);
+        let folders = vapps
+            .as_ref()
+            .ok()
+            .and_then(|vapps| membership::folders(&centers, &folders, vapps, &vms).ok());
+        let clusters = get("ResourcePool", &["owner"])
+            .and_then(|mut pools| {
+                pools.extend(vapps.unwrap_or_default());
+                membership::clusters(&objects, &compute, &pools, &vms)
+            })
+            .ok();
+        let tags = membership::tags(&run, &vms).ok();
+        super::membership::Inventory {
+            folders,
+            clusters,
+            tags,
+        }
+    });
+    Ok(Scan {
+        instance,
+        objects,
+        rule_inventory,
+    })
 }

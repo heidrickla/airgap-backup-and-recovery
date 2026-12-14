@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 pub(super) struct Scan {
     pub instance: Option<String>,
     pub objects: Vec<Object>,
+    pub rule_inventory: Option<super::membership::Inventory>,
 }
 
 impl Scan {
@@ -158,5 +159,6 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
     Ok(Scan {
         instance: None,
         objects,
+        rule_inventory: None,
     })
 }

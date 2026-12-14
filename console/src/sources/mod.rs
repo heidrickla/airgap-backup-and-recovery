@@ -2,6 +2,7 @@
 //! Only the root action and timer may change this catalog or contact a connection.
 pub(crate) mod access;
 mod collect;
+pub(crate) mod membership;
 mod platforms;
 pub(crate) mod portable;
 mod privileges;
@@ -93,6 +94,8 @@ struct Source {
     previous_slots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     membership: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule_inventory: Option<membership::Inventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<storage::Target>,
 }
@@ -410,6 +413,7 @@ impl Source {
             access: BTreeMap::new(),
             previous_slots: vec![],
             membership: None,
+            rule_inventory: None,
             storage: p.storage.clone(),
         }
     }
@@ -432,6 +436,7 @@ impl Source {
             let scan = scan.validated()?;
             self.instance = scan.instance;
             self.objects = scan.objects;
+            self.rule_inventory = scan.rule_inventory;
             self.scanned = self.attempted;
             Ok(format!(
                 "{} imported {} objects",
@@ -533,6 +538,7 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     let mut doc = json!(s);
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("access");
+        obj.remove("rule_inventory");
     }
     if let Err(e) = &p {
         doc["error"] = json!(e);
@@ -540,6 +546,9 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     let active = p.is_ok() && current(s, t);
     doc["current"] = json!(active);
     doc["available"] = json!(p.is_ok());
+    if s.platform == Platform::Vcenter {
+        doc["rule_targets"] = json!(membership::targets(s));
+    }
     if let Ok(p) = p {
         doc["report"] = json!(p.report);
         if p.report.is_some() {
@@ -555,6 +564,12 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
                 row["engine_vm"] = json!(o.name);
             }
             access::decorate(row, s, o, profiles, p, engine, active);
+            if s.platform == Platform::Vcenter
+                && s.instance.is_some()
+                && let Some(target) = membership::vm_target(s, o)
+            {
+                row["membership_exclusion"] = json!(target);
+            }
         }
     }
     doc["coverage"] = json!(protection_coverage(
@@ -722,6 +737,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
                 access: BTreeMap::new(),
                 previous_slots: vec![],
                 membership: None,
+                rule_inventory: None,
                 storage: None,
             });
             format!(

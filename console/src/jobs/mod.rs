@@ -1,6 +1,7 @@
 //! The console operates the host's timers. A definition captures the identities
 //! selected in Inventory. A timer is never itself evidence that a backup ran.
 mod batch;
+pub(crate) mod membership;
 mod receipts;
 mod runner;
 use crate::{
@@ -63,6 +64,8 @@ pub(crate) struct Job {
     #[serde(default = "default_window")]
     window_minutes: u16,
     members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<membership::Rule>,
     options: BackupOptions,
 }
 pub(crate) type Jobs = BTreeMap<String, Job>;
@@ -103,6 +106,10 @@ pub enum Task {
         revision: String,
         name: String,
         members: Vec<Member>,
+        #[serde(default)]
+        rules: Vec<membership::Rule>,
+        #[serde(default)]
+        membership_review: String,
         schedule: Option<Schedule>,
         #[serde(default = "default_window")]
         window_minutes: u16,
@@ -193,9 +200,18 @@ pub(crate) struct EngineEnrollment {
 pub(crate) fn engine_enrollment(known_vms: &BTreeSet<String>) -> Option<EngineEnrollment> {
     let (mut jobs, saved_at) = read_saved().ok()??;
     let job = jobs.remove(ENGINE)?;
-    let routes = access::resolve(&job.members, access::Resolution::Save(&job.members)).ok();
-    let names = job
-        .members
+    let batch = runner::load(ENGINE);
+    let members = cached_members(&job).unwrap_or_else(|_| {
+        batch
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(job.members.clone(), |b| {
+                b.results.iter().map(|row| row.member.clone()).collect()
+            })
+    });
+    let routes = access::resolve(&members, access::Resolution::Save(&members)).ok();
+    let names = members
         .into_iter()
         .enumerate()
         .filter_map(
@@ -207,7 +223,7 @@ pub(crate) fn engine_enrollment(known_vms: &BTreeSet<String>) -> Option<EngineEn
             },
         )
         .collect();
-    let previous = runner::load(ENGINE).map(|batch| {
+    let previous = batch.map(|batch| {
         batch.map(|b| {
             (
                 b.started,
@@ -233,9 +249,11 @@ fn write(jobs: &Jobs) -> Res<()> {
 pub fn can_remove_source(source: &str) -> Res<()> {
     let _guard = lock()?;
     for j in read()?.values() {
-        if j.members.iter().any(|m| m.source == source) {
+        if j.members.iter().any(|m| m.source == source)
+            || j.rules.iter().any(|r| r.source == source)
+        {
             return Err(format!(
-                "Remove this system from {} before removing its source.",
+                "Remove this source's systems and rules from {} before removing the source.",
                 j.name
             ));
         }
@@ -295,12 +313,20 @@ fn definitions(jobs: &Jobs, infra: &Value) -> Jobs {
             Job {
                 name: name.into(),
                 members,
+                rules: vec![],
                 options: BackupOptions::default(),
                 window_minutes: default_window(),
             },
         );
     }
     defs
+}
+
+fn cached_members(job: &Job) -> Res<Vec<Member>> {
+    if job.rules.is_empty() {
+        return Ok(job.members.clone());
+    }
+    membership::cached(&access::Snapshot::read()?, job)
 }
 
 fn digest(v: &Value) -> String {
@@ -322,7 +348,17 @@ fn revision(id: &str, j: &Job, t: &Value) -> String {
         t["jitter"]
     ]))
 }
-fn describe(id: &str, j: &Job) -> Value {
+fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Value {
+    let effective = snapshot.map(|s| {
+        s.as_ref()
+            .map_err(Clone::clone)
+            .and_then(|s| membership::cached(s, j))
+    });
+    let retry_scope: &[Member] = match &effective {
+        Some(Ok(members)) => members,
+        Some(Err(_)) => &[],
+        None => j.members.as_slice(),
+    };
     let mut timer = timers::view(id);
     let rev = revision(id, j, &timer);
     let (running, last) = runner::status(id);
@@ -330,7 +366,7 @@ fn describe(id: &str, j: &Job) -> Value {
         .then(|| serde_json::from_value::<batch::Batch>(last.clone()).ok())
         .flatten()
         .and_then(|b| {
-            let members = b.retry_members(j);
+            let members = b.retry_members(retry_scope);
             (!members.is_empty()).then(|| json!({"run":b.retry_token(),"members":members}))
         });
     if timer["calendar"].as_array().is_some_and(Vec::is_empty) {
@@ -348,7 +384,10 @@ fn describe(id: &str, j: &Job) -> Value {
             "Each system uses its assigned backup service. VMware members share a single engine run."
         }
     };
-    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
+    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"rules":j.rules,
+        "effective_members":effective.as_ref().and_then(|r|r.as_ref().ok()),
+        "membership_error":effective.as_ref().and_then(|r|r.as_ref().err()),
+        "kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
 }
 
 pub fn view(infra: &Value) -> Value {
@@ -356,9 +395,13 @@ pub fn view(infra: &Value) -> Value {
         Ok(j) => j,
         Err(e) => return json!({"admin":false,"jobs":[],"error":e}),
     };
+    let snapshot = saved
+        .values()
+        .any(|job| !job.rules.is_empty())
+        .then(access::Snapshot::read);
     let mut rows: Vec<_> = definitions(&saved, infra)
         .iter()
-        .map(|(id, j)| describe(id, j))
+        .map(|(id, j)| describe(id, j, snapshot.as_ref().filter(|_| !j.rules.is_empty())))
         .filter(|row| row["timer"]["installed"] == true || row["kind"] != "service")
         .collect();
     rows.sort_by_key(|r| match r["kind"].as_str() {
@@ -369,8 +412,8 @@ pub fn view(infra: &Value) -> Value {
     });
     json!({"admin":true,"jobs":rows})
 }
-fn validate_members(members: &[Member]) -> Res<()> {
-    if members.is_empty() || members.len() > 128 {
+fn validate_members(members: &[Member], allow_empty: bool) -> Res<()> {
+    if (!allow_empty && members.is_empty()) || members.len() > membership::MAX_MEMBERS {
         return Err("Choose between 1 and 128 systems per job".into());
     }
     let mut seen = BTreeSet::new();
@@ -385,15 +428,22 @@ fn validate_members(members: &[Member]) -> Res<()> {
     }
     Ok(())
 }
-fn check_save(
-    id: &str,
-    name: &str,
-    members: &[Member],
-    schedule: Option<&Schedule>,
-    enabled: bool,
-    options: &BackupOptions,
-    all: &Jobs,
-) -> Res<()> {
+fn check_save(task: &Task, all: &Jobs) -> Res<()> {
+    let Task::Save {
+        id,
+        name,
+        members,
+        rules,
+        membership_review,
+        schedule,
+        enabled,
+        options,
+        ..
+    } = task
+    else {
+        return Err("Expected job settings".into());
+    };
+    let id = id.as_str();
     if name.is_empty()
         || name.len() > 96
         || name.trim() != name
@@ -406,23 +456,32 @@ fn check_save(
     }
     if let Some(s) = schedule {
         timers::validate(s)?
-    } else if enabled {
+    } else if *enabled {
         return Err("Enabled jobs need a schedule".into());
     }
     options.validate()?;
     if kind(id) == "service" {
         if !members.is_empty()
+            || !rules.is_empty()
+            || !membership_review.is_empty()
             || options != &BackupOptions::default()
-            || all.get(id).is_none_or(|j| j.name != name)
+            || all.get(id).is_none_or(|j| &j.name != name)
         {
             return Err("Only this service's schedule can be changed".into());
         }
         return Ok(());
     }
-    validate_members(members)?;
+    validate_members(members, !rules.is_empty())?;
+    let previous = all.get(id);
+    if !rules.is_empty() || previous.is_some_and(|job| !job.rules.is_empty()) {
+        let review = membership::review(id, previous, members, rules)?;
+        if review["token"].as_str() != Some(membership_review) {
+            return Err("Membership changed. Preview the current systems before saving.".into());
+        }
+    }
     let mut services = BTreeSet::new();
-    let previous = all.get(id).map_or(&[][..], |job| job.members.as_slice());
-    for route in access::resolve(members, access::Resolution::Save(previous))? {
+    let previous_members = previous.map_or(&[][..], |job| job.members.as_slice());
+    for route in access::resolve(members, access::Resolution::Save(previous_members))? {
         match route? {
             Route::Engine => {}
             _ if id == IMAGE => {
@@ -508,22 +567,7 @@ impl Task {
             }
         }
         match self {
-            Self::Save {
-                name,
-                members,
-                schedule,
-                enabled,
-                options,
-                ..
-            } => check_save(
-                id,
-                name,
-                members,
-                schedule.as_ref(),
-                *enabled,
-                options,
-                &all,
-            ),
+            Self::Save { .. } => check_save(self, &all),
             Self::Remove { confirm, .. } if !timers::is_job_id(id) || confirm != id => {
                 Err("Confirm removal of a console-created job".into())
             }
@@ -533,7 +577,7 @@ impl Task {
                 let job = all.get(id).ok_or("Job is no longer available")?;
                 runner::load(id)?
                     .ok_or("No recorded run to retry")?
-                    .reviewed(job, run, members)
+                    .reviewed(&cached_members(job)?, run, members)
             }
             _ => Ok(()),
         }
@@ -596,6 +640,7 @@ impl Task {
                 name,
                 window_minutes,
                 members,
+                rules,
                 schedule,
                 enabled,
                 options,
@@ -613,6 +658,7 @@ impl Task {
                 let job = Job {
                     name: name.clone(),
                     members: members.clone(),
+                    rules: rules.clone(),
                     options: options.clone(),
                     window_minutes: *window_minutes,
                 };

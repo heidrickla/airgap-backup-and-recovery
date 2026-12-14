@@ -74,6 +74,7 @@ impl Target {
         let identity = format!("{}:{id}", self.driver);
         Ok(collect::Scan {
             instance: Some(identity),
+            rule_inventory: None,
             objects: vec![Object {
                 id: "volume".into(),
                 name: self.name.clone(),

@@ -382,7 +382,7 @@ function ivDetails(r) {
   const o=r.obj,s=r.src;
   const data=ivFacts([["Source",s.label],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
     ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],["OS",o.os]]);
-  const memberships=(D.protection?.jobs||[]).filter(j=>j.members.some(m=>m.source===s.id&&m.object===o.id));
+  const memberships=(D.protection?.jobs||[]).filter(j=>jobEffective(j).some(m=>m.source===s.id&&m.object===o.id));
   const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
   <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${j.timer.enabled?"Scheduled":j.timer.installed?"Paused":"Manual"}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;

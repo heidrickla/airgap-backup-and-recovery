@@ -13,6 +13,7 @@ import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
 import { testInventoryUx } from "./inventory-ux.mjs";
 import { testOperationsUx } from "./operations-ux.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
+import { membershipPreview, testJobRules } from "./job-rules.mjs";
 import { withDestinations, testDestinations } from "./destinations.mjs";
 import { testRefreshFocus } from "./refresh-focus.mjs";
 import { testMenus } from "./menus.mjs";
@@ -43,7 +44,7 @@ const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
+const script = [read("app.js"), read("guest-files.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("job-rules.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -63,6 +64,12 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if (url.pathname === "/api/ha/files" && url.searchParams.has("rev")) {
     return send(200, "application/json", JSON.stringify(["configuration.yaml","automations.yaml"]));
+  }
+  if(url.pathname==="/api/jobs/membership-preview" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
+    let payload="";
+    req.on("data",chunk=>{payload+=chunk;});
+    req.on("end",()=>send(200,"application/json",JSON.stringify(membershipPreview(JSON.parse(payload)))));
+    return;
   }
   if(url.pathname==="/api/actions" && req.method==="POST" && req.headers["x-airgap-request"]==="1") {
     let payload="";
@@ -857,6 +864,7 @@ async function main() {
     return ()=>{ overview=previous; };
   };
   await testJobs(controls,serve);
+  await testJobRules(controls,serve);
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testRefreshFocus(controls);

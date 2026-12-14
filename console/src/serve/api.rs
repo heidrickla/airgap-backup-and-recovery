@@ -1079,6 +1079,23 @@ pub async fn approvals(State(state): State<Shared>, headers: HeaderMap) -> Respo
     }
 }
 
+pub async fn membership_preview(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = guard_write(&state, &headers) {
+        return *r;
+    }
+    let Ok(request) = serde_json::from_slice(&body) else {
+        return bad("Invalid membership preview request");
+    };
+    match blocking_read(move || crate::jobs::membership::preview(request)).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn refresh(State(state): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = guard_write(&state, &headers) {
         return *r;
