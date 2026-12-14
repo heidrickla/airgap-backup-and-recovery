@@ -34,7 +34,7 @@ case "${1:-}" in
     trap 'rm -rf "$tmp"' EXIT
     (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" CARGO_TARGET_DIR="$target/console" cargo test --offline ui_fixture)
     [ -s "$tmp/overview.json" ] || { echo "ui-test: the console wrote no fixture" >&2; exit 1; }
-    node console/ui-test/run.mjs "$tmp/overview.json" ;;
+    AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
     echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test" >&2
     exit 2 ;;

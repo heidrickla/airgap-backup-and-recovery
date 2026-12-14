@@ -9,7 +9,7 @@ use serde_json::Value;
 
 pub const SITE_DEFAULT: &str = "/etc/airgap/site.json";
 
-fn path() -> String {
+pub(crate) fn path() -> String {
     #[cfg(test)]
     if let Some(p) = TEST_PATH.with(|t| t.borrow().clone()) {
         return p;

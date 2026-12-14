@@ -1,0 +1,55 @@
+.portable-layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.portable-panel {
+  padding: 1.125rem;
+  overflow-wrap: anywhere;
+}
+
+.infra .portable-panel > p {
+  margin-block: .5rem;
+}
+
+.portable-visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  white-space: nowrap;
+}
+
+.portable-panel fieldset {
+  display: grid;
+  gap: .55rem;
+  margin: 1rem 0 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.portable-panel label {
+  color: var(--text);
+}
+
+.portable-panel input[type="file"] {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: .4rem;
+}
+
+.portable-panel button {
+  justify-self: start;
+}
+
+.portable-panel [role="status"]:empty {
+  margin: 0;
+}
+
+#portable-preview details {
+  margin-bottom: 1rem;
+}

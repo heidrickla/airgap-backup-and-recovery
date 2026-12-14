@@ -732,7 +732,7 @@ fn write_download(
     written
 }
 
-fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
     let source = CString::new(source.as_os_str().as_bytes())?;
     let target = CString::new(target.as_os_str().as_bytes())?;
     // Both paths are valid for the call. musl has no renameat2 wrapper.

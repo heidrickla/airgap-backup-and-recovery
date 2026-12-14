@@ -43,7 +43,7 @@ function lendGuestFiles(on) {
   }
 }
 
-const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points"];
+const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points", "configuration"];
 
 function currentRoute() {
   const [name,panel] = location.hash.replace(/^#\/?/, "").split("/");
@@ -60,7 +60,7 @@ function setView(v, panel="summary") {
   $("dashboard").hidden = !home;
   $("board-bar").hidden = !home;
   $("ws").hidden = v !== "protect" && v !== "restore";
-  for (const view of ["backblaze","points","inventory","jobs","storage","operations"]) {
+  for (const view of ["backblaze","points","inventory","jobs","storage","operations","configuration"]) {
     $(`v-${view}`).hidden = v !== view;
   }
   const nav = $(`nav-${v}`);

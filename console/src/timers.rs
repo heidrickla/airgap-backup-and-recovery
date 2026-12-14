@@ -4,6 +4,8 @@ use crate::{parse, sys};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+pub(crate) mod portable;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

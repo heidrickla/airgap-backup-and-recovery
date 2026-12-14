@@ -130,6 +130,11 @@ pub(crate) fn selection() -> Result<Option<Selection>> {
     }
     let entry: Selection = serde_json::from_slice(&read_small(file)?)
         .map_err(|_| "primary repository selection is malformed")?;
+    validate_selection(&entry)?;
+    Ok(Some(entry))
+}
+
+pub(crate) fn validate_selection(entry: &Selection) -> Result<()> {
     if entry.version != 1
         || (entry.id != LOCAL_ID && !safe_hex(&entry.id, 64))
         || !absolute(&entry.location)
@@ -138,7 +143,7 @@ pub(crate) fn selection() -> Result<Option<Selection>> {
     {
         return Err("primary repository selection is invalid".into());
     }
-    Ok(Some(entry))
+    Ok(())
 }
 
 fn unescape(s: &str) -> Option<String> {

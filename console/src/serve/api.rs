@@ -46,7 +46,7 @@ fn guard(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
 
 /// A state-changing request must come from the page: a custom header (which a cross-site form
 /// cannot send) and, when the browser names one, an Origin matching the Host.
-fn guard_write(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
+pub(super) fn guard_write(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
     let u = guard(state, headers)?;
     if headers
         .get("x-airgap-request")

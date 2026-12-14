@@ -24,6 +24,16 @@ pub(super) struct Record {
     checks: Vec<Value>,
 }
 
+impl Record {
+    pub(super) fn discard_evidence(&mut self) {
+        self.checked = 0;
+        self.tested.clear();
+        self.status = "untested".into();
+        self.message = "Test this binding before relying on it.".into();
+        self.checks.clear();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Route {
     Engine,

@@ -62,13 +62,13 @@ input::placeholder,.infra input::placeholder {color:#8ea7be;opacity:1}
   .nav-group {display:block;color:#8ca6be;font-size:11px;text-transform:uppercase;letter-spacing:.13em;padding:22px 14px 4px;font-weight:630}
   .nav-group:first-child {padding-top:10px}
 }
-@media (62rem < width < 86rem) {
+@media (68rem < width < 86rem) {
   .bar-top {padding-block-start:13px;row-gap:8px}
   .views {gap:2px;justify-content:space-between}
   .views a {font-size:13px;gap:7px;padding:7px 6px 11px;min-height:44px}
   .views a[aria-current]::after {content:"";position:absolute;inset:auto 4px -1px;height:3px;background:var(--cyan);border-radius:3px 3px 0 0}
 }
-@media (max-width:62rem) {
+@media (max-width:68rem) {
   .bar-top {gap:12px;min-height:60px;padding-block:8px}
   #open-nav {display:inline-flex;order:-1;border:0;background:none;color:var(--text);padding:6px;min-height:42px}
   .logo span,#open-nav span {display:none}

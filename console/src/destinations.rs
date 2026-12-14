@@ -20,7 +20,7 @@ use std::{
 };
 
 type Res<T> = Result<T, String>;
-const MAX_PROFILES: usize = 24;
+pub(crate) const MAX_PROFILES: usize = 24;
 const CACHE_DIR: &str = "/var/lib/airgap-console/archive-state";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -485,7 +485,7 @@ fn public_connection(binding: &Connection) -> Value {
     }
 }
 
-fn valid_connection(binding: &Connection) -> bool {
+pub(crate) fn valid_connection(binding: &Connection) -> bool {
     let cred_ok = |name: &str| {
         !name.is_empty()
             && name.len() <= 64
@@ -514,7 +514,7 @@ fn valid_connection(binding: &Connection) -> bool {
     }
 }
 
-fn connection_id(id: &str) -> bool {
+pub(crate) fn connection_id(id: &str) -> bool {
     validate::name_ok(id, 64)
 }
 
@@ -555,7 +555,7 @@ fn new_profile(state: &State, name: &str, connection: &str, prefix: &str) -> Res
     })
 }
 
-fn valid_prefix(prefix: &str) -> bool {
+pub(crate) fn valid_prefix(prefix: &str) -> bool {
     let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
     !prefix.is_empty()
         && prefix.len() <= 240
@@ -588,7 +588,7 @@ fn lookup_id(id: &str, b2: bool) -> bool {
     })
 }
 
-fn profile_id(id: &str) -> bool {
+pub(crate) fn profile_id(id: &str) -> bool {
     id.len() == 16
         && id
             .bytes()

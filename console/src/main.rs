@@ -30,6 +30,7 @@ mod media;
 mod model;
 mod parse;
 mod paths;
+mod portable;
 mod progress;
 mod ratio;
 mod reconcile;
@@ -72,13 +73,14 @@ fn main() -> ExitCode {
         Some("b2-metrics") => b2meta::main(),
         Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
         Some("backup-progress") => progress::command(&args[2..]),
+        Some("portable") => portable::command(&args[2..]),
         Some("overview") => serve::print_overview(),
         Some("act") => act::main(args.get(2)),
         Some("guest-serve") => engine_act::guest_serve(args.get(2)),
         Some("guest-stop") => engine_act::guest_stop(args.get(2)),
         _ => {
             eprintln!(
-                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | guest-serve <instance> | guest-stop <instance>"
+                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | backup-progress observe|receive | portable keygen|export|preview|prepare | guest-serve <instance> | guest-stop <instance>"
             );
             ExitCode::from(2)
         }

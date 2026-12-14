@@ -3,6 +3,7 @@
 
 pub mod api;
 mod auth;
+mod portable;
 mod protection;
 mod tls;
 
@@ -41,6 +42,8 @@ pub const SCRIPT: &str = concat!(
     include_str!("../../assets/archive.js"),
     "\n",
     include_str!("../../assets/dashboard.js"),
+    "\n",
+    include_str!("../../assets/portable.js"),
     "\n",
     include_str!("../../assets/workspace.js")
 );
@@ -218,7 +221,9 @@ async fn serve(cfg: Config) -> Result<(), String> {
                         "\n",
                         include_str!("../../assets/inventory.css"),
                         "\n",
-                        include_str!("../../assets/operations.css")
+                        include_str!("../../assets/operations.css"),
+                        "\n",
+                        include_str!("../../assets/portable.css")
                     ),
                 )
             }),
@@ -236,6 +241,8 @@ async fn serve(cfg: Config) -> Result<(), String> {
         .route("/api/ha/history", get(api::ha_history))
         .route("/api/ha/files", get(api::ha_files))
         .route("/api/refresh", post(api::refresh))
+        .route("/api/portable/{operation}", post(portable::run))
+        .route("/api/portable/prepare/{id}", post(portable::prepare))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(state);
     let mut servers = tokio::task::JoinSet::new();

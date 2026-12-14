@@ -7,7 +7,7 @@ const BOARD = new Map([
   ["all",null],
 ]);
 let lastPanel="summary";
-const mobileNav=matchMedia("(max-width: 62rem)");
+const mobileNav=matchMedia("(max-width: 68rem)");
 
 function closeNavigation() {
   if ($("main-nav").matches(":popover-open")) $("main-nav").hidePopover();

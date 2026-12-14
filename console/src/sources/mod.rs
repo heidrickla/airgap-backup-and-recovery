@@ -3,6 +3,7 @@
 pub(crate) mod access;
 mod collect;
 mod platforms;
+pub(crate) mod portable;
 mod privileges;
 pub(crate) mod storage;
 mod vmware;
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
 type Res<T> = Result<T, String>;
-const CATALOG: &str = "/var/lib/airgap-console/sources.json";
+pub(crate) const CATALOG: &str = "/var/lib/airgap-console/sources.json";
 const RESCAN: i64 = 900;
 const MAX_SOURCES: usize = 128;
 const MAX_OBJECTS: usize = 25_000;
@@ -97,7 +98,7 @@ struct Source {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Catalog {
+pub(crate) struct Catalog {
     sources: Vec<Source>,
     #[serde(default)]
     storage_owners: BTreeMap<String, String>,

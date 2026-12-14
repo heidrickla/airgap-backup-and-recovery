@@ -25,10 +25,10 @@ use std::{
 };
 
 type Res<T> = Result<T, String>;
-const FILE: &str = "/var/lib/airgap-console/jobs.json";
+pub(crate) const FILE: &str = "/var/lib/airgap-console/jobs.json";
 const ENGINE: &str = "airgap-engine-backup";
 const IMAGE: &str = "vm-image-backup";
-const EXISTING: &[(&str, &str)] = &[
+pub(crate) const EXISTING: &[(&str, &str)] = &[
     (ENGINE, "VM backups"),
     (IMAGE, "VM image exports"),
     ("airgap-engine-offsite", "Offsite repository copy"),
@@ -58,14 +58,31 @@ fn kind(id: &str) -> &'static str {
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Job {
+pub(crate) struct Job {
     name: String,
     #[serde(default = "default_window")]
     window_minutes: u16,
     members: Vec<Member>,
     options: BackupOptions,
 }
-type Jobs = BTreeMap<String, Job>;
+pub(crate) type Jobs = BTreeMap<String, Job>;
+
+pub(crate) fn validate_portable(jobs: &Jobs) -> Res<()> {
+    for (id, job) in jobs {
+        if !matches!(id.as_str(), ENGINE | IMAGE) && !timers::is_job_id(id) {
+            return Err("Invalid saved job identifier.".into());
+        }
+        if job.name.trim().is_empty()
+            || job.name.len() > 96
+            || job.name.chars().any(char::is_control)
+        {
+            return Err("Invalid saved job name.".into());
+        }
+        check_window(job.window_minutes)?;
+        job.options.validate()?;
+    }
+    Ok(())
+}
 
 fn default_window() -> u16 {
     240
