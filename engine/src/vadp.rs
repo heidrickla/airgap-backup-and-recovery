@@ -1881,6 +1881,139 @@ mod tests {
     }
 
     #[test]
+    fn rolling_cbt_point_restores_after_its_bases_expire() {
+        use crate::store::Repo;
+        use crate::store::tests::{pack_of, reopen};
+
+        const DISK: &str = "disk0.raw";
+        let cap = 3 * BLOCK;
+        let disk = crate::govc::Disk {
+            part: "disk0".into(),
+            key: 2000,
+            label: "Hard disk 1".into(),
+            capacity: cap,
+            file: "[test] vm/vm.vmdk".into(),
+            thin: false,
+            controller_key: 1000,
+            unit: 0,
+            controller: "pvscsi".into(),
+        };
+        let t = TempDir::new("vadp-rolling");
+        let mut repo = small_repo(&t);
+        let capture = |repo: &mut Repo,
+                       run: &str,
+                       change_id: &str,
+                       previous: Option<(&Snapshot, &str)>,
+                       image: &[u8],
+                       area: (u64, u64),
+                       expected_read: (u64, u64)| {
+            let base = previous.map(|(snapshot, expected_id)| {
+                let (entry, base_id) = disk_base(Some(snapshot), &disk, change_id).unwrap();
+                assert_eq!(base_id, expected_id);
+                entry
+            });
+            let reads = Mutex::new(Vec::new());
+            let fetch = |offset: u64, len: u64| {
+                reads.lock().unwrap().push((offset, len));
+                Ok(image[offset as usize..(offset + len) as usize].to_vec())
+            };
+            let mut writer = repo.writer();
+            let entry = read_disk(
+                &mut writer,
+                DISK,
+                cap,
+                &blocks_touched(&[area], cap),
+                base,
+                &fetcher(&fetch, cap),
+                &Cpu,
+                &mut IngestStats::default(),
+            )
+            .unwrap();
+            assert_eq!(reads.into_inner().unwrap(), [expected_read]);
+            let snapshot = Snapshot {
+                vm: "vm".into(),
+                run: run.into(),
+                time: "2026-11-16T07:00:00Z".into(),
+                meta: json!({
+                    "hardware": {"disks": [&disk]},
+                    "vadp": {"disks": {"disk0": {"change_id": change_id}}},
+                }),
+                files: vec![entry],
+            };
+            writer.commit(&snapshot).unwrap();
+            repo.load_snapshot(&snapshot.name()).unwrap()
+        };
+
+        let mut image = pseudo_random(31, cap as usize);
+        let full = capture(
+            &mut repo,
+            "20261116-070001",
+            "instance/1",
+            None,
+            &image,
+            (0, cap),
+            (0, cap),
+        );
+        image[BLOCK as usize + 11] ^= 0xff;
+        let first = capture(
+            &mut repo,
+            "20261116-070002",
+            "instance/2",
+            Some((&full, "instance/1")),
+            &image,
+            (BLOCK + 11, 1),
+            (BLOCK, BLOCK),
+        );
+        image[2 * BLOCK as usize + 23] ^= 0xff;
+        let last = capture(
+            &mut repo,
+            "20261116-070003",
+            "instance/3",
+            Some((&first, "instance/2")),
+            &image,
+            (2 * BLOCK + 23, 1),
+            (2 * BLOCK, BLOCK),
+        );
+        let full_chunks = &full.files[0].chunks;
+        let first_chunks = &first.files[0].chunks;
+        let last_chunks = &last.files[0].chunks;
+        assert_eq!(full_chunks[0], last_chunks[0]);
+        assert_ne!(full_chunks[1], first_chunks[1]);
+        assert_eq!(first_chunks[1], last_chunks[1]);
+        assert_eq!(full_chunks[2], first_chunks[2]);
+        assert_ne!(first_chunks[2], last_chunks[2]);
+
+        let before = repo.bytes();
+        repo.delete_snapshot(&full.name()).unwrap();
+        repo.delete_snapshot(&first.name()).unwrap();
+        let gc = repo.gc().unwrap();
+        assert!(gc.errors.is_empty() && gc.damaged.is_empty(), "{gc:?}");
+        assert!(
+            gc.dead_packs_deleted >= 2 && repo.bytes() < before,
+            "{gc:?}"
+        );
+        drop(repo);
+
+        let repo = reopen(&t);
+        assert_eq!(repo.list_snapshots().unwrap(), [last.name()]);
+        let kept = repo.load_snapshot(&last.name()).unwrap();
+        let entry = kept.file(DISK).unwrap();
+        let mut restored = Vec::new();
+        assert_eq!(repo.restore_file(entry, &mut restored).unwrap(), cap);
+        assert_eq!(restored, image);
+        let verify = repo.verify();
+        assert!(verify.errors.is_empty(), "{verify:?}");
+
+        std::fs::remove_file(pack_of(&repo, &kept)).unwrap();
+        let repo = reopen(&t);
+        let damage = repo.damage();
+        assert_eq!(damage.damaged.len(), 1);
+        assert_eq!(damage.damaged[0].snapshot, last.name());
+        let error = repo.restore_file(entry, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("is missing"), "{error}");
+    }
+
+    #[test]
     fn a_failed_fetch_fails_the_disk() {
         let t = TempDir::new("vadp-fail");
         let mut repo = small_repo(&t);
