@@ -226,7 +226,9 @@ A VM added to the daily job after its last run shows `Awaiting first scheduled b
 
 The weekly image service receives the UTC attempt stamp in `AIRGAP_IMAGE_STAMP`. Use the same `YYYYMMDD-HHMMSS` folder name in the exporter. While that attempt runs, the console shows `Export in progress`. If it finishes after the last inventory, the image shows `Awaiting inventory` until the next listing. Only a matching complete export gets a link from the job to Restore. A failed transfer or an older overdue point still needs attention.
 
-![Jobs with schedules, membership and member results](images/jobs.png)
+While a job is active, its row and detail header show Running. The schedule stays in place. When the job finishes, the row shows its latest result and timer state.
+
+![Jobs with an offsite copy running and the nightly job’s schedule, membership and member results](images/jobs.png)
 
 ## Primary storage and archive copies
 

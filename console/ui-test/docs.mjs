@@ -56,6 +56,7 @@ function docsOverview(fixture) {
   d.engine.points.push(monitoring);
   for (const p of d.engine.points.filter(p=>!p.media)) {
     const size=p.vm===VM?6.7*GB:8.4*GB;
+    if (p.in_store) p.rollup={status:"eligible",offsite_until:now+14*DAY};
     Object.assign(p,{stored_bytes:size,new_bytes:2*size,read_bytes:2*size,compression_ratio:2,
       ingest_mb_per_s:Math.round(2*size/p.seconds/1e6),dedup_ratio:p.logical_bytes/size});
   }
@@ -164,6 +165,7 @@ function docsOverview(fixture) {
     Object.assign(job.timer,{next:now+DAY+(imageJob?30:120)*60,last:now-6*DAY+(imageJob?30:120)*60,
       schedule:{days:[3],time:imageJob?"02:30":"04:00",zone:"UTC",every_hours:0}});
   }
+  Object.assign(jobs.find(job=>job.id==="local"),{name:"Offsite repository copy",running:true});
   d.protection.jobs=jobs.filter(j=>j.id!=="stale");
   d.destinations.network.targets=d.destinations.network.targets.filter(t=>t.available);
   d.destinations.profiles=d.destinations.profiles.filter(p=>p.timer.enabled);
@@ -267,6 +269,7 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
     await view("snapshot-history",null,
       `$("eng-points").innerText.includes("Powered off") && $("eng-points").innerText.includes("Quiesced")
         && $("eng-points").clientWidth <= $("eng-points").parentElement.clientWidth
+        && $("eng-points").querySelector("[data-row-menu]:not([hidden])")?.textContent.includes("Roll up")
         && $("eng-points").querySelector("[data-row-menu]:not([hidden])")?.textContent.includes("Restore")`,
       'document.querySelector(\'[data-card="timeline"]\')');
     await evaluate("closeRowMenu()");
@@ -277,7 +280,7 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
       [...$("iv-list").querySelectorAll("[data-row]")].find(button=>button.dataset.row===${JSON.stringify(primary.id+"|vm-1")}).click();`,
       '$("iv-detail").querySelector("h2")?.textContent==="CertManager" && $("iv-point").options.length>0');
     await view("jobs",'JOBS_UI.selected="nightly";go("jobs")',
-      '$("jb-detail").textContent.includes("Nightly workloads") && $("jb-detail").textContent.includes("Backed up")');
+      '$("jb-detail").textContent.includes("Nightly workloads") && $("jb-detail").textContent.includes("Backed up") && $("jb-list").querySelector(\'[data-jb-job="local"] .jb-badges\').innerText==="Running"');
     await view("storage",'STORAGE_UI.selected.clear();go("storage")',
       '$("storage-root").textContent.includes("Backup NAS") && $("storage-root").textContent.includes("Azure Archive")');
     await view("b2-archive",`go("backblaze");$("ar-search").value="";$("ar-filter").value="unmatched";$("ar-sort").value="review";ArchiveView.page=0;arList();
