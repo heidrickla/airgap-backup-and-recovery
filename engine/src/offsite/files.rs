@@ -122,21 +122,11 @@ pub(crate) fn archive_closure(repo: &Repo) -> Res<Vec<Local>> {
     }
     let mut packs = BTreeSet::new();
     for name in snapshots {
-        let manifest = repo.load_snapshot(&name)?;
+        packs.extend(snapshot_packs(repo, &name)?);
         append(
             &mut objects,
             Local::load(&repo.root, format!("snapshots/{name}.snap"), Kind::Manifest)?,
         )?;
-        for file in manifest.files {
-            for (id, length) in file.chunks {
-                let location = repo
-                    .index
-                    .get(&id)
-                    .filter(|loc| loc.plain_len == length)
-                    .ok_or("committed snapshot has a missing archive chunk")?;
-                packs.insert(location.pack);
-            }
-        }
     }
     for index in packs {
         let pack = repo
@@ -154,6 +144,21 @@ pub(crate) fn archive_closure(repo: &Repo) -> Res<Vec<Local>> {
         append(&mut objects, Local::load(root, rel.into(), Kind::Pack)?)?;
     }
     Ok(objects.into_values().collect())
+}
+
+pub(super) fn snapshot_packs(repo: &Repo, name: &str) -> Res<BTreeSet<usize>> {
+    let mut packs = BTreeSet::new();
+    for file in repo.load_snapshot(name)?.files {
+        for (id, length) in file.chunks {
+            let location = repo
+                .index
+                .get(&id)
+                .filter(|loc| loc.plain_len == length)
+                .ok_or_else(|| format!("snapshot {name} has a missing archive chunk"))?;
+            packs.insert(location.pack);
+        }
+    }
+    Ok(packs)
 }
 
 fn entries(directory: &File) -> Res<Vec<fs::DirEntry>> {

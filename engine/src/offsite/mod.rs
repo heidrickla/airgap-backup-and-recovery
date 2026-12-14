@@ -4,13 +4,14 @@
 //! rewritten. The bucket listing under the prefix decides what is missing; each upload carries
 //! `Content-MD5` and its signed SHA-256, and is checked afterwards by size and B2's ETag (or a
 //! read-back of its first and last 64 KiB when the ETag is not an MD5). Object Lock headers
-//! (compliance, 14 days) are set only when the bucket reports Object Lock enabled; then the
-//! retention of every object a snapshot in the store still needs is extended daily. Nothing is
-//! ever deleted remotely. Progress: `/var/lib/airgap-engine/offsite.json`; one line per run in
+//! (compliance, 14 days) are set only when the bucket reports Object Lock enabled. Each managed
+//! manifest waits for its config and pack retention to be verified. Nothing is ever deleted
+//! remotely. Progress: `/var/lib/airgap-engine/offsite.json`; one line per run in
 //! `runs.jsonl` with `kind: "offsite"`.
 
 pub mod digest;
 mod files;
+mod rollup;
 pub mod s3;
 
 pub(crate) use files::archive_closure;
@@ -67,9 +68,9 @@ impl Lock {
             Lock::Disabled => {
                 "the bucket reports no Object Lock; uploads carry no lock headers".into()
             }
-            Lock::Unreadable(why) => format!(
-                "the bucket's Object Lock setting could not be read ({why}); uploads carry no lock headers"
-            ),
+            Lock::Unreadable(why) => {
+                format!("the bucket's Object Lock setting could not be read ({why})")
+            }
         }
     }
 }
@@ -97,28 +98,13 @@ pub fn lock_headers(lock: &Lock, now: u64) -> Vec<(String, String)> {
         ("x-amz-object-lock-mode".into(), "COMPLIANCE".into()),
         (
             "x-amz-object-lock-retain-until-date".into(),
-            rfc3339(now + RETAIN_DAYS * DAY),
+            rfc3339(retain_until(now)),
         ),
     ]
 }
 
-/// The new retain-until for an object, or None when it needs no extension. Compliance retention
-/// cannot be shortened, so the result is never earlier than what the object already has.
-pub fn extension(
-    lock: &Lock,
-    referenced: bool,
-    retain_until: Option<u64>,
-    now: u64,
-) -> Option<u64> {
-    if *lock != Lock::Enabled || !referenced {
-        return None;
-    }
-    let target = now + RETAIN_DAYS * DAY;
-    match retain_until {
-        Some(u) if u >= now + EXTEND_BELOW_DAYS * DAY => None,
-        Some(u) => Some(target.max(u)),
-        None => Some(target),
-    }
+fn retain_until(now: u64) -> u64 {
+    now + RETAIN_DAYS * DAY
 }
 
 /// Parses `2026-11-30T01:30:00Z` (and fractional seconds or `.000Z`) to Unix seconds.
@@ -268,6 +254,8 @@ pub struct State {
     pub creds: String,
     pub lock: String,
     pub lock_detail: String,
+    #[serde(default)]
+    lock_required: bool,
     pub local_objects: usize,
     pub local_bytes: u64,
     pub remote_objects: usize,
@@ -339,173 +327,108 @@ pub fn pool<T: Sync, R: Send>(
     })
 }
 
-/// Packs holding any chunk a snapshot in the store names, and those snapshots' manifests.
-fn referenced() -> Res<BTreeSet<String>> {
-    let repo = crate::store::open_default()?;
-    let mut live = HashSet::new();
-    let mut out = BTreeSet::new();
-    out.insert("config.json".to_string());
-    for n in repo.list_snapshots()? {
-        let s = repo.load_snapshot(&n)?;
-        for f in &s.files {
-            live.extend(f.chunks.iter().map(|(id, _)| *id));
-        }
-        out.insert(format!("snapshots/{n}.snap"));
+fn checked_head(c: &Client, key: &str, size: u64) -> Res<s3::Response> {
+    let head = c.head(key)?;
+    if head.status != 200 {
+        return Err(format!("HEAD: {}", c.redact(&head.why())));
     }
-    for p in &repo.packs {
-        if p.entries.iter().any(|e| live.contains(&e.id)) {
-            out.insert(files::logical(&repo.relative(&p.path)?)?.to_owned());
-        }
-    }
-    Ok(out)
-}
-
-fn verify(c: &Client, key: &str, file: &File, d: &digest::FileDigest, lock: &Lock) -> Res<String> {
-    let h = c.head(key)?;
-    if h.status != 200 {
-        return Err(format!("HEAD after upload: {}", c.redact(&h.why())));
-    }
-    let len: Option<u64> = h.header("content-length").and_then(|v| v.parse().ok());
-    if len != Some(d.size) {
+    let length = head
+        .header("content-length")
+        .and_then(|value| value.parse().ok());
+    if length != Some(size) {
         return Err(format!(
-            "remote size {len:?} differs from the local {} bytes",
-            d.size
+            "remote size {length:?} differs from the local {size} bytes"
         ));
     }
-    if *lock == Lock::Enabled && h.header("x-amz-object-lock-mode") != Some("COMPLIANCE") {
-        return Err("the object has no compliance lock after upload".into());
+    Ok(head)
+}
+
+fn compliance_until(head: &s3::Response) -> Option<u64> {
+    if head.header("x-amz-object-lock-mode") != Some("COMPLIANCE") {
+        return None;
     }
-    match etag_matches(h.header("etag").unwrap_or(""), &d.md5) {
-        Some(true) => Ok("size and MD5 ETag".into()),
-        Some(false) => Err("ETag differs from the local MD5".into()),
-        None => {
-            if d.size == 0 {
-                return Ok("size".into());
-            }
-            let mut ranges = vec![(0, SAMPLE.min(d.size) - 1)];
-            if d.size > SAMPLE {
-                ranges.push((d.size - SAMPLE, d.size - 1));
-            }
-            for (a, b) in ranges {
-                let r = c.get_range(key, a, b)?;
-                let mut want = vec![0; (b - a + 1) as usize];
-                file.read_exact_at(&mut want, a)
-                    .map_err(|e| e.to_string())?;
-                if r.status != 206 || r.body != want {
-                    return Err(format!("read-back of bytes {a}-{b} differs"));
-                }
-            }
-            Ok("size and read-back of the first and last 64 KiB".into())
+    head.header("x-amz-object-lock-retain-until-date")
+        .and_then(parse_rfc3339)
+}
+
+fn verify_ranges(c: &Client, key: &str, file: &File, size: u64) -> Res<&'static str> {
+    if size == 0 {
+        return Ok("size");
+    }
+    let mut ranges = vec![(0, SAMPLE.min(size) - 1)];
+    if size > SAMPLE {
+        ranges.push((size - SAMPLE, size - 1));
+    }
+    for (start, end) in ranges {
+        let reply = c.get_range(key, start, end)?;
+        let mut expected = vec![0; (end - start + 1) as usize];
+        file.read_exact_at(&mut expected, start)
+            .map_err(|e| e.to_string())?;
+        if reply.status != 206 || reply.body != expected {
+            return Err(format!("read-back of bytes {start}-{end} differs"));
         }
     }
+    Ok("size and read-back of the first and last 64 KiB")
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Retention {
-    Extended,
-    AlreadyProtected(u64),
-}
-
-/// A rejected or ambiguous PUT is safe only if B2 confirms the requested compliance term.
-fn retention_result(
-    put: Res<s3::Response>,
-    until: u64,
-    head: impl FnOnce() -> Res<s3::Response>,
-) -> Res<Retention> {
-    let why = match put {
-        Ok(response) if response.status == 200 => return Ok(Retention::Extended),
-        Ok(response) => response.why(),
-        Err(error) => error,
+fn verify(
+    c: &Client,
+    key: &str,
+    file: &File,
+    digest: &digest::FileDigest,
+    until: Option<u64>,
+) -> Res<(&'static str, Option<u64>)> {
+    let head = checked_head(c, key, digest.size)?;
+    let held = compliance_until(&head);
+    if until.is_some_and(|until| held.is_none_or(|held| held < until)) {
+        return Err(
+            "compliance retention readback is below the required deadline after upload".into(),
+        );
+    }
+    let how = match etag_matches(head.header("etag").unwrap_or(""), &digest.md5) {
+        Some(true) => "size and MD5 ETag",
+        Some(false) => return Err("ETag differs from the local MD5".into()),
+        None => verify_ranges(c, key, file, digest.size)?,
     };
-    if let Ok(response) = head()
-        && response.status == 200
-        && response.header("x-amz-object-lock-mode") == Some("COMPLIANCE")
-        && let Some(held) = response
-            .header("x-amz-object-lock-retain-until-date")
-            .and_then(parse_rfc3339)
-        && held >= until
-    {
-        return Ok(Retention::AlreadyProtected(held));
-    }
-    Err(why)
+    Ok((how, held))
 }
 
-fn extend_due(
-    client: &Client,
-    prefix: &str,
-    jobs: usize,
-    referenced: &BTreeSet<String>,
-    objects: &mut BTreeMap<String, Obj>,
-    errors: &mut Vec<String>,
-) -> Res<usize> {
-    let now = unix_now();
-    let due: Vec<_> = objects
-        .iter()
-        .filter_map(|(key, object)| {
-            let current = object.retain_until.as_deref().and_then(parse_rfc3339);
-            let until = extension(&Lock::Enabled, referenced.contains(key), current, now)?;
-            Some((key.clone(), until))
-        })
-        .collect();
-    let total = due.len();
-    if total == 0 {
-        log("Object Lock retention: no objects need an extension");
-        return Ok(0);
+struct LockBucket<'a> {
+    client: &'a Client,
+    prefix: &'a str,
+    objects: &'a BTreeMap<String, Obj>,
+}
+
+impl rollup::Storage for LockBucket<'_> {
+    fn retained(&self, object: &Local) -> Res<Option<u64>> {
+        let key = format!("{}{}", self.prefix, object.rel);
+        let head = checked_head(self.client, &key, object.size)?;
+        let etag = head.header("etag").unwrap_or("").trim().trim_matches('"');
+        let is_md5 = etag.len() == 32 && etag.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let verified_md5 = self
+            .objects
+            .get(&object.rel)
+            .filter(|stamp| stamp.verified.is_some())
+            .and_then(|stamp| stamp.md5.as_deref());
+        match verified_md5.filter(|_| is_md5) {
+            Some(expected) if etag.eq_ignore_ascii_case(expected) => {}
+            Some(_) => return Err("ETag differs from the verified MD5".into()),
+            None => {
+                verify_ranges(self.client, &key, &object.open()?, object.size)?;
+            }
+        }
+        Ok(compliance_until(&head))
     }
-    log(&format!(
-        "Object Lock retention: checking {total} referenced objects with {} workers",
-        jobs.min(total)
-    ));
-    let (mut checked, mut extended, mut kept, mut failed) = (0, 0, 0, 0);
-    let started = Instant::now();
-    let mut last_log = started;
-    pool(
-        &due,
-        jobs,
-        |(relative, until)| {
-            let key = format!("{prefix}{relative}");
-            retention_result(client.put_retention(&key, &rfc3339(*until)), *until, || {
-                client.head(&key)
-            })
-        },
-        |(relative, until), result| {
-            let confirmed = match result {
-                Ok(Retention::Extended) => {
-                    extended += 1;
-                    Some(*until)
-                }
-                Ok(Retention::AlreadyProtected(held)) => {
-                    kept += 1;
-                    Some(held)
-                }
-                Err(why) => {
-                    failed += 1;
-                    let message = format!(
-                        "{relative}: retention not extended: {}",
-                        client.redact(&why)
-                    );
-                    log(&message);
-                    errors.push(message);
-                    None
-                }
-            };
-            if let Some(confirmed) = confirmed
-                && let Some(object) = objects.get_mut(relative)
-            {
-                object.retain_until = Some(rfc3339(confirmed));
-            }
-            checked += 1;
-            if checked == total || checked % 100 == 0 || last_log.elapsed().as_secs() >= 30 {
-                log(&format!(
-                    "Object Lock retention: {checked}/{total} checked, {extended} extended, {kept} already protected, {failed} failed ({:.1} s)",
-                    started.elapsed().as_secs_f64()
-                ));
-                last_log = Instant::now();
-            }
-            Ok(())
-        },
-    )?;
-    Ok(extended)
+
+    fn extend(&self, object: &Local, until: u64) -> Res<()> {
+        let reply = self
+            .client
+            .put_retention(&format!("{}{}", self.prefix, object.rel), &rfc3339(until))?;
+        if reply.status != 200 {
+            return Err(self.client.redact(&reply.why()));
+        }
+        Ok(())
+    }
 }
 
 pub fn run(o: &Options) -> Res<bool> {
@@ -566,6 +489,11 @@ pub fn run(o: &Options) -> Res<bool> {
     let production = is_production(&bucket, &o.prefix, &creds);
     let state_path = state_path(&o.state_dir, production, &bucket, &o.prefix);
     let mut st = load_state(&state_path, &bucket, &o.prefix)?;
+    let managed = !o.test_subset && lock == Lock::Enabled;
+    st.lock_required |= !o.test_subset && (managed || st.lock == Lock::Enabled.label());
+    let lock_unavailable = !o.test_subset
+        && !managed
+        && (st.lock_required || production && matches!(lock, Lock::Unreadable(_)));
     st.objects.retain(|k, v| remote.get(k) == Some(&v.size));
     for (k, s) in &remote {
         st.objects.entry(k.clone()).or_insert(Obj {
@@ -590,48 +518,96 @@ pub fn run(o: &Options) -> Res<bool> {
         )
     };
 
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    if lock_unavailable {
+        errors.push(format!(
+            "required Object Lock is unavailable: {}",
+            lock.detail()
+        ));
+    }
     let (mut uploaded, mut up_bytes, mut verified) = (0usize, 0u64, 0usize);
-    let mut put_secs = 0f64;
-    let mut methods: BTreeSet<String> = BTreeSet::new();
+    let (mut put_secs, mut wall_secs) = (0f64, 0f64);
+    let mut methods = BTreeSet::new();
     let jobs = o.jobs.max(1);
-    let wall = Instant::now();
     let mut held = 0usize;
+    let mut extended = 0;
+    let headers = lock_headers(&lock, started);
+    let deadline = (lock == Lock::Enabled).then(|| retain_until(started));
     // One object: digest, PUT with the lock headers, then HEAD to verify. Runs on a worker.
-    let upload_one = |l: &Local| -> Res<(digest::FileDigest, String, f64, Option<String>)> {
+    let upload_one = |l: &Local| -> Res<(digest::FileDigest, &'static str, f64, Option<u64>)> {
         let key = format!("{}{}", o.prefix, l.rel);
         let file = l.open()?;
         let d = digest::reader(&file)?;
         if d.size != l.size {
             return Err("archive object changed while hashing".into());
         }
-        let now = unix_now();
-        let headers = lock_headers(&lock, now);
-        let until = headers.get(1).map(|(_, v)| v.clone());
         let t = Instant::now();
         let r = c.put_fd(&key, &file, &d.md5, &d.sha256, &headers)?;
         let secs = t.elapsed().as_secs_f64();
         if r.status != 200 {
             return Err(format!("PUT: {}", c.redact(&r.why())));
         }
-        let how = verify(&c, &key, &file, &d, &lock)?;
-        Ok((d, how, secs, until))
+        let (how, retained) = verify(&c, &key, &file, &d, deadline)?;
+        Ok((d, how, secs, retained))
     };
-    // Each kind is a batch, finished before the next starts, so a manifest never lands before
-    // the packs it needs; inside a batch `jobs` workers upload at once. Results come back to
-    // this thread, which alone logs and writes the state file.
+    // Upload config and packs first. Both new and existing managed manifests use the same
+    // retention barrier before they are published or extended.
     for kind in [Kind::Config, Kind::Pack, Kind::Manifest] {
         let batch: Vec<&Local> = p.upload.iter().filter(|l| l.kind == kind).collect();
-        if batch.is_empty() {
-            continue;
+        if kind == Kind::Manifest
+            && managed
+            && errors.is_empty()
+            && local.iter().any(|object| object.kind == Kind::Manifest)
+        {
+            let checked = (|| {
+                let repo = crate::store::open_default()?;
+                let dependencies = rollup::dependencies(&repo)?;
+                rollup::protect(
+                    &LockBucket {
+                        client: &c,
+                        prefix: &o.prefix,
+                        objects: &st.objects,
+                    },
+                    &dependencies,
+                    &local,
+                    &batch,
+                    jobs,
+                    started,
+                )
+            })();
+            match checked {
+                Ok(protected) => {
+                    extended = protected.extended;
+                    log(&format!(
+                        "Object Lock retention: {} confirmed, {extended} extended",
+                        protected.deadlines.len(),
+                    ));
+                    for (relative, until) in protected.deadlines {
+                        if let Some(object) = st.objects.get_mut(&relative) {
+                            object.retain_until = Some(rfc3339(until));
+                        }
+                    }
+                }
+                Err(why) => {
+                    let error = format!("Object Lock retention: {}", c.redact(&why));
+                    log(&error);
+                    errors.push(error);
+                }
+            }
         }
         if hold_back(kind, errors.len()) {
             held = batch.len();
-            log(&format!(
-                "{held} manifests held back: an upload before them failed, and a manifest must not land before its packs"
-            ));
+            if held > 0 {
+                log(&format!(
+                    "{held} manifests held back after an upload or retention failure"
+                ));
+            }
             continue;
         }
+        if batch.is_empty() || lock_unavailable {
+            continue;
+        }
+        let wall = Instant::now();
         pool(
             &batch,
             jobs,
@@ -649,7 +625,7 @@ pub fn run(o: &Options) -> Res<bool> {
                             d.size,
                             d.size as f64 / secs.max(1e-9) / 1e6
                         ));
-                        methods.insert(how.clone());
+                        methods.insert(how);
                         let now = rfc3339(unix_now());
                         st.objects.insert(
                             l.rel.clone(),
@@ -658,7 +634,7 @@ pub fn run(o: &Options) -> Res<bool> {
                                 md5: Some(to_hex(&d.md5)),
                                 uploaded: Some(now.clone()),
                                 verified: Some(format!("{now} {how}")),
-                                retain_until: until,
+                                retain_until: until.map(rfc3339),
                             },
                         );
                         save(&mut st)?;
@@ -672,28 +648,19 @@ pub fn run(o: &Options) -> Res<bool> {
                 Ok(())
             },
         )?;
+        wall_secs += wall.elapsed().as_secs_f64();
     }
-    let wall_secs = wall.elapsed().as_secs_f64();
-
-    let extended = if lock == Lock::Enabled && !o.test_subset {
-        match referenced() {
-            Ok(refs) => extend_due(&c, &o.prefix, jobs, &refs, &mut st.objects, &mut errors)?,
-            Err(e) => {
-                errors.push(format!("retention: the store could not be read: {e}"));
-                0
-            }
-        }
-    } else {
-        0
-    };
 
     let finished = unix_now();
-    let names: HashSet<&str> = st.objects.keys().map(String::as_str).collect();
     st.local_objects = local.len();
     st.local_bytes = local.iter().map(|l| l.size).sum();
     st.pending = local
         .iter()
-        .filter(|l| !names.contains(l.rel.as_str()))
+        .filter(|l| {
+            st.objects
+                .get(&l.rel)
+                .is_none_or(|object| object.size != l.size)
+        })
         .count();
     st.pending_since = pending_since(st.pending, st.pending_since.take(), started);
     let ok = errors.is_empty();
@@ -974,74 +941,6 @@ mod tests {
             lock_from_reply(404, "<Error><Code>NoSuchBucket</Code></Error>"),
             Lock::Unreadable(_)
         ));
-    }
-
-    #[test]
-    fn retention_requires_a_successful_write_or_compliance_readback() {
-        let target = 1_794_700_800;
-        let make = |status, mode: &str, until| s3::Response {
-            status,
-            headers: vec![
-                ("x-amz-object-lock-mode".into(), mode.into()),
-                ("x-amz-object-lock-retain-until-date".into(), rfc3339(until)),
-            ],
-            body: Vec::new(),
-        };
-        assert_eq!(
-            retention_result(Ok(make(200, "", 0)), target, || panic!("extra HEAD")),
-            Ok(Retention::Extended)
-        );
-        assert_eq!(
-            retention_result(Ok(make(403, "", 0)), target, || {
-                Ok(make(200, "COMPLIANCE", target + DAY))
-            }),
-            Ok(Retention::AlreadyProtected(target + DAY))
-        );
-        for response in [
-            make(200, "GOVERNANCE", target + DAY),
-            make(403, "COMPLIANCE", target + DAY),
-            make(200, "COMPLIANCE", target - 1),
-        ] {
-            assert_eq!(
-                retention_result(Err("ambiguous PUT".into()), target, || Ok(response)),
-                Err("ambiguous PUT".into())
-            );
-        }
-        assert_eq!(
-            retention_result(Ok(make(403, "", 0)), target, || Err(
-                "unreadable HEAD".into()
-            )),
-            Err("HTTP 403".into())
-        );
-    }
-
-    #[test]
-    fn retention_extension() {
-        let now = 1_794_700_800;
-        let target = now + 14 * DAY;
-        // Not enabled, or not referenced: never.
-        assert_eq!(extension(&Lock::Disabled, true, None, now), None);
-        assert_eq!(
-            extension(&Lock::Unreadable(String::new()), true, None, now),
-            None
-        );
-        assert_eq!(extension(&Lock::Enabled, false, Some(now), now), None);
-        // Unknown or running low: out to 14 days.
-        assert_eq!(extension(&Lock::Enabled, true, None, now), Some(target));
-        assert_eq!(
-            extension(&Lock::Enabled, true, Some(now + 12 * DAY), now),
-            Some(target)
-        );
-        // Still 13 days or more: left alone, so a daily run extends it about daily.
-        assert_eq!(
-            extension(&Lock::Enabled, true, Some(now + 13 * DAY), now),
-            None
-        );
-        // Never shortened.
-        assert_eq!(
-            extension(&Lock::Enabled, true, Some(now - DAY), now),
-            Some(target)
-        );
     }
 
     #[test]
