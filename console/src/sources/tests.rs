@@ -339,6 +339,8 @@ fn vmware_reads_unprotected_vms_and_rejects_partial_or_wrong_kind_responses() {
     };
     let s = vmware::discover(Platform::Esxi, |cmd| driver(false, cmd)).unwrap();
     assert_eq!(s.instance.as_deref(), Some("hardware"));
+    assert_eq!(s.objects[0].id, "host-1");
+    assert_eq!(s.objects[1].id, "vm-2");
     assert_eq!(s.objects[1].parent.as_deref(), Some("host-1"));
     assert_eq!(s.objects[1].identity.as_deref(), Some("uuid"));
     assert!(vmware::discover(Platform::Vcenter, |cmd| driver(false, cmd)).is_err());

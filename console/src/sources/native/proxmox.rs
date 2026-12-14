@@ -162,6 +162,17 @@ impl<'a> Guest<'a> {
         Ok(Self { kind, id, node })
     }
 
+    fn restore_target(&self, destination: &'a str) -> Res<Self> {
+        if !valid_destination(destination) || destination == self.id {
+            return Err("Choose a different, free Proxmox VMID".into());
+        }
+        Ok(Self {
+            kind: self.kind,
+            id: destination,
+            node: self.node,
+        })
+    }
+
     fn path(&self, subpath: &str) -> String {
         format!(
             "/nodes/{}/{}/{}/{subpath}",
@@ -561,9 +572,7 @@ pub(super) fn receive(
                 .as_deref()
                 .filter(|s| Some(*s) == allowed_storage && super::super::key(s))
                 .ok_or("This native key cannot restore to the requested Proxmox storage")?;
-            if !valid_destination(&destination) || destination == original.id {
-                return Err("Choose a different, free Proxmox VMID".into());
-            }
+            let target = original.restore_target(&destination)?;
             let stamp = crate::timefmt::stamp(crate::timefmt::now());
             let archive = format!(
                 "vzdump-{}-{}-{}_{}_{}-{}_{}_{}.{}",
@@ -577,10 +586,6 @@ pub(super) fn receive(
                 &stamp[13..],
                 original.kind.extension(),
             );
-            let target = Guest {
-                id: &destination,
-                ..original
-            };
             free_guest_id(&target, &get)?;
             let stage = Stage::new(spool)?;
             let path = stage.path().join(archive);
@@ -639,6 +644,23 @@ mod tests {
             object: object.into(),
             identity: "w5qczgiem26qnwzwsoil".into(),
             node: Some("node-a".into()),
+        }
+    }
+
+    #[test]
+    fn restore_keeps_the_provider_and_node_but_uses_only_the_new_vmid() {
+        for object in ["qemu:310", "lxc:310"] {
+            let subject = guest(object);
+            let original = Guest::read(&subject).unwrap();
+            assert!(original.restore_target("310").is_err());
+            assert!(original.restore_target("0").is_err());
+            let target = original.restore_target("417").unwrap();
+            assert_eq!(target.id, "417");
+            assert_eq!(target.node, original.node);
+            assert!(target.kind == original.kind);
+            let (_, args) = target.restore_args("/tmp/fixture", "fast");
+            assert!(args.contains(&"417"));
+            assert!(!args.contains(&"310"));
         }
     }
 
