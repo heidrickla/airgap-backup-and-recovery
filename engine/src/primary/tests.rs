@@ -13,19 +13,20 @@ fn transfer_verifies_and_resumes_before_publish() {
         (PathBuf::from("other"), 5),
     ]);
     let present = BTreeMap::from([(PathBuf::from("config.json"), 3)]);
+    let read = |name: &Path| checked_file(&source.join(name));
     fs::write(target.join("config.json"), b"cfg").unwrap();
     assert_eq!(
-        transfer(&source.0, &target.0, &wanted, &present, |_| Ok(u64::MAX)),
+        transfer(read, &target.0, &wanted, &present, |_| Ok(u64::MAX)),
         Ok(5)
     );
     assert_eq!(fs::read(target.join("other")).unwrap(), b"point");
     assert_eq!(
-        transfer(&source.0, &target.0, &wanted, &wanted, |_| Ok(u64::MAX)),
+        transfer(read, &target.0, &wanted, &wanted, |_| Ok(u64::MAX)),
         Ok(0)
     );
     fs::write(target.join("other"), b"wrong").unwrap();
     assert!(
-        transfer(&source.0, &target.0, &wanted, &wanted, |_| panic!(
+        transfer(read, &target.0, &wanted, &wanted, |_| panic!(
             "conflict reached write preflight"
         ))
         .is_err()
@@ -42,9 +43,13 @@ fn a_short_copy_never_publishes_its_final_filename() {
     fs::write(source.join("config.json"), b"x").unwrap();
     let wanted = BTreeMap::from([(PathBuf::from("config.json"), 3)]);
     assert!(
-        transfer(&source.0, &target.0, &wanted, &BTreeMap::new(), |_| Ok(
-            u64::MAX
-        ))
+        transfer(
+            |name| checked_file(&source.join(name)),
+            &target.0,
+            &wanted,
+            &BTreeMap::new(),
+            |_| Ok(u64::MAX)
+        )
         .is_err()
     );
     assert!(!target.join("config.json").exists());
@@ -68,4 +73,128 @@ fn selection_publication_uses_private_atomic_replacement() {
         fs::metadata(&record).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[test]
+fn pool_consolidation_preserves_source_and_restores_packs_from_both_volumes() {
+    use crate::{
+        hash::Cpu,
+        store::{IngestStats, snapshot::Snapshot},
+    };
+    let scratch = TempDir::new("capacity-consolidation");
+    let primary = scratch.join("primary");
+    let extra = scratch.join("extra");
+    let target = scratch.join("target");
+    let key = [37u8; 32];
+    for path in [&primary, &extra, &target] {
+        fs::create_dir(path).unwrap();
+    }
+    Repo::init(&primary, &key, 16 << 10, 256 << 10).unwrap();
+    let mut repo = Repo::open(&primary, &key).unwrap();
+    let data = [
+        b"main repository data".as_slice(),
+        b"data on capacity volume".as_slice(),
+    ];
+    let mut names = Vec::new();
+    for (i, contents) in data.into_iter().enumerate() {
+        let mut writer = repo.writer();
+        let file = writer
+            .ingest("disk0.raw", contents, &Cpu, &mut IngestStats::default())
+            .unwrap();
+        let snapshot = Snapshot {
+            vm: format!("fixture-{i}"),
+            run: "20261214-001200".into(),
+            time: "2026-12-14T00:12:00Z".into(),
+            meta: json!({}),
+            files: vec![file],
+        };
+        writer.commit(&snapshot).unwrap();
+        names.push(snapshot.name());
+    }
+    let config = repo.cfg.clone();
+    drop(repo);
+
+    let digest = repository::config_digest(&primary).unwrap();
+    let primary_pin = repository::pin_test(&primary).unwrap();
+    let extra_pin = repository::pin_test(&extra).unwrap();
+    let target_pin = repository::pin_test(&target).unwrap();
+    let first_inventory = inventory(&primary_pin, Contents::Primary).unwrap();
+    let second_pack = first_inventory
+        .keys()
+        .find(|p| p.starts_with("packs"))
+        .unwrap();
+    fs::create_dir_all(extra.join(second_pack.parent().unwrap())).unwrap();
+    fs::create_dir(extra.join("tmp")).unwrap();
+    fs::write(extra.join(capacity::MARKER), b"synthetic extent marker").unwrap();
+    fs::rename(primary.join(second_pack), extra.join(second_pack)).unwrap();
+
+    let live = Repo::open_pinned(
+        vec![
+            repository::pin_test(&primary).unwrap(),
+            repository::pin_test(&extra).unwrap(),
+        ],
+        &key,
+    )
+    .unwrap();
+    assert_eq!(verified_config(live).unwrap(), config);
+
+    let pinned = [primary_pin, extra_pin];
+    let files = source_files(&pinned).unwrap();
+    assert_eq!(sizes(&files), first_inventory);
+    assert_eq!(files[second_pack].volume, 1);
+    let target_name = "a".repeat(32);
+    let destination = prepare_generation(&target_pin, &target_name, true).unwrap();
+    let copied = copy_verified(
+        &pinned,
+        &files,
+        &destination,
+        &config,
+        &digest,
+        &key,
+        |_| Ok(u64::MAX),
+    )
+    .unwrap();
+    assert_eq!(copied, first_inventory.values().sum::<u64>());
+    let restored = Repo::open(&destination.io_path(), &key).unwrap();
+    for (name, contents) in names.iter().zip(data) {
+        let snapshot = restored.load_snapshot(name).unwrap();
+        let mut output = vec![];
+        restored
+            .restore_file(&snapshot.files[0], &mut output)
+            .unwrap();
+        assert_eq!(output, contents);
+    }
+    assert!(extra.join(second_pack).exists());
+    assert!(!primary.join(second_pack).exists());
+    assert!(prepare_generation(&target_pin, &target_name, true).is_err());
+    fs::copy(extra.join(second_pack), primary.join(second_pack)).unwrap();
+    assert_eq!(
+        source_files(&pinned).err().as_deref(),
+        Some("the same logical repository file exists on more than one volume"),
+    );
+}
+
+#[test]
+fn capacity_inventory_refuses_a_symlinked_pack_and_foreign_manifest() {
+    use std::os::unix::fs::symlink;
+    let scratch = TempDir::new("capacity-foreign");
+    let primary = scratch.join("primary");
+    let extra = scratch.join("extra");
+    fs::create_dir(&primary).unwrap();
+    fs::create_dir_all(extra.join("packs/bb")).unwrap();
+    fs::create_dir(extra.join("snapshots")).unwrap();
+    let primary = repository::pin_test(&primary).unwrap();
+    let extent = repository::pin_test(&extra).unwrap();
+    let roots = [primary, extent];
+    assert!(source_files(&roots).is_err());
+    fs::remove_dir(extra.join("snapshots")).unwrap();
+    let file = scratch.join("ordinary");
+    fs::write(&file, b"unrelated").unwrap();
+    symlink(
+        &file,
+        extra.join(format!("packs/bb/{}.pack", "b".repeat(32))),
+    )
+    .unwrap();
+    assert!(source_files(&roots).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"unrelated");
 }

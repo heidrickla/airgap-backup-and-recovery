@@ -67,6 +67,7 @@ airgap-engine init                        create the store key (if absent) and t
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
+airgap-engine primary <add|pause|resume|consolidate> <target-id> <capacity-revision> <reserve-GiB>
 airgap-engine repository-setup keygen KEY | inspect WORKSPACE KEY | prepare WORKSPACE KEY REVIEW | verify WORKSPACE KEY
 airgap-engine archive <test|audit|copy|list|recent|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
 airgap-engine recovery list <stage-id> <offset>
@@ -328,12 +329,11 @@ fn dispatch(args: &[String]) -> Res<bool> {
             println!("{}", repo_setup::run(args)?);
             Ok(true)
         }
-        ("primary", ["targets"]) => {
-            println!("{}", repository::choices()?);
-            Ok(true)
-        }
-        ("primary", [op, target, current]) => {
-            println!("{}", primary::run(op, target, current)?);
+        ("primary", args) => {
+            if !a.opts.is_empty() || !a.switches.is_empty() {
+                return Err("primary takes no options".into());
+            }
+            println!("{}", primary::run(args)?);
             Ok(true)
         }
         ("native-backup", [description, bundle]) => {
@@ -743,8 +743,8 @@ fn init() -> Res<()> {
     }
     let key = store::crypto::load_key(key_path)?;
     let root = &paths::store_root()?;
-    if root.join("config.json").exists() {
-        store::Repo::open(root, &key)?;
+    if repository::selection()?.is_some() || root.join("config.json").exists() {
+        store::Repo::open_active(&key)?;
         log("repository exists and opens with the key");
         return Ok(());
     }
@@ -771,6 +771,22 @@ mod tests {
                 VALUE_FLAGS.contains(&f),
                 "{f} is read by a.opt but not in VALUE_FLAGS"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_capacity_requests_fail_before_opening_the_repository() {
+        for command in [
+            "primary add local bad-token 15",
+            "primary pause local bad-token 0",
+            "primary consolidate local bad-token 0",
+            "primary targets --keep",
+        ] {
+            let args = command
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(dispatch(&args).is_err(), "{command}");
         }
     }
 

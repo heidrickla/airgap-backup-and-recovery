@@ -1,6 +1,8 @@
-//! Verify and copy one encrypted repository before changing its selected location.
+//! Verify the working repository before publishing changes to its storage topology.
 
-use crate::repository::{self, LOCAL_ID, Pinned, SELECTION_PATH, Selection, Target};
+mod capacity;
+
+use crate::repository::{self, LOCAL_ID, Pinned, SELECTION_PATH, Selection};
 use crate::store::{Config, Repo, crypto};
 use crate::util::Res;
 use serde_json::{Value, json};
@@ -14,11 +16,17 @@ use std::path::{Path, PathBuf};
 const OWNER: &str = ".airgap-primary";
 const OWNER_DATA: &[u8] = b"Airgap primary repository generation v1\n";
 
-pub fn run(operation: &str, id: &str, expected: &str) -> Res<Value> {
-    match operation {
-        "test" => preflight(&repository::find(id)?),
-        "activate" => activate(id, expected),
-        _ => Err("expected a primary repository test or activation".into()),
+pub fn run(args: &[&str]) -> Res<Value> {
+    match args {
+        ["targets"] => repository::choices(),
+        ["test", id, _] => {
+            let target = repository::find(id)?;
+            let free = probe(&target.pin_mount()?)?;
+            Ok(json!({"id":target.id,"path":target.base,"free_bytes":free,"verified":true}))
+        }
+        ["activate", id, expected] => activate(id, expected),
+        [op, id, revision, reserve] => capacity::run(op, id, revision, reserve),
+        _ => Err("expected primary targets, a test or activation, or a capacity operation".into()),
     }
 }
 
@@ -65,8 +73,7 @@ fn sync_dir(path: &Path) -> Res<()> {
         .map_err(io_error)
 }
 
-fn preflight(target: &Target) -> Res<Value> {
-    let mount = target.pin_mount()?;
+fn probe(mount: &Pinned) -> Res<u64> {
     let probe = mount
         .io_path()
         .join(format!(".airgap-probe-{}", random_name()));
@@ -100,9 +107,7 @@ fn preflight(target: &Target) -> Res<Value> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             _ => return Err("primary target did not reliably refuse an existing filename".into()),
         }
-        Ok(
-            json!({"id":target.id,"path":target.base,"free_bytes":crate::space::free_bytes(&probe)?,"verified":true}),
-        )
+        crate::space::free_bytes(&probe)
     })();
     let cleanup = (|| {
         for file in [before, after, linked] {
@@ -119,18 +124,36 @@ fn preflight(target: &Target) -> Res<Value> {
 }
 
 fn active_source() -> Res<Pinned> {
-    if repository::selection()?.is_some() {
-        repository::pin_active()
-    } else {
-        repository::find(LOCAL_ID)?
-            .pin_mount()?
-            .directory("airgap-store")
+    repository::find(LOCAL_ID)?
+        .pin_mount()?
+        .directory("airgap-store")
+}
+
+fn source_roots(selection: Option<&Selection>) -> Res<Vec<Pinned>> {
+    match selection {
+        Some(selection) => repository::capacity::pins(Some(selection)),
+        None => Ok(vec![active_source()?]),
     }
 }
 
-fn verified_config(root: &Path) -> Res<Config> {
-    let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
-    let repo = Repo::open(root, &key)?;
+fn same_roots(first: &[Pinned], next: &[Pinned]) -> Res<()> {
+    if first.len() != next.len() {
+        return Err("the working repository volume list changed".into());
+    }
+    for (before, after) in first.iter().zip(next) {
+        let old = fs::metadata(before.io_path()).map_err(io_error)?;
+        let live = fs::metadata(after.io_path()).map_err(io_error)?;
+        if before.path != after.path
+            || before.mount_id != after.mount_id
+            || (old.dev(), old.ino()) != (live.dev(), live.ino())
+        {
+            return Err("a working repository mount or generation changed".into());
+        }
+    }
+    Ok(())
+}
+
+fn verified_config(repo: Repo) -> Res<Config> {
     let report = repo.verify();
     if !report.errors.is_empty() {
         return Err(format!(
@@ -141,34 +164,69 @@ fn verified_config(root: &Path) -> Res<Config> {
     Ok(repo.cfg)
 }
 
-fn activate(id: &str, expected: &str) -> Res<Value> {
-    let _engine = crate::journal::try_engine_lock()?.ok_or("another engine job is running")?;
-    let _gc = OpenOptions::new()
+fn topology_locks() -> Res<(File, File)> {
+    let engine = crate::journal::try_engine_lock()?.ok_or("another engine job is running")?;
+    let gc = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open("/run/airgap-engine/gc.lock")
         .map_err(io_error)?;
-    _gc.try_lock()
+    gc.try_lock()
         .map_err(|_| "another task is reading the engine store")?;
-    let selection = repository::selection()?;
-    let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
-    if expected != current {
-        return Err("the selected primary changed since this request was made".into());
-    }
-    if id == current {
-        active_source()?;
-        return repository::choices();
-    }
+    Ok((engine, gc))
+}
+
+fn quiescent() -> Res<()> {
     if !crate::mount::active()?.is_empty()
         || !crate::journal::leftovers(&crate::journal::Journal::default_path())?.is_empty()
     {
         return Err("unmount recovery points and finish interrupted jobs before changing the primary repository".into());
     }
-    let source = active_source()?;
+    Ok(())
+}
+
+fn active_id(selection: Option<&Selection>) -> &str {
+    selection.map_or(LOCAL_ID, |s| s.id.as_str())
+}
+
+fn confirm_selection(previous: Option<&Selection>) -> Res<()> {
+    if repository::selection()?.as_ref() != previous {
+        return Err("the selected primary changed during the repository operation".into());
+    }
+    Ok(())
+}
+
+fn activate(id: &str, expected: &str) -> Res<Value> {
+    let _locks = topology_locks()?;
+    let selection = repository::selection()?;
+    let current = active_id(selection.as_ref());
+    if expected != current {
+        return Err("the selected primary changed since this request was made".into());
+    }
+    if id == current {
+        source_roots(selection.as_ref())?;
+        return repository::choices();
+    }
+    quiescent()?;
+    migrate(selection.as_ref(), id, false)
+}
+
+fn migrate(selection: Option<&Selection>, id: &str, fresh: bool) -> Res<Value> {
+    let sources = source_roots(selection)?;
+    let source = sources
+        .first()
+        .ok_or("the working primary is unavailable")?;
+    let files = source_files(&sources)?;
+    let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
+    let verify = source_roots(selection)?;
+    same_roots(&sources, &verify)?;
+    let config_digest = repository::config_digest(&source.io_path())?;
+    let source_config = verified_config(Repo::open_pinned(verify, &key)?)?;
+
     let target = repository::find(id)?;
-    preflight(&target)?;
     let mount = target.pin_mount()?;
+    probe(&mount)?;
     let base_name = target
         .base
         .file_name()
@@ -176,51 +234,52 @@ fn activate(id: &str, expected: &str) -> Res<Value> {
         .ok_or("invalid primary target path")?;
     make_dir(&mount.io_path().join(base_name))?;
     let base = mount.directory(base_name)?;
-    let source_root = source.io_path();
-    let source_files = inventory(&source, true)?;
-    let source_config = verified_config(&source_root)?;
-    let config_digest = repository::config_digest(&source_root)?;
-    let generation = generation_id(&config_digest, &source_files);
-    let destination = prepare_generation(&base, &generation)?;
-    let destination_root = destination.io_path();
-    let present = inventory(&destination, false)?;
-    let needed = transfer(
-        &source_root,
-        &destination_root,
-        &source_files,
-        &present,
+    let fresh = fresh || sources.len() > 1;
+    let generation = if fresh {
+        random_name()
+    } else {
+        generation_id(&config_digest, &sizes(&files))
+    };
+    let destination = prepare_generation(&base, &generation, fresh)?;
+    let copied_bytes = copy_verified(
+        &sources,
+        &files,
+        &destination,
+        &source_config,
+        &config_digest,
+        &key,
         crate::space::free_bytes,
     )?;
-    if inventory(&destination, false)? != source_files {
-        return Err("the copied repository inventory does not match the selected source".into());
-    }
-    let target_config = verified_config(&destination_root)?;
-    if target_config != source_config
-        || repository::config_digest(&destination_root)? != config_digest
-    {
-        return Err("the copied repository has a different identity".into());
-    }
-    let confirmed = repository::find(id)?
+    let verified = repository::find(id)?
         .pin_mount()?
         .directory(base_name)?
         .directory(&generation)?;
-    let verified_fs = fs::metadata(&destination_root).map_err(io_error)?;
-    let confirmed_fs = fs::metadata(confirmed.io_path()).map_err(io_error)?;
-    if confirmed.mount_id != destination.mount_id
-        || (confirmed_fs.dev(), confirmed_fs.ino()) != (verified_fs.dev(), verified_fs.ino())
-        || repository::config_digest(&confirmed.io_path())? != config_digest
-    {
-        return Err("the selected network mount changed during verification".into());
+    same_roots(
+        std::slice::from_ref(&destination),
+        std::slice::from_ref(&verified),
+    )?;
+    if repository::config_digest(&verified.io_path())? != config_digest {
+        return Err("the copied repository changed during verification".into());
     }
-    let selected_path = confirmed.path.clone();
+    confirm_selection(selection)?;
+    same_roots(&sources, &source_roots(selection)?)?;
+    if repository::config_digest(&source.io_path())? != config_digest
+        || source_files(&sources)? != files
+    {
+        return Err("the source repository changed during verification".into());
+    }
+    let selected_path = verified.path.clone();
     commit(&Selection {
         version: 1,
         id: id.into(),
         generation,
         config_digest,
         location: target.base,
+        extents: Vec::new(),
     })?;
-    Ok(json!({"current":id,"path":selected_path,"copied_bytes":needed,"verified":true}))
+    Ok(
+        json!({"ok":true,"current":id,"path":selected_path,"copied_bytes":copied_bytes,"verified":true}),
+    )
 }
 
 fn is_hex(name: &str, n: usize) -> bool {
@@ -253,7 +312,7 @@ fn owned(path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn prepare_generation(base: &Pinned, name: &str) -> Res<Pinned> {
+fn prepare_generation(base: &Pinned, name: &str, fresh: bool) -> Res<Pinned> {
     let root = base.io_path();
     for entry in fs::read_dir(&root).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
@@ -281,7 +340,7 @@ fn prepare_generation(base: &Pinned, name: &str) -> Res<Pinned> {
             sync_dir(&dir_path)?;
             sync_dir(&root)?;
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && !fresh => (),
         Err(e) => return Err(e.to_string()),
     }
     let pinned = base.directory(name)?;
@@ -293,7 +352,103 @@ fn prepare_generation(base: &Pinned, name: &str) -> Res<Pinned> {
     Ok(pinned)
 }
 
-fn inventory(root: &Pinned, source: bool) -> Res<BTreeMap<PathBuf, u64>> {
+#[derive(Clone, Copy)]
+enum Contents {
+    Primary,
+    Capacity,
+    Destination,
+}
+
+#[derive(PartialEq, Eq)]
+struct InputFile {
+    volume: usize,
+    bytes: u64,
+}
+
+type SourceFiles = BTreeMap<PathBuf, InputFile>;
+
+fn source_files(roots: &[Pinned]) -> Res<SourceFiles> {
+    let mut merged = BTreeMap::new();
+    for (volume, root) in roots.iter().enumerate() {
+        let contents = if volume == 0 {
+            Contents::Primary
+        } else {
+            Contents::Capacity
+        };
+        for (name, bytes) in inventory(root, contents)? {
+            if merged.insert(name, InputFile { volume, bytes }).is_some() {
+                return Err(
+                    "the same logical repository file exists on more than one volume".into(),
+                );
+            }
+        }
+    }
+    Ok(merged)
+}
+
+fn sizes(files: &SourceFiles) -> BTreeMap<PathBuf, u64> {
+    files
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry.bytes))
+        .collect()
+}
+
+fn source_file(root: &Pinned, relative: &Path) -> Res<File> {
+    let file = relative
+        .file_name()
+        .ok_or("repository entry has no filename")?;
+    let parent = relative.parent().ok_or("repository entry has no parent")?;
+    if parent.as_os_str().is_empty() {
+        return checked_file(&root.io_path().join(file));
+    }
+    let mut parts = parent.iter();
+    let first = parts
+        .next()
+        .and_then(|part| part.to_str())
+        .ok_or("invalid repository directory")?;
+    let mut pinned = root.directory(first)?;
+    for part in parts {
+        pinned = pinned.directory(part.to_str().ok_or("invalid repository directory")?)?;
+    }
+    checked_file(&pinned.io_path().join(file))
+}
+
+fn copy_verified(
+    sources: &[Pinned],
+    files: &SourceFiles,
+    destination: &Pinned,
+    config: &Config,
+    config_digest: &str,
+    key: &[u8; 32],
+    free: impl FnOnce(&Path) -> Res<u64>,
+) -> Res<u64> {
+    let target = destination.io_path();
+    let wanted = sizes(files);
+    let present = inventory(destination, Contents::Destination)?;
+    let copied = transfer(
+        |name| {
+            let file = files
+                .get(name)
+                .ok_or("repository file is missing from the source inventory")?;
+            source_file(&sources[file.volume], name)
+        },
+        &target,
+        &wanted,
+        &present,
+        free,
+    )?;
+    if inventory(destination, Contents::Destination)? != wanted {
+        return Err("the copied repository inventory does not match the selected source".into());
+    }
+    if verified_config(Repo::open(&target, key)?)? != *config
+        || repository::config_digest(&target)? != config_digest
+    {
+        return Err("the copied repository has a different identity".into());
+    }
+    Ok(copied)
+}
+
+fn inventory(root: &Pinned, contents: Contents) -> Res<BTreeMap<PathBuf, u64>> {
     let mut result = BTreeMap::new();
     for entry in fs::read_dir(root.io_path()).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
@@ -302,7 +457,7 @@ fn inventory(root: &Pinned, source: bool) -> Res<BTreeMap<PathBuf, u64>> {
             .to_str()
             .ok_or("unexpected non-UTF-8 repository entry")?;
         match name {
-            "config.json" => {
+            "config.json" if !matches!(contents, Contents::Capacity) => {
                 result.insert(
                     name.into(),
                     checked_file(&entry.path())?
@@ -327,7 +482,7 @@ fn inventory(root: &Pinned, source: bool) -> Res<BTreeMap<PathBuf, u64>> {
                     })?;
                 }
             }
-            "snapshots" => {
+            "snapshots" if !matches!(contents, Contents::Capacity) => {
                 let dir = root.directory(name)?;
                 inventory_files(&dir, Path::new(name), &mut result, |f| {
                     f.strip_suffix(".snap")
@@ -338,10 +493,13 @@ fn inventory(root: &Pinned, source: bool) -> Res<BTreeMap<PathBuf, u64>> {
             "tmp" => {
                 root.directory(name)?;
             }
-            "quarantine" if source => {
+            "quarantine" if !matches!(contents, Contents::Destination) => {
                 root.directory(name)?;
             }
-            OWNER => owned(&root.io_path())?,
+            OWNER if !matches!(contents, Contents::Capacity) => owned(&root.io_path())?,
+            capacity::MARKER if matches!(contents, Contents::Capacity) => {
+                checked_file(&entry.path())?;
+            }
             _ => return Err("unexpected data in the primary repository".into()),
         }
     }
@@ -372,14 +530,14 @@ fn inventory_files(
     Ok(())
 }
 
-fn digest(path: &Path) -> Res<blake3::Hash> {
+fn digest(mut file: File) -> Res<blake3::Hash> {
     let mut h = blake3::Hasher::new();
-    io::copy(&mut checked_file(path)?, &mut h).map_err(io_error)?;
+    io::copy(&mut file, &mut h).map_err(io_error)?;
     Ok(h.finalize())
 }
 
 fn transfer(
-    source: &Path,
+    source: impl Fn(&Path) -> Res<File>,
     target: &Path,
     wanted: &BTreeMap<PathBuf, u64>,
     present: &BTreeMap<PathBuf, u64>,
@@ -387,7 +545,7 @@ fn transfer(
 ) -> Res<u64> {
     for (name, bytes) in present {
         if wanted.get(name) != Some(bytes)
-            || digest(&source.join(name))? != digest(&target.join(name))?
+            || digest(source(name)?)? != digest(checked_file(&target.join(name))?)?
         {
             return Err("the target contains an extra or conflicting repository file".into());
         }
@@ -419,13 +577,12 @@ fn transfer(
             .join("tmp")
             .join(format!("primary-{}", random_name()));
         let result = (|| {
-            let input = source.join(name);
             let mut out = open_new(&temp)?;
             out.set_permissions(fs::Permissions::from_mode(0o644))
                 .map_err(io_error)?;
-            let copied = io::copy(&mut checked_file(&input)?, &mut out).map_err(io_error)?;
+            let copied = io::copy(&mut source(name)?, &mut out).map_err(io_error)?;
             out.sync_all().map_err(io_error)?;
-            if copied != *bytes || digest(&input)? != digest(&temp)? {
+            if copied != *bytes || digest(source(name)?)? != digest(checked_file(&temp)?)? {
                 return Err("copied repository file did not match its source".into());
             }
             fs::hard_link(&temp, &output).map_err(io_error)?;
@@ -440,10 +597,9 @@ fn transfer(
     Ok(needed)
 }
 
-fn commit(selection: &Selection) -> Res<()> {
-    let path = Path::new(SELECTION_PATH);
+fn airgap_gid() -> Res<u32> {
     let group = fs::read_to_string("/etc/group").map_err(io_error)?;
-    let gid = group
+    group
         .lines()
         .find_map(|line| {
             let mut fields = line.split(':');
@@ -451,9 +607,19 @@ fn commit(selection: &Selection) -> Res<()> {
                 .then(|| fields.nth(1)?.parse::<u32>().ok())
                 .flatten()
         })
-        .ok_or("the airgap group is not installed")?;
+        .ok_or_else(|| "the airgap group is not installed".into())
+}
+
+fn commit(selection: &Selection) -> Res<()> {
+    let path = Path::new(SELECTION_PATH);
+    let gid = airgap_gid()?;
+    repository::validate_selection(selection)?;
     let body = serde_json::to_vec_pretty(selection).map_err(|e| e.to_string())?;
-    publish(path, &body, Some(gid))
+    publish(path, &body, Some(gid))?;
+    if repository::selection()?.as_ref() != Some(selection) {
+        return Err("published repository selection failed readback verification".into());
+    }
+    Ok(())
 }
 
 fn publish(path: &Path, body: &[u8], gid: Option<u32>) -> Res<()> {
