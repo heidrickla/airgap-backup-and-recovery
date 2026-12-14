@@ -17,7 +17,7 @@ use crate::hashsel::{self, Plan};
 use crate::journal::{self, Journal, Resource};
 use crate::paths::{CLONE_PREFIX, STATE_DIR, valid_vm_name};
 use crate::store::crypto::to_hex;
-use crate::store::retention::{POLICY, keep};
+use crate::store::retention::POLICY;
 use crate::store::snapshot::{FileEntry, Snapshot, split_name};
 use crate::store::{IngestStats, Repo};
 use crate::util::{Res, append_jsonl, gb, log, rfc3339, stamp, unix_now};
@@ -353,17 +353,20 @@ fn run_locked(
 /// The outcome goes to `gc.json`, which `backups.json` reports, so a GC that stopped or was
 /// deferred for days shows on the console.
 pub fn apply_retention(repo: &mut Repo) -> Res<Value> {
-    let _gc = crate::util::gc_lock(false)?;
-    // Under the exclusive GC lock no mount is loading, so every mount reading the store is here.
-    // Unread mounts or pending deletions are no answer: GC stops, and gc.json records it failing.
-    let found = crate::mount::active().and_then(|m| Ok((m, journal::pending_store_deletions()?)));
-    let mounted: Vec<String> = match &found {
-        Ok((m, _)) => m.iter().map(|(n, _)| n.clone()).collect(),
-        Err(_) => Vec::new(),
-    };
-    let r = match found {
-        Ok((_, pending)) => retain_and_collect(repo, &mounted, &pending),
-        Err(e) => Err(format!("retention and gc not run: {e}")),
+    let mut mounted = Vec::new();
+    let r = match crate::util::gc_lock(false) {
+        Ok(_gc) => match crate::mount::active() {
+            Ok(active) => {
+                // The exclusive lock prevents a mount from loading an index during cleanup.
+                mounted = active.into_iter().map(|(name, _)| name).collect();
+                match journal::pending_store_deletions() {
+                    Ok(pending) => retain_and_collect(repo, &mounted, &pending),
+                    Err(e) => Ok(retention_deferred(format!("read pending deletions: {e}"))),
+                }
+            }
+            Err(e) => Ok(retention_deferred(format!("read active mounts: {e}"))),
+        },
+        Err(e) => Ok(retention_deferred(format!("acquire GC lock: {e}"))),
     };
     let now = unix_now();
     let path = Path::new(STATE_DIR).join("gc.json");
@@ -376,55 +379,16 @@ pub fn apply_retention(repo: &mut Repo) -> Res<Value> {
     r
 }
 
-/// GFS retention, then GC. Each rule keeps the newest sound run of its slot as well as the newest
-/// run: an unsound snapshot (unreadable, damaged, awaiting deletion) never takes a sound one's
-/// place. Unreadable ones and those awaiting deletion are never deleted here; a person and
-/// reconcile own them.
+fn retention_deferred(reason: String) -> Value {
+    log(&format!("retention and GC deferred: {reason}"));
+    json!(crate::store::retention_guard::RetentionReport::deferred(
+        reason
+    ))
+}
+
 fn retain_and_collect(repo: &mut Repo, mounted: &[String], pending: &[String]) -> Res<Value> {
-    let names = repo.list_snapshots()?;
-    let mut by_vm: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for n in &names {
-        if let Some((run, vm)) = split_name(n) {
-            by_vm
-                .entry(vm.to_string())
-                .or_default()
-                .push(run.to_string());
-        }
-    }
-    let mut deleted = Vec::new();
-    let mut held = Vec::new();
-    for (vm, runs) in &by_vm {
-        let standing: Vec<Standing> = runs
-            .iter()
-            .map(|r| standing(repo, &format!("{r}_{vm}"), pending))
-            .collect();
-        let sound: Vec<String> = runs
-            .iter()
-            .zip(&standing)
-            .filter(|(_, s)| matches!(s, Standing::Sound(_)))
-            .map(|(r, _)| r.clone())
-            .collect();
-        let mut k = keep(runs, POLICY);
-        k.extend(keep(&sound, POLICY));
-        for (r, st) in runs.iter().zip(&standing).filter(|(r, _)| !k.contains(*r)) {
-            let n = format!("{r}_{vm}");
-            if let Some(why) = st.left_alone() {
-                log(&format!("retention: {n} is due for deletion; left: {why}"));
-                continue;
-            }
-            if mounted.contains(&n) {
-                log(&format!(
-                    "retention: {n} is due for deletion; held while it is mounted"
-                ));
-                held.push(n);
-                continue;
-            }
-            repo.delete_snapshot(&n)?;
-            log(&format!("retention: deleted snapshot {n}"));
-            deleted.push(n);
-        }
-    }
-    let gc = repo.gc_pinned(mounted)?;
+    let retention = repo.retain_and_collect(mounted, pending)?;
+    let gc = &retention.gc;
     match (&gc.deferred, &gc.blocked) {
         (Some(why), _) => log(&format!("gc deferred: {why}")),
         (_, Some(b)) => log(&format!("gc blocked by {}: {}", b.snapshot, b.error)),
@@ -445,7 +409,7 @@ fn retain_and_collect(repo: &mut Repo, mounted: &[String], pending: &[String]) -
     for e in &gc.errors {
         log(&format!("gc: {e}"));
     }
-    Ok(json!({"deleted": deleted, "held": held, "gc": gc}))
+    serde_json::to_value(retention).map_err(|e| e.to_string())
 }
 
 /// gc.json after one GC: the last finished one, when deferral or failure began (kept across
@@ -696,8 +660,7 @@ fn discard_snapshot(repo: &Repo, snap: &str, why: &str) -> String {
     }
 }
 
-/// Whether a snapshot can stand for its VM as a good copy: the one rule for the CBT base and
-/// for the runs retention keeps.
+/// Whether a snapshot can be used as a CBT base.
 enum Standing {
     Sound(Box<Snapshot>),
     /// A failed snapshot a job still has to delete (journaled `store-snapshot`).
@@ -714,15 +677,6 @@ impl Standing {
             Standing::Pending => "awaiting deletion".into(),
             Standing::Unreadable(e) => e.clone(),
             Standing::Damaged(n) => format!("{n} chunk(s) missing from the store"),
-        }
-    }
-
-    /// Why retention must not delete it, when it must not.
-    fn left_alone(&self) -> Option<String> {
-        match self {
-            Standing::Pending => Some("awaiting deletion by reconcile".into()),
-            Standing::Unreadable(e) => Some(format!("manifest unreadable ({e})")),
-            _ => None,
         }
     }
 }
@@ -1319,14 +1273,215 @@ mod tests {
                 }
                 _ => pending.push(later.name()),
             }
-            let _ = retain_and_collect(&mut repo, &[], &pending);
-            let left = repo.list_snapshots().unwrap();
-            assert!(left.contains(&sound.name()), "{case}: {left:?}");
-            if case != "damaged" {
+            let result = retain_and_collect(&mut repo, &[], &pending).unwrap();
+            assert_eq!(result["gc"]["blocked"]["snapshot"], later.name(), "{case}");
+            assert_eq!(repo.list_snapshots().unwrap(), [sound.name(), later.name()]);
+        }
+    }
+
+    const SHARED_DISK: &[u8] = b"unchanged disk blocks";
+
+    fn retention_fixture(repo: &mut Repo) -> (Snapshot, Snapshot, Snapshot) {
+        use crate::{hash::pseudo_random, store::tests::backup};
+
+        let old = backup(
+            repo,
+            "alpha",
+            "20261116-010000",
+            &[
+                ("disk0.raw", SHARED_DISK),
+                ("obsolete.raw", &pseudo_random(19, 700_000)),
+            ],
+        );
+        let newer = backup(
+            repo,
+            "alpha",
+            "20261116-020000",
+            &[("disk0.raw", SHARED_DISK), ("disk1.raw", b"alpha change")],
+        );
+        let other_vm = backup(
+            repo,
+            "zulu",
+            "20261116-030000",
+            &[("disk0.raw", SHARED_DISK), ("disk1.raw", b"zulu change")],
+        );
+        (old, newer, other_vm)
+    }
+
+    fn restored(repo: &Repo, name: &str, file: &str) -> Vec<u8> {
+        let snapshot = repo.load_snapshot(name).unwrap();
+        let mut out = Vec::new();
+        repo.restore_file(snapshot.file(file).unwrap(), &mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn retention_rolls_shared_dependencies_forward_across_generations_and_vms() {
+        use crate::store::tests::{backup, reopen, small_repo};
+
+        let t = crate::testdir::TempDir::new("retention-generations");
+        let mut repo = small_repo(&t);
+        let (old, newer, other_vm) = retention_fixture(&mut repo);
+        let monthly = backup(
+            &mut repo,
+            "alpha",
+            "20261031-070000",
+            &[("disk0.raw", b"monthly copy")],
+        );
+        let shared = old.files[0].chunks[0].0;
+        let old_pack = repo.packs[repo.index[&shared].pack].path.clone();
+        let mount_view = reopen(&t);
+        let gc = retain_and_collect(&mut repo, &[old.name()], &[]).unwrap();
+        assert_eq!(gc["held"], json!([old.name()]), "{gc}");
+        assert_eq!(gc["gc"]["pinned_snapshots"], json!([old.name()]), "{gc}");
+        assert_eq!(restored(&mount_view, &old.name(), "disk0.raw"), SHARED_DISK);
+        assert!(old_pack.is_file());
+
+        let gc = retain_and_collect(&mut repo, &[], &[]).unwrap();
+        assert_eq!(gc["deleted"], json!([old.name()]), "{gc}");
+        assert_eq!(gc["rollup"]["obsolete_points"], 1, "{gc}");
+        assert_eq!(gc["rollup"]["shared_chunks_kept"], 1, "{gc}");
+        assert!(gc["gc"]["compacted_packs"].as_u64().unwrap() > 0, "{gc}");
+        assert!(gc["gc"]["dead_packs_deleted"].as_u64().unwrap() > 0, "{gc}");
+        assert!(!old_pack.exists());
+        let mut repo = reopen(&t);
+        assert_eq!(restored(&repo, &newer.name(), "disk0.raw"), SHARED_DISK);
+        assert_eq!(restored(&repo, &newer.name(), "disk1.raw"), b"alpha change");
+
+        let latest = backup(
+            &mut repo,
+            "alpha",
+            "20261116-040000",
+            &[
+                ("disk0.raw", SHARED_DISK),
+                ("disk1.raw", b"alpha second change"),
+            ],
+        );
+        let gc = retain_and_collect(&mut repo, &[], &[]).unwrap();
+        assert_eq!(gc["deleted"], json!([newer.name()]), "{gc}");
+        assert_eq!(gc["rollup"]["shared_chunks_kept"], 1, "{gc}");
+        let repo = reopen(&t);
+        assert_eq!(
+            repo.list_snapshots().unwrap(),
+            [monthly.name(), other_vm.name(), latest.name()]
+        );
+        assert_eq!(
+            restored(&repo, &monthly.name(), "disk0.raw"),
+            b"monthly copy"
+        );
+        assert_eq!(restored(&repo, &latest.name(), "disk0.raw"), SHARED_DISK);
+        assert_eq!(
+            restored(&repo, &latest.name(), "disk1.raw"),
+            b"alpha second change"
+        );
+        assert_eq!(restored(&repo, &other_vm.name(), "disk0.raw"), SHARED_DISK);
+        assert_eq!(
+            restored(&repo, &other_vm.name(), "disk1.raw"),
+            b"zulu change"
+        );
+    }
+
+    #[test]
+    fn retention_holds_global_cleanup_on_an_unproven_recovery_point() {
+        use crate::store::tests::{reopen, small_repo};
+        use std::{fs, os::unix::fs::FileExt};
+
+        for fault in [
+            "missing pack",
+            "truncated pack",
+            "manifest",
+            "length",
+            "payload",
+            "mount",
+        ] {
+            let t = crate::testdir::TempDir::new("retention-refuses");
+            let mut repo = small_repo(&t);
+            let (old, _, mut other_vm) = retention_fixture(&mut repo);
+            let mut mounted = vec![other_vm.name()];
+            let (id, _) = other_vm.files[1].chunks[0];
+            let last_pack = repo.packs[repo.index[&id].pack].path.clone();
+            match fault {
+                "missing pack" => {
+                    fs::remove_file(&last_pack).unwrap();
+                    repo = reopen(&t);
+                }
+                "truncated pack" => {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&last_pack)
+                        .unwrap()
+                        .set_len(12)
+                        .unwrap();
+                }
+                "manifest" => fs::write(
+                    t.join("snapshots")
+                        .join(format!("{}.snap", other_vm.name())),
+                    b"not an authenticated manifest",
+                )
+                .unwrap(),
+                "length" => {
+                    other_vm.files[1].size += 1;
+                    other_vm.files[1].chunks[0].1 += 1;
+                    repo.save_snapshot(&other_vm).unwrap();
+                }
+                "payload" => {
+                    let loc = repo.index[&other_vm.files[0].chunks[0].0];
+                    let pack = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&repo.packs[loc.pack].path)
+                        .unwrap();
+                    let mut byte = [0];
+                    pack.read_exact_at(&mut byte, loc.offset).unwrap();
+                    byte[0] ^= 1;
+                    pack.write_all_at(&byte, loc.offset).unwrap();
+                    // Leave the shared pack eligible for compaction.
+                    mounted.clear();
+                }
+                "mount" => mounted.push("20260101-000000_absent".into()),
+                _ => unreachable!(),
+            }
+            let names = repo.list_snapshots().unwrap();
+            let packs: Vec<_> = repo
+                .packs
+                .iter()
+                .filter_map(|p| fs::read(&p.path).ok().map(|data| (p.path.clone(), data)))
+                .collect();
+
+            let gc = retain_and_collect(&mut repo, &mounted, &[]).unwrap();
+            assert_eq!(gc["deleted"], json!([]), "{fault}: {gc}");
+            assert_eq!(gc["gc"]["packs_deleted"], 0, "{fault}: {gc}");
+            assert_eq!(gc["gc"]["packs_written"], 0, "{fault}: {gc}");
+            if fault == "mount" {
                 assert!(
-                    left.contains(&later.name()),
-                    "{case}: retention is not the one to delete it: {left:?}"
+                    gc["gc"]["deferred"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cannot be pinned")
                 );
+            } else {
+                assert!(gc["gc"]["blocked"]["snapshot"].is_string(), "{fault}: {gc}");
+                let expected = match fault {
+                    "missing pack" => "missing from authenticated",
+                    "truncated pack" => "truncated",
+                    "manifest" => "read snapshot manifest",
+                    "length" => "length differs",
+                    "payload" => "cannot be preserved",
+                    _ => unreachable!(),
+                };
+                assert!(
+                    gc["gc"]["blocked"]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains(expected),
+                    "{fault}: {gc}"
+                );
+            }
+            assert_eq!(repo.list_snapshots().unwrap(), names, "{fault}");
+            assert!(names.contains(&old.name()));
+            for (path, data) in packs {
+                assert_eq!(fs::read(path).unwrap(), data, "{fault}");
             }
         }
     }

@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod pack;
 mod pool;
 pub mod retention;
+pub(crate) mod retention_guard;
 pub mod snapshot;
 
 use std::collections::{HashMap, HashSet};
@@ -739,88 +740,34 @@ impl Repo {
         self.gc_pinned(&[])
     }
 
-    /// Mark and sweep, safe on a full disk and beside mounts.
-    ///
-    /// - `tmp/` files older than a day are removed, and damaged packs the open skipped are
-    ///   quarantined (only with nothing mounted, since a mount may read through them).
-    /// - Every chunk any snapshot names is live. A manifest that cannot be read blocks GC before
-    ///   anything is deleted (`blocked`): its chunks cannot be told from garbage. A chunk a snapshot names
-    ///   but no pack holds is damage, recorded in the report; it does not stop GC.
-    /// - `mounted` snapshots pin every pack holding any copy of any of their chunks: a mount
-    ///   reads through the pack index it loaded, so those packs are neither deleted nor
-    ///   rewritten. A mounted snapshot whose manifest is gone defers the sweep.
-    /// - Packs with no live chunk go first, which frees space without writing any. Then packs
-    ///   less than half live are compacted a new pack at a time: the new pack is synced before
-    ///   its sources are deleted, and each new pack first needs two pack targets of free space,
-    ///   or compaction stops there and the report says why.
-    ///
-    /// Only one copy of a live chunk counts as live, so a duplicate left by an interrupted
-    /// rewrite is reclaimed. That copy must read back whole (`settle_copies`): GC never deletes
-    /// the last copy of a live chunk that reads.
+    #[cfg(test)]
     pub fn gc_pinned(&mut self, mounted: &[String]) -> Res<GcReport> {
-        self.check_pack_layout()?;
-        let mut report = GcReport {
-            tmp_swept: self.sweep_tmp(TMP_MAX_AGE),
-            ..GcReport::default()
-        };
+        Ok(self.collect_guarded(mounted, &[], None)?.gc)
+    }
+
+    fn start_gc(&mut self, mounted: &[String], report: &mut GcReport) -> Res<()> {
+        report.tmp_swept = self.sweep_tmp(TMP_MAX_AGE);
+        report.pinned_snapshots = mounted.to_vec();
         if mounted.is_empty() {
             report.quarantined = self.quarantine_bad_packs()?;
         } else if self.bad_packs.iter().any(|b| b.damaged) {
             report.quarantine_deferred = Some("snapshots are mounted".into());
         }
-        let names = self.list_snapshots()?;
-        let mut live: HashSet<Id> = HashSet::new();
-        let mut pinned_ids: HashSet<Id> = HashSet::new();
-        for n in &names {
-            let s = match self.load_snapshot(n) {
-                Ok(s) => s,
-                Err(e) => {
-                    report.blocked = Some(Blocked {
-                        snapshot: n.clone(),
-                        error: format!(
-                            "{e}; the chunks of an unreadable manifest cannot be told from garbage, so GC deletes nothing until it is repaired or moved aside"
-                        ),
-                    });
-                    return Ok(report);
-                }
-            };
-            let pin = mounted.contains(n);
-            let mut missing = 0u64;
-            for (id, _) in s.files.iter().flat_map(|f| &f.chunks) {
-                if !self.index.contains_key(id) {
-                    missing += 1;
-                }
-                live.insert(*id);
-                if pin {
-                    pinned_ids.insert(*id);
-                }
-            }
-            if missing > 0 {
-                log(&format!(
-                    "store: snapshot {n} needs {missing} chunk(s) no pack holds; recorded as damaged"
-                ));
-                report.damaged.push(Damaged {
-                    snapshot: n.clone(),
-                    missing_chunks: missing,
-                });
-            }
-        }
-        if let Some(m) = mounted.iter().find(|m| !names.contains(m)) {
-            report.deferred = Some(format!(
-                "{m} is mounted but its manifest is gone, so its packs cannot be pinned"
-            ));
-            return Ok(report);
-        }
-        report.pinned_snapshots = mounted.to_vec();
-        let (held, purge) = self.settle_copies(&live, &mut report);
+        Ok(())
+    }
+
+    fn plan_gc(
+        &mut self,
+        live: &HashSet<Id>,
+        pinned: &HashSet<Id>,
+        report: &mut GcReport,
+    ) -> Result<GcPacks, (Id, String)> {
+        let purge = self.settle_copies(live, report)?;
         let mut dead: Vec<usize> = Vec::new();
         let mut rewrite: Vec<(usize, Vec<Id>)> = Vec::new();
         for (pi, p) in self.packs.iter().enumerate() {
-            if p.entries.iter().any(|e| pinned_ids.contains(&e.id)) {
+            if p.entries.iter().any(|e| pinned.contains(&e.id)) {
                 report.pinned_packs += 1;
-                continue;
-            }
-            if held.contains(&pi) {
                 continue;
             }
             let mut live_bytes = 0u64;
@@ -838,8 +785,12 @@ impl Repo {
                 rewrite.push((pi, live_ids));
             }
         }
+        Ok(GcPacks { dead, rewrite })
+    }
+
+    fn finish_gc(&mut self, plan: GcPacks, live: usize, report: &mut GcReport) -> Res<()> {
         // Fully dead packs first: this frees space and writes nothing.
-        for pi in dead {
+        for pi in plan.dead {
             let p = &self.packs[pi];
             match self.unlink_pack(p) {
                 Ok(()) => {
@@ -850,25 +801,20 @@ impl Repo {
                 Err(e) => report.errors.push(format!("delete pack {}: {e}", p.name)),
             }
         }
-        self.compact(&rewrite, &mut report);
+        self.compact(&plan.rewrite, report);
         // Reload so the index points at the surviving packs only.
         self.reload()?;
-        report.live_chunks = live.len() as u64;
-        Ok(report)
+        report.live_chunks = live as u64;
+        Ok(())
     }
 
-    /// For each live chunk with more than one copy, makes the index name a copy that reads back
-    /// whole, so the copies GC then counts as dead are never the good one. Returns the packs to
-    /// keep untouched (a chunk none of whose copies reads: deleting any of them decides nothing
-    /// safely) and the packs to rewrite whatever their live share (they hold a damaged copy
-    /// whose chunk is now read elsewhere). A chunk with one copy is left to compaction, which
-    /// reads every chunk it moves.
+    /// Verify at least one copy of each duplicated live chunk before reclaiming its other copies.
+    /// A damaged indexed copy is replaced by a readable one and its pack is marked for rewrite.
     fn settle_copies(
         &mut self,
         live: &HashSet<Id>,
         report: &mut GcReport,
-    ) -> (HashSet<usize>, HashSet<usize>) {
-        let mut held = HashSet::new();
+    ) -> Result<HashSet<usize>, (Id, String)> {
         let mut purge = HashSet::new();
         let mut moves = Vec::new();
         for (id, others) in self.copies.iter().filter(|(id, _)| live.contains(*id)) {
@@ -889,14 +835,7 @@ impl Repo {
                     purge.insert(first.pack);
                     moves.push((*id, *good));
                 }
-                None => {
-                    report.errors.push(format!(
-                        "chunk {}: no copy reads ({e}); every pack holding one is kept",
-                        to_hex(id)
-                    ));
-                    held.insert(first.pack);
-                    held.extend(others.iter().map(|l| l.pack));
-                }
+                None => return Err((*id, format!("no copy reads ({e})"))),
             }
         }
         for (id, good) in moves {
@@ -909,7 +848,7 @@ impl Repo {
         for e in &report.errors {
             log(&format!("store: gc: {e}"));
         }
-        (held, purge)
+        Ok(purge)
     }
 
     /// Rewrites the live chunks of `sources` into new packs, one new pack at a time, deleting
@@ -1029,7 +968,12 @@ pub fn authenticate_chunk(keys: &Keys, id: &Id, len: u32, sealed: &[u8]) -> Res<
     Ok(plain)
 }
 
-/// A manifest that cannot be read, which keeps GC from deleting anything.
+struct GcPacks {
+    dead: Vec<usize>,
+    rewrite: Vec<(usize, Vec<Id>)>,
+}
+
+/// A snapshot that keeps GC from deleting anything.
 #[derive(Debug, Default, Serialize)]
 pub struct Blocked {
     pub snapshot: String,
@@ -1093,8 +1037,7 @@ pub struct GcReport {
     pub tmp_swept: u64,
     /// Set when GC deleted nothing because of this.
     pub deferred: Option<String>,
-    /// Set when GC deleted nothing because this manifest cannot be read; stands until a person
-    /// repairs or moves it aside.
+    /// The snapshot whose manifest or required chunks prevented cleanup.
     pub blocked: Option<Blocked>,
     pub errors: Vec<String>,
 }

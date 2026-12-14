@@ -447,10 +447,16 @@ fn a_damaged_pack_is_skipped_on_open_and_quarantined_by_gc() {
             .iter()
             .any(|e| e.contains("could not be loaded"))
     );
+    let damaged = fs::read(&bad).unwrap();
+    let blocked = repo.gc().unwrap();
+    assert_eq!(blocked.blocked.unwrap().snapshot, a.name());
+    assert!(blocked.quarantined.is_empty());
+    assert_eq!(fs::read(&bad).unwrap(), damaged);
+
+    repo.delete_snapshot(&a.name()).unwrap();
     let r = repo.gc().unwrap();
     let name = bad.file_stem().unwrap().to_str().unwrap().to_string();
     assert_eq!(r.quarantined, vec![name.clone()]);
-    assert_eq!(r.damaged.len(), 1);
     assert!(!bad.exists());
     assert!(t.0.join("quarantine").join(format!("{name}.pack")).exists());
     let q = repo.quarantined();
@@ -459,9 +465,8 @@ fn a_damaged_pack_is_skipped_on_open_and_quarantined_by_gc() {
     assert!(Repo::open(&t.0, &KEY).unwrap().bad_packs.is_empty());
 }
 
-/// A chunk a snapshot names but no pack holds is damage on record; GC goes on and frees the rest.
 #[test]
-fn gc_records_a_missing_chunk_and_goes_on() {
+fn gc_blocks_on_a_missing_chunk_and_keeps_unrelated_packs() {
     let t = TempDir::new("missing");
     let mut repo = small_repo(&t);
     let a = backup(
@@ -479,11 +484,13 @@ fn gc_records_a_missing_chunk_and_goes_on() {
     fs::remove_file(pack_of(&repo, &a)).unwrap();
     let mut repo = Repo::open(&t.0, &KEY).unwrap();
     repo.delete_snapshot("20261115-070000_other").unwrap();
-    let before = repo.bytes();
-    let r = repo.gc().expect("gc goes on past a missing chunk");
-    assert_eq!(r.damaged.len(), 1, "{r:?}");
-    assert_eq!(r.damaged[0].snapshot, "20261115-070000_vm");
-    assert!(r.packs_deleted > 0 && repo.bytes() < before, "{r:?}");
+    let before: Vec<_> = repo.packs.iter().map(|p| (&p.path).clone()).collect();
+    let r = repo.gc().unwrap();
+    let blocked = r.blocked.unwrap();
+    assert_eq!(blocked.snapshot, a.name());
+    assert!(blocked.error.contains("missing from authenticated"));
+    assert_eq!(r.packs_deleted, 0);
+    assert!(before.iter().all(|path| path.exists()));
 }
 
 /// On a nearly full disk GC deletes the fully dead packs first, which needs no space, and only
@@ -692,7 +699,13 @@ fn pack_after(repo: &Repo, after: &Path, ids: &[Id], extra: &[Vec<u8>]) -> PathB
 #[test]
 fn gc_keeps_the_copy_of_a_chunk_that_reads_when_the_indexed_copy_is_damaged() {
     let mut failed = Vec::new();
-    for case in ["only-copy", "under-half-live", "healthy", "none-reads"] {
+    for case in [
+        "only-copy",
+        "under-half-live",
+        "healthy",
+        "none-reads",
+        "stale-index",
+    ] {
         let t = TempDir::new(&format!("dup-{case}"));
         let mut repo = small_repo(&t);
         let data = pseudo_random(100, 100 * 1024);
@@ -738,11 +751,21 @@ fn gc_keeps_the_copy_of_a_chunk_that_reads_when_the_indexed_copy_is_damaged() {
             flip(&d, dp.entries.iter().find(|e| e.id == x).unwrap().offset);
         }
         repo = reopen(&t);
-        if case == "none-reads" {
+        if case == "stale-index" {
+            // The fallback payload still reads, but an open repository can no longer find it.
+            let mut duplicate = fs::read(&d).unwrap();
+            *duplicate.last_mut().unwrap() ^= 1;
+            fs::write(&d, duplicate).unwrap();
+            assert_eq!(restore(&repo, &s.name(), "disk0.raw").unwrap(), data);
+        }
+        if matches!(case, "none-reads" | "stale-index") {
+            let original = fs::read(&p).unwrap();
+            let duplicate = fs::read(&d).unwrap();
             let r = repo.gc().unwrap();
-            if !(p.exists() && d.exists()) {
-                failed.push(format!("{case}: a pack holding a copy was deleted: {r:?}"));
-            }
+            assert_eq!(r.blocked.unwrap().snapshot, s.name());
+            assert_eq!(r.packs_deleted, 0);
+            assert_eq!(fs::read(&p).unwrap(), original);
+            assert_eq!(fs::read(&d).unwrap(), duplicate);
             continue;
         }
         // Reads already fall back to the copy that passes.

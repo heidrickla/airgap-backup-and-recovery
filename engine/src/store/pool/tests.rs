@@ -309,6 +309,13 @@ fn verify_notices_later_packs_and_gc_sweeps_and_quarantines_per_volume() {
             .set_times(FileTimes::new().set_modified(when))
             .unwrap();
     }
+    let blocked = repo.gc().unwrap();
+    assert_eq!(blocked.blocked.unwrap().snapshot, snap.name());
+    assert_eq!(blocked.tmp_swept, 0);
+    assert_eq!(fs::read(&pack).unwrap(), b"broken");
+    assert!(extra.join("tmp/old.pack").is_file());
+
+    repo.delete_snapshot(&snap.name()).unwrap();
     let report = repo.gc().unwrap();
     assert_eq!(report.tmp_swept, 2);
     assert_eq!(report.quarantined, [name]);
@@ -345,7 +352,13 @@ fn duplicate_pack_ids_and_linked_or_missing_member_directories_fail_closed() {
 
     let renamed = extra.join("moved-packs");
     fs::rename(extra.join("packs"), &renamed).unwrap();
-    assert!(repo.gc().is_err());
+    let report = repo.gc().unwrap();
+    let reason = report
+        .deferred
+        .expect("cleanup must stop when a volume is missing");
+    assert!(reason.contains("check repository volumes"), "{reason}");
+    assert!(reason.contains("packs"), "{reason}");
+    assert_eq!(report.packs_deleted, 0);
     symlink(&renamed, extra.join("packs")).unwrap();
     assert!(repo.read_chunk(&snap.files[0].chunks[0].0).is_err());
     assert!(repo.reload().is_err());

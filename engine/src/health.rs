@@ -233,7 +233,9 @@ mod tests {
         drop(f);
         let mut repo = reopen(&t);
         let unreadable_packs = serde_json::to_value(&repo.bad_packs).unwrap();
+        repo.delete_snapshot(&a.name()).unwrap();
         repo.gc().unwrap();
+        repo.save_snapshot(&a).unwrap();
         std::fs::write(
             t.0.join("snapshots").join(format!("{}.snap", gone.name())),
             b"not a manifest",
