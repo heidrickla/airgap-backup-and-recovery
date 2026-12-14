@@ -46,6 +46,7 @@ const MAX_POINTS: usize = 12;
 const COMMIT_PREFIX: &str = "tree backup committed: ";
 const REQUEST_RECEIPT_PREFIX: &str = "tree backup receipt: ";
 const ROLLUP_PREFIX: &str = "tree rollup verified: ";
+const AUDIT_PACK_MARGIN: u64 = 7 * 86_400;
 const WORKSTATION_BACKUP_SERVICE: &str = "airgap-engine-tree-backup.service";
 const MAX_REQUEST_RECEIPTS: usize = 4;
 
@@ -213,6 +214,7 @@ pub struct View {
 #[derive(Serialize)]
 struct WorkstationPoints {
     host: String,
+    observed_at: i64,
     points: Vec<CommittedPoint>,
 }
 
@@ -336,6 +338,7 @@ pub fn view<'a>(
                 if !points.is_empty() {
                     view.workstation_points.push(WorkstationPoints {
                         host: label.into(),
+                        observed_at: report.observed_at,
                         points,
                     });
                 }
@@ -526,9 +529,15 @@ impl<'a> PointLine<'a> {
         (line.uid == "0").then_some(line)
     }
 
+    fn audit_source(&self) -> bool {
+        self.unit.starts_with(workstation_ops::AUDIT_UNIT_PREFIX)
+            || self.slice == Some(workstation_ops::AUDIT_SLICE)
+    }
+
     fn backup_unit(&self, services: &[String], requests: bool) -> bool {
-        services.iter().any(|unit| unit == self.unit)
-            || requests && workstation_ops::backup_request_id(self.unit).is_some()
+        !self.audit_source()
+            && (services.iter().any(|unit| unit == self.unit)
+                || requests && workstation_ops::backup_request_id(self.unit).is_some())
     }
 
     fn run_after_baseline(&self, run: &str) -> bool {
@@ -552,19 +561,35 @@ fn journal_point(line: &str, services: &[String], requests: bool) -> Option<Comm
     })
 }
 
-fn journal_rollup(line: &str, services: &[String], requests: bool, t: i64) -> Option<Rollup> {
+fn journal_rollup(
+    line: &str,
+    services: &[String],
+    requests: bool,
+    t: i64,
+) -> Option<(i64, Rollup)> {
     let line = PointLine::root(line)?;
-    let time = line.timestamp.parse::<i64>().ok()? / 1_000_000;
+    let timestamp = line.timestamp.parse::<i64>().ok()?;
+    let time = timestamp / 1_000_000;
     if !(t.saturating_sub(HISTORY_S).max(1)..=t).contains(&time) {
         return None;
     }
     let proof: Rollup = serde_json::from_str(line.message.strip_prefix(ROLLUP_PREFIX)?).ok()?;
     let run = proof.run.as_deref()?;
-    let trusted = match workstation_ops::rollup_unit_run(line.unit) {
-        Some(expected) => run == expected && line.slice == Some(workstation_ops::ROLLUP_SLICE),
-        None => line.backup_unit(services, requests) && line.run_after_baseline(run),
+    let trusted = if line.audit_source() {
+        workstation_ops::audit_unit_run(line.unit) == Some(run)
+            && line.slice == Some(workstation_ops::AUDIT_SLICE)
+            && proof.inherited.is_none()
+            && proof.until > time as u64
+            && proof
+                .until
+                .checked_add(AUDIT_PACK_MARGIN)
+                .is_some_and(|minimum| proof.pack_until >= minimum)
+    } else if let Some(expected) = workstation_ops::rollup_unit_run(line.unit) {
+        run == expected && line.slice == Some(workstation_ops::ROLLUP_SLICE)
+    } else {
+        line.backup_unit(services, requests) && line.run_after_baseline(run)
     };
-    (trusted && valid_run(run) && proof.valid_for(run)).then_some(proof)
+    (trusted && valid_run(run) && proof.valid_for(run)).then_some((timestamp, proof))
 }
 
 fn attach_rollups(points: &mut [CommittedPoint], latest_first: impl Iterator<Item = Rollup>) {
@@ -592,12 +617,23 @@ fn attach_rollups(points: &mut [CommittedPoint], latest_first: impl Iterator<Ite
     }
 }
 
+fn attach_journal_rollups(points: &mut [CommittedPoint], mut proofs: Vec<(i64, Rollup)>) {
+    proofs.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
+    attach_rollups(points, proofs.into_iter().map(|(_, proof)| proof));
+}
+
 fn report_rollups(points: &mut [CommittedPoint], services: &[String], slices: &[String], t: i64) {
     if points.is_empty() {
         return;
     }
     let mut rollup_slices = slices.to_vec();
     rollup_slices.push(workstation_ops::ROLLUP_SLICE.into());
+    let from_backup = commit_matches(services, &rollup_slices);
+    // Repeated audits have their own history budget so capture statistics stay available.
+    let from_audit = vec![
+        "_UID=0".into(),
+        format!("_SYSTEMD_SLICE={}", workstation_ops::AUDIT_SLICE),
+    ];
     let args = [
         "--quiet",
         "--no-pager",
@@ -609,18 +645,20 @@ fn report_rollups(points: &mut [CommittedPoint], services: &[String], slices: &[
         "--grep",
         "^tree rollup verified: ",
     ];
-    if let Some(output) =
-        workstation_ops::journal_output(&args, &commit_matches(services, &rollup_slices))
-        && let Ok(journal) = std::str::from_utf8(&output)
-    {
-        attach_rollups(
-            points,
-            journal
-                .lines()
-                .take(64)
-                .filter_map(|line| journal_rollup(line, services, !slices.is_empty(), t)),
-        );
+    let mut proofs = Vec::new();
+    for matches in [from_backup, from_audit] {
+        if let Some(output) = workstation_ops::journal_output(&args, &matches)
+            && let Ok(journal) = std::str::from_utf8(&output)
+        {
+            proofs.extend(
+                journal
+                    .lines()
+                    .take(64)
+                    .filter_map(|line| journal_rollup(line, services, !slices.is_empty(), t)),
+            );
+        }
     }
+    attach_journal_rollups(points, proofs);
 }
 
 fn committed_points(services: &[String], request_slices: &[String]) -> Option<Vec<CommittedPoint>> {
@@ -628,7 +666,7 @@ fn committed_points(services: &[String], request_slices: &[String]) -> Option<Ve
         "--quiet",
         "--no-pager",
         "--output=json",
-        "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,__REALTIME_TIMESTAMP",
+        "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_SLICE,__REALTIME_TIMESTAMP",
         "--lines=12",
         "--since=-30days",
         "--grep",
@@ -1120,7 +1158,8 @@ mod tests {
                 "__REALTIME_TIMESTAMP":"1797280001000000", "MESSAGE":format!("{ROLLUP_PREFIX}{proof}"),
             }).to_string()
         };
-        let read = |line: &str| journal_rollup(line, &backup, true, 1797280001);
+        let read =
+            |line: &str| journal_rollup(line, &backup, true, 1797280001).map(|(_, proof)| proof);
         let normal = scheduled(WORKSTATION_BACKUP_SERVICE, "0", "system.slice", &answer);
         assert_eq!(read(&normal).unwrap().inherited, Some(57));
         let request = "airgap-workstation-request@20261214T025000-abcdef.service";
@@ -1189,6 +1228,129 @@ mod tests {
         }
         assert!(read(&(normal.clone() + &" ".repeat(MAX_REPORT as usize))).is_none());
         assert!(journal_rollup(&normal, &backup, true, 1797280000).is_none());
+    }
+
+    #[test]
+    fn audit_rollup_requires_exact_root_unit_slice_and_verified_lock_margin() {
+        let run = "20261214-025518-9a99f06b";
+        let observed = 1_797_280_001;
+        let audit = format!("airgap-workstation-audit-{run}.service");
+        let backup = [WORKSTATION_BACKUP_SERVICE.into(), audit.clone()];
+        let slice = workstation_ops::AUDIT_SLICE;
+        let until = observed as u64 + 86_400;
+        let proof = serde_json::json!({
+            "run":run, "packs":143, "bytes":111111,
+            "until":until, "pack_until":until + AUDIT_PACK_MARGIN
+        });
+        let journal = |unit: &str, uid: &str, slice: &str, message: &str| {
+            serde_json::json!({
+                "_SYSTEMD_UNIT":unit, "_UID":uid, "_SYSTEMD_SLICE":slice,
+                "__REALTIME_TIMESTAMP":format!("{observed}000000"), "MESSAGE":message
+            })
+            .to_string()
+        };
+        let read = |unit, uid, unit_slice, proof: &serde_json::Value| {
+            let line = journal(unit, uid, unit_slice, &format!("{ROLLUP_PREFIX}{proof}"));
+            journal_rollup(&line, &backup, true, observed)
+        };
+        let audited = read(&audit, "0", slice, &proof).unwrap();
+        assert_eq!(audited.1.until, until);
+        assert!(audited.1.inherited.is_none());
+
+        for (unit, uid, unit_slice) in [
+            (&audit[..], "1000", slice),
+            (&audit[..], "0", "other.slice"),
+            (
+                "airgap-workstation-audit-20261214-025519-9a99f06b.service",
+                "0",
+                slice,
+            ),
+            (WORKSTATION_BACKUP_SERVICE, "0", slice),
+            ("airgap-workstation-audit-invalid.service", "0", slice),
+        ] {
+            assert!(read(unit, uid, unit_slice, &proof).is_none(), "{unit}");
+        }
+        for (field, value) in [
+            ("run", serde_json::json!("20261214-025519-9a99f06b")),
+            ("until", serde_json::json!(observed)),
+            ("until", serde_json::json!(u64::MAX)),
+            (
+                "pack_until",
+                serde_json::json!(until + AUDIT_PACK_MARGIN - 1),
+            ),
+            ("extra", serde_json::json!("injected")),
+        ] {
+            let mut changed = proof.clone();
+            changed[field] = value;
+            assert!(read(&audit, "0", slice, &changed).is_none(), "{field}");
+        }
+        let mut inherited = proof;
+        inherited["inherited"] = 23.into();
+        inherited["inherited_bytes"] = 456.into();
+        assert!(read(&audit, "0", slice, &inherited).is_none());
+        let injected_commit = format!("{COMMIT_PREFIX}{run}");
+        for unit in [&audit[..], WORKSTATION_BACKUP_SERVICE] {
+            assert!(
+                journal_point(&journal(unit, "0", slice, &injected_commit), &backup, true)
+                    .is_none()
+            );
+        }
+        assert!(
+            journal_point(
+                &journal(&audit, "0", "other.slice", &injected_commit),
+                &backup,
+                true
+            )
+            .is_none()
+        );
+
+        inherited["until"] = (until - 100).into();
+        inherited["pack_until"] = (until + AUDIT_PACK_MARGIN - 100).into();
+        let mut older_auto =
+            read(WORKSTATION_BACKUP_SERVICE, "0", "system.slice", &inherited).unwrap();
+        older_auto.0 -= 1;
+        let mut points = vec![CommittedPoint {
+            run: run.into(),
+            time: observed - 300,
+            rollup: None,
+        }];
+        attach_journal_rollups(&mut points, vec![older_auto, audited]);
+        assert_eq!(points[0].time, observed - 300);
+        let saved = points[0].rollup.as_ref().unwrap();
+        assert_eq!(saved.until, until);
+        assert_eq!(saved.inherited, Some(23));
+        assert_eq!(saved.inherited_bytes, Some(456));
+    }
+
+    #[test]
+    fn workstation_points_include_the_source_report_observation_time() {
+        let state = crate::testdir::TempDir::new("workstation-points");
+        let config = state.join("config.json");
+        fs::write(
+            &config,
+            r#"{"backup_progress_hosts":{"example":"Workstation"}}"#,
+        )
+        .unwrap();
+        fs::create_dir(state.join("example")).unwrap();
+        fs::write(
+            state.join("example/status.json"),
+            r#"{
+            "observed_at":1185, "job":null,
+            "committed_points":[{"run":"20261214-025518-9a99f06b","time":1000}]
+        }"#,
+        )
+        .unwrap();
+        let result = view(
+            1200,
+            std::iter::empty(),
+            &[],
+            &[],
+            config.to_str().unwrap(),
+            state.to_str().unwrap(),
+        );
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["workstation_points"][0]["observed_at"], 1185);
+        assert_eq!(result["workstation_points"][0]["points"][0]["time"], 1000);
     }
 
     #[test]

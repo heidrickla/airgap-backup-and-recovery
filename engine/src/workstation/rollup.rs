@@ -58,9 +58,13 @@ impl<'a> Report<'a> {
         })
     }
 
-    pub(super) fn publish(&self) -> Res<()> {
+    pub(super) fn verified_line(&self) -> Res<String> {
         let report = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        println!("tree rollup verified: {report}");
+        Ok(format!("tree rollup verified: {report}"))
+    }
+
+    pub(super) fn publish(&self) -> Res<()> {
+        println!("{}", self.verified_line()?);
         Ok(())
     }
 }

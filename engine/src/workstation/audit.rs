@@ -4,7 +4,7 @@ use super::{b2::Publisher, commit_point, rollup, txn};
 use crate::{
     offsite::parse_rfc3339,
     store::crypto::Keys,
-    util::{Res, rfc3339},
+    util::{Res, rfc3339, unix_now},
 };
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -32,6 +32,15 @@ fn lock(publisher: &Publisher, path: &str, version: &str, expected: u64) -> Res<
         return Err("referenced version has short retention".into());
     }
     Ok(actual)
+}
+
+fn verified_line(point: &commit_point::Record, until: u64, now: u64) -> Res<Option<String>> {
+    if until <= now {
+        return Ok(None);
+    }
+    rollup::Report::new(point, None, &rfc3339(until))?
+        .verified_line()
+        .map(Some)
 }
 
 pub(super) fn inspect(
@@ -97,12 +106,19 @@ pub(super) fn inspect(
         }
         points.push((point, version, until, descriptor, manifest, max_index));
     }
-    let mut result = vec![];
-    for (point, version, until, descriptor, manifest, max_index) in points {
-        let id = &point.run;
+    let confirm_terminal = |id: &str, version: &str, until: u64| {
         let (_, current, expiry) = commit_point::read_with_lock(publisher, repository, id)?;
         if current != version || expiry != until {
             return Err("terminal changed during review, repeat the audit".into());
+        }
+        Ok::<_, String>(())
+    };
+    let mut result = vec![];
+    let mut audited_selected = None;
+    for (point, version, until, descriptor, manifest, max_index) in points {
+        let id = &point.run;
+        if id != selected {
+            confirm_terminal(id, &version, until)?;
         }
         let mut earlier = 0;
         let mut later = 0;
@@ -130,9 +146,51 @@ pub(super) fn inspect(
             "last_exclusive_pack_until":last_exclusive_lock.map(rfc3339),
             "last_pack_until":last_lock.map(rfc3339)
         }));
+        if id == selected {
+            audited_selected = Some((point, version, until));
+        }
     }
     if ids != runs(publisher)? {
         return Err("committed point list changed during review, repeat the audit".into());
     }
+    let (point, version, until) = audited_selected.ok_or("selected point was not audited")?;
+    confirm_terminal(selected, &version, until)?;
+    // Only the selected point's verified terminal lock earns a journal proof.
+    if let Some(proof) = verified_line(&point, until, unix_now())? {
+        eprintln!("{proof}");
+    }
     Ok(json!({"selected":selected,"points":result,"distinct_pack_versions":refs.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_rollup_reports_the_active_terminal_lock_without_capture_inheritance() -> Res<()> {
+        let object = json!({"version":"object-v1","size":11,"sha256":"fixture"});
+        let day = 86_400;
+        let recorded = 1_790_000_000;
+        let actual = recorded + 30 * day;
+        let point = serde_json::from_value(json!({
+            "schema":1, "repository":"fixture", "run":"20260921-000001-01234567",
+            "deadline":rfc3339(recorded), "descriptor":object, "manifest":object,
+            "packs":[{"name":"fixture","version":"pack-v1","size":521,"sha256":"fixture"}],
+            "retained":[{"version":"pack-v1","until":rfc3339(recorded + 7 * day)}]
+        }))
+        .map_err(|e| e.to_string())?;
+        let line = verified_line(&point, actual, actual - 1)?.unwrap();
+        let proof: Value =
+            serde_json::from_str(line.strip_prefix("tree rollup verified: ").unwrap())
+                .map_err(|e| e.to_string())?;
+        assert_eq!(
+            proof,
+            json!({
+                "run":"20260921-000001-01234567","packs":1,"bytes":521,
+                "until":actual,"pack_until":actual + 7 * day
+            })
+        );
+        assert!(verified_line(&point, actual, actual)?.is_none());
+        Ok(())
+    }
 }

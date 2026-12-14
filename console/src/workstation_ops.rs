@@ -19,6 +19,8 @@ const SCRUB_UNIT: &str = "airgap-engine-tree-scrub.service";
 const RESTORE_UNIT_PREFIX: &str = "airgap-workstation-restore-";
 const ROLLUP_UNIT_PREFIX: &str = "airgap-workstation-rollup-";
 pub(crate) const ROLLUP_SLICE: &str = "airgap-workstation-rollup.slice";
+pub(crate) const AUDIT_UNIT_PREFIX: &str = "airgap-workstation-audit-";
+pub(crate) const AUDIT_SLICE: &str = "airgap-workstation-audit.slice";
 const CREDENTIALS: [&str; 2] = ["airgap-workstation-b2.json", "airgap-workstation-store-key"];
 const CREDENTIALS_DIR: &str = "/etc/airgap-engine/workstation-credentials";
 pub(crate) const REQUEST_UNIT_PREFIX: &str = "airgap-workstation-request@";
@@ -486,6 +488,13 @@ pub(crate) fn rollup_unit_run(unit: &str) -> Option<&str> {
     (validate::id_ok(id) && valid_run(run)).then_some(run)
 }
 
+pub(crate) fn audit_unit_run(unit: &str) -> Option<&str> {
+    let run = unit
+        .strip_prefix(AUDIT_UNIT_PREFIX)?
+        .strip_suffix(".service")?;
+    valid_run(run).then_some(run)
+}
+
 pub(crate) fn journal_output(args: &[&str], matches: &[String]) -> Option<Vec<u8>> {
     system_output(
         system_command("/usr/bin/journalctl")
@@ -930,6 +939,22 @@ mod tests {
                 interpret(ID, &task, Some(0), &other),
                 Err(DispatchError::Unknown)
             );
+        }
+    }
+
+    #[test]
+    fn audit_units_name_one_exact_workstation_run() {
+        let unit = format!("{AUDIT_UNIT_PREFIX}{RUN}.service");
+        assert_eq!(audit_unit_run(&unit), Some(RUN));
+        assert!(backup_request_id(&unit).is_none());
+        assert!(rollup_unit_run(&unit).is_none());
+        for other in [
+            format!("{AUDIT_UNIT_PREFIX}{RUN}.service.extra"),
+            format!("{AUDIT_UNIT_PREFIX}{ID}.{RUN}.service"),
+            format!("{AUDIT_UNIT_PREFIX}20261214-025518-AF00FF12.service"),
+            format!("{ROLLUP_UNIT_PREFIX}{ID}.{RUN}.service"),
+        ] {
+            assert!(audit_unit_run(&other).is_none(), "{other}");
         }
     }
 
