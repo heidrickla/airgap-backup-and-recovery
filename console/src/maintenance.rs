@@ -1,6 +1,6 @@
 //! Fixed operator actions for the local backup server.
 
-use crate::act::{Log, stream_redacted};
+use crate::act::{Log, stream_observe, stream_redacted};
 use crate::model::Inventory;
 use crate::paths::{BACKUP_DISK, ENGINE_BIN, ENGINE_STATE};
 use crate::sys;
@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
@@ -80,7 +80,7 @@ impl Task {
             Self::StoreGc {} => (
                 "Store",
                 "Apply retention and collect garbage",
-                "Expire snapshots according to retention and reclaim packs the remaining points do not need.",
+                "Apply retention and reclaim space after checking the remaining recovery points. The action reports any hold and its reason.",
             ),
             Self::Mounts {} => (
                 "Store",
@@ -256,6 +256,9 @@ impl Task {
         let mut command = sys::cmd(ENGINE_BIN)?;
         command.args(args);
         let secrets = sys::cred_values()?;
+        if matches!(self, Self::StoreGc {}) {
+            return run_gc(&mut command, log, &secrets);
+        }
         if matches!(self, Self::GpuAdapters {}) {
             let result = command
                 .stdin(Stdio::null())
@@ -279,6 +282,21 @@ impl Task {
         }
         Ok(format!("{} finished", self.summary()))
     }
+}
+
+fn run_gc(command: &mut Command, log: &mut Log, secrets: &[String]) -> Result<String, String> {
+    let mut outcome = None;
+    stream_observe(command, log, secrets, |line| {
+        if let Ok(report) = serde_json::from_str::<Value>(line) {
+            outcome = crate::health::retention_result(&report);
+        }
+    })?;
+    outcome
+        .unwrap_or_else(|| {
+            Err("GC outcome unavailable. The engine returned no readable report.".into())
+        })
+        .map(|message| crate::alertmail::scrub(&message, secrets))
+        .map_err(|message| crate::alertmail::scrub(&message, secrets))
 }
 
 fn job_label(job: &str) -> Option<&str> {
@@ -533,6 +551,39 @@ mod tests {
             Some("Copy the VM store offsite")
         );
         assert_eq!(job_label(" arbitrary.service"), None);
+    }
+
+    #[test]
+    fn gc_action_uses_the_report_even_when_the_engine_exits_zero() {
+        let run = |stdout: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"printf '%s\n' 'diagnostic' "$1""#,
+                "sample-gc",
+                stdout,
+            ]);
+            run_gc(&mut cmd, &mut Log::journal(), &["example-secret".into()])
+        };
+        assert_eq!(
+            run(
+                r#"{"gc":{"blocked":{"snapshot":"old_vm","error":"required chunk missing example-secret"},"bytes_freed":0,"packs_deleted":0}}"#
+            ),
+            Err("GC blocked by snapshot old_vm. required chunk missing [redacted]".into())
+        );
+        assert_eq!(
+            run(r#"{"gc":{"deferred":"an active mount holds the lock"},"rollup":null}"#),
+            Err("GC deferred. an active mount holds the lock".into())
+        );
+        assert_eq!(
+            run(r#"{"gc":{"bytes_freed":120,"packs_deleted":1}}"#),
+            Ok("GC ran. 120 bytes freed, 1 pack deleted.".into())
+        );
+        assert_eq!(
+            run(r#"{"gc":{"bytes_freed":0,"packs_deleted":0},"held":["old_vm"],"rollup":{"obsolete_points":1,"shared_chunks_kept":8,"authenticated_pack_indexes":2}}"#),
+            Ok("GC ran. 0 bytes freed, 0 packs deleted, 1 obsolete recovery point, 8 shared chunks kept, 2 pack indexes authenticated. Keeping mounted recovery points old_vm.".into())
+        );
+        assert!(run("{}").unwrap_err().contains("outcome unavailable"));
     }
 
     #[test]

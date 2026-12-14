@@ -445,12 +445,16 @@ function detailRow(cols, html) {
   return `<tr class="detail"><td colspan="${cols}">${html}</td></tr>`;
 }
 
-// One run's results: each VM's outcome, the step and error where it failed, retention and GC.
+function runRetention(r) {
+  const deleted = r.deleted?.length ? "Retention deleted " + r.deleted.join(", ") + "." : "";
+  return [r.gc, deleted].filter(Boolean).join(" ");
+}
+
 function runDetail(r) {
   const vms = (r.vms || []).map((v) => `<tr><td>${esc(v.vm)}</td><td><span class="tag ${v.ok ? "t" : v.ok === false ? "x" : "g"}">${v.ok ? "ok" : v.ok === false ? "failed" : "?"}</span></td><td class="m">${esc(v.step || (v.ok === false ? "not recorded" : "-"))}</td><td class="m" style="white-space:normal">${esc(v.error || (v.snapshot ? "snapshot " + v.snapshot : ""))}</td></tr>`).join("");
-  const extra = [r.gc ? "GC: " + r.gc : "", (r.deleted || []).length ? "retention deleted " + r.deleted.join(", ") : ""].filter(Boolean);
+  const retention = runRetention(r);
   return (vms ? `<table class="sub"><tr><th>VM</th><th>Outcome</th><th>Failed at</th><th>Error or snapshot</th></tr>${vms}</table>` : '<div class="calm">No VM results in this run.</div>') +
-    (extra.length ? `<div class="calm" style="margin-top:6px;white-space:normal">${esc(extra.join("; "))}</div>` : "");
+    (retention ? `<div class="calm" style="margin-top:6px;white-space:normal">${esc(retention)}</div>` : "");
 }
 
 // A job's last run: its outcome, recent runs, per-VM results where the job records them, and the
@@ -756,11 +760,13 @@ function renderEngine(d) {
   const runs = (E.runs || []).slice(0, 10);
   const historyRows = runs.length
     ? `<tr><th>Run</th><th>Started</th><th>Time</th><th>Result</th><th>VMs</th><th>Stored</th><th>Dedup and compression</th><th>Store after</th><th>Retention</th></tr>` +
-      runs.map((r) => `<tr data-open="run:${esc(r.run)}" class="opens${OPEN.has("run:" + r.run) ? " on" : ""}"><td class="m">${detailButton("run:"+r.run,r.run)}</td><td class="m">${esc(iso(r.started))}</td><td class="m">${esc(dur(r.seconds != null ? Math.round(r.seconds) : null))}</td><td><span class="tag ${r.ok ? "t" : r.ok === false ? "x" : "g"}">${r.ok ? "ok" : r.ok === false ? "failed" : "?"}</span></td><td class="m" style="white-space:normal">${r.vms.map((v) => `<span title="${esc(v.error || v.snapshot || "")}" style="color:${v.ok === false ? "var(--red)" : "inherit"}">${esc(v.vm)}</span>`).join(", ")}</td><td class="m">${r.stored_bytes != null ? esc(gb(r.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(r.dedup_ratio))}</td><td class="m">${r.repo_bytes != null ? esc(gb(r.repo_bytes)) : "-"}</td><td class="m" style="white-space:normal">${esc([r.deleted.length ? "deleted " + r.deleted.join(", ") : "", r.gc].filter(Boolean).join("; "))}</td></tr>` + (OPEN.has("run:" + r.run) ? detailRow(9, runDetail(r)) : "")).join("")
+      runs.map((r) => `<tr data-open="run:${esc(r.run)}" class="opens${OPEN.has("run:" + r.run) ? " on" : ""}"><td class="m">${detailButton("run:"+r.run,r.run)}</td><td class="m">${esc(iso(r.started))}</td><td class="m">${esc(dur(r.seconds != null ? Math.round(r.seconds) : null))}</td><td><span class="tag ${r.ok ? "t" : r.ok === false ? "x" : "g"}">${r.ok ? "ok" : r.ok === false ? "failed" : "?"}</span></td><td class="m" style="white-space:normal">${r.vms.map((v) => `<span title="${esc(v.error || v.snapshot || "")}" style="color:${v.ok === false ? "var(--red)" : "inherit"}">${esc(v.vm)}</span>`).join(", ")}</td><td class="m">${r.stored_bytes != null ? esc(gb(r.stored_bytes)) : "-"}</td><td class="m">${esc(ratio(r.dedup_ratio))}</td><td class="m">${r.repo_bytes != null ? esc(gb(r.repo_bytes)) : "-"}</td><td class="m" style="white-space:normal">${esc(runRetention(r))}</td></tr>` + (OPEN.has("run:" + r.run) ? detailRow(9, runDetail(r)) : "")).join("")
     : '<tr><td class="calm">No engine runs recorded.</td></tr>';
   // A VM a failed run left owed that is no longer configured: the debt ends, and says so here.
   const notOwed = (E.health && E.health.not_owed) || [];
-  refreshHistory("eng-runs",historyRows + notOwed.map((n) => `<tr><td colspan="9" class="calm">${esc(n.vm)} is no longer configured, so it is no longer owed the backup that run ${esc(n.run)} did not make.</td></tr>`).join(""));
+  const latest = E.health?.gc?.summary;
+  const caption = latest ? `<caption class="calm" style="text-align:left;white-space:normal">Latest cleanup. ${esc(latest)}</caption>` : "";
+  refreshHistory("eng-runs",caption + historyRows + notOwed.map((n) => `<tr><td colspan="9" class="calm">${esc(n.vm)} is no longer configured, so it is no longer owed the backup that run ${esc(n.run)} did not make.</td></tr>`).join(""));
 }
 
 function renderBackends(d) {

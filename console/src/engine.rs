@@ -1227,18 +1227,12 @@ fn runs(lines: &[Value]) -> Vec<RunView> {
         .take(50)
         .map(|l| {
             let r = &l["retention"];
-            let gc = if let Some(why) = s(&r["gc"], "deferred") {
-                format!("GC deferred: {why}")
-            } else if s(l, "ended").as_deref() == Some("killed") {
+            let gc = if s(l, "ended").as_deref() == Some("killed") {
                 "killed before it finished".into()
-            } else if r["gc"].is_object() {
-                format!(
-                    "GC freed {} bytes, {} packs deleted",
-                    u(&r["gc"], "bytes_freed").unwrap_or(0),
-                    u(&r["gc"], "packs_deleted").unwrap_or(0)
-                )
             } else {
-                String::new()
+                crate::health::retention_result(r)
+                    .map(|result| result.unwrap_or_else(std::convert::identity))
+                    .unwrap_or_default()
             };
             RunView {
                 run: s(l, "run").unwrap_or_default(),

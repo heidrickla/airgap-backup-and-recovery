@@ -124,6 +124,7 @@ pub fn build(
                 "last_error": g["last_error"], "mounted": g["mounted"],
                 "blocked": g["blocked"], "blocked_since": g["blocked_since"],
                 "compaction_skipped": g["last"]["gc"]["compaction_skipped"],
+                "last": g["last"],
             })
         }
     };
@@ -306,10 +307,14 @@ mod tests {
             "store": {"label": "store disk /var/backups/vmimages", "level": "full", "free_bytes": 9_000_000_000u64, "floor_bytes": 15_000_000_000u64},
             "root": {"label": "root disk /", "level": "ok", "free_bytes": 11_000_000_000u64},
         });
+        let last = json!({"gc":{"bytes_freed":0}, "rollup":{
+            "obsolete_points":0,"shared_chunks_kept":9,"authenticated_pack_indexes":2
+        }});
         let gc = Ok(Some(json!({
             "last_finished": rfc3339(now - 4 * 86_400),
             "deferred_since": rfc3339(now - 3 * 86_400),
             "deferred_reason": "x is mounted but its manifest is gone",
+            "last": last,
         })));
         let damage = Damage {
             damaged: vec![crate::store::Damaged {
@@ -339,6 +344,7 @@ mod tests {
         assert!(a.iter().any(|x| x.contains("quarantine: ab12")));
         assert!(a.iter().any(|x| x.contains("20261116-070000_secrets")));
         assert_eq!(h["gc"]["deferred_seconds"], 3 * 86_400);
+        assert_eq!(h["gc"]["last"], last);
         // Healthy: no alert.
         let ok = build(
             json!({"store": {"level": "ok"}}),

@@ -65,7 +65,7 @@ pub struct NotOwed {
     pub run: String,
 }
 
-/// A manifest that keeps GC from deleting anything.
+/// A recovery point whose manifest or required chunks prevent cleanup.
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct GcBlocked {
     pub snapshot: String,
@@ -108,6 +108,111 @@ pub struct Gc {
     /// gc.json itself is unreadable.
     pub error: Option<String>,
     pub blocked: Option<GcBlocked>,
+    pub summary: Option<String>,
+}
+
+fn gc_blocked_message(blocked: &Value) -> String {
+    let snapshot = s(blocked, "snapshot").unwrap_or_else(|| "unknown".into());
+    let reason = s(blocked, "error").unwrap_or_else(|| "Reason unavailable.".into());
+    format!("GC blocked by snapshot {snapshot}. {reason}")
+}
+
+/// The outcome of a single retention attempt, from command output or a backup run.
+pub(crate) fn retention_result(retention: &Value) -> Option<Result<String, String>> {
+    let gc = &retention["gc"];
+    if let Some(error) = s(retention, "error") {
+        return Some(Err(format!("GC failed. {error}")));
+    }
+    if gc["blocked"].is_object() {
+        return Some(Err(gc_blocked_message(&gc["blocked"])));
+    }
+    if let Some(reason) = s(gc, "deferred") {
+        return Some(Err(format!("GC deferred. {reason}")));
+    }
+    if !gc.is_object() {
+        return None;
+    }
+
+    let rollup = &retention["rollup"];
+    let evidence = [
+        (gc, "bytes_freed", "byte freed", "bytes freed"),
+        (gc, "packs_deleted", "pack deleted", "packs deleted"),
+        (
+            rollup,
+            "obsolete_points",
+            "obsolete recovery point",
+            "obsolete recovery points",
+        ),
+        (
+            rollup,
+            "shared_chunks_kept",
+            "shared chunk kept",
+            "shared chunks kept",
+        ),
+        (
+            rollup,
+            "authenticated_pack_indexes",
+            "pack index authenticated",
+            "pack indexes authenticated",
+        ),
+    ];
+    let details: Vec<_> = evidence
+        .into_iter()
+        .filter_map(|(obj, key, singular, plural)| {
+            let count = u(obj, key)?;
+            let label = if count == 1 { singular } else { plural };
+            Some(format!("{count} {label}"))
+        })
+        .collect();
+    if details.is_empty() {
+        return None;
+    }
+    let mut summary = format!("{}.", details.join(", "));
+    let held = crate::engine::strings(&retention["held"]);
+    if !held.is_empty() {
+        summary.push_str(&format!(
+            " Keeping mounted recovery points {}.",
+            held.join(", ")
+        ));
+    }
+    if let Some(reason) = s(gc, "compaction_skipped") {
+        summary.push_str(&format!(" Compaction stopped early. {reason}"));
+    }
+    if let Some(reason) = s(gc, "quarantine_deferred") {
+        summary.push_str(&format!(" Pack quarantine deferred. {reason}"));
+    }
+    if gc["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        summary.push_str(" See the log for reported issues.");
+    }
+    Some(Ok(format!("GC ran. {summary}")))
+}
+
+fn latest_gc(g: &Value) -> Option<String> {
+    if let Some(error) = s(g, "error") {
+        return Some(format!("GC status unavailable. {error}"));
+    }
+    if let Some(error) = s(g, "last_error") {
+        return Some(format!("GC failed. {error}"));
+    }
+    if g["blocked"].is_object() {
+        return Some(gc_blocked_message(&g["blocked"]));
+    }
+    if let Some(reason) = s(g, "deferred_reason") {
+        return Some(format!("GC deferred. {reason}"));
+    }
+    retention_result(&g["last"])
+        .map(|result| result.unwrap_or_else(std::convert::identity))
+        .or_else(|| {
+            let finished = time(g, "last_finished")?;
+            let mut message = format!("GC last finished at {}.", crate::timefmt::iso(finished));
+            if let Some(reason) = s(g, "compaction_skipped") {
+                message.push_str(&format!(" Compaction stopped early. {reason}"));
+            }
+            Some(message)
+        })
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -447,6 +552,7 @@ pub fn build(files: &Files, inv: &Inventory) -> Health {
                 error: s(&g["blocked"], "error").unwrap_or_default(),
                 since: time(g, "blocked_since"),
             }),
+            summary: latest_gc(g),
         });
         h.quarantined = names(&health["quarantined_packs"]);
         h.unreadable_packs = names(&health["unreadable_packs"]);
@@ -679,10 +785,7 @@ pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
             out.push(alert(
                 "bad",
                 format!("engine GC blocked by snapshot {}", bl.snapshot),
-                format!(
-                    "{}; GC deletes nothing until a person repairs the manifest or moves it aside",
-                    bl.error
-                ),
+                bl.error.clone(),
                 bl.since,
                 format!("engine-gc-blocked:{}", bl.snapshot),
             ));
@@ -1267,6 +1370,43 @@ mod tests {
     }
 
     #[test]
+    fn latest_gc_evidence_survives_legacy_state_and_yields_to_a_new_hold() {
+        let mut f = files();
+        let set_gc =
+            |f: &mut Files, gc| f.json.get_mut("backups.json").unwrap()["health"]["gc"] = gc;
+        let current = |f: &Files| build(f, &inv()).gc.unwrap().summary.unwrap();
+        let finished = "2026-11-16T11:00:00Z";
+        set_gc(&mut f, serde_json::json!({"last_finished": finished}));
+        assert!(current(&f).starts_with("GC last finished at"));
+
+        let report = serde_json::json!({
+            "last_finished": finished,
+            "last": {
+                "gc": {"bytes_freed": 0, "packs_deleted": 0},
+                "rollup": {"obsolete_points": 0, "shared_chunks_kept": 42, "authenticated_pack_indexes": 3}
+            }
+        });
+        set_gc(&mut f, report.clone());
+        assert_eq!(
+            current(&f),
+            "GC ran. 0 bytes freed, 0 packs deleted, 0 obsolete recovery points, 42 shared chunks kept, 3 pack indexes authenticated."
+        );
+
+        let mut held = report;
+        held["deferred_reason"] = serde_json::json!("could not acquire cleanup lock");
+        set_gc(&mut f, held.clone());
+        assert_eq!(current(&f), "GC deferred. could not acquire cleanup lock");
+
+        held["deferred_reason"] = Value::Null;
+        held["blocked"] = serde_json::json!({"snapshot": "vm", "error": "required chunk missing"});
+        set_gc(&mut f, held);
+        assert_eq!(
+            current(&f),
+            "GC blocked by snapshot vm. required chunk missing"
+        );
+    }
+
+    #[test]
     fn quarantined_packs_and_damaged_snapshots() {
         let mut f = files();
         let al = alerts(&build(&f, &inv()), T);
@@ -1570,7 +1710,7 @@ mod tests {
         assert!(
             deferred
                 .gc
-                .starts_with("GC deferred: 20261113-070000_Netbox"),
+                .starts_with("GC deferred. 20261113-070000_Netbox"),
             "{}",
             deferred.gc
         );

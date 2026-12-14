@@ -71,6 +71,42 @@ export async function testOperationsUx({evaluate,check,expect,s,sleep,posted}) {
         state.hidden && state.unavailable && state.guarded && posted.length===count,JSON.stringify(state));
     });
 
+    await check("Cleanup holds and verified retention evidence appear in Operations and engine history",async()=>{
+      const result=await js(()=>{
+        const blocked="GC blocked by snapshot sample. Required chunk <missing>.";
+        const success="GC ran. 2 obsolete recovery points, 8 shared chunks kept, 3 pack indexes authenticated.";
+        const previous=D;
+        D=structuredClone(D);
+        D.actions=[{
+          id:"20261117T012000-aabbcc",summary:"Apply retention and collect garbage",
+          state:"failed",message:blocked,requested_at:D.now,requested_by:"example"
+        }];
+        renderOperations(D);
+        const action=$("op-history").querySelector("details");
+        action.open=true;
+        const actionResult=action.textContent.includes(blocked);
+        const base={started:D.now,ok:true,vms:[],deleted:[]};
+        D.engine.runs=[
+          {...base,run:"20261117-000000",gc:blocked},
+          {...base,run:"20261116-000000",gc:success},
+          {...base,run:"20261115-000000"}
+        ];
+        D.engine.health.gc={summary:blocked};
+        renderEngine(D);
+        const history=$("eng-runs");
+        const rows=history.querySelectorAll("tr[data-open]");
+        const latest=history.caption?.textContent.includes(blocked);
+        const held=rows[0].cells[8].textContent===blocked && rows[0].cells[3].textContent==="ok";
+        const proof=rows[1].cells[8].textContent===success;
+        const legacy=rows[2].cells[8].textContent==="";
+        D=previous;
+        renderOperations(D);
+        renderEngine(D);
+        return {actionResult,latest,held,proof,legacy};
+      });
+      expect(Object.values(result).every(Boolean),JSON.stringify(result));
+    });
+
     await check("Operations keeps a paged log, download and keyboard focus across incoming action history",async()=>{
       const start=await js(()=>{
         $("op-history-next").focus();
