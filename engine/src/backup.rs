@@ -361,7 +361,12 @@ pub fn apply_retention(repo: &mut Repo) -> Res<Value> {
                 // The exclusive lock prevents a mount from loading an index during cleanup.
                 mounted = active.into_iter().map(|(name, _)| name).collect();
                 match journal::pending_store_deletions() {
-                    Ok(pending) => retain_and_collect(repo, &mounted, &pending),
+                    Ok(pending) => collect_after(
+                        repo,
+                        &mounted,
+                        &pending,
+                        crate::offsite::cleanup::before_cleanup,
+                    ),
                     Err(e) => Ok(retention_deferred(format!("read pending deletions: {e}"))),
                 }
             }
@@ -387,8 +392,18 @@ fn retention_deferred(reason: String) -> Value {
     ))
 }
 
+#[cfg(test)]
 fn retain_and_collect(repo: &mut Repo, mounted: &[String], pending: &[String]) -> Res<Value> {
-    let retention = repo.retain_and_collect(mounted, pending)?;
+    collect_after(repo, mounted, pending, |_| Ok(()))
+}
+
+fn collect_after(
+    repo: &mut Repo,
+    mounted: &[String],
+    pending: &[String],
+    confirm: impl FnOnce(&Repo) -> Res<()>,
+) -> Res<Value> {
+    let retention = repo.collect_after(mounted, pending, Some(POLICY), confirm)?;
     let gc = &retention.gc;
     match (&gc.deferred, &gc.blocked) {
         (Some(why), _) => log(&format!("gc deferred: {why}")),
@@ -1409,6 +1424,29 @@ mod tests {
         repo.restore_file(snapshot.file(file).unwrap(), &mut out)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn retention_waits_for_an_offsite_copy_and_retries_without_a_new_capture() {
+        use crate::store::tests::{reopen, small_repo};
+        let t = crate::testdir::TempDir::new("retention-pending-offsite");
+        let mut repo = small_repo(&t);
+        let (old, newer, other) = retention_fixture(&mut repo);
+        let before = repo.list_snapshots().unwrap();
+        let held = collect_after(&mut repo, &[], &[], |_| Err("waiting on packs".into())).unwrap();
+        assert_eq!(
+            held["gc"]["deferred"],
+            "Waiting for verified offsite retention. waiting on packs"
+        );
+        let mut repo = reopen(&t);
+        assert_eq!(repo.list_snapshots().unwrap(), before);
+        assert_eq!(restored(&repo, &old.name(), "disk0.raw"), SHARED_DISK);
+        let finished = collect_after(&mut repo, &[], &[], |_| Ok(())).unwrap();
+        assert_eq!(finished["deleted"], json!([old.name()]));
+        let repo = reopen(&t);
+        for name in [newer.name(), other.name()] {
+            assert_eq!(restored(&repo, &name, "disk0.raw"), SHARED_DISK);
+        }
     }
 
     #[test]

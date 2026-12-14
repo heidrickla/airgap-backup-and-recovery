@@ -316,7 +316,8 @@ pub(super) fn check_extent(
 }
 
 impl Repo {
-    pub(crate) fn retain_and_collect(
+    #[cfg(test)]
+    pub(super) fn retain_and_collect(
         &mut self,
         mounted: &[String],
         pending: &[String],
@@ -324,16 +325,33 @@ impl Repo {
         self.collect_guarded(mounted, pending, Some(retention::POLICY))
     }
 
+    #[cfg(test)]
     pub(super) fn collect_guarded(
         &mut self,
         mounted: &[String],
         pending: &[String],
         policy: Option<retention::Policy>,
     ) -> Res<RetentionReport> {
+        self.collect_after(mounted, pending, policy, |_| Ok(()))
+    }
+
+    pub(crate) fn collect_after(
+        &mut self,
+        mounted: &[String],
+        pending: &[String],
+        policy: Option<retention::Policy>,
+        confirm: impl FnOnce(&Repo) -> Res<()>,
+    ) -> Res<RetentionReport> {
         let mut plan = match Plan::build(self, mounted, pending, policy) {
             Ok(plan) => plan,
             Err(pause) => return Ok(pause.report()),
         };
+        if let Err(reason) = confirm(self) {
+            return Ok(RetentionReport::deferred(format!(
+                "{}. {reason}",
+                crate::offsite::cleanup::WAIT_COPY
+            )));
+        }
         let mut gc = GcReport::default();
         let packs = match self.plan_gc(&plan.live, &plan.pinned, &mut gc) {
             Ok(packs) => packs,

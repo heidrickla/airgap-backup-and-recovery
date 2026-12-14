@@ -188,6 +188,11 @@ impl Repo {
         Ok(())
     }
 
+    pub(crate) fn map_fingerprint(&self, name: &str) -> Res<String> {
+        let sealed = Self::read_snapshot(&self.snapshot_dir()?, name)?;
+        Ok(blake3::hash(&sealed).to_hex().to_string())
+    }
+
     /// The authenticated extra retention deadline, including elapsed deadlines.
     pub fn rollup_until(&self, snapshot: &str) -> Res<Option<u64>> {
         split_name(snapshot).ok_or("invalid snapshot name for rollup hold")?;

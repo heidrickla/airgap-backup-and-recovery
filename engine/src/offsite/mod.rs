@@ -9,6 +9,7 @@
 //! remotely. Progress: `/var/lib/airgap-engine/offsite.json`; one line per run in
 //! `runs.jsonl` with `kind: "offsite"`.
 
+pub(crate) mod cleanup;
 pub mod digest;
 mod files;
 mod rollup;
@@ -464,7 +465,14 @@ impl rollup::Storage for LockBucket<'_> {
             .get(&object.rel)
             .filter(|stamp| stamp.verified.is_some())
             .and_then(|stamp| stamp.md5.as_deref());
-        match verified_md5.filter(|_| is_md5) {
+        // A config or manifest can be replaced under the same name and size.
+        // Bind it to today's authenticated local bytes instead of a cached ETag.
+        let local_md5 = if object.kind != Kind::Pack {
+            Some(to_hex(&digest::reader(object.open()?)?.md5))
+        } else {
+            None
+        };
+        match local_md5.as_deref().or(verified_md5).filter(|_| is_md5) {
             Some(expected) if etag.eq_ignore_ascii_case(expected) => {}
             Some(_) => return Err("ETag differs from the verified MD5".into()),
             None => {
@@ -563,6 +571,7 @@ pub fn run(o: &Options) -> Res<bool> {
     if let Some(last) = st.last_run.as_object_mut() {
         last.remove("dependency_locks_verified");
         last.remove("verified_maps");
+        last.remove("map_fingerprints");
     }
     st.lock_required |= !o.test_subset && (managed || st.lock == Lock::Enabled.label());
     let lock_unavailable = !o.test_subset
@@ -607,6 +616,7 @@ pub fn run(o: &Options) -> Res<bool> {
     let mut held = 0usize;
     let mut extended = 0;
     let mut publish = BTreeMap::<String, u64>::new();
+    let mut fingerprints = BTreeMap::new();
     // One object: digest, PUT with the lock headers, then HEAD to verify. Runs on a worker.
     let upload_one = |l: &Local,
                       requested: Option<u64>|
@@ -653,6 +663,12 @@ pub fn run(o: &Options) -> Res<bool> {
             let checked = (|| {
                 let repo = crate::store::open_default()?;
                 let dependencies = rollup::dependencies(&repo)?;
+                for name in repo.list_snapshots()? {
+                    fingerprints.insert(
+                        format!("snapshots/{name}.snap"),
+                        repo.map_fingerprint(&name)?,
+                    );
+                }
                 rollup::protect(
                     &LockBucket {
                         client: &c,
@@ -803,7 +819,10 @@ pub fn run(o: &Options) -> Res<bool> {
         "errors": errors,
     });
     st.last_run = summary.clone();
-    st.last_run["verified_maps"] = json!(verified_maps);
+    if !verified_maps.is_empty() {
+        st.last_run["map_fingerprints"] = json!(fingerprints);
+        st.last_run["verified_maps"] = json!(verified_maps);
+    }
     save(&mut st)?;
     append_jsonl(&o.state_dir.join("runs.jsonl"), &summary)?;
     log(&format!(
@@ -813,6 +832,9 @@ pub fn run(o: &Options) -> Res<bool> {
         st.pending,
         errors.len()
     ));
+    if production && ok && o.state_dir == Path::new(crate::paths::STATE_DIR) {
+        cleanup::retry_cleanup()?;
+    }
     Ok(ok)
 }
 
