@@ -91,6 +91,32 @@ jobs:
           path: target/debian/*.deb*
           if-no-files-found: error
 
+  arch:
+    name: Arch package (x86_64)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    needs: debian
+    timeout-minutes: 15
+    container:
+      image: archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
+    steps:
+      - name: Install Git
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: airgap-debian-amd64
+          path: target/debian
+      - name: Build with makepkg and exercise pacman
+        run: bash packaging/arch/ci.sh target/debian/*.deb target/arch
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: airgap-arch-x86_64
+          path: target/arch/*.pkg.tar.zst*
+          if-no-files-found: error
+
   ui:
     name: Console UI
     if: github.server_url == 'https://github.com'

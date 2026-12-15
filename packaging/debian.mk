@@ -49,7 +49,7 @@ deb:
 	done
 	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
 	install -m644 tools/hyperv-native.ps1 "$$share/"
-	install -m644 docs/*.md engine/NOTICE "$$doc/"
+	install -m644 $(filter-out docs/ARCH.md,$(wildcard docs/*.md)) engine/NOTICE "$$doc/"
 	install -m644 packaging/README.Debian "$$doc/"
 	# Carry the license terms of the locked crates used by both static builds.
 	jq -r '.packages[] | select(.source != null) | .manifest_path' "$$dir/"*.json | sort -u > "$$dir/deps"

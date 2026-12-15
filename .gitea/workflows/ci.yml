@@ -126,3 +126,33 @@ jobs:
           name: airgap-debian-amd64
           path: target/debian/*.deb*
           if-no-files-found: error
+
+  arch:
+    name: Arch package (x86_64)
+    runs-on: rust-1.98
+    needs: gates
+    timeout-minutes: 20
+    container:
+      image: archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
+    steps:
+      - name: Install Git and the actions runtime
+        timeout-minutes: 10
+        run: pacman -Syu --noconfirm --needed git nodejs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        timeout-minutes: 5
+        with:
+          name: airgap-debian-amd64
+          path: target/debian
+      - name: Build with makepkg and exercise pacman
+        timeout-minutes: 5
+        run: bash packaging/arch/ci.sh target/debian/*.deb target/arch
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        timeout-minutes: 5
+        with:
+          name: airgap-arch-x86_64
+          path: target/arch/*.pkg.tar.zst*
+          if-no-files-found: error

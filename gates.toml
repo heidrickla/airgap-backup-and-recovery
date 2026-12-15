@@ -50,3 +50,8 @@ paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml"]
 name = "debian-package"
 command = ["make", "-f", "packaging/debian.mk", "check"]
 paths = ["packaging/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
+
+[[gate]]
+name = "arch-package"
+command = ["make", "-f", "packaging/arch.mk", "check-arch"]
+paths = ["packaging/**", "docs/ARCH.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]

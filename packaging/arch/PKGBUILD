@@ -1,0 +1,24 @@
+pkgname=airgap-backup-and-recovery
+pkgdesc='Encrypted backups and recovery with a web console'
+arch=('x86_64')
+url='https://github.com/heidrickla/airgap-backup-and-recovery'
+license=('MIT')
+optdepends=(
+  'systemd: service and timer management'
+  'polkit: console access to systemd jobs'
+  'ca-certificates: HTTPS trust store'
+  'curl: native provider adapters'
+  'sqlite: application record recovery'
+)
+options=('!debug' '!strip')
+source=('airgap.deb' 'ARCH.md')
+noextract=('airgap.deb')
+
+package() {
+  bsdtar -xOf "$srcdir/airgap.deb" data.tar.xz |
+    bsdtar -xpf - -C "$pkgdir" ./usr
+  local doc="$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 "$doc/copyright" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  rm -- "$doc/copyright" "$doc/README.Debian"
+  install -m644 "$srcdir/ARCH.md" "$doc/"
+}
