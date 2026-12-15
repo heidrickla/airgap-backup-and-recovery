@@ -12,7 +12,7 @@ The backup server needs its backup disk mounted at `/var/backups/vmimages` with 
 
 ## Proxmox VE
 
-Use Proxmox VE 9.3 or later. Each guest must already have the UID shown on the guest Summary screen. Configure a native SSH alias for each eligible node, including the chosen restore node. A guest can move among configured nodes. The inventory connection discovers the current node, and the receiver checks the guest UID and cluster before capture. A standalone source uses a scoped fingerprint of its installation ID.
+Use Proxmox VE 9.3 or later. Each guest must already have the UID shown on the guest Summary screen. Configure a native SSH alias for each eligible node, including the chosen restore node. A guest can move among configured nodes. The inventory connection discovers the current node, and the receiver checks the guest UID and cluster before capture. A standalone source uses the provider's cluster ID from its node entry in `/cluster/status`. A standalone node that omits this field uses a scoped fingerprint of its installation ID. [Proxmox cluster ID documentation](https://lore.proxmox.com/pve-devel/20261119191914.2336934-39-t.lamprecht@proxmox.com/).
 
 ```json
 {

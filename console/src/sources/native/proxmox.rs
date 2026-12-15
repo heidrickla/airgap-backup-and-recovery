@@ -331,13 +331,25 @@ fn cluster(
     let status: Vec<ClusterStatus> = serde_json::from_value(get("/cluster/status", &[])?)
         .map_err(|_| "Invalid Proxmox cluster identity")?;
     let mut clusters = status.iter().filter(|v| v.kind == "cluster");
-    match (clusters.next(), clusters.next()) {
-        (Some(cluster), None) => cluster
-            .cluster_id
-            .clone()
-            .ok_or_else(|| "Missing Proxmox cluster ID".into()),
-        (None, None) if status.len() == 1 && status[0].kind == "node" => standalone(),
-        _ => Err("Ambiguous Proxmox cluster identity".into()),
+    let (entry, single_node) = match (clusters.next(), clusters.next(), status.as_slice()) {
+        (Some(cluster), None, _) => (cluster, false),
+        (None, None, [node]) if node.kind == "node" => (node, true),
+        _ => return Err("Ambiguous Proxmox cluster identity".into()),
+    };
+    if let Some(id) = &entry.cluster_id {
+        if id.is_empty()
+            || status
+                .iter()
+                .any(|row| row.cluster_id.as_ref().is_some_and(|other| other != id))
+        {
+            return Err("Invalid or inconsistent Proxmox cluster identity".into());
+        }
+        return Ok(id.clone());
+    }
+    if single_node {
+        standalone()
+    } else {
+        Err("Missing Proxmox cluster ID".into())
     }
 }
 
@@ -824,6 +836,23 @@ mod tests {
         );
         let node = |_: &str, _: &[&str]| Ok(json!([{"type":"node","name":"node-a"}]));
         assert_eq!(cluster(&node, || Ok(digest.clone()))?, digest);
+        let advertised = |_: &str, _: &[&str]| {
+            Ok(
+                json!([{"type":"node","nodeid":0,"name":"node-a","cluster-id":"m4q7z2kd3x6ab5tyw3hc"}]),
+            )
+        };
+        assert_eq!(
+            cluster(&advertised, || panic!(
+                "unexpected machine identity fallback"
+            ))?,
+            "m4q7z2kd3x6ab5tyw3hc"
+        );
+        let conflicting = |_: &str, _: &[&str]| {
+            Ok(
+                json!([{"type":"cluster","cluster-id":"cluster-a"},{"type":"node","cluster-id":"cluster-b"}]),
+            )
+        };
+        assert!(cluster(&conflicting, || Ok(digest.clone())).is_err());
         let unknown =
             |_: &str, _: &[&str]| Ok(json!([{"type":"cluster"},{"type":"node","name":"node-a"}]));
         assert!(cluster(&unknown, || Ok(digest.clone())).is_err());

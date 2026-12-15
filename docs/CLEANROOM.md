@@ -26,3 +26,18 @@ The Console stores checkpoints under `/var/lib/airgap-console/cleanrooms`. `airg
 Add an Active Directory evidence gate after the relevant recovery step. Use the exact signed plan ID, SHA-256, selected DNS domain and isolation ID from [Active Directory recovery](DIRECTORY-RECOVERY.md). The directory tool must be installed on the Console host and the operator's signed plan and review records published there. Validation and dry run authenticate the selected directory plan. During execution or resume, Airgap also calls the directory scope verifier and requires current signed replication evidence covering the selected domain in the isolated recovery network. A failed verification blocks later steps.
 
 The Active Directory workflow prepares and runs its Windows recovery separately on the designated hosts. A cleanroom VM boot has no directory connectivity and produces only provider evidence. The evidence gate records what the signed directory review established for the named domain. Operations requiring a live forest rehearsal or service activation need their own environment and acceptance checks.
+
+## Proxmox VE exercise
+
+On 2026-12-15, two separately enrolled Proxmox VE 9.3.1 nodes exercised the HTTPS Console action path with signed OpenID Connect sessions, independent approval and host-pinned SSH. A native capture of a synthetic Linux VM with two disks supplied the encrypted recovery point. Both nodes ran on a private QEMU link. The origin's SSH listener was stopped after dry-run verification. Its VM configuration and data disk hash matched after recovery.
+
+| Check | Provider and Console readback |
+|---|---|
+| Dry run | Refused an occupied destination. After that VM was removed, verified the exact point and both empty slots without creating copies. |
+| Independent approval | Refused approval from a second session of the requester. A different administrator approved the same request. |
+| Ordered execution | Booted the first copy with no network adapter. The guest agent read the expected data and saw only loopback. A foreign VM in the second slot blocked the next step and kept its identity and configuration. |
+| Resume | After a Console restart and fresh independent approval, kept the first copy's provider UID, QEMU process and guest boot ID. Staged the second copy with its link disconnected, automatic startup disabled and the expected data on disk. |
+| Interrupted import | The action worker was killed after Proxmox recorded ownership and before Airgap saved the import receipt. An approved resume honored the provider's operation lock. A fresh approval after the lock cleared recovered the exact stopped VM with the same UID and configuration. |
+| Containment | A separate approval stopped the running copy. Both copies, their identities and their data were retained. The Console recorded the completed containment of both slots. |
+
+The exercise covers Proxmox QEMU guest recovery and provider isolation checks. VMware recovery, Active Directory, and application availability have separate acceptance procedures.
