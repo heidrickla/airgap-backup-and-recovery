@@ -3,6 +3,7 @@
 
 pub mod api;
 mod auth;
+mod directory;
 mod portable;
 mod protection;
 mod tls;
@@ -26,6 +27,8 @@ pub const SCRIPT: &str = concat!(
     include_str!("../../assets/guest-files.js"),
     "\n",
     include_str!("../../assets/application-recovery.js"),
+    "\n",
+    include_str!("../../assets/directory-recovery.js"),
     "\n",
     include_str!("../../assets/layout.js"),
     "\n",
@@ -248,6 +251,7 @@ async fn serve(cfg: Config) -> Result<(), String> {
         )
         .route("/api/actions", get(api::actions).post(api::create_action))
         .route("/api/approvals", get(api::approvals))
+        .route("/api/directory-recovery/{id}", get(directory::preview))
         .route("/api/actions/{id}", get(api::action_result))
         .route("/api/actions/{id}/log", get(api::action_log))
         .route("/api/download/{id}", get(api::download))

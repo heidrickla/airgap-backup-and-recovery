@@ -627,6 +627,16 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <h2><i></i>Recovery options</h2>
     <div class="ropts">
       <div class="ro">
+        <h3>Active Directory recovery</h3>
+        <form id="directory-recovery-form">
+          <label for="directory-plan">Signed recovery plan ID</label>
+          <input id="directory-plan" type="text" required maxlength="64" autocomplete="off">
+          <button type="submit">Review plan</button>
+        </form>
+        <p id="directory-recovery-status" role="status" aria-live="polite"></p>
+        <ul id="directory-recovery-targets" hidden></ul>
+      </div>
+      <div class="ro">
         <h3>Restore a VM from its image</h3>
         <p>Deploys the encrypted OVF export from B2 to ESXi as a new, powered-off VM beside the original, or stages it decrypted on the backup disk.</p>
         <select id="vm-pick"></select>

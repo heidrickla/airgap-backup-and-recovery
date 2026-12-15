@@ -1,0 +1,202 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Observe','Apply','Contain')][string]$Action,
+    [Parameter(Mandatory)][string]$RequestPath,
+    [Parameter(Mandatory)][string]$ResultPath
+)
+
+Set-StrictMode -Version 3
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$request = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
+$target = $request.target
+$isolation = $request.isolation
+$domainSpec = $request.forest.domains.PSObject.Properties[$target.domain].Value
+
+function Epoch([datetime]$instant) {
+    return ([DateTimeOffset]$instant.ToUniversalTime()).ToUnixTimeSeconds()
+}
+
+function Save-Result($value) {
+    $json = ConvertTo-Json -InputObject $value -Depth 12 -Compress
+    [IO.File]::WriteAllText($ResultPath, $json, [Text.UTF8Encoding]::new($false))
+}
+
+function Mac($adapter) { return ($adapter.MacAddress -replace '[:-]', '').ToLowerInvariant() }
+
+function DirectoryValue($table, [string]$name) {
+    $prop = $table.PSObject.Properties[$name]
+    if ($null -eq $prop) { throw 'The selected directory identity is absent' }
+    return $prop.Value
+}
+
+function In-RecoveryNetwork([string]$address) {
+    $expected = ([Net.IPAddress]::Parse($isolation.network)).GetAddressBytes()
+    $actual = ([Net.IPAddress]::Parse($address)).GetAddressBytes()
+    for ($index = 0; $index -lt $isolation.prefix; $index++) {
+        $octet = [int][Math]::Floor($index / 8)
+        $bit = 1 -shl (7 - ($index % 8))
+        if (($expected[$octet] -band $bit) -ne ($actual[$octet] -band $bit)) { return $false }
+    }
+    return $true
+}
+
+function Local-Observation {
+    $system = Get-CimInstance -ClassName Win32_ComputerSystem
+    $hardware = if ("$($system.Manufacturer) $($system.Model)" -match 'hyper-v|virtual machine|vmware|qemu|virtualbox|kvm|xen') { 'virtual' } else { 'physical' }
+    $uuid = ([Guid](Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID).ToString('D')
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $winre = Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
+    $nics = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+    $network = @(
+        foreach ($nic in $nics) {
+            $addresses = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex)
+            $dns = @(Get-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses })
+            @{ mac = (Mac $nic); addresses = @($addresses | Where-Object { $_.AddressFamily -eq 'IPv4' } | ForEach-Object { $_.IPAddress })
+                dns = $dns; routable_ipv6 = @($addresses | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.IPAddress -notmatch '^fe80:|^::1$' }).Count -ne 0 }
+        }
+    )
+    $routes = @(Get-NetRoute -PolicyStore ActiveStore)
+    $default = @($routes | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') }).Count -ne 0
+    $expected = "$($isolation.network)/$($isolation.prefix)"
+    $unexpected = @($routes | Where-Object {
+        $_.DestinationPrefix -notin @($expected, '224.0.0.0/4', '255.255.255.255/32', '::1/128', 'ff00::/8') -and
+        $_.DestinationPrefix -notmatch '^127\.|^fe80:' -and
+        !($_.NextHop -eq '0.0.0.0' -and $_.DestinationPrefix -match '^([0-9.]+)/32$' -and (In-RecoveryNetwork $Matches[1]))
+    }).Count -ne 0
+    $emptyDisks = @()
+    $otherDisks = $false
+    $backupReadOnly = $false
+    if ($request.step -eq 'bare-metal' -and $winre) {
+        $sourceDisk = (Get-Partition -DriveLetter $target.method.point.format.volume.Substring(0,1)).DiskNumber
+        $backupReadOnly = [bool](Get-Disk -Number $sourceDisk).IsReadOnly
+        $disks = @(Get-Disk | Where-Object { $_.Number -ne $sourceDisk -and $_.BusType -notin @('USB','SD','1394') })
+        $emptyDisks = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' -and !$_.IsOffline -and !$_.IsReadOnly } | ForEach-Object { $_.UniqueId.Trim() })
+        $otherDisks = $disks.Count -ne $emptyDisks.Count
+    }
+    $observation = @{ observed_at = (Epoch ([datetime]::UtcNow)); machine_uuid = $uuid; hardware = $hardware; computer_name = $system.Name
+        windows_server = $os.ProductType -in @(2,3); winre = $winre; domain_member = [bool]$system.PartOfDomain; dc = $os.ProductType -eq 2
+        empty_disks = $emptyDisks; other_internal_disks = $otherDisks; backup_read_only = $backupReadOnly; network = $network; default_route = $default; unexpected_route = $unexpected
+        source_answers = @(); proof = $null }
+    if ($request.step -eq 'promote' -and $target.method.kind -eq 'replica') {
+        Assert-Isolation $observation
+        if ($observation.winre -or !$observation.windows_server -or $observation.domain_member -or $observation.dc -or $observation.computer_name -ine $target.computer_name) { throw 'Selected promotion target is not pristine' }
+        $ip = DirectoryValue $isolation.peers $target.method.source
+        $observation.source_answers = @(Resolve-DnsName -Name ($target.method.source + '.') -Type A -Server $ip -DnsOnly | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+    }
+    return $observation
+}
+
+function Assert-Isolation($observation) {
+    if ($observation.machine_uuid -ne $target.machine_uuid -or $observation.hardware -ne $target.hardware -or $observation.default_route -or $observation.unexpected_route) { throw 'Windows identity or network route does not match the selected isolated target' }
+    if ($request.step -eq 'bare-metal') {
+        if (!$observation.winre -or !$observation.backup_read_only -or $observation.other_internal_disks -or (@($observation.empty_disks).Count -ne @($target.empty_disks).Count)
+            -or @(Compare-Object -ReferenceObject @($target.empty_disks) -DifferenceObject @($observation.empty_disks)).Count -ne 0) { throw 'WinRE did not find the signed empty disks' }
+        if ($observation.network.Count -eq 0) { return }
+    }
+    if ($observation.network.Count -ne 1) { throw 'Only the reviewed isolated adapter may be active' }
+    $nic = $observation.network[0]
+    if ($nic.mac -ne $target.mac -or $nic.addresses.Count -ne 1 -or $nic.addresses[0] -ne $target.ipv4 -or $nic.routable_ipv6) { throw 'Unexpected recovery adapter or addressing' }
+    $allowed = @($isolation.peers.PSObject.Properties.Value) + @($target.ipv4)
+    if (@($nic.dns | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected recovery DNS server' }
+}
+
+function Candidate-Proof {
+    Import-Module ActiveDirectory
+    $name = if ($target.method.kind -eq 'replica') { "$($target.computer_name).$($target.domain)".ToLowerInvariant() } else { $target.method.point.controller }
+    $forest = Get-ADForest -Server $name
+    $domain = Get-ADDomain -Server $name
+    $root = Get-ADDomain -Identity $forest.RootDomain -Server $name
+    $controller = Get-ADDomainController -Identity $name -Server $name
+    $account = Get-ADComputer -Identity $controller.ComputerObjectDN -Server $name
+    $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'DFS Replication'; Id = @(4602,4604) } -MaxEvents 100 -ErrorAction SilentlyContinue)
+    $recentSysvol = @($events | Where-Object { (Epoch $_.TimeCreated) -ge $request.issued_at }).Count -ne 0
+    $records = @(Resolve-DnsName -Name ('_ldap._tcp.dc._msdcs.' + $target.domain + '.') -Type SRV -Server $target.ipv4 -DnsOnly)
+    $dnsOk = @($records | Where-Object { $_.Type -eq 'SRV' -and $_.NameTarget.TrimEnd('.') -ieq $name }).Count -ne 0
+    $diag = & "$env:SystemRoot\System32\dcdiag.exe" /q "/s:$name" /test:Advertising /test:SysVolCheck /test:NetLogons 2>&1
+    $diagOk = $LASTEXITCODE -eq 0 -and @($diag | Where-Object { "$_".Trim() }).Count -eq 0
+    $failures = @(Get-ADReplicationFailure -Target $name -Scope Server)
+    $partners = @(foreach ($replication in @(Get-ADReplicationPartnerMetadata -Target $name -Scope Server -PartnerType Inbound -Partition '*')) {
+        if ($replication.Partner -notmatch '^CN=NTDS Settings,(CN=.+)$') { throw 'Unknown replication peer identity' }
+        $peerObject = Get-ADObject -Identity $Matches[1] -Server $name -Properties dNSHostName
+        $peerName = $peerObject.dNSHostName.ToLowerInvariant()
+        $expectedIp = DirectoryValue $isolation.peers $peerName
+        $peerAnswers = @(Resolve-DnsName -Name ($peerName + '.') -Type A -Server $target.ipv4 -DnsOnly | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+        if ($peerAnswers.Count -ne 1 -or $peerAnswers[0] -ne $expectedIp) { throw 'Replication partner does not match its approved isolated address' }
+        $peer = Get-ADDomainController -Identity $peerName -Server $peerName
+        $peerAccount = Get-ADComputer -Identity $peer.ComputerObjectDN -Server $peerName
+        $failureCount = [int]$replication.ConsecutiveReplicationFailures
+        if ([int]$replication.LastReplicationResult -ne 0) { $failureCount = [Math]::Max($failureCount,1) }
+        @{ controller = $peer.HostName.ToLowerInvariant(); guid = ([Guid]$peerAccount.ObjectGUID).ToString('D'); naming_context = [string]$replication.Partition
+            last_success = (Epoch $replication.LastReplicationSuccess); failures = $failureCount }
+    })
+    return @{ controller = $controller.HostName.ToLowerInvariant(); controller_guid = ([Guid]$account.ObjectGUID).ToString('D')
+        domain_guid = ([Guid]$domain.ObjectGUID).ToString('D'); forest_guid = ([Guid]$root.ObjectGUID).ToString('D'); dns_ok = $dnsOk
+        sysvol = ($shares -contains 'SYSVOL' -and $recentSysvol); netlogon = ($shares -contains 'NETLOGON'); dcdiag_ok = $diagOk
+        writable = !$controller.IsReadOnly; failures = $failures.Count; partners = $partners }
+}
+
+try {
+    $observed = Local-Observation
+    if ($Action -eq 'Contain') {
+        if ($observed.machine_uuid -ne $target.machine_uuid -or $observed.hardware -ne $target.hardware) { throw 'Refusing to act on a different Windows machine' }
+        $adapters = @(Get-NetAdapter | Where-Object { (Mac $_) -eq $target.mac })
+        if ($adapters.Count -ne 1) { throw 'Cannot prove the selected recovery adapter' }
+        if ($adapters[0].Status -eq 'Up') { $adapters[0] | Disable-NetAdapter -Confirm:$false }
+        if (@(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }).Count -ne 0) { throw 'Other adapters are still active' }
+        Save-Result @{ contained = $true }
+        exit 0
+    }
+    if ($Action -eq 'Observe') {
+        if ($request.step -eq 'verify' -and $observed.dc) {
+            try { Assert-Isolation $observed; $observed.proof = Candidate-Proof } catch { $observed.proof = $null }
+        }
+        $observed.observed_at = Epoch ([datetime]::UtcNow)
+        Save-Result $observed
+        exit 0
+    }
+    Assert-Isolation $observed
+    if ($request.step -eq 'bare-metal' -and $target.method.kind -eq 'seed' -and $target.method.point.format.kind -eq 'bare-metal') {
+        $point = $target.method.point.format
+        & "$env:SystemRoot\System32\wbadmin.exe" start sysrecovery "-version:$($point.version)" "-backupTarget:$($point.volume)" "-machine:$($point.machine)" -restoreAllVolumes
+        if ($LASTEXITCODE -ne 0) { throw 'Native whole-server recovery failed' }
+        Save-Result @{ applied = $true }
+        exit 0
+    }
+    if ($request.step -ne 'promote' -or $target.method.kind -ne 'replica' -or $observed.winre -or !$observed.windows_server -or $observed.domain_member -or $observed.dc -or $observed.computer_name -ine $target.computer_name) { throw 'Native promotion requires the selected pristine Windows Server' }
+    $source = $target.method.source
+    if ($observed.source_answers.Count -ne 1 -or $observed.source_answers[0] -ne (DirectoryValue $isolation.peers $source)) { throw 'Selected source does not resolve to its authorized address' }
+    $credential = Get-Credential -Message 'Enter the authorized directory promotion credential for the isolated recovery domain'
+    $dsrm = Read-Host 'Enter the DSRM password for the new domain controller' -AsSecureString
+    if ($null -eq $credential -or $null -eq $dsrm -or $dsrm.Length -eq 0) { throw 'Promotion credential entry was canceled' }
+    Import-Module ActiveDirectory
+    $dc = Get-ADDomainController -Identity $source -Server $source -Credential $credential
+    $sourceAccount = Get-ADComputer -Identity $dc.ComputerObjectDN -Server $source -Credential $credential
+    $sourceDomain = Get-ADDomain -Server $source -Credential $credential
+    $sourceForest = Get-ADForest -Server $source -Credential $credential
+    $sourceRoot = Get-ADDomain -Identity $sourceForest.RootDomain -Server $source -Credential $credential
+    $expectedGuid = $target.method.source_guid
+    if ($null -eq $expectedGuid) {
+        $prior = @($request.targets | Where-Object { $_.id -in $target.dependencies -and $_.method.kind -eq 'seed' -and $_.method.point.controller -eq $source })
+        if ($prior.Count -ne 1) { throw 'Cannot bind the selected recovered seed' }
+        $expectedGuid = $prior[0].method.point.controller_guid
+    }
+    if ($dc.IsReadOnly -or ([Guid]$sourceAccount.ObjectGUID).ToString('D') -ne $expectedGuid -or
+        ([Guid]$sourceDomain.ObjectGUID).ToString('D') -ne $domainSpec.directory_guid -or
+        ([Guid]$sourceRoot.ObjectGUID).ToString('D') -ne $request.forest.directory_guid) { throw 'Selected replica has the wrong directory identity' }
+    if (@(Get-ADReplicationFailure -Target $source -Scope Server -Credential $credential).Count -ne 0) { throw 'Selected replica reports a directory replication failure' }
+    if (!(Get-WindowsFeature -Name AD-Domain-Services).Installed) {
+        $feature = Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools
+        if (!$feature.Success -or $feature.RestartNeeded -eq 'Yes') { throw 'Windows AD DS prerequisite installation did not finish' }
+    }
+    Import-Module ADDSDeployment
+    $parameters = @{ DomainName = $target.domain; ReplicationSourceDC = $source; Credential = $credential; SafeModeAdministratorPassword = $dsrm; InstallDns = $true }
+    Assert-Isolation (Local-Observation)
+    Test-ADDSDomainControllerInstallation @parameters | Out-Null
+    Install-ADDSDomainController @parameters -NoRebootOnCompletion -Force | Out-Null
+    Save-Result @{ applied = $true }
+} catch {
+    Write-Error 'Windows recovery did not complete the guarded operation. Review the local Windows recovery and directory event logs.' -ErrorAction Continue
+    exit 1
+}
