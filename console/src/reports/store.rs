@@ -2,6 +2,7 @@ use super::{
     Ledger, Res,
     schedule::{Archive, ArchiveMeta, ScheduleFile, archive_id_ok},
 };
+use crate::operation_lock::OperationLock;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -19,15 +20,6 @@ pub(super) struct Store {
     root: PathBuf,
     owner: u32,
     group: Option<u32>,
-}
-
-pub(super) struct WriteLock(File);
-
-impl Drop for WriteLock {
-    fn drop(&mut self) {
-        // A process fork can briefly inherit this descriptor. Release the writer explicitly.
-        let _ = self.0.unlock();
-    }
 }
 
 impl Store {
@@ -79,7 +71,7 @@ impl Store {
         }
     }
 
-    pub(super) fn lock(&self) -> Res<WriteLock> {
+    pub(super) fn lock(&self) -> Res<OperationLock> {
         #[cfg(not(test))]
         if self.group.is_none() {
             return Err("Reporting requires the installed console group.".into());
@@ -103,9 +95,7 @@ impl Store {
         {
             return Err("Reporting lock has invalid ownership, access or type.".into());
         }
-        lock.try_lock()
-            .map_err(|_| "Another reporting write is active. Try again.")?;
-        let lock = WriteLock(lock);
+        let lock = OperationLock::acquire(lock, "Another reporting write is active. Try again.")?;
         self.folder(&self.archives_dir(), true)?;
         self.remove_interrupted_writes(&self.root)?;
         self.remove_interrupted_writes(&self.archives_dir())?;

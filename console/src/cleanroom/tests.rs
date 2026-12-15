@@ -195,9 +195,13 @@ fn cleanroom_interruption_resumes_only_the_persisted_owned_copy() -> Res<()> {
     assert_eq!(interrupted.unwrap_err(), "Interrupted before fsync");
     assert_eq!(backend.imported, ["300"]);
     assert!(backend.booted.is_empty());
+    // A concurrently spawned helper may still have this file open before exec.
+    let inherited = guard.inherited_descriptor();
     drop(guard);
     let reopened = Store::fixture(base);
     let _guard = reopened.lock()?;
+    drop(inherited);
+    assert!(reopened.lock().is_err());
     let mut checkpoint = reopened.read(PLAN)?.expect("persisted intent");
     assert_eq!(checkpoint.rows[0].state, StepState::Intent);
     assert_eq!(

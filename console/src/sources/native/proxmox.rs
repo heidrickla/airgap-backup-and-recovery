@@ -485,37 +485,23 @@ fn receiver_options(extra: &[String]) -> Res<(Option<&str>, Option<&str>, bool)>
     }
 }
 
-struct OperationLock(fs::File);
+use crate::operation_lock::OperationLock;
 
-impl OperationLock {
-    fn acquire(path: &Path, busy: &str) -> Res<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
+fn operation_lock(path: &Path, busy: &str) -> Res<OperationLock> {
+    use std::os::unix::fs::OpenOptionsExt;
 
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| "Cannot open the Proxmox operation lock")?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Err("The Proxmox operation lock must be a regular file".into());
-        }
-        file.try_lock().map_err(|error| match error {
-            fs::TryLockError::WouldBlock => busy,
-            fs::TryLockError::Error(_) => "Cannot lock the Proxmox operation file",
-        })?;
-        Ok(Self(file))
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "Cannot open the Proxmox operation lock")?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("The Proxmox operation lock must be a regular file".into());
     }
-}
-
-impl Drop for OperationLock {
-    fn drop(&mut self) {
-        // A child between fork and exec can keep the open file description alive.
-        // Unlock when the operation ends, even if that child still holds a copy.
-        let _ = self.0.unlock();
-    }
+    OperationLock::acquire(file, busy)
 }
 
 pub(super) fn receive(
@@ -656,7 +642,7 @@ mod tests {
     fn replica_lock_releases_when_a_child_still_holds_a_copy() -> super::Res<()> {
         let spool = crate::testdir::TempDir::new("proxmox-site-lock");
         let first = super::replica::site_lock(&spool)?;
-        let inherited = first.0.try_clone().unwrap();
+        let inherited = first.inherited_descriptor();
         assert!(matches!(
             super::replica::site_lock(&spool),
             Err(message) if message == "The Proxmox node is running another replica operation"
@@ -677,7 +663,7 @@ mod tests {
         std::os::unix::fs::symlink(&other, path).unwrap();
         assert!(super::replica::site_lock(&spool).is_err());
         assert_eq!(std::fs::read(&other).unwrap(), b"intact");
-        assert!(super::OperationLock::acquire(std::path::Path::new("/dev/null"), "busy").is_err());
+        assert!(super::operation_lock(std::path::Path::new("/dev/null"), "busy").is_err());
     }
 
     #[test]

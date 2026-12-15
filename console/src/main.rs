@@ -37,6 +37,7 @@ mod native_point;
 mod oci_restore;
 #[path = "../../shared/openstack_volume.rs"]
 mod openstack_volume;
+mod operation_lock;
 mod parse;
 mod paths;
 mod portable;

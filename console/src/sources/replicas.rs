@@ -11,12 +11,23 @@ use super::{
     *,
 };
 use crate::native_point::{Lineage, Point};
+use crate::operation_lock::OperationLock;
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 pub(crate) mod cleanroom;
 
 fn state_file() -> String {
     format!("{STATE_DIR}/replicas.json")
+}
+
+fn operation_lock() -> Res<OperationLock> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(STATE_DIR).join("replicas.lock"))
+        .map_err(|_| "Cannot open the replica plan lock")?;
+    OperationLock::acquire(lock, "Another replica or cleanroom operation is active")
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -325,14 +336,7 @@ impl Task {
 
     pub fn execute(&self, id: &str, log: &mut Log) -> Res<String> {
         self.validate()?;
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(PathBuf::from(STATE_DIR).join("replicas.lock"))
-            .map_err(|_| "Cannot open the replica plan lock")?;
-        lock.try_lock()
-            .map_err(|_| "Another replica action is running")?;
+        let _lock = operation_lock()?;
         let mut plans = read_plans()?;
         let catalog = load(Path::new(CATALOG))?;
         let profiles = connections(&catalog)?;

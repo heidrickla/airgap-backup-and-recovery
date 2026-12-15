@@ -1,5 +1,5 @@
 use super::{Record, Res};
-use crate::{paths, sys, validate::id_ok};
+use crate::{operation_lock::OperationLock, paths, sys, validate::id_ok};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
@@ -43,7 +43,7 @@ impl Store {
         }
     }
 
-    pub(super) fn lock(&self) -> Res<File> {
+    pub(super) fn lock(&self) -> Res<OperationLock> {
         if !self.verify()? {
             match fs::DirBuilder::new().mode(0o750).create(&self.base) {
                 Ok(()) => {
@@ -72,9 +72,7 @@ impl Store {
             .open(self.base.join("lock"))
             .map_err(|_| "Cannot open the cleanroom operation lock")?;
         self.check_file(&lock)?;
-        lock.try_lock()
-            .map_err(|_| "Another cleanroom operation is running")?;
-        Ok(lock)
+        OperationLock::acquire(lock, "Another cleanroom operation is running")
     }
 
     fn record_path(&self, id: &str) -> Res<PathBuf> {

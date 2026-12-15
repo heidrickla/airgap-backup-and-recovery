@@ -66,7 +66,7 @@ impl OwnedCopy {
 }
 
 pub(crate) struct Access<'a> {
-    _lock: fs::File,
+    _lock: OperationLock,
     catalog: Catalog,
     profiles: Profiles,
     plans: BTreeMap<String, Plan>,
@@ -75,14 +75,7 @@ pub(crate) struct Access<'a> {
 
 impl<'a> Access<'a> {
     pub(crate) fn open(log: &'a mut Log) -> Res<Self> {
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(PathBuf::from(STATE_DIR).join("replicas.lock"))
-            .map_err(|_| "Cannot access the replica operation lock")?;
-        lock.try_lock()
-            .map_err(|_| "Another replica or cleanroom operation is active")?;
+        let lock = operation_lock()?;
         let plans = read_plans()?;
         let catalog = load(Path::new(CATALOG))?;
         let profiles = connections(&catalog)?;

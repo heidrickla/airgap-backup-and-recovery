@@ -1069,7 +1069,7 @@ fn piped<T>(
 }
 
 pub(super) fn lock(spool: &Path, guest: &Guest<'_>) -> Res<super::OperationLock> {
-    super::OperationLock::acquire(
+    super::operation_lock(
         &spool.join(format!(".{}-{}.lock", guest.kind.name(), guest.id)),
         "This Proxmox guest already has a native backup in progress",
     )
@@ -1465,13 +1465,13 @@ mod tests {
         let second = Guest { id: "311", ..first };
         let taken = lock(&spool, &first)?;
         // Model a child holding the same open file description between fork and exec.
-        let inherited = taken.0.try_clone().unwrap();
+        let inherited = taken.inherited_descriptor();
         assert!(lock(&spool, &first).is_err());
         let _other = lock(&spool, &second)?;
         drop(taken);
         let retaken = lock(&spool, &first)?;
         assert_eq!(
-            retaken.0.metadata().unwrap().ino(),
+            retaken.inherited_descriptor().metadata().unwrap().ino(),
             inherited.metadata().unwrap().ino()
         );
         drop(inherited);

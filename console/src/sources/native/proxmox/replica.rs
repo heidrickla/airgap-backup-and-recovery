@@ -206,7 +206,7 @@ fn bridge_available(node: &str, bridge: &str) -> Res<()> {
 }
 
 pub(super) fn site_lock(spool: &Path) -> Res<OperationLock> {
-    OperationLock::acquire(
+    operation_lock(
         &spool.join(".replication.lock"),
         "The Proxmox node is running another replica operation",
     )
