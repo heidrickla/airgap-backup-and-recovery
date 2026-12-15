@@ -153,10 +153,14 @@ struct ClaimTemplate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 enum AccessMode {
-    ReadWriteOnce,
-    ReadOnlyMany,
-    ReadWriteMany,
-    ReadWriteOncePod,
+    #[serde(rename = "ReadWriteOnce")]
+    SingleNodeWriter,
+    #[serde(rename = "ReadOnlyMany")]
+    MultiNodeReaders,
+    #[serde(rename = "ReadWriteMany")]
+    MultiNodeWriters,
+    #[serde(rename = "ReadWriteOncePod")]
+    SinglePodWriter,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
