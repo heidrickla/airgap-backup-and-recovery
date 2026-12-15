@@ -4,6 +4,7 @@ mod http;
 mod rhoso;
 #[cfg(test)]
 mod tests;
+mod virtuozzo;
 
 use crate::{
     openstack_volume::{self, Driver, Source, uuid},
@@ -32,7 +33,8 @@ pub(crate) fn run(op: &str, registration: &str, point: Option<&str>) -> Res<()> 
     match (op, point, source.driver) {
         ("backup", None, _) => {}
         ("restore" | "status", Some(point), Driver::Virtuozzo) if uuid(point) => {}
-        ("restore" | "status", Some(_), Driver::RhosoRbd) if local_point.is_some() => {}
+        ("restore" | "status", Some(_), Driver::RhosoRbd | Driver::VirtuozzoNative)
+            if local_point.is_some() => {}
         _ => {
             return Err(
                 "Use backup without a point, or restore/status with an exact recovery point."
@@ -75,6 +77,15 @@ pub(crate) fn run(op: &str, registration: &str, point: Option<&str>) -> Res<()> 
             _ => unreachable!(),
         },
         Driver::RhosoRbd => rhoso::run(
+            &client,
+            registration,
+            &source,
+            op,
+            local_point,
+            &label,
+            &wait,
+        )?,
+        Driver::VirtuozzoNative => virtuozzo::run(
             &client,
             registration,
             &source,

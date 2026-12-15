@@ -53,13 +53,48 @@ Restore uploads authenticated bytes from the chosen Airgap point into a private 
 
 ## Virtuozzo Infrastructure 7.3 and later
 
-Enable Virtuozzo's managed volume backup service. Airgap requests and checks a Cinder backup for the registered volume, then restores an available backup into a new detached volume using the registered storage policy. The provider keeps the data and manages the storage backend. The action receipt reports the backup UUID or the new volume UUID and the provider-reported state. An `available` backup receipt carries provider evidence only. [Virtuozzo 7.3 managed backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_self_service_guide/managing-backups.html) · [Virtuozzo backup restore API](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_4_compute_api_reference/restoring-backups.html)
+Use the `virtuozzo` driver for the cloud's managed volume backup service. Airgap requests and checks a Cinder backup for the registered volume, then restores an available backup into a new detached volume using the registered storage policy. The provider keeps the data and manages the storage backend. The action receipt reports the backup UUID or the new volume UUID and the provider-reported state. An `available` backup receipt carries provider evidence only. [Virtuozzo 7.3 managed backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_self_service_guide/managing-backups.html) · [Virtuozzo 7.3 backup restore API](https://www.virtuozzo.com/infrastructure-docs/7.3/api-guide-compute-restoring-backups/)
 
-The Veeam integration advertises Virtuozzo changed block tracking. The reviewed vendor documents describe managed backup chains and do not publish a third-party changed-extent endpoint. This adapter uses the public Cinder workflow. Set `incremental` to `true` only when the Virtuozzo cluster has licensed and enabled incremental backup. Airgap requests incremental capture when it sees an available backup for the exact volume in the same project; it requests a full backup when it cannot find such a base. The provider reports the actual mode when exposed by its API. Provider backup chain health, storage availability and retention determine recoverability. Manually created Virtuozzo backups require provider retention management. [Veeam Virtuozzo feature overview](https://helpcenter.veeam.com/docs/vdp/features/vbr-support-for-virtuozzo-infrastructure-system.html) · [Virtuozzo 7.3 manual backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_admins_guide/creating-and-deleting-backups-manually.html)
+Set `incremental` to `true` when the Virtuozzo cluster has licensed and enabled managed incremental backup. Airgap requests incremental capture when it sees an available backup for the exact volume in the same project. It requests a full backup when it cannot find such a base. The provider reports the actual mode when exposed by its API. Provider backup chain health, storage availability and retention determine recoverability. Manually created Virtuozzo backups require provider retention management. [Virtuozzo 7.3 manual backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_admins_guide/creating-and-deleting-backups-manually.html)
+
+### Native Virtuozzo changed block tracking
+
+Use `virtuozzo-native` for an Airgap-encrypted backup of an active single-volume VM. This driver calls the Virtuozzo Infrastructure Nova 2.53 export extension and verifies support through its live export-status action. The request and response shapes were checked against Nova 17.1.24 in Virtuozzo's published Infrastructure 7.3.1-70 release. The Nova service and Glance must appear in the registered Keystone project catalog. [Virtuozzo Infrastructure release repository](https://repo.virtuozzo.com/hci/releases/hci-7.3.1-70/x86_64/os/) · [Virtuozzo Nova operations used by Veeam](https://helpcenter.veeam.com/docs/vbr/userguide/vtz_permissions.html) · [Virtuozzo CBT behavior](https://helpcenter.veeam.com/docs/vbr/userguide/vtz_changed_block_tracking.html)
+
+```json
+{
+  "openstack_volumes": {
+    "vhi-native-data": {
+      "label": "Virtuozzo data with CBT",
+      "driver": "virtuozzo-native",
+      "project": "fedcba9876543210fedcba9876543210",
+      "volume": "bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb",
+      "keystone": "https://compute.vhi.example:5000",
+      "cinder": "https://compute.vhi.example:8776",
+      "glance": "https://compute.vhi.example:9292",
+      "credential": "OS_VHI_DATA",
+      "restore_type": "default",
+      "native": {
+        "nova": "https://compute.vhi.example:8774",
+        "server": "eeeeeeee-1111-2222-3333-eeeeeeeeeeee",
+        "ssh_alias": "airgap-vhi-backup",
+        "backup_hosts": ["192.0.2.90", "192.0.2.91"],
+        "exclusive_checkpoints": true
+      }
+    }
+  }
+}
+```
+
+Configure the SSH alias and its host-key trust for the root engine process. The SSH host needs access to the private VM backups network and must allow TCP forwarding to the registered compute IPs on ports 49300–65535. The engine sends only the exact IP and port attested by Nova. SSH encrypts the connection from Airgap to the SSH host. The final NBD hop uses the private Virtuozzo backup network. Place the SSH host in that network or configure its transport encryption. [Virtuozzo VM backup network](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_admins_guide/traffic-types.html)
+
+Virtuozzo can remove all older per-VM checkpoints when it finishes a successful backup. Set `exclusive_checkpoints` only for a VM dedicated to this Airgap registration. Airgap requires one Cinder attachment, refuses existing exports or unrecognized checkpoints, and checks Nova's VM, snapshot, disk and endpoint before and after reading. It switches to a full read of the same frozen export when there is no retained base or the NBD connection cannot prove the exact checkpoint bitmap. If the provider creates a checkpoint, Airgap retains it only after verifying the sealed local recovery point. A stopped VM or unavailable export extension prevents native capture. The managed Cinder driver can be used independently for volumes outside this native workflow. [QEMU NBD bitmap protocol](https://www.qemu.org/docs/master/interop/nbd.html)
+
+Native restore uses the encrypted Airgap point, creates a private raw Glance image, and allocates a new detached Cinder volume in the registered project and storage type. Airgap reads back a new Cinder snapshot as a private Glance QCOW2 image, checks its transport hash, and compares the logical disk's SHA-256 with the stored disk. The engine needs `qemu-img` and `qemu-nbd` and sufficient filesystem space for private readback staging in its temporary directory. The staging file is removed when the operation exits. The provider's Glance image size limit applies to the upload. [Virtuozzo snapshot to image API](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_compute_api_reference/performing-actions-on-volumes.html) · [Virtuozzo image formats and limits](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_admins_guide/uploading-images.html)
 
 ## Run and verify
 
-In the Console, open Operations, choose OpenStack and select the registered volume. For Red Hat OpenStack, choose a recovery point listed for that volume. For Virtuozzo, enter the provider backup UUID from the backup action log or provider UI. Restore requires typing the registration ID. Check the action log for the outcome and resource IDs.
+In the Console, open Operations, choose OpenStack and select the registered volume. For Red Hat OpenStack and native Virtuozzo, choose an Airgap recovery point listed for that volume. For managed Virtuozzo, enter the backup UUID from the backup action log or provider UI. Restore requires typing the registration ID. Check the action log for the outcome and resource IDs.
 
 ```sh
 airgap-engine openstack-volume backup rhoso-data
@@ -69,6 +104,10 @@ airgap-engine openstack-volume restore rhoso-data <airgap-snapshot>
 airgap-engine openstack-volume backup vhi-data
 airgap-engine openstack-volume status vhi-data <cinder-backup-uuid>
 airgap-engine openstack-volume restore vhi-data <cinder-backup-uuid>
+
+airgap-engine openstack-volume backup vhi-native-data
+airgap-engine openstack-volume status vhi-native-data <airgap-snapshot>
+airgap-engine openstack-volume restore vhi-native-data <airgap-snapshot>
 ```
 
 If an operation loses its acknowledgment after a provider write or times out, first check the logged resource UUID or look up the timestamped Airgap operation name in the registered project. Provider writes are submitted once per action. Airgap retains the reported IDs in the action log for inspection.

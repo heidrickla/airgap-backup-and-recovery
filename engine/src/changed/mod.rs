@@ -4,6 +4,8 @@ pub(super) mod cephfs;
 pub mod local;
 mod lvm;
 pub mod native;
+pub(crate) mod native_nbd;
+mod nbd;
 pub(crate) use lvm::online;
 mod qemu;
 mod rbd;

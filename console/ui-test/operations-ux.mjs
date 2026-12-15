@@ -199,7 +199,10 @@ export async function testOperationsUx({evaluate,check,expect,s,sleep,posted}) {
         $("op-search").value="restore an openstack volume";
         $("op-search").dispatchEvent(new Event("input",{bubbles:true}));
         document.querySelector('[data-operation="openstack-restore"]').click();
-        const native=$("op-openstack-point").selectedOptions.length===1;
+        $("op-openstack-source").value="vhi-native";
+        $("op-openstack-source").dispatchEvent(new Event("change",{bubbles:true}));
+        const native=$("op-openstack-point").selectedOptions.length===1
+          && $("op-openstack-point").value.endsWith("fedcba9876543210fedcba9876543210fedcba98");
         $("op-openstack-source").value="vhi";
         $("op-openstack-source").dispatchEvent(new Event("change",{bubbles:true}));
         $("op-openstack-point").value="wrong id";

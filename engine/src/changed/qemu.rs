@@ -1,12 +1,13 @@
 //! A frozen standalone qcow2 disk. One QEMU read lock covers bitmap lookup and all guest reads.
 //! The caller supplies the checkpoint-specific name only for a proven base and continuous tracking.
 
+use super::nbd::{dirty_ranges, negotiate, read_data};
 use crate::exec;
 use crate::store::crypto::{random, to_hex};
 use crate::util::Res;
 use serde_json::Value;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
@@ -97,7 +98,7 @@ impl Image {
             std::process::id(),
             source.as_raw_fd()
         );
-        let (server, mut stream) = Server::open(&opts, bitmap).map_err(io_error)?;
+        let (server, mut stream) = Server::open(&opts, bitmap, None).map_err(io_error)?;
         let raw = exec::run_once(
             Command::new("qemu-img").args(["info", "--output=json", "--image-opts", &opts]),
             None,
@@ -161,7 +162,7 @@ impl Image {
     }
 }
 
-struct Server {
+pub(super) struct Server {
     child: Child,
 }
 
@@ -174,7 +175,11 @@ impl Drop for SocketDir {
 }
 
 impl Server {
-    fn open(opts: &str, bitmap: Option<&str>) -> io::Result<(Self, UnixStream)> {
+    pub(super) fn open(
+        opts: &str,
+        bitmap: Option<&str>,
+        name: Option<&str>,
+    ) -> io::Result<(Self, UnixStream)> {
         let dir = std::env::temp_dir().join(format!("ag-{}", to_hex(&random::<8>())));
         let socket = dir.join("nbd");
         let mut cmd = Command::new("qemu-nbd");
@@ -182,6 +187,9 @@ impl Server {
             .arg(&socket);
         if let Some(name) = bitmap {
             cmd.arg("--bitmap").arg(name);
+        }
+        if let Some(name) = name {
+            cmd.arg("--export-name").arg(name);
         }
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let _dir = SocketDir(dir);
@@ -240,142 +248,10 @@ impl Drop for Server {
     }
 }
 
-// Fixed newstyle NBD with structured replies. A single outstanding request needs one cookie.
-// https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md
-fn bytes<const N: usize>(s: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut b = [0; N];
-    s.read_exact(&mut b)?;
-    Ok(b)
-}
-
-fn require(valid: bool) -> io::Result<()> {
-    if valid {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected qemu-nbd reply",
-        ))
-    }
-}
-
-fn option(s: &mut impl Write, kind: u32, data: &[u8]) -> io::Result<()> {
-    s.write_all(b"IHAVEOPT")?;
-    s.write_all(&kind.to_be_bytes())?;
-    s.write_all(&(data.len() as u32).to_be_bytes())?;
-    s.write_all(data)
-}
-
-fn reply(s: &mut impl Read, kind: u32, expected: u32, len: usize) -> io::Result<()> {
-    require(
-        u64::from_be_bytes(bytes(s)?) == 0x0003_e889_0455_65a9
-            && u32::from_be_bytes(bytes(s)?) == kind
-            && u32::from_be_bytes(bytes(s)?) == expected
-            && u32::from_be_bytes(bytes(s)?) as usize == len,
-    )
-}
-
-fn negotiate(s: &mut UnixStream, size: u64, bitmap: Option<&str>) -> io::Result<Option<u32>> {
-    require(&bytes::<16>(s)? == b"NBDMAGICIHAVEOPT" && u16::from_be_bytes(bytes(s)?) & 3 == 3)?;
-    s.write_all(&3u32.to_be_bytes())?; // fixed newstyle, no zero padding
-    option(s, 8, &[])?; // structured replies
-    reply(s, 8, 1, 0)?;
-    let mut id = None;
-    if let Some(name) = bitmap {
-        let query = format!("qemu:dirty-bitmap:{name}");
-        let mut data = vec![0, 0, 0, 0, 0, 0, 0, 1]; // default export, one context
-        data.extend_from_slice(&(query.len() as u32).to_be_bytes());
-        data.extend_from_slice(query.as_bytes());
-        option(s, 10, &data)?;
-        reply(s, 10, 4, 4 + query.len())?;
-        id = Some(u32::from_be_bytes(bytes(s)?));
-        let mut echoed = vec![0; query.len()];
-        s.read_exact(&mut echoed)?;
-        require(echoed == query.as_bytes())?;
-        reply(s, 10, 1, 0)?;
-    }
-    option(s, 1, &[])?;
-    require(u64::from_be_bytes(bytes(s)?) == size)?;
-    let flags = u16::from_be_bytes(bytes(s)?);
-    require(flags & 0x83 == 0x83)?; // has flags, read-only, don't fragment
-    Ok(id)
-}
-
-fn request(
-    s: &mut (impl Read + Write),
-    command: u16,
-    flags: u16,
-    offset: u64,
-    len: u32,
-) -> io::Result<(u16, u32)> {
-    s.write_all(&0x2560_9513u32.to_be_bytes())?;
-    s.write_all(&flags.to_be_bytes())?;
-    s.write_all(&command.to_be_bytes())?;
-    s.write_all(&offset.to_be_bytes())?; // cookie
-    s.write_all(&offset.to_be_bytes())?;
-    s.write_all(&len.to_be_bytes())?;
-    require(u32::from_be_bytes(bytes(s)?) == 0x668e_33ef && u16::from_be_bytes(bytes(s)?) == 1)?;
-    let kind = u16::from_be_bytes(bytes(s)?);
-    require(u64::from_be_bytes(bytes(s)?) == offset)?;
-    Ok((kind, u32::from_be_bytes(bytes(s)?)))
-}
-
-fn read_data(s: &mut UnixStream, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    let (kind, len) = request(s, 0, 4, offset, buf.len() as u32)?;
-    require(matches!(kind, 1 | 2) && len >= 8 && u64::from_be_bytes(bytes(s)?) == offset)?;
-    match kind {
-        1 if len as usize == 8 + buf.len() => s.read_exact(buf),
-        2 if len == 12 && u32::from_be_bytes(bytes(s)?) as usize == buf.len() => {
-            buf.fill(0);
-            Ok(())
-        }
-        _ => Err(io::Error::other("invalid QEMU guest read")),
-    }
-}
-
-fn dirty_ranges(s: &mut UnixStream, id: u32, size: u64) -> io::Result<Vec<(u64, u64)>> {
-    let mut ranges = Vec::new();
-    let mut pos = 0;
-    while pos < size {
-        let count = (size - pos).min(1 << 30) as u32;
-        let (kind, len) = request(s, 7, 0, pos, count)?;
-        require(kind == 5 && (12..=4 + (8 << 20)).contains(&len) && (len - 4).is_multiple_of(8))?;
-        let mut payload = vec![0; len as usize];
-        s.read_exact(&mut payload)?;
-        pos = append_extents(&payload, id, pos, size, &mut ranges)?;
-    }
-    Ok(ranges)
-}
-
-fn append_extents(
-    mut raw: &[u8],
-    id: u32,
-    mut pos: u64,
-    size: u64,
-    ranges: &mut Vec<(u64, u64)>,
-) -> io::Result<u64> {
-    require(u32::from_be_bytes(bytes(&mut raw)?) == id && !raw.is_empty())?;
-    while !raw.is_empty() {
-        let len = u32::from_be_bytes(bytes(&mut raw)?) as u64;
-        let flags = u32::from_be_bytes(bytes(&mut raw)?);
-        require(len > 0 && len <= size - pos && flags <= 1)?;
-        if flags == 1 {
-            if let Some((start, prior)) = ranges.last_mut()
-                && *start + *prior == pos
-            {
-                *prior += len;
-            } else {
-                ranges.push((pos, len));
-            }
-        }
-        pos += len;
-    }
-    Ok(pos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changed::nbd::append_extents;
     use crate::testdir::TempDir;
     use serde_json::json;
 

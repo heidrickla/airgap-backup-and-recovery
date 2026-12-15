@@ -45,7 +45,9 @@ export function withInfrastructure(overview) {
     openstack:[
       {id:"rhoso",label:"RHOSO volume",provider:"Red Hat OpenStack",managed:false,
         points:["20261117-013008_openstack-0123456789abcdef0123456789abcdef01234567"]},
-      {id:"vhi",label:"Virtuozzo volume",provider:"Virtuozzo Infrastructure",managed:true,points:[]}
+      {id:"vhi",label:"Virtuozzo volume",provider:"Virtuozzo Infrastructure",managed:true,points:[]},
+      {id:"vhi-native",label:"Virtuozzo CBT volume",provider:"Virtuozzo Infrastructure CBT",managed:false,
+        points:["20261117-013008_openstack-fedcba9876543210fedcba9876543210fedcba98"]}
     ]};
   d.maintenance=[
     {task:{op:"run-job",job:"airgap-engine-backup"},group:"Jobs",label:"Back up configured VMs",detail:"Start the backup service. Follow completion in its job history."},

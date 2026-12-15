@@ -23,35 +23,53 @@ pub(super) fn run(
             let (id, size) = snapshot(api, source, &source.volume, label, wait)?;
             changed::native::capture_openstack(source, registration, &id, size)
         }
-        ("status" | "restore", Some(point)) => {
-            let _pin = util::gc_lock(true)?;
-            let repo = store::open_default()?;
-            let snapshot = repo.load_snapshot(point)?;
-            if snapshot.meta["source_kind"] != "openstack-rbd"
-                || snapshot.meta["openstack"] != source.lineage(registration)
-                || snapshot.vm != source.slot(registration)
-            {
-                return Err(
-                    "This recovery point belongs to a different Cinder volume or project.".into(),
-                );
-            }
-            let disk = snapshot
-                .file("disk.raw")
-                .ok_or("Recovery point has no disk image.")?;
-            if op == "status" {
-                return Ok(
-                    json!({"snapshot":point,"cinder_snapshot":snapshot.meta["cinder_snapshot"],
-                    "read_bytes":snapshot.meta["read_bytes"],"reused_bytes":snapshot.meta["reused_bytes"],"disk_bytes":disk.size}),
-                );
-            }
-            let mut stream = VerifiedDisk::new(&repo, disk)?;
-            restore(api, source, label, point, &mut stream, wait)
-        }
+        ("status" | "restore", Some(point)) => local_point(
+            api,
+            (source, registration),
+            point,
+            (op == "restore").then_some(label),
+            wait,
+        ),
         _ => Err("Invalid RHOSO volume request.".into()),
     }
 }
 
-fn snapshot(
+pub(super) fn local_point(
+    api: &Client<'_>,
+    (source, registration): (&Source, &str),
+    point: &str,
+    restore_label: Option<&str>,
+    wait: &Wait,
+) -> Res<Value> {
+    let _pin = util::gc_lock(true)?;
+    let repo = store::open_default()?;
+    let snapshot = repo.load_snapshot(point)?;
+    let kind = match source.driver {
+        crate::openstack_volume::Driver::RhosoRbd => "openstack-rbd",
+        crate::openstack_volume::Driver::VirtuozzoNative => changed::native_nbd::KIND,
+        _ => return Err("This registration keeps its backup in Cinder.".into()),
+    };
+    if snapshot.meta["source_kind"] != kind
+        || snapshot.meta["openstack"] != source.lineage(registration)
+        || snapshot.vm != source.slot(registration)
+    {
+        return Err("This recovery point belongs to a different Cinder volume or project.".into());
+    }
+    let disk = snapshot
+        .file("disk.raw")
+        .ok_or("Recovery point has no disk image.")?;
+    if let Some(label) = restore_label {
+        let mut stream = VerifiedDisk::new(&repo, disk)?;
+        return restore(api, source, label, point, &mut stream, wait);
+    }
+    Ok(
+        json!({"snapshot":point,"cinder_snapshot":snapshot.meta["cinder_snapshot"],
+        "checkpoint":snapshot.meta["checkpoint"],"read_bytes":snapshot.meta["read_bytes"],
+        "reused_bytes":snapshot.meta["reused_bytes"],"disk_bytes":disk.size}),
+    )
+}
+
+pub(super) fn snapshot(
     api: &impl Api,
     source: &Source,
     volume_id: &str,
@@ -124,6 +142,9 @@ impl Images for Client<'_> {
     }
 
     fn readback(&self, volume: &str, label: &str, size: u64, wait: &Wait) -> Res<(String, String)> {
+        if self.source().driver == crate::openstack_volume::Driver::VirtuozzoNative {
+            return super::virtuozzo::readback(self, volume, label, size, wait);
+        }
         let (id, actual) = snapshot(
             self,
             self.source(),

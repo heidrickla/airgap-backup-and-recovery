@@ -18,6 +18,12 @@ pub(super) fn source(driver: Driver) -> Source {
         value["glance"] = json!("https://images.example.test");
         value["rbd"] = json!({"pool":"vms","cluster":NEW,"pool_id":9,"image_id":"abcd0123"});
     }
+    if driver == Driver::VirtuozzoNative {
+        value["driver"] = json!("virtuozzo-native");
+        value["glance"] = json!("https://images.example.test");
+        value["native"] = json!({"nova":"https://nova.example.test","server":NEW,
+            "ssh_alias":"vhi-backup","backup_hosts":["192.0.2.17"],"exclusive_checkpoints":true});
+    }
     let source: Source = serde_json::from_value(value).unwrap();
     source.validate("test").unwrap();
     source

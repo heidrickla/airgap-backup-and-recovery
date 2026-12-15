@@ -306,6 +306,7 @@ pub fn menu(inv: &Inventory) -> Value {
                 let provider = match source.driver {
                     Driver::RhosoRbd => "Red Hat OpenStack",
                     Driver::Virtuozzo => "Virtuozzo Infrastructure",
+                    Driver::VirtuozzoNative => "Virtuozzo Infrastructure CBT",
                 };
                 json!({"id":id,"label":source.label.as_ref().unwrap_or(id),
                     "provider":provider,"managed":source.driver == Driver::Virtuozzo,"points":points})
@@ -470,7 +471,7 @@ impl Task {
         let mut args = vec!["openstack-volume".into(), operation.into(), source.into()];
         if let Some(point) = point {
             match registered.driver {
-                Driver::RhosoRbd => {
+                Driver::RhosoRbd | Driver::VirtuozzoNative => {
                     snapshot_ok(point, inv)?;
                     if !split_snapshot(point)
                         .is_some_and(|(_, slot)| slot == registered.slot(source))

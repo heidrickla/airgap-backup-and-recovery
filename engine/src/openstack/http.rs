@@ -94,6 +94,16 @@ fn verify_scope(source: &Source, body: &Value) -> Res<()> {
     {
         return Err("Keystone did not advertise the registered Glance endpoint.".into());
     }
+    if let Some(native) = &source.native {
+        let nova = format!("{}/v2.1", native.nova);
+        if !catalog_contains(
+            body,
+            &["compute"],
+            &[format!("{nova}/{}", source.project), nova],
+        ) {
+            return Err("Keystone did not advertise the registered Nova endpoint.".into());
+        }
+    }
     Ok(())
 }
 
@@ -169,16 +179,24 @@ impl<'a> Client<'a> {
         Ok(token)
     }
 
-    fn json(&self, method: &str, endpoint: &str, body: Option<&Value>, cinder: bool) -> Res<Value> {
+    fn json(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+        version: Option<&str>,
+    ) -> Res<Value> {
         let allowed = if method == "GET" {
             &[200][..]
+        } else if version == Some("compute 2.53") {
+            &[200, 202][..]
         } else {
             &[201, 202][..]
         };
-        let operation = if cinder {
-            "Cinder request"
-        } else {
-            "Glance request"
+        let operation = match version {
+            Some("compute 2.53") => "Nova request",
+            Some(_) => "Cinder request",
+            None => "Glance request",
         };
         let body = body
             .map(serde_json::to_vec)
@@ -187,8 +205,8 @@ impl<'a> Client<'a> {
         let send = |token: &str| match (method, body.as_deref()) {
             ("GET", None) => {
                 let mut request = self.agent.get(endpoint).header("x-auth-token", token);
-                if cinder {
-                    request = request.header("openstack-api-version", "volume 3.18");
+                if let Some(version) = version {
+                    request = request.header("openstack-api-version", version);
                 }
                 request.call()
             }
@@ -198,8 +216,8 @@ impl<'a> Client<'a> {
                     .post(endpoint)
                     .header("x-auth-token", token)
                     .header("content-type", "application/json");
-                if cinder {
-                    request = request.header("openstack-api-version", "volume 3.18");
+                if let Some(version) = version {
+                    request = request.header("openstack-api-version", version);
                 }
                 request.send(data)
             }
@@ -222,7 +240,29 @@ impl<'a> Client<'a> {
             .glance
             .as_deref()
             .ok_or("Glance is not registered.")?;
-        self.json(method, &format!("{origin}/v2/{path}"), body, false)
+        self.json(method, &format!("{origin}/v2/{path}"), body, None)
+    }
+
+    pub(super) fn nova(&self, body: Option<&Value>) -> Res<Value> {
+        let native = self
+            .source
+            .native
+            .as_ref()
+            .ok_or("Nova is not registered.")?;
+        let endpoint = format!(
+            "{}/v2.1/{}/servers/{}",
+            native.nova, self.source.project, native.server
+        );
+        self.json(
+            if body.is_some() { "POST" } else { "GET" },
+            &if body.is_some() {
+                format!("{endpoint}/action")
+            } else {
+                endpoint
+            },
+            body,
+            Some("compute 2.53"),
+        )
     }
 
     pub(super) fn upload_image(&self, image: &str, mut file: impl Read, size: u64) -> Res<()> {
@@ -244,6 +284,24 @@ impl<'a> Client<'a> {
         )
         .map(|_| ())
     }
+
+    pub(super) fn download_image(&self, image: &str) -> Res<Body> {
+        let origin = self
+            .source
+            .glance
+            .as_deref()
+            .ok_or("Glance is not registered.")?;
+        let url = format!("{origin}/v2/images/{image}/file");
+        checked(
+            self.agent
+                .get(&url)
+                .header("x-auth-token", self.token(false)?)
+                .call(),
+            &[200],
+            "Glance readback download",
+        )
+        .map(Response::into_body)
+    }
 }
 
 impl Api for Client<'_> {
@@ -252,7 +310,7 @@ impl Api for Client<'_> {
             method,
             &format!("{}/v3/{}/{path}", self.source.cinder, self.source.project),
             body,
-            true,
+            Some("volume 3.18"),
         )
     }
 }
