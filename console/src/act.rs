@@ -647,6 +647,7 @@ fn execute(
         }
         Action::ApplicationRecovery { task } => task.execute(id, log, res),
         Action::Protection { task } => task.execute(&req.id, log),
+        Action::ReportSchedule { task } => task.execute(id, &req.requested_by),
         Action::Destination { task } => task.execute(id, res),
         Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),
         Action::StorageChange { change } => change.execute(),

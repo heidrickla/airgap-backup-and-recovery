@@ -6,6 +6,7 @@ mod auth;
 mod directory;
 mod portable;
 mod protection;
+mod reporting;
 mod tls;
 
 use crate::paths::*;
@@ -55,6 +56,8 @@ pub const SCRIPT: &str = concat!(
     include_str!("../../assets/repo-setup.js"),
     "\n",
     include_str!("../../assets/portable.js"),
+    "\n",
+    include_str!("../../assets/reports.js"),
     "\n",
     include_str!("../../assets/workspace.js")
 );
@@ -155,15 +158,15 @@ pub fn print_overview() -> ExitCode {
     }
 }
 
-/// The alerts the page shows now, and the keys of actions a later success resolved, for the
-/// alert mail in `inventory`.
-pub fn current_alerts() -> Result<(Vec<crate::model::Alert>, Vec<String>), String> {
+/// The same collected facts feed inventory alerts and durable reports.
+pub(crate) fn inventory_view(
+    record_reports: bool,
+) -> Result<(api::Gathered, Vec<crate::reports::Change>), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let g = rt.block_on(api::gather());
-    Ok((g.alerts, g.resolved))
+    Ok(rt.block_on(api::gather_inventory(record_reports)))
 }
 
 pub fn main() -> ExitCode {
@@ -236,7 +239,9 @@ async fn serve(cfg: Config) -> Result<(), String> {
                         "\n",
                         include_str!("../../assets/portable.css"),
                         "\n",
-                        include_str!("../../assets/application-recovery.css")
+                        include_str!("../../assets/application-recovery.css"),
+                        "\n",
+                        include_str!("../../assets/reports.css")
                     ),
                 )
             }),
@@ -247,6 +252,7 @@ async fn serve(cfg: Config) -> Result<(), String> {
         .route("/auth/logout", get(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/status", get(api::status))
+        .merge(reporting::router())
         .route(
             "/api/jobs/membership-preview",
             post(api::membership_preview),

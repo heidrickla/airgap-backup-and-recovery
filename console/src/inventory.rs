@@ -49,8 +49,22 @@ pub fn main(args: &[String]) -> ExitCode {
     crate::reconcile::pass(now());
     // The alerts come from the inventory just written, or the last one if this run failed (its
     // age then becomes an alert of its own).
-    let mailed = crate::serve::current_alerts()
-        .and_then(|(alerts, resolved)| alertmail::pass(alerts, &resolved, &opts, now()));
+    let record = !opts.test_alert && opts.state == ALERT_STATE;
+    let mailed = crate::serve::inventory_view(record).and_then(|(mut g, audit)| {
+        let captured = record
+            && match crate::reports::collect(&g, audit) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("reports: {e}");
+                    false
+                }
+            };
+        let mailed = alertmail::pass(std::mem::take(&mut g.alerts), &g.resolved, &opts, now());
+        if captured && let Err(e) = crate::reports::archive_due(g.t) {
+            eprintln!("reports: {e}");
+        }
+        mailed
+    });
     match mailed {
         Ok(m) => println!("alert mail: {m}"),
         Err(e) => {

@@ -440,6 +440,15 @@ pub(crate) fn test_delivery() -> Result<String, String> {
     test_delivery_with(alert_recipient(), send_mail)
 }
 
+/// A report notice contains a sign-in instruction. The report stays in the protected console.
+pub(crate) fn report_notice() -> Result<(), String> {
+    let to = alert_recipient().map_err(|_| "Report notice recipient is unavailable.")?;
+    let body = "A recurring Airgap report was archived. Sign in to Airgap Console and open Reports, then Recurring reports to view the archive.\n";
+    send_mail_with_limit(&to, "Airgap Console recurring report is ready", body, true)
+        .map(|_| ())
+        .map_err(|_| "The mail relay did not confirm the report notice.".into())
+}
+
 fn test_delivery_with(
     recipient: Result<String, String>,
     send: impl FnOnce(&str, &str, &str) -> Result<String, String>,
@@ -459,6 +468,15 @@ fn test_delivery_with(
 /// send_mail.py with a cleared environment holding only PATH, the locale and the relay's
 /// GMAIL_ADDRESS, GMAIL_APP_PASSWORD and MAIL_FROM_ADDR; the body on stdin.
 fn send_mail(to: &str, subject: &str, body: &str) -> Result<String, String> {
+    send_mail_with_limit(to, subject, body, false)
+}
+
+fn send_mail_with_limit(
+    to: &str,
+    subject: &str,
+    body: &str,
+    report_notice: bool,
+) -> Result<String, String> {
     let get = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
     let (Some(addr), Some(pw)) = (get("GMAIL_ADDRESS"), get("GMAIL_APP_PASSWORD")) else {
         return Err(
@@ -466,7 +484,13 @@ fn send_mail(to: &str, subject: &str, body: &str) -> Result<String, String> {
                 .into(),
         );
     };
-    let mut c = sys::cmd("python3")?;
+    let mut c = if report_notice {
+        let mut command = sys::cmd("timeout")?;
+        command.args(["--kill-after=3s", "15s", "python3"]);
+        command
+    } else {
+        sys::cmd("python3")?
+    };
     c.env_clear()
         .env(
             "PATH",

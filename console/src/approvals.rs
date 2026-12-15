@@ -90,6 +90,7 @@ fn category(action: &Action) -> Option<Category> {
         | Action::Protection {
             task: Job::Remove { .. } | Job::Toggle { .. } | Job::Save { .. },
         }
+        | Action::ReportSchedule { .. }
         | Action::InventoryRemove { .. }
         | Action::EngineRollup { .. }
         | Action::Workstation {

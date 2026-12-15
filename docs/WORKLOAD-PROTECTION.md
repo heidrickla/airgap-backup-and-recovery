@@ -93,3 +93,5 @@ The name labels an absent mapping. Available controllers match on identity. To r
 Manual declarations label workload coverage for known identities. Use a forest report for forest completeness and forest-wide policy. Veeam Backup & Replication 13.2 discovers forest inventory via LDAPS and checks job settings for application-aware processing, frequency, and retention. Veeam ONE’s Protected Computers report measures restore-point age. [Veeam forest SLA operation](https://helpcenter.veeam.com/docs/vbr/userguide/ad_forest_sla_hiw.html), [Veeam ONE Protected Computers](https://helpcenter.veeam.com/docs/one/userguide/protected_computers.html).
 
 The monitoring endpoint `/api/status` includes workload and forest coverage counts and source availability under `protection.workload_coverage`. Sign in to the console for workload identities, policy details, and points.
+
+Use [Reports](REPORTS.md) to review daily protection outcomes, observed forest and workload changes, or archive a recurring report.

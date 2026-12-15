@@ -1,0 +1,381 @@
+use super::*;
+use crate::{
+    engine, model,
+    serve::api::{Gathered, UnitInfo},
+};
+use serde_json::{Value, json};
+use std::os::unix::fs::symlink;
+
+const NOW: i64 = 1_800_000_000;
+const PRIVATE: &str = "private-value-that-must-not-reach-report";
+
+fn gathered(t: i64) -> Gathered {
+    let began = t - 30;
+    let mut inv = model::Inventory {
+        generated: t,
+        ..Default::default()
+    };
+    inv.b2.bucket = Some(PRIVATE.into());
+    inv.b2.listed_at = Some(t - DAY * 2);
+    inv.b2.total_bytes = 1024;
+    inv.errors = vec![PRIVATE.into()];
+    inv.runs = vec![model::JobRuns {
+        job: "backup".into(),
+        source: "history".into(),
+        runs: vec![
+            model::Run {
+                started: began,
+                duration_s: Some(10),
+                result: "success".into(),
+                exit: PRIVATE.into(),
+            },
+            model::Run {
+                started: t - 10,
+                result: "running".into(),
+                ..Default::default()
+            },
+            model::Run {
+                started: t + 10,
+                result: "success".into(),
+                ..Default::default()
+            },
+        ],
+    }];
+    let units = vec![UnitInfo {
+        job: "backup".into(),
+        description: "Nightly backup".into(),
+        started: Some(began),
+        exited: Some(began + 10),
+        result: "success".into(),
+        ..Default::default()
+    }];
+    let ev = engine::EngineView {
+        points: vec![engine::PointView {
+            snapshot: "exact-point".into(),
+            vm: "Web-host".into(),
+            run: "engine-once".into(),
+            read_bytes: Some(6_000),
+            ..Default::default()
+        }],
+        runs: vec![engine::RunView {
+            run: "engine-once".into(),
+            started: Some(began),
+            seconds: Some(4.0),
+            ok: Some(true),
+            stored_bytes: Some(1_100),
+            logical_bytes: Some(500_000),
+            vms: vec![engine::RunVm {
+                vm: "Web-host".into(),
+                ok: Some(true),
+                error: Some(PRIVATE.into()),
+                snapshot: Some("exact-point".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        store: Some(engine::StoreView {
+            path: PRIVATE.into(),
+            bytes: Some(1_100),
+            bytes_at: Some(t),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Gathered {
+        t,
+        inv,
+        units,
+        ev,
+        engine_units: vec![],
+        extra_backup_units: vec![],
+        infrastructure: json!({"sources":[{"id":"vmware","label":"Estate","instance":PRIVATE,
+            "current":true,"platform":"vcenter","connection":PRIVATE,
+            "objects":[{"id":"vm","identity":PRIVATE,"name":"Web-host"}]}]}),
+        job_view: json!({"jobs":[{"id":"backup","name":"Nightly backup","kind":"managed","running":false,
+            "members":[{"name":"Web-host","connection":PRIVATE}],
+            "timer":{"enabled":true,"active":true,"next":"tomorrow","calendar":["daily"]},
+            "last":{"run_id":"batch-once","scheduled":true,"started":began,"time":began+5,
+                "ok":true,"results":[{"member":{"name":"Web-host","identity":PRIVATE},"state":"done","error":PRIVATE}]}}]}),
+        destinations: json!({"network":{"current":"primary","targets":[{"id":"primary","path":PRIVATE,"kind":"local","available":true}],
+            "capacity":{"pack_bytes":10,"volumes":[{"id":"primary","label":PRIVATE,"role":"primary","available":true,
+                "free_bytes":20,"total_bytes":2000,"reserve_bytes":15}]}},
+            "profiles":[{"id":"archive-p","name":"Archive","provider":"azure","account":PRIVATE,"prefix":PRIVATE,"last_copy":{"time":t-1,"ok":true}}]}),
+        workload_protection: json!({
+            "repository_available":true,
+            "rows":[{"name":"Web-host","source":"vmware","object":"vm","platform":"vcenter","source_label":"Estate",
+                "status":"current","retained_points":4,"retention_met":true,
+                "policy":{"max_age_hours":24,"retention_days":7},
+                "latest":{"id":"exact-point","time":t-1,"boot_check":"pass"},
+                "jobs":[{"name":"Nightly backup","automatic_active":true}],"credential":PRIVATE}],
+            "forests":[{"id":"lab","dns_name":"lab.example","backup_compliance":"backup_gap","observed_at":t-1,
+                "inventory_complete":true,"total":1,"mapped":1,"compliant":0,
+                "domains":[{"dns_name":"lab.example","controllers":[{"guid":PRIVATE,"name":"dc.lab.example",
+                    "mapped":true,"status":"overdue","latest":{"time":t-1,"boot_check":"fail"},"retention_met":false}]}]}]
+        }),
+        assets: vec![],
+        actions: vec![],
+        archive_actions: vec![],
+        alerts: vec![],
+        resolved: vec![],
+        b2: Default::default(),
+        retention: crate::recovery::retention(&crate::recovery::Scripts {
+            vm: "",
+            vcenter: "",
+            ca: "",
+        }),
+    }
+}
+
+fn settled(t: i64) -> ActResult {
+    ActResult {
+        id: "20261215T010000-abcdef".into(),
+        kind: "protection".into(),
+        requested_by: "admin@example.com".into(),
+        started: t - 20,
+        finished: Some(t - 10),
+        state: "failed".into(),
+        message: PRIVATE.into(),
+        summary: PRIVATE.into(),
+        ..Default::default()
+    }
+}
+
+fn observe(ledger: &mut Ledger, g: &Gathered, actions: Vec<ActResult>) {
+    let mut limits = ledger.limits_reached.clone();
+    ledger.record(source::project(g, console_audit(&actions)), &mut limits);
+    ledger.limits_reached = limits;
+}
+
+fn report(ledger: &Ledger, filter: Value, t: i64) -> Value {
+    let filter: Filter = serde_json::from_value(filter).unwrap();
+    filter.validate().unwrap();
+    serde_json::to_value(Report::build(ledger, filter, t)).unwrap()
+}
+
+fn table<'a>(report: &'a Value, key: &str) -> &'a Value {
+    report["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key)
+        .unwrap()
+}
+
+#[test]
+fn collected_history_keeps_native_evidence_and_drops_private_payloads() {
+    let mut ledger = Ledger::default();
+    let mut first = gathered(NOW);
+    observe(&mut ledger, &first, vec![settled(NOW)]);
+    assert_eq!(ledger.sessions.len(), 3);
+    assert_eq!(ledger.changes.len(), 1);
+    assert_eq!(ledger.coverage.len(), 1);
+    let engine = ledger
+        .sessions
+        .values()
+        .find(|run| run.source == "engine")
+        .unwrap();
+    assert_eq!(engine.read, Some(6_000));
+    assert_eq!(engine.stored, Some(1_100));
+    assert_eq!(engine.outcome, Outcome::Succeeded);
+    assert!(
+        ledger
+            .latest
+            .repos
+            .iter()
+            .any(|row| row.write_pack == Some(10))
+    );
+    let encoded = serde_json::to_string(&ledger).unwrap();
+    assert!(!encoded.contains(PRIVATE));
+    assert!(encoded.contains("admin@example.com"));
+    assert!(encoded.contains("Nightly backup"));
+
+    // A repeated pass sees the same run and a waning point cache, while observing a new workload state.
+    first.t += 10;
+    first.ev.points.clear();
+    first.ev.runs[0].ok = None;
+    first.workload_protection["rows"][0]["status"] = json!("overdue");
+    observe(&mut ledger, &first, vec![settled(NOW)]);
+    assert_eq!(
+        ledger.sessions.len(),
+        4,
+        "The formerly future service event is now a valid historical observation."
+    );
+    let engine = ledger
+        .sessions
+        .values()
+        .find(|run| run.source == "engine")
+        .unwrap();
+    assert_eq!(engine.read, Some(6_000));
+    assert_eq!(engine.outcome, Outcome::Succeeded);
+    let change = ledger
+        .changes
+        .values()
+        .find(|row| row.class == "workload_protection")
+        .unwrap();
+    assert_eq!(change.previous.as_deref(), Some("current"));
+    assert_eq!(change.current.as_deref(), Some("overdue"));
+    assert_eq!(
+        ledger.latest.workloads[0].boot_check.as_deref(),
+        Some("pass")
+    );
+
+    let detail = json!({"kind":"coverage","detail":ledger.latest.workloads[0].id});
+    let drilldown = report(&ledger, detail, first.t);
+    assert_eq!(table(&drilldown, "posture_history")["total"], 1);
+    assert_eq!(
+        table(&drilldown, "point_evidence")["rows"][0]["cells"][2],
+        "pass"
+    );
+    let ad = report(
+        &ledger,
+        json!({"kind":"forests","detail":ledger.latest.forests[0].id}),
+        first.t,
+    );
+    assert_eq!(
+        table(&ad, "controllers")["rows"][0]["cells"][0],
+        "dc.lab.example"
+    );
+    assert_eq!(table(&ad, "controllers")["rows"][0]["cells"][7], "fail");
+
+    // A missed source cannot silently clear the confirmed baseline.
+    first.t += DAY;
+    first.workload_protection["source_error"] = json!(PRIVATE);
+    first.workload_protection["rows"] = json!([]);
+    observe(&mut ledger, &first, vec![]);
+    assert_eq!(
+        ledger
+            .changes
+            .values()
+            .filter(|row| row.class == "workload_protection")
+            .count(),
+        1
+    );
+    assert!(!ledger.coverage.last_key_value().unwrap().1.evidence);
+
+    // Older evidence ages out. A clock jump backward cannot rewrite the current observation.
+    let newer = first.t + (DAYS + 1) * DAY;
+    first.t = newer;
+    observe(&mut ledger, &first, vec![]);
+    assert!(ledger.sessions.is_empty());
+    assert!(ledger.changes.is_empty());
+    observe(&mut ledger, &gathered(NOW), vec![]);
+    assert_eq!(ledger.latest.at, newer);
+}
+
+#[test]
+fn jobs_filter_known_metrics_and_capacity_history_keep_separate_observations() {
+    let mut ledger = Ledger::default();
+    for index in 0..9 {
+        let t = NOW - (8 - index) * DAY;
+        let mut source = gathered(t);
+        source.destinations["network"]["capacity"]["volumes"][0]["free_bytes"] =
+            json!(400 - index * 10);
+        // The fixture builds unique journal run IDs. Engine runs are repeated state by design.
+        observe(&mut ledger, &source, vec![]);
+    }
+    let jobs = report(
+        &ledger,
+        json!({"kind":"jobs","basis":"engine","days":30}),
+        NOW,
+    );
+    let row = &table(&jobs, "job_metrics")["rows"][0]["cells"];
+    assert_eq!(row[1], "engine");
+    assert_eq!(row[2], 1);
+    assert_eq!(row[6], 100.0);
+    assert_eq!(row[7], 4.0);
+    assert_eq!(row[10], 1500.0);
+    let no_match = report(
+        &ledger,
+        json!({"kind":"jobs","basis":"engine","q":"none matches"}),
+        NOW,
+    );
+    assert_eq!(table(&no_match, "sessions")["total"], 0);
+    let repositories = report(&ledger, json!({"kind":"repositories","days":30}), NOW);
+    let row = &table(&repositories, "repository_capacity")["rows"][0]["cells"];
+    assert_eq!(row[8], 305);
+    assert_eq!(row[9], 80);
+    assert_eq!(row[10], 10.0);
+    assert_eq!(row[11], 31);
+    let coverage = report(&ledger, json!({"kind":"coverage","days":7}), NOW);
+    assert_eq!(table(&coverage, "coverage_trend")["total"], 7);
+    assert_eq!(
+        table(&coverage, "coverage_trend")["rows"][0]["cells"][7],
+        100.0
+    );
+}
+
+#[test]
+fn archive_and_history_respect_file_ownership_permissions_and_paths() {
+    let tmp = crate::testdir::TempDir::new("report-store");
+    let root = tmp.join("reports");
+    let store = store::Store::test(&root);
+    assert_eq!(store.ledger().unwrap().first, 0);
+    let lock = store.lock().unwrap();
+    assert!(store.lock().is_err());
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &gathered(NOW), vec![]);
+    store.save_ledger(&ledger).unwrap();
+    drop(lock);
+    assert_eq!(store.ledger().unwrap().first, NOW);
+    assert!(store.archive("../../etc/passwd").is_err());
+    let file = root.join("history.json");
+    let other = tmp.join("original.json");
+    std::fs::rename(&file, &other).unwrap();
+    symlink(&other, &file).unwrap();
+    assert!(store.ledger().is_err());
+    let symlink_root = tmp.join("alternate-report-root");
+    symlink(&root, &symlink_root).unwrap();
+    assert!(store::Store::test(&symlink_root).lock().is_err());
+}
+
+#[test]
+fn ui_fixture() {
+    let Some(path) = std::env::var_os("AIRGAP_REPORTING_UI") else {
+        return;
+    };
+    let mut ledger = Ledger::default();
+    for day in (0..12).rev() {
+        let t = NOW - day * DAY;
+        let mut source = gathered(t);
+        source.destinations["network"]["capacity"]["volumes"][0]["free_bytes"] =
+            json!(400 - (11 - day) * 10);
+        source.ev.runs[0].run = format!("engine-at-{t}");
+        source.ev.points[0].run = source.ev.runs[0].run.clone();
+        source.workload_protection["rows"][0]["name"] = json!("Web-host <img src=x>");
+        source.workload_protection["rows"][0]["status"] = json!("overdue");
+        for n in 0..6 {
+            source.inv.runs[0].runs.push(model::Run {
+                started: t - (n + 1) * 50,
+                duration_s: Some(14),
+                result: if n % 5 == 0 { "exit-code" } else { "success" }.into(),
+                exit: String::new(),
+            });
+        }
+        observe(&mut ledger, &source, vec![settled(t)]);
+    }
+    let workload_id = &ledger.latest.workloads[0].id;
+    let repository_id = &ledger.latest.repos[0].id;
+    let forest_id = &ledger.latest.forests[0].id;
+    let session_id = ledger
+        .sessions
+        .values()
+        .find(|row| row.source == "engine" && row.began == NOW - 30)
+        .unwrap()
+        .id
+        .clone();
+    let docs = json!({
+        "now": NOW,
+        "overview": report(&ledger, json!({}), NOW),
+        "jobs": report(&ledger, json!({"kind":"jobs"}), NOW),
+        "jobs_engine": report(&ledger, json!({"kind":"jobs","basis":"engine","days":90}), NOW),
+        "jobs_detail": report(&ledger, json!({"kind":"jobs","detail":session_id}), NOW),
+        "coverage": report(&ledger, json!({"kind":"coverage"}), NOW),
+        "coverage_detail": report(&ledger, json!({"kind":"coverage","detail":workload_id}), NOW),
+        "repositories": report(&ledger, json!({"kind":"repositories"}), NOW),
+        "repositories_detail": report(&ledger, json!({"kind":"repositories","detail":repository_id}), NOW),
+        "forests": report(&ledger, json!({"kind":"forests"}), NOW),
+        "forests_detail": report(&ledger, json!({"kind":"forests","detail":forest_id}), NOW),
+        "changes": report(&ledger, json!({"kind":"changes"}), NOW),
+    });
+    std::fs::write(path, serde_json::to_vec(&docs).unwrap()).unwrap();
+}

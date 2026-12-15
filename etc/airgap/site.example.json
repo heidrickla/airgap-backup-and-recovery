@@ -30,6 +30,9 @@
   },
   "console": {
     "alert_to": "user@example.com",
+    "reports": {
+      "email_notifications": false
+    },
     "url": "https://backups.example.com/",
     "ha_host": "root@192.0.2.30",
     "callbacks": {

@@ -91,6 +91,9 @@ pub enum Action {
     Protection {
         task: crate::jobs::Task,
     },
+    ReportSchedule {
+        task: crate::reports::ScheduleTask,
+    },
     StorageChange {
         change: crate::sources::storage::Change,
     },
@@ -411,6 +414,7 @@ impl Action {
             Action::ArchiveRecovery { .. } => "archive-recovery",
             Action::Destination { .. } => "destination",
             Action::Protection { .. } => "protection",
+            Action::ReportSchedule { .. } => "report-schedule",
             Action::StorageChange { .. } => "storage-change",
             Action::StorageAdd { .. } => "storage-add",
             Action::NativeRecovery { .. } => "native-recovery",
@@ -491,6 +495,7 @@ impl Action {
             Action::ArchiveRecovery { stage, task } => task.summary(stage),
             Action::Destination { task } => task.summary(),
             Action::Protection { task } => task.summary(),
+            Action::ReportSchedule { task } => task.summary().into(),
             Action::StorageChange { change } => change.summary(),
             Action::StorageAdd { target } => format!("add storage volume {}", target.name),
             Action::Replica { task, .. } => task.summary(),
@@ -873,6 +878,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
         Action::Protection { task } => task.validate(),
+        Action::ReportSchedule { task } => task.validate(),
         Action::StorageChange { change } => change.validate(),
         Action::StorageAdd { target } => target.validate(),
         Action::Replica { task, .. } => task.validate(),

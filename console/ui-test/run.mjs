@@ -32,6 +32,7 @@ import { applicationFixtureDownload, testApplicationRecovery } from "./applicati
 import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
 import { configurePortable, testPortable, portableRequest } from "./portable.mjs";
 import { repositoryFixture, testRepositorySetup } from "./repo-setup.mjs";
+import { reportingFixture, testReports } from "./reports.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -47,13 +48,14 @@ let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
 const repoFixture = repositoryFixture();
 const cleanrooms = cleanroomFixture();
+const reportFixture = reportingFixture(process.env.AIRGAP_REPORTING_UI);
 const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
 const scripts = ["app.js", "guest-files.js", "application-recovery.js", "directory-recovery.js", "cleanroom.js",
   "layout.js", "inventory.js", "operations.js", "jobs.js", "job-rules.js", "storage.js", "menus.js",
-  "metrics.js", "archive.js", "dashboard.js", "repo-setup.js", "portable.js", "workspace.js"];
+  "metrics.js", "archive.js", "dashboard.js", "repo-setup.js", "portable.js", "reports.js","workspace.js"];
 const optional = new Set(["directory-recovery.js", "cleanroom.js"]);
 const script = scripts.filter(name=>!optional.has(name) || fs.existsSync(path.join(assets,name))).map(read).join("\n");
 const CSP =
@@ -68,7 +70,7 @@ const server = http.createServer((req, res) => {
   };
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
   if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
-  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css")+"\n"+read("reports.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname.startsWith("/api/portable/")) return portableRequest(req, res, url, send);
   if (url.pathname === "/api/approvals") {
@@ -77,6 +79,7 @@ const server = http.createServer((req, res) => {
   }
   if (url.pathname === "/api/cleanrooms") return send(200, "application/json", JSON.stringify(cleanrooms.list()));
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  if (reportFixture?.route(url,send)) return;
   const applicationFixture = process.env.AIRGAP_APPLICATION_UI;
   if (applicationFixture && url.pathname === "/api/download/" + applicationFixtureDownload) {
     return send(200, "application/vnd.sqlite3", fs.readFileSync(applicationFixture.replace(/\.json$/, ".sqlite")));
@@ -100,6 +103,8 @@ const server = http.createServer((req, res) => {
       if (cleanroomAction) return send(200,"application/json",JSON.stringify({id:cleanroomAction,summary:"Cleanroom fixture action"}));
       const repositoryAction = repoFixture.action(action);
       if (repositoryAction) return send(200,"application/json",JSON.stringify({id:repositoryAction,summary:"Repository fixture action"}));
+      const reportAction = reportFixture?.action(action);
+      if (reportAction) return send(200,"application/json",JSON.stringify({id:reportAction,summary:"Reporting fixture action"}));
       const id = action.kind === "inventory-probe" ? PROBE_ACTION :
         action.kind === "archive-recovery" ? STAGE_ACTION : "20261117T020000-aaaaaa";
       const approval_required=action.kind==="destination" && action.task.op==="capacity";
@@ -111,6 +116,8 @@ const server = http.createServer((req, res) => {
   if (repositoryResult) return send(200,"application/json",JSON.stringify(repositoryResult));
   const cleanroomResult = url.pathname.startsWith("/api/actions/") && cleanrooms.result(url.pathname.split("/")[3]);
   if (cleanroomResult) return send(200,"application/json",JSON.stringify(cleanroomResult));
+  const reportResult = url.pathname.startsWith("/api/actions/") && reportFixture?.result(url.pathname.split("/")[3]);
+  if (reportResult) return send(200,"application/json",JSON.stringify(reportResult));
   if(url.pathname==="/api/actions/20261117T020000-aaaaaa") return send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",state:"ok",message:"Imported"}));
   if (url.pathname===`/api/actions/${STAGE_ACTION}`) {
     const op=posted.findLast(a=>a.kind==="archive-recovery").task.op;
@@ -938,6 +945,7 @@ async function main() {
   await testWorkspaceAccess(controls);
   await testPortable(controls);
   await testRepositorySetup(controls,serve,repoFixture);
+  await testReports(controls,reportFixture);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;

@@ -50,6 +50,8 @@ struct SiteConsole {
     #[serde(skip_serializing_if = "Option::is_none")]
     alert_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reports: Option<crate::reports::ReportSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ha_host: Option<String>,

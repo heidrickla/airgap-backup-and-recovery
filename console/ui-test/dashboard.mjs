@@ -221,7 +221,7 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
     }
   });
 
-  await check("all ten destinations remain reachable by mouse or keyboard from 320 to 1400 pixels",async()=>{
+  await check("all eleven destinations remain reachable by mouse or keyboard from 320 to 1400 pixels",async()=>{
     try {
       for(const width of [320,360,390,610,900,992,993,1088,1089,1130,1375,1376,1400]){
         await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
@@ -239,7 +239,7 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
           return {clipped,current:nav.querySelector('[aria-current="page"]')?.dataset.view,
             count:links.length,overflow:nav.scrollWidth>nav.clientWidth+1,focus:document.activeElement.id};
         });
-        expect(status.count===10 && !status.overflow && !status.clipped.length && status.current==="inventory" &&
+        expect(status.count===11 && !status.overflow && !status.clipped.length && status.current==="inventory" &&
           (!small || status.focus==="nav-inventory"),JSON.stringify({width,status}));
         if(width===390){
           await key("Escape");

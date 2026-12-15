@@ -475,6 +475,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <a id="nav-storage" data-view="storage" href="#/storage"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg>Storage</a>
     <a id="nav-backblaze" data-view="backblaze" href="#/backblaze"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18H6a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 8a5 5 0 0 1 0 10h-1M12 12v9m-3-3 3 3 3-3"/></svg>B2 archive</a>
     <a id="nav-operations" data-view="operations" href="#/operations"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4m4 0h10M7 4h4v4H7zM3 18h4m4 0h10M7 16h4v4H7zM3 12h10m4 0h4m-8-2h4v4h-4z"/></svg>Operations</a>
+    <a id="nav-reports" data-view="reports" href="#/reports">Reports</a>
     <a id="nav-configuration" data-view="configuration" href="#/configuration">Configuration</a>
   </nav>
   <button type="button" class="pill" id="status" title="Review alerts"><span class="live"></span>Loading</button>
@@ -756,6 +757,89 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 </section>
 <section id="v-storage" class="infra" aria-label="Storage and archives" hidden><div id="storage-root"></div></section>
 <section id="v-jobs" class="infra" aria-label="Backup jobs" hidden><div id="jobs-root"></div></section>
+<section id="v-reports" class="infra" aria-labelledby="reports-heading" hidden>
+  <div class="infra-top reports-top">
+    <h1 id="reports-heading">Reports</h1>
+    <div class="report-switch" role="group" aria-label="Reporting workspace">
+      <button type="button" class="g" id="reports-explore" data-report-mode="live" aria-pressed="true">Explore reports</button>
+      <button type="button" class="g" id="reports-recurring" data-report-mode="recurring" aria-pressed="false">Recurring reports</button>
+    </div>
+  </div>
+  <div id="report-explorer">
+    <search>
+      <form id="report-filter" class="report-filter" method="get" action="/api/reports/preview" aria-label="Report filters">
+        <label>Report <select id="report-kind" name="kind">
+          <option value="overview">Backup operations overview</option>
+          <option value="jobs">Job performance</option>
+          <option value="coverage">Workload protection</option>
+          <option value="repositories">Repository capacity</option>
+          <option value="forests">Forest protection</option>
+          <option value="changes">Changes and audit</option>
+        </select></label>
+        <label>Period <select id="report-days" name="days">
+          <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
+          <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
+        </select></label>
+        <label>Outcome <select id="report-state" name="state">
+          <option value="all">All outcomes</option><option value="attention">Needs attention</option>
+          <option value="succeeded">Successful or current</option><option value="unknown">Unknown evidence</option>
+        </select></label>
+        <label id="report-basis-label" hidden>Job evidence <select id="report-basis" name="basis" disabled>
+          <option value="all">All sources</option><option value="protection_job">Protection jobs</option>
+          <option value="service">Systemd services</option><option value="engine">Engine backups</option>
+          <option value="engine_offsite">Engine offsite copy</option>
+        </select></label>
+        <label>Search <input id="report-search" type="search" name="q" maxlength="128" autocomplete="off"></label>
+        <button type="submit" class="g primary">Run report</button>
+      </form>
+    </search>
+  </div>
+  <div id="report-recurring-panel" hidden>
+    <div class="report-management-heading">
+      <div><h2>Schedules</h2><p id="report-schedule-policy"></p></div>
+      <button type="button" class="g primary" id="report-new-schedule">Schedule current report</button>
+    </div>
+    <div id="report-schedule-list"></div>
+    <section aria-labelledby="report-archive-heading">
+      <div class="report-management-heading">
+        <div><h2 id="report-archive-heading">Generated reports</h2><p id="report-archive-policy"></p></div>
+        <label>Find a generated report <input type="search" id="report-archive-search" autocomplete="off"></label>
+      </div>
+      <div id="report-archive-list"></div>
+    </section>
+  </div>
+  <p id="report-status" class="report-status" role="status" aria-live="polite" tabindex="-1"></p>
+  <article id="report-document" aria-label="Selected report"></article>
+  <article id="report-print-sheet" aria-label="Printable report" hidden></article>
+  <dialog id="report-schedule-dialog" aria-labelledby="report-schedule-title">
+    <form id="report-schedule-form" method="post" action="/api/actions">
+      <h2 id="report-schedule-title">Schedule report</h2>
+      <p id="report-schedule-selection"></p>
+      <div class="report-schedule-fields">
+        <label>Schedule name <input id="report-schedule-name" name="name" required maxlength="96" autocomplete="off"></label>
+        <label>Report <select id="report-schedule-kind" name="kind"></select></label>
+        <label>Period <select id="report-schedule-days" name="days"></select></label>
+        <label>Outcome <select id="report-schedule-state" name="state"></select></label>
+        <label id="report-schedule-basis-label" hidden>Job evidence <select id="report-schedule-basis" name="basis" disabled></select></label>
+        <label class="report-check" id="report-schedule-detail-label" hidden><input id="report-schedule-detail" name="detail" type="checkbox"> Keep selected drilldown</label>
+        <label>Repeat <select id="report-schedule-repeat" name="recurrence">
+          <option value="daily">Daily</option><option value="monday">Monday</option><option value="tuesday">Tuesday</option>
+          <option value="wednesday">Wednesday</option><option value="thursday">Thursday</option>
+          <option value="friday">Friday</option><option value="saturday">Saturday</option><option value="sunday">Sunday</option>
+        </select></label>
+        <label>Time (UTC) <input id="report-schedule-time" name="time" type="time" value="08:00" required></label>
+        <label class="report-check"><input id="report-schedule-enabled" name="enabled" type="checkbox" checked> Schedule enabled</label>
+        <label class="report-check"><input id="report-schedule-notify" name="notify" type="checkbox" aria-describedby="report-notice-help"> Email the site alert recipient</label>
+        <p id="report-notice-help"></p>
+      </div>
+      <p id="report-schedule-status" class="report-status" role="status" aria-live="polite"></p>
+      <div class="report-actions">
+        <button type="submit" class="g primary" id="report-schedule-save">Save schedule</button>
+        <button type="button" class="g" id="report-schedule-cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+</section>
 <section id="v-configuration" class="infra" aria-labelledby="portable-heading" hidden>
   <div class="infra-top">
     <div><h1 id="portable-heading">Configuration</h1><p>Set up repository storage, review approvals and move settings between servers.</p></div>

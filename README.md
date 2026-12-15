@@ -64,6 +64,8 @@ Use the [workload catalog](docs/WORKLOAD-CATALOG.md) to choose between a native 
 
 [Operations](docs/INVENTORY.md#monitor-and-test) brings together maintenance, diagnostics and action history. Right-click an inventory row or use its menu button on a phone.
 
+[Reports](docs/REPORTS.md) tracks backup outcomes, workload protection, repository growth and operational changes. Filter the history or schedule recurring reports to the private Console archive.
+
 ## How Airgap compares
 
 Use [native backup and isolated recovery](docs/NATIVE.md) for additional vCenters, standalone ESXi, Proxmox VE and stopped Docker containers. [Hyper-V](docs/HYPERV.md) uses a Windows receiver. Other workloads can use [mapped services](docs/INVENTORY.md#site-connections).

@@ -45,6 +45,7 @@ mod ratio;
 mod reconcile;
 mod recovery;
 mod repo_setup;
+mod reports;
 #[path = "../../shared/repository.rs"]
 mod repository;
 mod serve;

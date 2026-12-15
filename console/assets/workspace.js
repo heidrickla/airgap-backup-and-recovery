@@ -43,7 +43,7 @@ function lendGuestFiles(on) {
   }
 }
 
-const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points", "configuration"];
+const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points", "configuration", "reports"];
 
 function currentRoute() {
   const [name,panel] = location.hash.replace(/^#\/?/, "").split("/");
@@ -57,12 +57,13 @@ function setView(v, panel="summary") {
   const previous = W.view;
   W.view = v;
   if (v === "configuration" && previous !== v) refreshApprovalQueue();
+  if (v === "reports" && previous !== v) activateReports();
   document.body.dataset.view = v;
   const home = v === "home";
   $("dashboard").hidden = !home;
   $("board-bar").hidden = !home;
   $("ws").hidden = v !== "protect" && v !== "restore";
-  for (const view of ["backblaze","points","inventory","jobs","storage","operations","configuration"]) {
+  for (const view of ["backblaze","points","inventory","jobs","storage","operations","configuration","reports"]) {
     $(`v-${view}`).hidden = v !== view;
   }
   const nav = $(`nav-${v}`);

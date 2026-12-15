@@ -40,7 +40,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-fn guard(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
+pub(super) fn guard(state: &Shared, headers: &HeaderMap) -> Result<String, Box<Response>> {
     user(state, headers).ok_or_else(|| Box::new(unauthorized()))
 }
 
@@ -712,10 +712,10 @@ pub struct Gathered {
     pub engine_units: Vec<UnitInfo>,
     pub extra_backup_units: Vec<UnitInfo>,
     pub ev: engine::EngineView,
-    infrastructure: Value,
-    job_view: Value,
-    destinations: Value,
-    workload_protection: Value,
+    pub(crate) infrastructure: Value,
+    pub(crate) job_view: Value,
+    pub(crate) destinations: Value,
+    pub(crate) workload_protection: Value,
     pub assets: Vec<Asset>,
     pub actions: Vec<ActResult>,
     pub archive_actions: Vec<ActResult>,
@@ -729,6 +729,16 @@ pub struct Gathered {
 }
 
 pub async fn gather() -> Gathered {
+    gather_inner(false).await.0
+}
+
+pub(super) async fn gather_inventory(
+    record_reports: bool,
+) -> (Gathered, Vec<crate::reports::Change>) {
+    gather_inner(record_reports).await
+}
+
+async fn gather_inner(record_reports: bool) -> (Gathered, Vec<crate::reports::Change>) {
     let network = tokio::task::spawn_blocking(crate::repository::choices);
     let inv = load_inventory().unwrap_or_default();
     let (units, engine_units, extra_backup_units) = units().await;
@@ -741,7 +751,13 @@ pub async fn gather() -> Gathered {
         .apply_capacity(network.as_ref().map_err(String::as_str));
     let mut assets = assets(&inv, &units, t, &out_of_scope());
     engine::merge_assets(&mut assets, &ev, t);
-    let (actions, archive_actions) = action_views(settled_actions().await, t);
+    let settled = settled_actions().await;
+    let audit = if record_reports {
+        crate::reports::console_audit(&settled)
+    } else {
+        vec![]
+    };
+    let (actions, archive_actions) = action_views(settled, t);
     let mut alerts = alerts(&inv, &units, &assets, t);
     alerts.extend(engine_unit_alerts(&inv, &engine_units));
     alerts.extend(engine::alerts(&ev, t));
@@ -762,25 +778,28 @@ pub async fn gather() -> Gathered {
     let workload_protection =
         crate::jobs::coverage::view(&infrastructure, &job_view, Some(&inv), t);
     alerts.extend(crate::jobs::coverage::forest_alerts(&workload_protection));
-    Gathered {
-        b2: crate::b2meta::load(crate::b2meta::B2_METRICS),
-        t,
-        inv,
-        units,
-        engine_units,
-        extra_backup_units,
-        ev,
-        infrastructure,
-        job_view,
-        destinations,
-        workload_protection,
-        assets,
-        actions,
-        archive_actions,
-        alerts,
-        resolved,
-        retention: crate::recovery::retention(&crate::recovery::INSTALLED),
-    }
+    (
+        Gathered {
+            b2: crate::b2meta::load(crate::b2meta::B2_METRICS),
+            t,
+            inv,
+            units,
+            engine_units,
+            extra_backup_units,
+            ev,
+            infrastructure,
+            job_view,
+            destinations,
+            workload_protection,
+            assets,
+            actions,
+            archive_actions,
+            alerts,
+            resolved,
+            retention: crate::recovery::retention(&crate::recovery::INSTALLED),
+        },
+        audit,
+    )
 }
 
 pub async fn overview(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -1306,7 +1325,7 @@ pub async fn download(
         .into_response()
 }
 
-async fn blocking_read<T: Send + 'static>(
+pub(super) async fn blocking_read<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(read)
