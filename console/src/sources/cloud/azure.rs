@@ -159,9 +159,10 @@ impl Cloud for Azure {
     }
 
     fn objects(&self, cli: &dyn Runner) -> Res<Vec<Object>> {
-        self.targets
-            .iter()
-            .map(|target| {
+        super::inventory(
+            &self.targets,
+            |target| self.object(target),
+            |target| {
                 let row = self.live(cli, target)?;
                 let mut object = self.object(target);
                 object.state = Some(
@@ -175,8 +176,8 @@ impl Cloud for Azure {
                     .into(),
                 );
                 Ok(object)
-            })
-            .collect()
+            },
+        )
     }
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {

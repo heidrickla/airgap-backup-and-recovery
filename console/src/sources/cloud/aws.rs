@@ -212,10 +212,11 @@ impl Cloud for Aws {
     }
 
     fn objects(&self, cli: &dyn Runner) -> Res<Vec<Object>> {
-        self.targets
-            .iter()
-            .map(|target| self.live(cli, target).map(|(object, _)| object))
-            .collect()
+        super::inventory(
+            &self.targets,
+            |target| target.object(&self.scope()),
+            |target| self.live(cli, target).map(|(object, _)| object),
+        )
     }
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {

@@ -205,6 +205,48 @@ unsafe"
 }
 
 #[test]
+fn unavailable_or_replaced_member_does_not_block_healthy_cloud_workloads() {
+    let mut input = serde_json::to_value(aws_config("rds_postgres")).unwrap();
+    let other = "db-BCDEFGHIJKLMNOPQRSTUVWXYZA";
+    input["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"rds_postgres", "name":"missing", "identity":other}));
+    let cfg = config(input);
+    let online = Cell::new(true);
+    let fake = Fake(|_: &str, args: &[&str]| -> Res<Value> {
+        match &args[11..13] {
+            ["sts", "get-caller-identity"] => {
+                Ok(json!({"Account":ACCOUNT,"Arn":format!("arn:aws:iam::{ACCOUNT}:role/Airgap")}))
+            }
+            ["rds", "describe-db-instances"] => {
+                let id = argument(args, "--filters").split_once("Values=").unwrap().1;
+                if !online.get() {
+                    return Err("provider offline".into());
+                }
+                Ok(json!({"DBInstances":[{
+                    "DBInstanceArn":format!("arn:aws:rds:us-east-1:{ACCOUNT}:db:{id}"),
+                    "DbiResourceId":DB_ID,"Engine":"postgres","EngineVersion":"18.1",
+                    "DBInstanceStatus":"available"
+                }]}))
+            }
+            _ => panic!("unexpected provider mutation"),
+        }
+    });
+    let scan = cfg.scan_with(&fake).unwrap();
+    assert_eq!(scan.objects.len(), 2);
+    let [ok, missing] = scan.objects.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(ok.state.as_deref(), Some("available"));
+    assert_eq!(missing.state.as_deref(), Some("unavailable"));
+    assert_eq!(missing.identity.as_deref(), Some(other));
+    assert!(cfg.backup_with(&fake, missing, "job-2").is_err());
+    online.set(false);
+    assert!(cfg.scan_with(&fake).is_err());
+}
+
+#[test]
 fn account_mismatch_and_untrusted_configuration_fail_closed() {
     let cfg = aws_config("rds_postgres");
     let fake = Fake(|_: &str, args: &[&str]| -> Res<Value> {

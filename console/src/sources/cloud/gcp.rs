@@ -127,15 +127,16 @@ impl Cloud for Gcp {
     }
 
     fn objects(&self, cli: &dyn Runner) -> Res<Vec<Object>> {
-        self.targets
-            .iter()
-            .map(|t| {
+        super::inventory(
+            &self.targets,
+            |t| self.object(t),
+            |t| {
                 let row = self.live(cli, t)?;
                 let mut object = self.object(t);
                 object.state = Some(required(&row, "status")?.into());
                 Ok(object)
-            })
-            .collect()
+            },
+        )
     }
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {

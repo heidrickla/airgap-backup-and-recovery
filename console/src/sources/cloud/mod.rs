@@ -314,6 +314,34 @@ where
     Err("The provider has not completed this operation. Retry with the same request.".into())
 }
 
+// Account scope must already be verified. A member lookup can fail without
+// preventing other, independently verified members from being backed up.
+fn inventory<T>(
+    enrolled: &[T],
+    binding: impl Fn(&T) -> Object,
+    inspect: impl Fn(&T) -> Res<Object>,
+) -> Res<Vec<Object>> {
+    let mut verified = false;
+    let mut members = Vec::with_capacity(enrolled.len());
+    for target in enrolled {
+        match inspect(target) {
+            Ok(member) => {
+                verified = true;
+                members.push(member);
+            }
+            Err(_) => {
+                let mut member = binding(target);
+                member.state = Some("unavailable".into());
+                members.push(member);
+            }
+        }
+    }
+    if !verified {
+        return Err("No enrolled cloud workload could be verified. Check identity, provider health and access.".into());
+    }
+    Ok(members)
+}
+
 fn object(scope: &str, key: &str, kind: &str, name: &str, identity: &str) -> Object {
     Object {
         id: format!("cloud:{}", &hash(&[scope, key])[..32]),
