@@ -1,6 +1,7 @@
 //! Native workload protection uses a provisioned provider and the encrypted engine store.
 mod docker;
 pub(super) mod hyperv;
+mod managed;
 pub(super) mod proxmox;
 pub(super) mod vmware;
 mod wire;
@@ -23,11 +24,17 @@ pub(super) struct Settings {
     vmware: Option<vmware::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) hyperv: Option<hyperv::Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cloud: Option<cloud::Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) export: Option<export::Config>,
 }
 
 impl Settings {
     pub(super) fn check(&self, platform: Platform) -> Res<()> {
         if self.hyperv.is_some() != (platform == Platform::Hyperv)
+            || self.cloud.is_some() != (platform == Platform::Cloud)
+            || self.export.is_some() != (platform == Platform::Export)
             || self.nodes.len() > MAX_SOURCES
             || self
                 .nodes
@@ -43,6 +50,19 @@ impl Settings {
         }
         let node_settings = self.restore_node.is_none() && self.restore_storage.is_none();
         let ready = match platform {
+            Platform::Cloud | Platform::Export => {
+                if let Some(config) = &self.cloud {
+                    config.check()?;
+                }
+                if let Some(config) = &self.export {
+                    config.check()?;
+                }
+                self.ssh.is_none()
+                    && self.nodes.is_empty()
+                    && node_settings
+                    && !self.coordinated_storage
+                    && self.vmware.is_none()
+            }
             Platform::Proxmox => {
                 self.ssh.is_none()
                     && self.vmware.is_none()
@@ -84,6 +104,7 @@ pub(crate) struct Target {
     instance: Option<String>,
     object: String,
     identity: String,
+    kind: String,
     name: String,
     node: Option<String>,
     label: String,
@@ -102,6 +123,17 @@ impl Target {
             })
             .map(|row| row.name.clone());
         let identity = match s.platform {
+            Platform::Cloud | Platform::Export if s.instance.is_some() => {
+                let scope = settings
+                    .cloud
+                    .as_ref()
+                    .map(cloud::Config::scope)
+                    .or_else(|| settings.export.as_ref().map(export::Config::scope))?;
+                if Some(scope) != s.instance {
+                    return None;
+                }
+                object.identity.clone()?
+            }
             Platform::Docker
                 if object.kind == "container"
                     && docker::container_id(&object.id)
@@ -146,6 +178,7 @@ impl Target {
             source: s.id.clone(),
             instance: s.instance.clone(),
             object: object.id.clone(),
+            kind: object.kind.clone(),
             identity,
             name: object.name.clone(),
             label: s.label.clone(),
@@ -163,6 +196,8 @@ impl Target {
 
     pub(super) fn platform_label(&self) -> &'static str {
         match self.profile.platform {
+            Platform::Cloud => "Cloud provider snapshot",
+            Platform::Export => "Encrypted export backup",
             Platform::Proxmox if self.coordinated_storage() => {
                 "Proxmox VE coordinated storage backup"
             }
@@ -198,11 +233,14 @@ impl Target {
             label: self.label.clone(),
             consistency: None,
             coordinated_storage: None,
+            origin: None,
         }
     }
 
     pub(super) fn preflight(&self) -> Res<()> {
         match self.profile.platform {
+            Platform::Cloud => self.cloud()?.preflight(&self.subject()),
+            Platform::Export => self.export()?.preflight(&self.subject()),
             Platform::Proxmox => proxmox::preflight(self),
             Platform::Docker => docker::preflight(self),
             Platform::Vcenter | Platform::Esxi => vmware::preflight(self),
@@ -211,7 +249,10 @@ impl Target {
         }
     }
 
-    pub(crate) fn capture_point(&self, log: &mut Log) -> Res<Point> {
+    pub(crate) fn capture_point(&self, log: &mut Log, request: &str) -> Res<Point> {
+        if matches!(self.profile.platform, Platform::Cloud | Platform::Export) {
+            return self.capture_managed(log, request);
+        }
         self.capture(log, None)
     }
 
@@ -249,13 +290,18 @@ impl Target {
         let mut workload = self.workload();
         workload.consistency = Some(consistency);
         workload.coordinated_storage = coordinated_storage;
+        Self::seal(&stage, workload, log)
+    }
+
+    fn seal(stage: &wire::Stage, workload: Workload, log: &mut Log) -> Res<Point> {
+        let bundle = stage.path().join(BUNDLE);
         let descriptor = stage.path().join("workload.json");
         fs::write(
             &descriptor,
             serde_json::to_vec(&workload).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        log.line("Write the native bundle to the repository and read back every byte");
+        log.line("Write to the encrypted repository and read back every byte");
         let point = engine(&["native-backup"], &[&descriptor, &bundle])?;
         if point.workload != workload {
             return Err("Repository returned a different native workload".into());
@@ -311,7 +357,13 @@ fn valid_point(point: &Point) -> bool {
         && crate::engine::split_snapshot(&point.snapshot).is_some_and(|(run, vm)| {
             point.workload.lineage.slot().as_deref() == Ok(vm)
                 && crate::timefmt::parse_stamp(run).is_some_and(|time| {
-                    crate::timefmt::stamp(time) == run && crate::timefmt::iso(time) == point.time
+                    crate::timefmt::stamp(time) == run
+                        && crate::timefmt::iso(time) == point.time
+                        && point
+                            .workload
+                            .origin
+                            .as_ref()
+                            .is_none_or(|o| o.captured <= time)
                 })
         })
 }
@@ -350,7 +402,8 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                 restore_label(&t).map(|label| json!({"label":label,"revision":t.fingerprint()}))
             });
             json!({
-                "snapshot":point.snapshot,"time":point.time,"bytes":point.bytes,
+                "snapshot":point.snapshot,"time":point.workload.origin.as_ref().map(|o|crate::timefmt::iso(o.captured)).unwrap_or_else(||point.time.clone()),"bytes":point.bytes,
+                "origin":point.workload.origin,"committed":point.time,
                 "name":point.workload.name,"source":lineage.source,"object":lineage.object,
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
@@ -375,6 +428,12 @@ fn historic(point: &Point, source: &Source, profiles: &Profiles) -> Res<Target> 
         source: source.id.clone(),
         instance: source.instance.clone(),
         object: lineage.object.clone(),
+        kind: point
+            .workload
+            .origin
+            .as_ref()
+            .map(|o| o.kind.clone())
+            .unwrap_or_default(),
         identity: lineage.identity.clone(),
         name: point.workload.name.clone(),
         node: None,
@@ -389,6 +448,8 @@ fn historic(point: &Point, source: &Source, profiles: &Profiles) -> Res<Target> 
 fn restore_label(target: &Target) -> Option<String> {
     let settings = target.profile.native.as_ref()?;
     match target.profile.platform {
+        Platform::Cloud => target.cloud().ok()?.restore_label(&target.subject()),
+        Platform::Export => target.export().ok()?.restore_label(&target.subject()),
         Platform::Proxmox => Some(format!(
             "{} on {}",
             settings.restore_storage.as_ref()?,
@@ -465,6 +526,9 @@ impl Task {
             );
         }
         let valid = match target.profile.platform {
+            Platform::Cloud | Platform::Export => {
+                key(destination) && !destination.eq_ignore_ascii_case(&target.name)
+            }
             Platform::Proxmox => {
                 proxmox::valid_destination(destination)
                     && !target.object.ends_with(&format!(":{destination}"))
@@ -494,6 +558,9 @@ impl Task {
             point.workload.name
         ));
         let Some((target, destination)) = destination else {
+            if point.workload.lineage.platform == "cloud" {
+                return managed::verify_provider(&point);
+            }
             let read = engine(&["native-read", &point.snapshot], &[])?;
             if read != point {
                 return Err("Repository returned a different native workload".into());
@@ -504,10 +571,18 @@ impl Task {
             ));
         };
         log.line(&format!(
-            "Restore a stopped copy to {}",
+            "Restore a new copy to {}",
             restore_label(&target).unwrap_or_default()
         ));
         with_verified_bundle(&point, |bundle| match target.profile.platform {
+            Platform::Cloud => {
+                target
+                    .cloud()?
+                    .restore(&target.subject(), &managed::receipt(bundle)?, &destination)
+            }
+            Platform::Export => target
+                .export()?
+                .restore(&target.subject(), bundle, &destination),
             Platform::Proxmox => proxmox::restore(&target, bundle, &destination),
             Platform::Docker => docker::restore(&target, bundle, &destination),
             Platform::Vcenter | Platform::Esxi => vmware::restore(&target, bundle, &destination),
@@ -566,6 +641,7 @@ pub(super) fn replica_target(
         instance: source.instance.clone(),
         object,
         identity: uid.into(),
+        kind: "vm".into(),
         name,
         node: Some(node.into()),
         label: source.label.clone(),
@@ -670,6 +746,7 @@ mod tests {
                 label: "East PVE".into(),
                 name: "Ledger".into(),
                 coordinated_storage: None,
+                origin: None,
                 consistency: Some(Consistency::PoweredOff),
             },
         })

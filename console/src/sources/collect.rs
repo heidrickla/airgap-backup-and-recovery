@@ -138,6 +138,22 @@ pub(super) fn ssh_command(alias: &str, timeout: &str, command: &str) -> Res<Comm
 pub(super) fn scan(p: &Profile) -> Res<Scan> {
     p.check()?;
     let objects = match p.platform {
+        Platform::Cloud => {
+            return p
+                .native
+                .as_ref()
+                .and_then(|n| n.cloud.as_ref())
+                .ok_or("Missing cloud connection")?
+                .scan();
+        }
+        Platform::Export => {
+            return p
+                .native
+                .as_ref()
+                .and_then(|n| n.export.as_ref())
+                .ok_or("Missing export connection")?
+                .scan();
+        }
         Platform::Vcenter | Platform::Esxi => {
             return vmware::discover(p.platform, |args| govc(p, args));
         }

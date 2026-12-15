@@ -224,6 +224,7 @@ mod tests {
             label: "PVE site".into(),
             consistency: None,
             coordinated_storage: None,
+            origin: None,
         }
     }
 

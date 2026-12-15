@@ -195,6 +195,7 @@ impl Backend for Sites {
                 name: "replication fixture".into(),
                 label: site.label.clone(),
                 coordinated_storage: None,
+                origin: None,
                 consistency: Some(if stopped {
                     Consistency::PoweredOff
                 } else {

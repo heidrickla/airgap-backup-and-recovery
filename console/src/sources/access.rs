@@ -73,7 +73,7 @@ impl Route {
             Self::Service(unit) => crate::maintenance::submit(unit, name),
             Self::Volume(target, identity) => target.capture(identity, log),
             Self::Native(target) => {
-                let point = target.capture_point(log)?;
+                let point = target.capture_point(log, id)?;
                 Ok(format!(
                     "Verified native backup of {name} ({})",
                     point.snapshot
@@ -159,7 +159,11 @@ impl<'a> Access<'a> {
             let fingerprint = target.fingerprint();
             choices.push(Choice::new(
                 "native", label,
-                "Capture provider configuration and data together in the encrypted repository. Restore to a new stopped workload.",
+                match s.platform {
+                    Platform::Cloud => "Store an encrypted receipt and check the provider snapshot. The cloud account retains the data and controls its lifetime.",
+                    Platform::Export => "Read the selected export into encrypted storage. Recover a verified copy to a new location.",
+                    _ => "Capture provider configuration and data together in the encrypted repository. Restore to a new stopped workload.",
+                },
                 Route::Native(Box::new(target)), &fingerprint,
             ));
         }
@@ -264,7 +268,13 @@ pub(super) fn decorate(
     if access.choices.is_empty()
         && !matches!(
             o.kind.as_str(),
-            "vm" | "container" | "server" | "host" | "volume"
+            "vm" | "container"
+                | "server"
+                | "host"
+                | "volume"
+                | "database"
+                | "share"
+                | "application"
         )
     {
         return;
@@ -306,6 +316,7 @@ fn available(s: &Source, o: &Object) -> bool {
                     | "invalid"
                     | "offline"
                     | "unavailable"
+                    | "missing"
             )
         )
     }

@@ -1,9 +1,10 @@
 // Infrastructure is independent of the recovery-point index. Source-scoped IDs
 // keep imported names from being used as authority for a backup.
 const IV = { scope: "", selected: "", folded: new Set(), page: 0, point: "", detailFromButton: false, busy: false, rows: [], tree: new Map() };
-const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage"};
-const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container", volume:"Storage volume"};
-const WORKLOADS = new Set(["vm", "server", "container", "template", "volume"]);
+const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage", cloud:"AWS, Azure and Google Cloud", export:"Vendor exports and file shares"};
+const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container", volume:"Storage volume", database:"Database", application:"Application", share:"File share or object store"};
+const WORKLOADS = new Set(["vm", "server", "container", "template", "volume", "database", "application", "share"]);
+const managedPlatform = platform => platform==="cloud" || platform==="export";
 const PAGE_SIZE = 8;
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
@@ -116,12 +117,15 @@ function inventoryAdd() {
   const current = () => choices.find(choice=>choice.id===connection.value);
   const update = () => {
     const selected = current();
-    $("iv-new").hidden = !!selected;
-    $("iv-id").disabled = $("iv-address").disabled = !!selected;
+    const provisioned = managedPlatform($("iv-platform").value);
+    $("iv-new").hidden = !!selected || provisioned;
+    $("iv-id").disabled = $("iv-address").disabled = !!selected || provisioned;
+    $("ir-ok").disabled = provisioned && !selected;
     $("iv-label").value = selected?.label || "";
-    $("ir-ok").textContent = selected ? "Import inventory" : "Register server";
+    $("ir-ok").textContent = selected || provisioned ? "Import inventory" : "Register server";
     $("iv-help").textContent = selected
       ? selected.protection_hint || "Imported workloads need a compatible backup route before they can be protected."
+      : provisioned ? "No unused connection is ready. Configure an account and its workload IDs under console.inventory_connections on the backup server. Keep credentials there."
       : "This saves the address. Discovery waits for a matching connection in the backup server’s site configuration. Keep credentials on that server.";
     probe.hidden = !selected;
     status.hidden = true;
@@ -129,7 +133,11 @@ function inventoryAdd() {
   };
   const change = () => {
     const ready = choices.filter(c=>c.platform===$("iv-platform").value);
-    $("iv-connection").innerHTML = irOptions([...ready.map(c=>[c.id,c.address]),["@new","New address"]]);
+    const managed=managedPlatform($("iv-platform").value);
+    const options=ready.map(c=>[c.id, c.scope ? c.address+" · "+c.scope : c.address]);
+    if (!managed) options.push(["@new","New address"]);
+    $("iv-connection").innerHTML = irOptions(options.length ? options : [["","No available connections"]]);
+    $("iv-connection").disabled=!options.length;
     update();
   };
   $("iv-platform").onchange=change;
@@ -206,6 +214,8 @@ function ivState(src,obj) {
   if (src.report) return !src.status?.fresh?"No recent status":src.status.busy?"Backing up":"Idle";
   if (!src.current) return "Stale";
   const value=obj.state;
+  if (value==="available") return "Available";
+  if (value==="missing") return "Missing";
   return ({poweredOn:"Powered on",poweredOff:"Powered off",running:"Running",connected:"Connected",stopped:"Stopped",suspended:"Suspended",inaccessible:"Inaccessible"})[value] || value || "Unknown";
 }
 
@@ -341,8 +351,8 @@ function ivPointTime(point) {
 
 function ivTableRow(r) {
   const current=IV.selected===r.key;
-  const good=["Powered on","Running","Idle","Connected","Backing up"].includes(r.state);
-  const tone=good?"ir-good":r.state==="Inaccessible"?"ir-amber":"";
+  const good=["Powered on","Running","Idle","Connected","Backing up","Available"].includes(r.state);
+  const tone=good?"ir-good":["Inaccessible","Missing"].includes(r.state)?"ir-amber":"";
   const recent=r.history[0];
   const location=r.up?.name || r.src.label;
   const {buttons}=ivActions(r);
@@ -776,21 +786,26 @@ function ivNativeRecovery(points, selected) {
       "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot"}[p.consistency];
     $("iv-native-details").innerHTML=ivFacts([
       ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
-      ["Object ID",p.object],["Captured",when(p.time)],["Bundle size",gb(p.bytes)],
+      ["Object ID",p.object],["Account or tenant",managedPlatform(p.platform) ? p.instance : null],
+      ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
+      ["Format",p.origin?.format],
+      ["Stored in Airgap",p.platform==="cloud"?"Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys.":p.platform==="export"?"Encrypted data. Recovery writes a new file for the original application or archive tool.":null],
       ["Consistency",consistency],
-      ["Capture method",storage&&"Coordinated storage snapshots"],
+      ["Capture method",storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
       ["Disk storage",media],
       ["Restore destination",p.restore?.label]
     ]);
     $("iv-native-restore").hidden=!p.restore;
+    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":p.platform==="export"?"Recover file":"Restore as copy";
+    $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":"Verify point";
   };
   if (selector) selector.onchange=repaint;
   $("iv-native-verify").onclick=()=>{
     const p=point();
     $("ir-dialog").close();
     act({kind:"native-recovery",task:{op:"verify",snapshot:p.key}},
-      "Verify native recovery point",`Read and verify the complete bundle for ${p.name}, captured ${when(p.time)}.`,null,{ok:"Verify"});
+      "Verify native recovery point",p.platform==="cloud" ? `Verify the encrypted receipt and check that the provider still has the recorded snapshot for ${p.name}.` : `Read and verify the complete bundle for ${p.name}, captured ${when(p.time)}.`,null,{ok:"Verify"});
   };
   $("iv-native-restore").onclick=()=>{
     const p=point();
@@ -805,21 +820,23 @@ function ivNativeRecovery(points, selected) {
 function ivNativeRestore(p) {
   const pve=p.platform==="proxmox";
   const hyperv=p.platform==="hyperv";
-  const field=pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
-  const limit=pve?9:hyperv?64:p.platform==="docker"?128:80;
+  const cloud=p.platform==="cloud", file=p.platform==="export";
+  const field=cloud?"New resource name":file?"New export name":pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
+  const limit=pve?9:(hyperv || file || cloud)?64:p.platform==="docker"?128:80;
+  const notice=cloud?"The provider will create a private recovery resource. It may start immediately and incur charges.":file?"Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application.":"Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
-     <p>Airgap verifies the point before creating a stopped, isolated copy.</p>
+     <p>${notice}</p>
      <label>${field}<input id="iv-native-destination" required autofocus maxlength="${limit}" inputmode="${pve?"numeric":"text"}"></label>`,
     "Review restore",()=>{
       const destination=$("iv-native-destination").value.trim();
       const valid=pve ? /^[1-9][0-9]{2,8}$/.test(destination) && !p.object.endsWith(":"+destination)
         : destination.length<=limit && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination) &&
-          (!hyperv || destination.toLowerCase()!==p.name.toLowerCase());
+          (!(hyperv || cloud || file) || destination.toLowerCase()!==p.name.toLowerCase());
       if (!valid) throw new Error(hyperv ? "Enter a new VM name up to 64 characters that differs from the original." : `Enter a valid ${field.toLowerCase()} for the copy.`);
       const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
-      return ()=>act({kind:"native-recovery",task},"Restore stopped copy",
-        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.`,destination,{ok:"Restore copy"});
+      return ()=>act({kind:"native-recovery",task},cloud?"Create cloud resource":file?"Recover export":"Restore stopped copy",
+        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.${cloud?" Provider charges may apply.":""}`,destination,{ok:cloud?"Create resource":file?"Recover file":"Restore copy"});
     });
 }
 
@@ -1252,6 +1269,8 @@ $("v-inventory").addEventListener("click",ev=>{
   if(iv==="backup" && o.backup_token) {
     const action={kind:"inventory-backup",source:s.id,object:o.id,selection:o.backup_token};
     if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to the primary repository, verify the point and clean up the temporary snapshot.`);
+    if (s.platform==="cloud") return act(action,"Create provider snapshot",`Protect ${o.name} in ${s.instance}. The provider stores the data and may charge for storage or copies. Airgap saves an encrypted receipt.`,null,{ok:"Create snapshot"});
+    if (s.platform==="export") return act(action,"Back up workload data",`Read ${o.name} from ${s.instance}, encrypt it in the Airgap repository and verify the saved bytes.`,null,{ok:"Start backup"});
     if(o.backup_type==="native") return act(action,"Back up native workload",`Capture the configuration and data of ${o.name} on ${s.label}, then verify the recovery point.`,null,{ok:"Start backup"});
     return o.backup_type==="engine" ? manualVmBackup(vm,action,s.label) :
       act(action,"Run backup job",`Rescan ${s.label} and request the configured job for ${o.name} once. Check the job history for its result.`,null,{ok:"Run job"});

@@ -392,7 +392,7 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
     alerts
 }
 
-fn perform(row: &mut Entry, route: &Route, log: &mut Log) {
+fn perform(row: &mut Entry, route: &Route, log: &mut Log, run_id: &str) {
     match route {
         Route::Service(unit) => receipts::service(unit, row),
         Route::Workstation(alias, _) => receipts::dispatch(alias, row),
@@ -404,7 +404,7 @@ fn perform(row: &mut Entry, route: &Route, log: &mut Log) {
             row.complete(result);
         }
         Route::Native(target) => {
-            let result = target.capture_point(log).map(|point| {
+            let result = target.capture_point(log, run_id).map(|point| {
                 row.point = Some(Point::Native { id: point.snapshot });
                 format!("Verified native backup of {}", row.member.name)
             });
@@ -670,7 +670,7 @@ fn process(
                     }
                     row.complete(result);
                 } else {
-                    perform(row, &route, log);
+                    perform(row, &route, log, &b.run_id);
                 }
             }
             Err(error) => row.update(State::Missing, error),

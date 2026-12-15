@@ -62,6 +62,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("serve") => serve::main(),
+        Some("register-export") => sources::register_export(&args[2..]),
         Some("archive-job") if args.len() == 3 => destinations::run(&args[2]),
         Some("run-job") if args.len() == 3 => jobs::run(&args[2]),
         Some("retry-job") if args.len() == 3 => jobs::retry(&args[2]),

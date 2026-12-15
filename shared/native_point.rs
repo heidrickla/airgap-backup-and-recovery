@@ -20,8 +20,9 @@ impl Lineage {
         }
         if !matches!(
             self.platform.as_str(),
-            "vcenter" | "esxi" | "hyperv" | "proxmox" | "docker"
+            "vcenter" | "esxi" | "hyperv" | "proxmox" | "docker" | "cloud" | "export"
         ) || !field(&self.source, 64)
+            || (matches!(self.platform.as_str(), "cloud" | "export") && self.instance.is_none())
             || !field(&self.object, 160)
             || !field(&self.identity, 512)
             || self.instance.as_ref().is_some_and(|v| !field(v, 512))
@@ -46,10 +47,39 @@ pub struct Workload {
     pub consistency: Option<Consistency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinated_storage: Option<CoordinatedStorage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// Time of the source point. A later receipt or import must not refresh an SLA.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub kind: String,
+    pub captured: i64,
+    pub format: String,
 }
 
 impl Workload {
     pub fn valid_capture(&self) -> bool {
+        match (&self.origin, self.lineage.platform.as_str()) {
+            (Some(o), "cloud" | "export")
+                if o.captured > 0
+                    && matches!(
+                        o.kind.as_str(),
+                        "vm" | "volume"
+                            | "database"
+                            | "application"
+                            | "server"
+                            | "share"
+                            | "container"
+                    )
+                    && !o.format.is_empty()
+                    && o.format.len() <= 96
+                    && !o.format.chars().any(char::is_control) => {}
+            (None, "cloud" | "export") | (Some(_), _) => return false,
+            _ => {}
+        }
         self.coordinated_storage.as_ref().is_none_or(|capture| {
             self.lineage.platform == "proxmox"
                 && self.lineage.object.starts_with("qemu:")

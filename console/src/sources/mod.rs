@@ -3,6 +3,8 @@
 pub(crate) mod access;
 mod cloud;
 mod collect;
+mod export;
+pub(crate) use export::command as register_export;
 pub(crate) mod membership;
 pub(crate) mod native;
 mod platforms;
@@ -39,6 +41,8 @@ pub enum Platform {
     Proxmox,
     Hyperv,
     Storage,
+    Cloud,
+    Export,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -185,6 +189,9 @@ fn validate_objects(rows: &mut [Object]) -> Res<()> {
                     | "container"
                     | "server"
                     | "volume"
+                    | "database"
+                    | "application"
+                    | "share"
             )
             || [&r.identity, &r.state, &r.os, &r.address]
                 .into_iter()
@@ -223,7 +230,9 @@ impl Profile {
                 .validate();
         }
         let vmware = matches!(self.platform, Platform::Vcenter | Platform::Esxi);
+        let managed = matches!(self.platform, Platform::Cloud | Platform::Export);
         if !endpoint(&self.address)
+            || (managed && (self.native.is_none() || self.ssh.is_some() || !self.jobs.is_empty()))
             || self
                 .ca_bundle
                 .as_ref()
@@ -242,7 +251,7 @@ impl Profile {
             || (!vmware
                 && (self.credential.is_some()
                     || self.ca_bundle.is_some()
-                    || (self.ssh.is_none() && self.report.is_none())))
+                    || (!managed && self.ssh.is_none() && self.report.is_none())))
         {
             return Err(
                 "Invalid inventory connection. Check platform, endpoint and credential binding."
@@ -388,7 +397,9 @@ impl Catalog {
         if self.sources.iter().any(|s| {
             s.connection == connection
                 || s.id == id
-                || (s.platform == p.platform && s.address.eq_ignore_ascii_case(&p.address))
+                || (s.platform == p.platform
+                    && s.address.eq_ignore_ascii_case(&p.address)
+                    && !matches!(p.platform, Platform::Cloud | Platform::Export))
         }) {
             return Err("This server is already in inventory".into());
         }
@@ -531,7 +542,9 @@ fn protection_coverage(rows: &[Value]) -> Coverage {
         if !bound
             && !matches!(
                 row["kind"].as_str(),
-                Some("vm" | "container" | "server" | "volume")
+                Some(
+                    "vm" | "container" | "server" | "volume" | "database" | "application" | "share"
+                )
             )
         {
             continue;
@@ -595,6 +608,10 @@ fn enrollment_hint(p: &Profile) -> &'static str {
         "Supported virtual machines can use the primary vCenter backup engine."
     } else if p.report.is_some() {
         "Backup requires an enrolled workstation control channel."
+    } else if p.platform == Platform::Cloud {
+        "Select workloads for provider snapshots. Encrypted receipts reference data held in the cloud account."
+    } else if p.platform == Platform::Export {
+        "Import complete vendor exports or protected file trees into the encrypted repository."
     } else if p.native.is_some() {
         "Test native backup access on an eligible workload after import."
     } else if p.jobs.is_empty() {
@@ -606,7 +623,13 @@ fn enrollment_hint(p: &Profile) -> &'static str {
 
 fn document(catalog: &Catalog, profiles: &Profiles, t: i64) -> Value {
     let choices:Vec<_>=profiles.iter().filter(|(id,_)| !catalog.sources.iter().any(|s| &s.connection==*id))
-        .map(|(id,p)| json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address),"protection_hint":enrollment_hint(p)})).collect();
+        .map(|(id,p)| {
+            let scope = p.native.as_ref().and_then(|n|
+                n.cloud.as_ref().map(cloud::Config::scope)
+                    .or_else(|| n.export.as_ref().map(export::Config::scope)));
+            json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address),
+                "scope":scope,"protection_hint":enrollment_hint(p)})
+        }).collect();
     json!({"choices":choices,"sources":catalog.sources.iter().map(|s|source_view(s,profiles,t)).collect::<Vec<_>>()})
 }
 
@@ -644,7 +667,10 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
                 || connection == "primary"
                 || connection.starts_with("report-")
                 || connection.starts_with("storage-")
-                || *platform == Platform::Storage
+                || matches!(
+                    platform,
+                    Platform::Storage | Platform::Cloud | Platform::Export
+                )
                 || !bounded(label, 96)
                 || label.trim() != label
             {

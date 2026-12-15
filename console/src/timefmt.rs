@@ -72,7 +72,7 @@ fn digits(s: &str) -> Option<u32> {
 /// `2026-11-15T23:15:00Z`, `2026-11-15T23:15:00.123Z` or `2026-11-15 23:15:00` (UTC).
 pub fn parse_iso(s: &str) -> Option<i64> {
     let s = s.trim().trim_end_matches('Z');
-    if s.len() < 19 {
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
     let (date, time) = (&s[..10], &s[11..19]);
@@ -91,10 +91,49 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     epoch(y, mo, d, h, mi, sec)
 }
 
+/// Provider timestamps must carry an explicit offset. Keep existing local
+/// report formats separate so a missing zone cannot imply UTC here.
+pub fn provider_time(s: &str) -> Option<i64> {
+    if !s.is_ascii() || s.len() < 20 {
+        return None;
+    }
+    let local = parse_iso(&s[..19])?;
+    if iso(local)[..19] != s[..19] {
+        return None;
+    }
+    let offset = &s[19..];
+    let offset = if let Some(fraction) = offset.strip_prefix('.') {
+        let n = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&n) {
+            return None;
+        }
+        &fraction[n..]
+    } else {
+        offset
+    };
+    if offset == "Z" {
+        return Some(local);
+    }
+    if offset.len() != 6 || offset.as_bytes()[3] != b':' {
+        return None;
+    }
+    let hours = digits(&offset[1..3])?;
+    let minutes = digits(&offset[4..6])?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let delta = i64::from(hours * 3600 + minutes * 60);
+    match offset.as_bytes()[0] {
+        b'+' => local.checked_sub(delta),
+        b'-' => local.checked_add(delta),
+        _ => None,
+    }
+}
+
 /// `20261115-110005` to epoch seconds.
 pub fn parse_stamp(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() != 15 || b[8] != b'-' {
+    if b.len() != 15 || !b.is_ascii() || b[8] != b'-' {
         return None;
     }
     let (d, t) = (&s[..8], &s[9..]);

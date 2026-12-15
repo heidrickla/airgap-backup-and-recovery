@@ -1,0 +1,411 @@
+//! A vendor export is a data-bearing recovery point. Keep the account, workload,
+//! export format and original capture time bound to the encrypted bundle.
+//! The importing operator is trusted to produce a complete, consistent export.
+mod publish;
+#[cfg(test)]
+mod tests;
+
+use super::{Object, Res, bounded, collect::Scan, key, now};
+use crate::native_point::{Consistency, Origin};
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    provider: String,
+    installation: String,
+    tenant: String,
+    project: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    spool: PathBuf,
+    #[serde(default)]
+    recovery: Option<PathBuf>,
+    max_age_seconds: i64,
+    workloads: Vec<Asset>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asset {
+    id: String,
+    identity: String,
+    name: String,
+    format: String,
+    #[serde(default)]
+    mount: Option<Mount>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mount {
+    directory: PathBuf,
+    remote: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema: u8,
+    scope: String,
+    id: String,
+    identity: String,
+    format: String,
+    captured: i64,
+    sha256: String,
+    bytes: u64,
+}
+
+fn location(p: &Path) -> bool {
+    p.is_absolute()
+        && p.parent().is_some()
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && p.to_str().is_some_and(|s| bounded(s, 1024))
+}
+
+fn category(provider: &str) -> Option<&'static str> {
+    Some(match provider {
+        "vcloud-director"
+        | "vcf-automation"
+        | "morpheus-enterprise"
+        | "morpheus-vme"
+        | "vsphere"
+        | "hyper-v"
+        | "azure-local"
+        | "nutanix-ahv"
+        | "ovirt"
+        | "rhv"
+        | "oracle-linux-virtualization"
+        | "platform9-pcd"
+        | "proxmox"
+        | "openshift-virtualization"
+        | "openstack"
+        | "sangfor-asv"
+        | "scale-hypercore"
+        | "vergeos"
+        | "virtuozzo"
+        | "xcp-ng"
+        | "xenserver"
+        | "ec2"
+        | "azure-vm"
+        | "gce"
+        | "oci-vm" => "vm",
+        "aix" | "linux" | "macos" | "windows" | "solaris" | "bsd" => "server",
+        "smb" | "nfs" | "nas" | "s3" | "azure-blob" | "file-server" | "object-storage" => "share",
+        "oracle-rman" | "sap-hana" | "sap-oracle" | "sap-maxdb" | "sql-server" | "db2"
+        | "mongodb" | "postgresql" | "mysql" | "rds" | "azure-sql" | "cloud-sql" => "database",
+        "epic" | "exchange" | "sharepoint" | "active-directory" | "entra-id" | "microsoft-365"
+        | "dynamics-365" | "salesforce" | "kubernetes" | "openshift" => "application",
+        "docker" => "container",
+        "ebs" | "azure-disk" | "persistent-disk" | "block-device" => "volume",
+        _ => return None,
+    })
+}
+
+fn private(path: &Path) -> Res<()> {
+    if !location(path) {
+        return Err("Invalid export root".into());
+    }
+    crate::media::check_stage_root(path)
+}
+
+fn source(path: &Path) -> Res<(File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|_| "Cannot read workload export")?;
+    let md = file
+        .metadata()
+        .map_err(|_| "Cannot inspect workload export")?;
+    if !md.is_file() || md.len() == 0 || md.nlink() != 1 || md.mode() & 0o022 != 0 {
+        return Err("Expected a complete, regular, single-link export file".into());
+    }
+    Ok((file, md.len()))
+}
+
+fn new_file(path: &Path) -> Res<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "Cannot create private export staging file".into())
+}
+
+fn hash_copy(mut from: impl Read, mut to: impl Write, limit: u64) -> Res<(u64, String)> {
+    let mut context = Context::new(&SHA256);
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let n = from
+            .read(&mut buf)
+            .map_err(|_| "Cannot read workload data")?;
+        if n == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(n as u64)
+            .filter(|b| *b <= limit)
+            .ok_or("Workload is larger than the declared capacity")?;
+        to.write_all(&buf[..n])
+            .map_err(|_| "Cannot write workload data")?;
+        context.update(&buf[..n]);
+    }
+    if bytes == 0 {
+        return Err("Empty workload export".into());
+    }
+    let hash = context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((bytes, hash))
+}
+
+impl Config {
+    pub(super) fn check(&self) -> Res<()> {
+        category(&self.provider).ok_or("Unsupported export family")?;
+        let segment = |s: &str| crate::validate::name_ok(s, 96);
+        if ![&self.installation, &self.tenant, &self.project]
+            .into_iter()
+            .all(|s| segment(s))
+            || self.namespace.as_ref().is_some_and(|s| !segment(s))
+            || (self.provider == "vcf-automation" && self.namespace.is_none())
+            || !location(&self.spool)
+            || self.recovery.as_ref().is_some_and(|p| {
+                !location(p) || p.starts_with(&self.spool) || self.spool.starts_with(p)
+            })
+            || !(1..=31_536_000).contains(&self.max_age_seconds)
+            || self.workloads.is_empty()
+            || self.workloads.len() > super::MAX_OBJECTS
+        {
+            return Err("Set a provider, installation, tenant, project, private directories and export age policy".into());
+        }
+        let mut names = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        for a in &self.workloads {
+            if !key(&a.id)
+                || !bounded(&a.identity, 512)
+                || !bounded(&a.name, 512)
+                || !key(&a.format)
+                || !names.insert(&a.id)
+                || !identities.insert(&a.identity)
+                || a.mount.as_ref().is_some_and(|m| {
+                    !matches!(self.provider.as_str(), "nfs" | "smb")
+                        || a.format != "posix-tar"
+                        || !location(&m.directory)
+                        || !bounded(&m.remote, 512)
+                        || m.remote.contains(['@', '\\'])
+                        || m.remote.chars().any(char::is_whitespace)
+                        || self.spool.starts_with(&m.directory)
+                        || m.directory.starts_with(&self.spool)
+                })
+            {
+                return Err("Invalid or duplicate export member, format or read-only share".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn scope(&self) -> String {
+        let mut s = format!(
+            "{}/{}/{}/{}",
+            self.provider, self.installation, self.tenant, self.project
+        );
+        if let Some(namespace) = &self.namespace {
+            s.push('/');
+            s.push_str(namespace);
+        }
+        s
+    }
+
+    fn asset(&self, o: &Object) -> Res<&Asset> {
+        self.check()?;
+        self.workloads
+            .iter()
+            .find(|a| {
+                a.id == o.id
+                    && Some(&a.identity) == o.identity.as_ref()
+                    && Some(o.kind.as_str()) == category(&self.provider)
+            })
+            .ok_or_else(|| "The enrolled workload has changed".into())
+    }
+
+    fn manifest(&self, a: &Asset, t: i64) -> Res<(Manifest, File)> {
+        let (f, size) = source(&self.spool.join(format!("{}.json", a.id)))?;
+        if size > 8192 {
+            return Err("Oversized export manifest".into());
+        }
+        let m: Manifest =
+            serde_json::from_reader(f.take(8193)).map_err(|_| "Invalid export manifest")?;
+        if m.schema != 1
+            || m.scope != self.scope()
+            || m.id != a.id
+            || m.identity != a.identity
+            || m.format != a.format
+            || m.captured <= 0
+            || m.captured > t
+            || t.saturating_sub(m.captured) > self.max_age_seconds
+            || m.sha256.len() != 64
+            || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Export is stale or belongs to another workload, tenant or format".into());
+        }
+        let (data, n) = source(&self.spool.join(m.filename()))?;
+        if n != m.bytes {
+            return Err("Export size changed".into());
+        }
+        Ok((m, data))
+    }
+
+    pub(super) fn scan(&self) -> Res<Scan> {
+        self.check()?;
+        let root_ok = private(&self.spool).is_ok();
+        let t = now();
+        let kind = category(&self.provider)
+            .ok_or("Unknown workload family")?
+            .to_string();
+        let objects = self
+            .workloads
+            .iter()
+            .map(|a| {
+                let result = if !root_ok {
+                    Err("Spool unavailable".to_owned())
+                } else if let Some(m) = &a.mount {
+                    m.check(&self.provider).map(|_| None)
+                } else {
+                    self.manifest(a, t).map(|(m, _)| Some(m.bytes))
+                };
+                Object {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    identity: Some(a.identity.clone()),
+                    kind: kind.clone(),
+                    os: Some(format!("{} / {}", self.provider, a.format)),
+                    state: Some(
+                        if result.is_ok() {
+                            "available"
+                        } else {
+                            "missing"
+                        }
+                        .into(),
+                    ),
+                    disk_bytes: result.ok().flatten(),
+                    ..Object::default()
+                }
+            })
+            .collect();
+        Scan {
+            instance: Some(self.scope()),
+            objects,
+            rule_inventory: None,
+        }
+        .validated()
+    }
+
+    pub(super) fn preflight(&self, o: &Object) -> Res<()> {
+        let asset = self.asset(o)?;
+        private(&self.spool)?;
+        if let Some(m) = &asset.mount {
+            m.check(&self.provider)
+        } else {
+            self.manifest(asset, now()).map(|_| ())
+        }
+    }
+
+    pub(super) fn capture(
+        &self,
+        o: &Object,
+        path: &Path,
+        capacity: u64,
+    ) -> Res<(Origin, Option<Consistency>)> {
+        let a = self.asset(o)?;
+        private(&self.spool)?;
+        let captured = if let Some(m) = &a.mount {
+            let t = now();
+            m.capture(&self.provider, path, capacity)?;
+            t
+        } else {
+            let (m, f) = self.manifest(a, now())?;
+            m.copy(f, path, capacity)?;
+            m.captured
+        };
+        Ok((
+            Origin {
+                kind: o.kind.clone(),
+                format: a.format.clone(),
+                captured,
+            },
+            None,
+        ))
+    }
+
+    pub(super) fn restore_label(&self, o: &Object) -> Option<String> {
+        self.asset(o).ok()?;
+        self.recovery.as_ref()?;
+        Some(format!("Private export recovery for {}", self.scope()))
+    }
+
+    pub(super) fn restore(&self, o: &Object, bundle: &Path, destination: &str) -> Res<String> {
+        self.asset(o)?;
+        let dir = self
+            .recovery
+            .as_deref()
+            .ok_or("No private recovery directory configured")?;
+        private(dir)?;
+        recover_file(dir, bundle, destination)
+    }
+}
+
+impl Manifest {
+    fn filename(&self) -> String {
+        format!("{}-{}.bundle", self.id, self.sha256)
+    }
+    fn copy(&self, input: File, path: &Path, capacity: u64) -> Res<()> {
+        if self.bytes > capacity {
+            return Err("Export exceeds available recovery staging space".into());
+        }
+        let mut f = new_file(path)?;
+        if hash_copy(input, &mut f, self.bytes)? != (self.bytes, self.sha256.clone()) {
+            return Err("Export checksum changed. Produce a fresh export.".into());
+        }
+        f.sync_all()
+            .map_err(|_| "Cannot persist staged export".into())
+    }
+}
+
+fn recover_file(dir: &Path, bundle: &Path, destination: &str) -> Res<String> {
+    if !key(destination) {
+        return Err("Invalid export recovery name".into());
+    }
+    let (input, limit) = source(bundle)?;
+    let name = format!("{destination}.bundle");
+    let (temp, mut file) = publish::temp(dir)?;
+    let expected = hash_copy(input, &mut file, limit)?;
+    file.sync_all()
+        .map_err(|_| "Cannot persist recovered export")?;
+    drop(file);
+    if expected.0 != limit || hash_copy(source(&temp.0)?.0, io::sink(), limit)? != expected {
+        return Err("Recovered export did not verify".into());
+    }
+    crate::media::rename_new(&temp.0, &dir.join(&name))
+        .map_err(|_| "Cannot publish export. Choose an unused name.")?;
+    publish::sync(dir)?;
+    Ok(format!(
+        "Recovered {name} ({} bytes). SHA-256 {}. Use the vendor restore tool for application recovery.",
+        expected.0, expected.1
+    ))
+}
+
+pub(crate) use publish::command;
