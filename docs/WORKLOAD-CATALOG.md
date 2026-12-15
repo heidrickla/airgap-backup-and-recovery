@@ -9,6 +9,7 @@ Start in Inventory. Select the connection, check its identity and import the wor
 | vCenter and standalone ESXi | [VMware image capture](NATIVE.md) or the configured engine job | VM placement and boot checks depend on the selected path. [OCI recovery](OCI.md) accepts eligible single-disk Linux images. |
 | VMware Cloud Director, HPE Morpheus Enterprise on vSphere and VMware Cloud Foundation Automation | [Tenant-checked vSphere](TENANT-BACKUPS.md) | Keep ownership in the point. Recover to an isolated vSphere location and review registration with the control plane separately. |
 | Proxmox VE, Hyper-V and Docker | [Native workload capture](NATIVE.md) | Provider-specific recovery to a new VM, container or volume. |
+| oVirt, Red Hat Virtualization and Oracle Linux Virtualization Manager | [Native OVA export](OVIRT.md) | Confirm VM and disk UUIDs, store the closed appliance in Airgap, and stage a byte-verified OVA for isolated native import. |
 | Ceph RBD, CephFS, LVM and ZFS | [Storage sources](INVENTORY.md) | Select a configured storage source. Check snapshot and data-read support for the backend. |
 | Red Hat OpenStack Services on OpenShift and Virtuozzo Infrastructure | [Cinder volume protection](OPENSTACK.md) | Recover a detached volume. Change tracking depends on the driver and an intact baseline. |
 | Amazon EC2, RDS SQL Server backup copy, RDS Oracle 19c, RDS PostgreSQL 12–18, Azure VMs, Azure PostgreSQL Flexible Server and Google Compute Engine | [Cloud resources](CLOUD.md) | The provider keeps the data. Airgap keeps a receipt. Recovery requires the provider point, account, keys and available service versions. |
@@ -25,7 +26,7 @@ Use [Workload protection](WORKLOAD-PROTECTION.md) to check age, history, missed 
 
 ## Export source labels
 
-Choose the closest source label below for inventory and lineage. Complete-file imports share the same registration contract. The PostgreSQL and read-only share adapters use their own capture settings.
+Choose the closest source label below for inventory and lineage. Complete-file imports share the same registration contract. Native oVirt appliances add a VM and disk identity check. The PostgreSQL and read-only share adapters use their own capture settings.
 
 | Family | Accepted source labels |
 |---|---|

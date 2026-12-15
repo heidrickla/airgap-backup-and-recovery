@@ -65,6 +65,9 @@ pub(super) fn publish(config: &Config, id: &str, captured: i64, input: &Path) ->
     }
     file.sync_all().map_err(|_| "Cannot persist export")?;
     drop(file);
+    if let Some(ova) = &a.ovirt_ova {
+        ova.verify(&a.identity, &mut source(&tmp.0)?.0)?;
+    }
     let m = Manifest {
         schema: 1,
         scope: config.scope(),

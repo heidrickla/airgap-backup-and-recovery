@@ -20,6 +20,7 @@ pub(super) fn config(root: &Path) -> Config {
             mount: None,
             postgresql: None,
             kubernetes: None,
+            ovirt_ova: None,
         }],
     }
 }

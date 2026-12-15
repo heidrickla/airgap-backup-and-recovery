@@ -2,6 +2,7 @@
 //! export format and original capture time bound to the encrypted bundle.
 //! The importing operator is trusted to produce a complete, consistent export.
 mod kubernetes;
+mod ovirt;
 mod postgres;
 mod publish;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use std::{
 };
 
 pub(super) const POSTGRES_FORMAT: &str = "PostgreSQL custom archive";
+pub(super) const OVIRT_FORMAT: &str = "oVirt VM appliance";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +53,8 @@ struct Asset {
     postgresql: Option<postgres::Database>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kubernetes: Option<kubernetes::Enrollment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ovirt_ova: Option<ovirt::Appliance>,
 }
 
 impl Asset {
@@ -257,6 +261,18 @@ impl Config {
             } else if a.format == kubernetes::FORMAT {
                 return Err("The Kubernetes projection format requires a pinned enrollment".into());
             }
+            if let Some(ova) = &a.ovirt_ova {
+                if !matches!(
+                    self.provider.as_str(),
+                    "ovirt" | "rhv" | "oracle-linux-virtualization"
+                ) || a.format != "ovirt-ova"
+                {
+                    return Err("Use ovirt-ova on an oVirt-family export connection".into());
+                }
+                ova.check(&a.identity)?;
+            } else if a.format == "ovirt-ova" {
+                return Err("Set the expected disk UUIDs for this oVirt appliance".into());
+            }
         }
         Ok(())
     }
@@ -316,6 +332,14 @@ impl Config {
             return Err("Export size changed".into());
         }
         Ok((m, data))
+    }
+
+    fn registered(&self, asset: &Asset) -> Res<(Manifest, File)> {
+        let (manifest, mut input) = self.manifest(asset, now())?;
+        if let Some(ova) = &asset.ovirt_ova {
+            ova.verify(&asset.identity, &mut input)?;
+        }
+        Ok((manifest, input))
     }
 
     pub(super) fn scan(&self) -> Res<Scan> {
@@ -398,6 +422,10 @@ impl Config {
         kubernetes::family(&self.provider) && a.kubernetes.is_none()
     }
 
+    pub(super) fn ovirt_appliance(&self, o: &Object) -> bool {
+        self.asset(o).is_ok_and(|asset| asset.ovirt_ova.is_some())
+    }
+
     pub(super) fn preflight(&self, o: &Object) -> Res<()> {
         let asset = self.asset(o)?;
         if self.requires_kubernetes_pin(asset) {
@@ -410,7 +438,7 @@ impl Config {
         if let Some(m) = &asset.mount {
             m.check(&self.provider)
         } else {
-            self.manifest(asset, now()).map(|_| ())
+            self.registered(asset).map(drop)
         }
     }
 
@@ -433,7 +461,7 @@ impl Config {
             t
         } else {
             private(self.spool()?)?;
-            let (m, f) = self.manifest(a, now())?;
+            let (m, f) = self.registered(a)?;
             m.copy(f, path, capacity)?;
             if a.kubernetes.is_some() {
                 kubernetes::verify(self, a, path, Some(m.captured))?;
@@ -447,6 +475,8 @@ impl Config {
                     POSTGRES_FORMAT.into()
                 } else if a.kubernetes.is_some() {
                     kubernetes::POINT_FORMAT.into()
+                } else if a.ovirt_ova.is_some() {
+                    OVIRT_FORMAT.into()
                 } else {
                     a.format.clone()
                 },
@@ -463,6 +493,8 @@ impl Config {
             "PostgreSQL archive staging"
         } else if asset.kubernetes.is_some() {
             "Kubernetes configuration and CSI reference staging"
+        } else if asset.ovirt_ova.is_some() {
+            "oVirt appliance staging"
         } else {
             "export recovery"
         };
@@ -506,11 +538,28 @@ impl Config {
                 "{staged} Recheck original cluster, namespace and live CSI snapshot identities before recovery. Volume data remains with the CSI provider."
             ));
         }
-        let staged = recover_file(dir, bundle, destination, "bundle")?;
-        Ok(format!(
-            "{staged} Use the vendor restore tool for application recovery."
-        ))
+        restore_registered(a, dir, bundle, destination, format)
     }
+}
+
+fn restore_registered(
+    asset: &Asset,
+    dir: &Path,
+    bundle: &Path,
+    destination: &str,
+    format: Option<&str>,
+) -> Res<String> {
+    if format == Some(OVIRT_FORMAT) {
+        if asset.ovirt_ova.is_none() {
+            return Err("The oVirt recovery point requires an enrolled appliance source".into());
+        }
+        verify_ovirt(bundle, &asset.identity)?;
+        return recover_file(dir, bundle, destination, "ova");
+    }
+    let staged = recover_file(dir, bundle, destination, "bundle")?;
+    Ok(format!(
+        "{staged} Use the vendor restore tool for application recovery."
+    ))
 }
 
 impl Manifest {
@@ -555,3 +604,7 @@ fn recover_file(dir: &Path, bundle: &Path, destination: &str, extension: &str) -
 
 pub(super) use postgres::verify as verify_postgres;
 pub(crate) use publish::command;
+
+pub(super) fn verify_ovirt(path: &Path, vm: &str) -> Res<()> {
+    ovirt::verify(&mut source(path)?.0, vm, None)
+}

@@ -164,6 +164,7 @@ impl<'a> Access<'a> {
                     Platform::Cloud => "Store an encrypted receipt and check the provider snapshot. The cloud account retains the data and controls its lifetime.",
                     Platform::Export if target.logical_postgresql() => "Read a database snapshot into an encrypted PostgreSQL archive. Recover the archive to private staging.",
                     Platform::Export if target.kubernetes_projection() => "Encrypt workload configuration and CSI snapshot references. Volume data stays with the CSI provider.",
+                    Platform::Export if target.ovirt_appliance() => "Check the VM identity and disk list, then store its native OVA. Recover a verified appliance to private staging.",
                     Platform::Export => "Read the selected export into encrypted storage. Recover a verified copy to a new location.",
                     _ => "Capture provider configuration and data together in the encrypted repository. Restore to a new stopped workload.",
                 },

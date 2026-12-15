@@ -225,6 +225,7 @@ impl Target {
             Platform::Tenant => "Tenant-scoped vSphere backup",
             Platform::Export if self.logical_postgresql() => "Encrypted PostgreSQL logical backup",
             Platform::Export if self.kubernetes_projection() => "Kubernetes configuration backup",
+            Platform::Export if self.ovirt_appliance() => "Encrypted oVirt appliance backup",
             Platform::Export => "Encrypted export backup",
             Platform::Proxmox if self.coordinated_storage() => {
                 "Proxmox VE coordinated storage backup"
@@ -245,6 +246,11 @@ impl Target {
     pub(super) fn kubernetes_projection(&self) -> bool {
         self.export()
             .is_ok_and(|cfg| cfg.kubernetes_projection(&self.subject()))
+    }
+
+    pub(super) fn ovirt_appliance(&self) -> bool {
+        self.export()
+            .is_ok_and(|cfg| cfg.ovirt_appliance(&self.subject()))
     }
 
     fn coordinated_storage(&self) -> bool {
@@ -617,18 +623,26 @@ impl Task {
             if point.workload.lineage.platform == "cloud" {
                 return managed::verify_provider(&point);
             }
-            if point.workload.lineage.platform == "export"
-                && point
-                    .workload
-                    .origin
-                    .as_ref()
-                    .is_some_and(|o| o.format == export::POSTGRES_FORMAT)
-            {
-                with_verified_bundle(&point, export::verify_postgres)?;
-                return Ok(format!(
-                    "Verified {} bytes and decoded the PostgreSQL archive for {}",
-                    point.bytes, point.workload.name
-                ));
+            if point.workload.lineage.platform == "export" {
+                let proof = match point.workload.origin.as_ref().map(|o| o.format.as_str()) {
+                    Some(export::POSTGRES_FORMAT) => {
+                        with_verified_bundle(&point, export::verify_postgres)?;
+                        Some("decoded the PostgreSQL archive")
+                    }
+                    Some(export::OVIRT_FORMAT) => {
+                        with_verified_bundle(&point, |bundle| {
+                            export::verify_ovirt(bundle, &point.workload.lineage.identity)
+                        })?;
+                        Some("checked the oVirt appliance")
+                    }
+                    _ => None,
+                };
+                if let Some(proof) = proof {
+                    return Ok(format!(
+                        "Verified {} bytes and {proof} for {}",
+                        point.bytes, point.workload.name
+                    ));
+                }
             }
             verify_point(&point)?;
             return Ok(format!(

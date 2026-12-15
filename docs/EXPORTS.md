@@ -2,7 +2,7 @@
 
 Choose an export when the source platform already produces a complete backup. Airgap validates the registered workload, original capture time, size and SHA-256 of the export. It seals the data into the engine repository. Test the recovered file with the platform's own importer.
 
-Use the [PostgreSQL logical backup adapter](POSTGRESQL.md) to generate an archive during a scheduled Export job. Use the [SQL Server file guide](SQL-SERVER-EXPORT.md) to prepare and validate an operator-produced full backup for file import.
+Use the [PostgreSQL logical backup adapter](POSTGRESQL.md) to generate an archive during a scheduled Export job. Use the [oVirt appliance workflow](OVIRT.md) to verify and protect a native VM export from oVirt, RHV, or Oracle Linux Virtualization Manager. Use the [SQL Server file guide](SQL-SERVER-EXPORT.md) to prepare and validate an operator-produced full backup for file import.
 
 ## Register a producer
 
@@ -39,7 +39,7 @@ airgap-console register-export finance ledger 2026-12-15T12:00:00Z /srv/out/ledg
 
 The command publishes a verified file and then updates its pointer. A registration does not itself create a backup. Import the connection in Inventory and run Backup now or add the member to a job. Arrange a fresh export before each run. A missing, stale or changed export fails that member. Retain spool files while any reader might use them. The spool and the original export need separate access and retention policies.
 
-If you omit `recovery`, capture remains available. With a recovery directory, choose a fresh destination name when restoring. Airgap creates a new `.bundle` file there. Review it and use your vendor's restore procedure to recover to a separate target.
+If you omit `recovery`, capture remains available. With a recovery directory, choose a fresh destination name when restoring. Airgap stages the original export with the extension for its enrolled format. Review it and use your vendor's restore procedure to recover to a separate target.
 
 For Kubernetes and OpenShift, use the [workload configuration and CSI projection](KUBERNETES.md).
 
