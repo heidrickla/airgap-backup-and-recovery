@@ -13,7 +13,7 @@ Enroll cloud resources in the site configuration and scan them from Inventory. A
 
 ## Managed credentials and inventory
 
-Install the current AWS CLI v2, Azure CLI, or Google Cloud CLI in a system executable directory. Prepare each credential profile separately in the operator-controlled home directory Airgap uses for that connection. AWS reads `.aws` and the named profile. Azure reads `.azure`. Google Cloud reads `.config/gcloud` and the named configuration and account. Grant the account access to the enrolled sources, the read and write APIs for recovery points, and the designated isolated recovery network. Give the AWS SQL Server copy principal permission to use the destination key and to describe it. Use a separate restricted identity for each site where practical.
+Install the current AWS CLI v2, Azure CLI, or Google Cloud CLI in a system executable directory. Prepare each credential profile separately in the operator-controlled home directory Airgap uses for that connection. AWS reads `.aws` and the named profile. Azure reads `.azure`. Google Cloud reads `.config/gcloud` and the named configuration and account. Grant the account access to the enrolled sources, the read and write APIs for recovery points, and the designated isolated recovery network. Give the AWS SQL Server principal permission to use the destination key for copy and restore. Give the principal that verifies receipts permission to describe that key. Use a separate restricted identity for each site where practical.
 
 Every target has an exact name and an immutable provider identity. For RDS this is `DbiResourceId`, for EC2 it is the instance ID, for Azure it is the VM ID or PostgreSQL server `systemData.createdAt`, and for Google Cloud it is the numeric instance ID. Scope fields bind requests and receipts to the AWS account and Region, Azure tenant and subscription, or Google Cloud project ID and number. Azure configurations use the public Azure cloud. AWS configurations use the commercial partition.
 
@@ -30,6 +30,8 @@ These examples show the `cloud` settings under the connection's `native` configu
   "region": "us-east-1",
   "targets": [
     {"kind": "rds_sql_server", "name": "inventory-sql", "identity": "db-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+    {"kind": "rds_oracle_19c", "name": "inventory-oracle", "identity": "db-BCDEFGHIJKLMNOPQRSTUVWXYZA"},
+    {"kind": "rds_postgres", "name": "inventory-pg", "identity": "db-CDEFGHIJKLMNOPQRSTUVWXYZAB"},
     {"kind": "ec2", "name": "i-0123456789abcdef0", "identity": "i-0123456789abcdef0"}
   ],
   "sql_copy": {
@@ -37,6 +39,7 @@ These examples show the `cloud` settings under the connection's `native` configu
     "kms_key_arn": "arn:aws:kms:us-west-2:111122223333:key/00000000-0000-0000-0000-000000000001"
   },
   "rds_restore": {
+    "us-east-1": {"subnet_group": "airgap-recovery", "security_group": "sg-1123456789abcdef0", "prefix": "recovery"},
     "us-west-2": {"subnet_group": "airgap-recovery", "security_group": "sg-0123456789abcdef0", "prefix": "recovery"}
   },
   "ec2_restore": {
@@ -48,7 +51,19 @@ These examples show the `cloud` settings under the connection's `native` configu
 }
 ```
 
-Use `rds_oracle_19c` or `rds_postgres` for other RDS targets. A named destination `sql_copy.option_group` is required for SQL Server TDE or a source using a nondefault option group. Use regional `rds_restore` bindings with optional `option_group` and `parameter_group` for the restore settings. Check engine version and instance availability in the recovery Region. SQL Server copy transfers data across Regions and uses snapshots in both Regions. EC2 captures an EBS-backed workload without rebooting it. The resulting point is crash-consistent and covers the EBS disk set.
+Use the source DB instance's `DbiResourceId`. Record the engine and version alongside the configuration so you can check that the snapshot's major version and instance class are available in the recovery Region.
+
+```sh
+aws rds describe-db-instances --profile airgap-production --region us-east-1 \
+  --db-instance-identifier inventory-sql \
+  --query 'DBInstances[0].{Identity:DbiResourceId,Engine:Engine,Version:EngineVersion,Class:DBInstanceClass}'
+```
+
+- SQL Server. Airgap creates a manual snapshot in the source Region and copies it to a different Region in the same AWS account. Supply the destination Region's enabled customer-managed symmetric encryption key. Set `sql_copy.option_group` to a compatible destination option group for TDE or a nondefault source option group. The copy has a separate creation time. Airgap records the original capture time and checks the source instance identity, source snapshot ARN, encryption, key status and configured option group. Keep the original snapshot when RDS omits the source instance ID from the copy description. Airgap needs the original snapshot to prove the copy's lineage in that case. [AWS snapshot copy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_CopySnapshot.html), [AWS snapshot metadata](https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBSnapshot.html), [AWS KMS key metadata](https://docs.aws.amazon.com/kms/latest/APIReference/API_DescribeKey.html)
+- Oracle and PostgreSQL. The Oracle binding covers standard Enterprise Edition and Standard Edition 2 instances on 19c, including the CDB engine identifiers. The PostgreSQL binding covers standard RDS PostgreSQL DB instances on majors 12 through 18 where AWS still offers the relevant version. Airgap creates one manual DB instance snapshot in the source Region. AWS determines version availability, Extended Support eligibility, storage encryption and retention for the configured source. Manual snapshots stay until removed. Snapshot creation can briefly suspend I/O in Single-AZ deployments and SQL Server Multi-AZ deployments. PostgreSQL snapshot restores may omit unlogged table data. Aurora and RDS Multi-AZ DB cluster snapshots use separate provider APIs. [AWS manual DB snapshots](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_CreateSnapshot.html), [AWS PostgreSQL release calendar](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-release-calendar.html)
+- RDS restore. Precreate a separate recovery VPC with a complete DB subnet group and a security group dedicated to recovery. Configure `rds_restore` in the Region where the receipt's snapshot resides. Set optional `option_group` and `parameter_group` for settings the recovered database requires, including any persistent engine options. Airgap creates a new instance with public access disabled, then checks the available instance's VPC, subnet group, security group, engine and major version. The provider may select a supported minor version. [AWS RDS restore networking and engine options](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html)
+
+EC2 captures an EBS-backed workload without rebooting it. The resulting point is crash-consistent and covers the EBS disk set.
 
 ### Azure
 
@@ -71,7 +86,21 @@ Use `rds_oracle_19c` or `rds_postgres` for other RDS targets. A named destinatio
 }
 ```
 
-A VM target uses `kind: "vm"`. Its `vm_restore` block takes `resource_group`, `subnet_id`, `security_group_id`, and `prefix`. Enroll standalone standard VMs with managed disks and one NIC. Keep the VM deallocated throughout the snapshot operation. Restore creates new disks, a private NIC, and a specialized VM in the same Region. Flexible Server restores require a private source server, a delegated recovery subnet and a private DNS zone. The source server's on-demand backup must remain visible in Azure's backup inventory for verification and restore.
+Set `identity` to the exact `systemData.createdAt` value returned by Azure for the enrolled Flexible Server. A same-name replacement must be enrolled as a separate identity.
+
+```sh
+subscription=00000000-0000-0000-0000-000000000012
+source_server_resource_id="/subscriptions/${subscription}/resourceGroups/prod/providers/Microsoft.DBforPostgreSQL/flexibleServers/inventory-db"
+az rest --subscription "$subscription" --method get \
+  --url "https://management.azure.com${source_server_resource_id}?api-version=2025-08-01" \
+  --query systemData.createdAt --output tsv
+```
+
+Flexible Server backup creates a named on-demand full backup. Airgap verifies the backup type, resource ID and exact completion timestamp after the provider finishes it. Verification and restore require the original server identity and that backup to remain visible. The normal Flexible Server backup retention window is 7–35 days. The receipt does not extend it. [Azure on-demand backups](https://learn.microsoft.com/en-us/rest/api/postgresql/backups-automatic-and-on-demand/create?view=rest-postgresql-2025-08-01), [Azure backup inventory](https://learn.microsoft.com/en-us/rest/api/postgresql/backups-automatic-and-on-demand/list-by-server?view=rest-postgresql-2025-08-01), [Azure retention](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore)
+
+For restore, enroll a source server with private VNet integration and precreate a distinct recovery VNet in the same subscription and Region. Delegate the recovery subnet to `Microsoft.DBforPostgreSQL/flexibleServers` and link the configured private DNS zone to the recovery VNet. Give the Airgap principal read access to the VNet and subnet and permission to provision the Flexible Server with those network resources. Airgap submits an ARM point-in-time restore using the verified backup's completion time, then reads back the new server's state and network. Restore uses Azure's documented full-backup timestamp and depends on the provider's backup availability. [Azure restore from a full backup](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/how-to-restore-full-backup), [Azure private networking](https://learn.microsoft.com/en-us/azure/postgresql/network/concepts-networking-private)
+
+A VM target uses `kind: "vm"`. Its `vm_restore` block takes `resource_group`, `subnet_id`, `security_group_id`, and `prefix`. Enroll standalone standard VMs with managed disks and one NIC. Keep the VM deallocated throughout the snapshot operation. Restore creates new disks, a private NIC, and a specialized VM in the same Region.
 
 ### Google Cloud
 
@@ -100,4 +129,15 @@ Google Cloud backups require one VM NIC and persistent boot and data disks. Stor
 
 A recovery receipt records provider scope, the enrolled source identity, the point locator and the provider capture timestamp. Verification rereads the provider state and checks lineage and completion against the receipt. Restore submits a separate, named recovery target and confirms the configured network and provider state. Run guest and application checks on the recovered system before allowing access to production.
 
-If a backup or restore times out, use the same request and destination to reconcile the provider resource. Check provider status, quotas, and access when the CLI reports a failure. Review any partially provisioned restore resources using the cloud console before deciding which resources to retain or remove. Cloud snapshots, images, transfer, IP networking, disks, and restored workloads can incur charges.
+If a scheduled backup times out, open the job and choose `Retry unsuccessful systems` for the same run. This preserves the request's provider snapshot name. For an aborted restore, open the same recovery point and use the same destination name. Airgap checks the existing provider resource before issuing a write. Check provider status, quotas, and access when the CLI reports a failure. Review any partially provisioned restore resources using the cloud console before deciding which resources to retain or remove. Cloud snapshots, images, transfer, IP networking, disks, and restored workloads can incur charges.
+
+## Local provider fixtures
+
+Run these commands from the source tree. The AWS and Azure adapter tests use disposable executable fixtures with synthetic provider responses. They execute the console's subprocess timeout, environment isolation and JSON handling without provider credentials or an account.
+
+```sh
+cargo test --locked --manifest-path console/Cargo.toml sources::cloud::tests::rds_sql_copy_oracle_19c_and_each_postgres_major_have_verified_receipts
+cargo test --locked --manifest-path console/Cargo.toml sources::cloud::tests::azure_postgres_uses_a_named_backup_completion_time_and_private_subnet
+```
+
+The fixtures check native create, verify and private restore requests. They simulate a lost CLI response after provider submission, repeat the same request, and check that each provider write happens once. The identity cases cover an unrelated snapshot, a disabled encryption key, a changed restore engine, a replaced Azure server and an out-of-scope backup continuation. Live recovery adds provider-specific permissions, version and network availability, and guest-level database validation.

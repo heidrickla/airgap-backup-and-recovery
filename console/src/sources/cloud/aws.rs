@@ -79,6 +79,10 @@ fn ec2_id(value: &str, prefix: &str) -> bool {
         .is_some_and(|id| hex(id, 8) || hex(id, 17))
 }
 
+fn engine_major(version: &str) -> &str {
+    version.split('.').next().unwrap_or("")
+}
+
 fn rds_id(value: &str) -> bool {
     label(value, 63) && !value.contains("--")
 }
@@ -91,7 +95,7 @@ fn db_identity(value: &str) -> bool {
 
 impl Kind {
     fn engine(self, engine: &str, version: &str) -> bool {
-        let major = version.split('.').next().unwrap_or("");
+        let major = engine_major(version);
         match self {
             Self::RdsSqlServer => matches!(
                 engine,
@@ -289,26 +293,17 @@ impl Cloud for Aws {
                     .as_ref()
                     .ok_or("AWS SQL Server copy scope is missing")?;
                 let source = self.rds_arn(&self.region, "snapshot", name);
+                self.copy_key(cli, copy)?;
                 ensure(
                     cli,
                     || self.snapshot(cli, &copy.region, name),
                     || {
-                        let key = self.run(
-                            cli,
-                            &copy.region,
-                            &["kms", "describe-key", "--key-id", &copy.kms_key_arn],
-                        )?;
-                        let key = &key["KeyMetadata"];
-                        if key["Arn"] != copy.kms_key_arn
-                            || key["KeyManager"] != "CUSTOMER"
-                            || key["Enabled"] != true
+                        let original = self.create_snapshot(cli, target, name, &tag)?;
+                        if copy.option_group.is_none()
+                            && !required(&original, "OptionGroupName")?.starts_with("default:")
                         {
-                            return Err(
-                                "AWS SQL Server copy key is unavailable or is not customer-managed"
-                                    .into(),
-                            );
+                            return Err("RDS SQL Server cross-Region copy requires a destination option group for this source snapshot".into());
                         }
-                        self.create_snapshot(cli, target, name, &tag)?;
                         let mut args = vec![
                             "rds",
                             "copy-db-snapshot",
@@ -397,19 +392,10 @@ impl Cloud for Aws {
         let row = self
             .snapshot(cli, region, name)?
             .ok_or("RDS recovery snapshot is missing")?;
-        if !self.snapshot_ready(target, &row, region, name, copy)? {
-            return Err("RDS recovery snapshot is not available".into());
+        if let Some(copy) = copy {
+            self.copy_key(cli, copy)?;
         }
-        let at = if copy.is_some() {
-            "OriginalSnapshotCreateTime"
-        } else {
-            "SnapshotCreateTime"
-        };
-        Ok(vec![Point {
-            locator: self.rds_arn(region, "snapshot", name),
-            identity: timestamp(required(&row, "SnapshotCreateTime")?)?.into(),
-            captured_at: timestamp(required(&row, at)?)?.into(),
-        }])
+        Ok(vec![self.rds_point(cli, target, &row, region, name, copy)?])
     }
 
     fn recover(
@@ -424,7 +410,7 @@ impl Cloud for Aws {
         if source.kind == Kind::Ec2 {
             return self.restore_ec2(cli, source, receipt, dest, marker);
         }
-        let (region, _) = self.rds_location(source)?;
+        let (region, copy) = self.rds_location(source)?;
         let network = self
             .rds_restore
             .get(region)
@@ -452,10 +438,16 @@ impl Cloud for Aws {
             return Err("RDS recovery subnet group is invalid".into());
         }
         self.security_group(cli, region, &network.security_group, vpc)?;
+        let snapshot = self
+            .snapshot(cli, region, &receipt.name)?
+            .ok_or("RDS recovery snapshot is missing")?;
+        let point = self.rds_point(cli, source, &snapshot, region, &receipt.name, copy)?;
+        if receipt.points.as_slice() != [point] {
+            return Err("RDS snapshot changed before restore".into());
+        }
+        let engine = required(&snapshot, "Engine")?;
+        let major = engine_major(required(&snapshot, "EngineVersion")?);
         if region == self.region {
-            let snapshot = self
-                .snapshot(cli, region, &receipt.name)?
-                .ok_or("RDS recovery snapshot is missing")?;
             let source_vpc = required(&snapshot, "VpcId")?;
             if !ec2_id(source_vpc, "vpc-") || vpc == source_vpc {
                 return Err("RDS restore requires a distinct recovery VPC".into());
@@ -504,7 +496,17 @@ impl Cloud for Aws {
                     ],
                 )?;
                 if done
+                    && (row["Engine"] != engine
+                        || engine_major(required(row, "EngineVersion")?) != major)
+                {
+                    return Err(
+                        "Restored RDS instance differs from the snapshot engine or major version"
+                            .into(),
+                    );
+                }
+                if done
                     && (row["PubliclyAccessible"] != false
+                        || row["DBSubnetGroup"]["VpcId"] != vpc
                         || row["DBSubnetGroup"]["DBSubnetGroupName"] != network.subnet_group
                         || one(&row["VpcSecurityGroups"])?.is_none_or(|group| {
                             group["VpcSecurityGroupId"] != network.security_group
@@ -692,6 +694,68 @@ impl Aws {
         Ok(())
     }
 
+    fn copy_key(&self, cli: &dyn Runner, copy: &Copy) -> Res<()> {
+        let key = self.run(
+            cli,
+            &copy.region,
+            &["kms", "describe-key", "--key-id", &copy.kms_key_arn],
+        )?;
+        let key = &key["KeyMetadata"];
+        if key["Arn"] != copy.kms_key_arn
+            || key["KeyManager"] != "CUSTOMER"
+            || key["Enabled"] != true
+            || key["KeyState"] != "Enabled"
+            || key["KeySpec"] != "SYMMETRIC_DEFAULT"
+            || key["KeyUsage"] != "ENCRYPT_DECRYPT"
+        {
+            return Err(
+                "AWS SQL Server copy requires an enabled customer-managed symmetric encryption key"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn rds_point(
+        &self,
+        cli: &dyn Runner,
+        target: &Target,
+        row: &Value,
+        region: &str,
+        name: &str,
+        copy: Option<&Copy>,
+    ) -> Res<Point> {
+        if !self.snapshot_ready(target, row, region, name, copy)? {
+            return Err("RDS recovery snapshot is not available".into());
+        }
+        let created = timestamp(required(row, "SnapshotCreateTime")?)?;
+        let captured = if copy.is_some() {
+            let original = timestamp(required(row, "OriginalSnapshotCreateTime")?)?;
+            if row["DbiResourceId"].is_null() {
+                // Some copy descriptions omit the source DB resource ID. Establish
+                // it from the original snapshot and match the provider's copy timestamp.
+                let source = self
+                    .snapshot(cli, &self.region, name)?
+                    .ok_or("RDS copy lacks an immutable source DB identity")?;
+                if !self.snapshot_ready(target, &source, &self.region, name, None)?
+                    || required(&source, "SnapshotCreateTime")? != original
+                    || source["Engine"] != row["Engine"]
+                    || source["EngineVersion"] != row["EngineVersion"]
+                {
+                    return Err("RDS copy does not match the original snapshot identity".into());
+                }
+            }
+            original
+        } else {
+            created
+        };
+        Ok(Point {
+            locator: self.rds_arn(region, "snapshot", name),
+            identity: created.into(),
+            captured_at: captured.into(),
+        })
+    }
+
     fn snapshot_ready(
         &self,
         target: &Target,
@@ -718,6 +782,10 @@ impl Aws {
                     Some(copy) => {
                         row["SourceDBSnapshotIdentifier"]
                             != self.rds_arn(&self.region, "snapshot", name)
+                            || (!row["DbiResourceId"].is_null()
+                                && row["DbiResourceId"] != target.identity)
+                            || (!row["SourceRegion"].is_null()
+                                && row["SourceRegion"] != self.region)
                             || row["KmsKeyId"] != copy.kms_key_arn
                             || row["Encrypted"] != true
                             || copy

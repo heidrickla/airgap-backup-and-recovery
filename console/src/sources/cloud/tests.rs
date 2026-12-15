@@ -13,6 +13,55 @@ impl<F: Fn(&str, &[&str]) -> Res<Value>> Runner for Fake<F> {
     fn pause(&self) {}
 }
 
+// Give the exact provider arguments and fixture response to a real executable
+// through the same timeout, scrubbing, exit status and JSON path as production.
+struct CliFixture<F> {
+    home: crate::testdir::TempDir,
+    respond: F,
+}
+
+impl<F> CliFixture<F> {
+    fn new(program: &str, respond: F) -> Self {
+        let home = crate::testdir::TempDir::new("cloud-cli");
+        crate::testdir::stub(
+            &home.join(program),
+            r#"#!/bin/sh
+set -eu
+test "${0%/*}" = "$HOME"
+test "$AZURE_CONFIG_DIR" = "$HOME/.azure"
+test "$AWS_IGNORE_CONFIGURED_ENDPOINT_URLS" = true
+case "${0##*/}" in
+    aws) test "$1" = --profile; test "$2" = airgap ;;
+    az) test "$AZURE_CORE_COLLECT_TELEMETRY" = no ;;
+    *) exit 30 ;;
+esac
+cat "$HOME/reply"
+exit "$(cat "$HOME/status")"
+"#,
+        );
+        Self { home, respond }
+    }
+}
+
+impl<F: Fn(&str, &[&str]) -> Res<Value>> Runner for CliFixture<F> {
+    fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value> {
+        assert_eq!(home, "/home/cloud-test");
+        let (reply, status) = match (self.respond)(program, args) {
+            Ok(value) => (value.to_string(), "0"),
+            Err(_) => (String::new(), "1"),
+        };
+        std::fs::write(self.home.join("reply"), reply).unwrap();
+        std::fs::write(self.home.join("status"), status).unwrap();
+        Process::invoke(
+            self.home.join(program).to_str().unwrap(),
+            self.home.to_str().unwrap(),
+            args,
+        )
+    }
+
+    fn pause(&self) {}
+}
+
 fn argument<'a>(args: &[&'a str], key: &str) -> &'a str {
     args.windows(2).find(|pair| pair[0] == key).unwrap()[1]
 }
@@ -49,6 +98,7 @@ fn rds_sql_copy_oracle_19c_and_each_postgres_major_have_verified_receipts() {
     let cases = [
         ("rds_sql_server", "sqlserver-ee", "15.00"),
         ("rds_oracle_19c", "oracle-se2", "19.0.0.0.ru-2026-01"),
+        ("rds_oracle_19c", "oracle-ee-cdb", "19.0.0.0.ru-2026-07"),
     ];
     for (kind, engine, version) in cases {
         exercise_rds(kind, engine, version);
@@ -59,13 +109,20 @@ fn rds_sql_copy_oracle_19c_and_each_postgres_major_have_verified_receipts() {
 }
 
 fn exercise_rds(kind: &str, engine: &str, version: &str) {
-    let cfg = aws_config(kind);
     let sql = kind == "rds_sql_server";
+    let cfg = if sql {
+        let mut input = serde_json::to_value(aws_config(kind)).unwrap();
+        input["sql_copy"]["option_group"] = json!("recovery-sql-tde");
+        config(input)
+    } else {
+        aws_config(kind)
+    };
     let snapshots = RefCell::new(std::collections::BTreeMap::<(String, String), Value>::new());
     let starts = RefCell::new(Vec::<String>::new());
     let restored = RefCell::new(None::<Value>);
     let deleted = Cell::new(false);
-    let fake = Fake(|program: &str, args: &[&str]| {
+    let key_enabled = Cell::new(true);
+    let fake = CliFixture::new("aws", |program: &str, args: &[&str]| {
         assert_eq!(program, "aws");
         assert_eq!(argument(args, "--profile"), "airgap");
         assert!(args.contains(&"--no-cli-pager"));
@@ -77,7 +134,13 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
                 json!({"Account": ACCOUNT, "Arn": format!("arn:aws:iam::{ACCOUNT}:role/Airgap")}),
             ),
             ["kms", "describe-key"] => {
-                Ok(json!({"KeyMetadata": {"Arn": KMS, "Enabled":true, "KeyManager":"CUSTOMER"}}))
+                assert_eq!(region, "us-west-2");
+                assert_eq!(argument(args, "--key-id"), KMS);
+                Ok(json!({"KeyMetadata": {
+                    "Arn": KMS, "Enabled":key_enabled.get(), "KeyManager":"CUSTOMER",
+                    "KeySpec":"SYMMETRIC_DEFAULT", "KeyUsage":"ENCRYPT_DECRYPT",
+                    "KeyState":if key_enabled.get() {"Enabled"} else {"Disabled"}
+                }}))
             }
             ["rds", "describe-db-instances"] => {
                 let id = argument(args, "--filters").split_once("Values=").unwrap().1;
@@ -121,6 +184,7 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
                     assert_eq!(region, "us-west-2");
                     assert_eq!(argument(args, "--source-region"), "us-east-1");
                     assert_eq!(argument(args, "--kms-key-id"), KMS);
+                    assert_eq!(argument(args, "--option-group-name"), "recovery-sql-tde");
                     assert_eq!(
                         argument(args, "--source-db-snapshot-identifier"),
                         format!("arn:aws:rds:us-east-1:{ACCOUNT}:snapshot:{name}")
@@ -133,6 +197,7 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
                     "SnapshotCreateTime":NOW,"OriginalSnapshotCreateTime":NOW,
                     "SourceDBSnapshotIdentifier":format!("arn:aws:rds:us-east-1:{ACCOUNT}:snapshot:{name}"),
                     "KmsKeyId":KMS,"Encrypted":true,"VpcId":"vpc-1234abc1",
+                    "OptionGroupName":if copy {"recovery-sql-tde"} else {"source-tde"},
                     "TagList":[{"Key":"AirgapPoint","Value":name}]});
                 assert!(
                     snapshots
@@ -140,7 +205,7 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
                         .insert((region.into(), name.into()), row)
                         .is_none()
                 );
-                Ok(Value::Null)
+                Err("Fixture lost the snapshot submission response".into())
             }
             ["rds", "describe-db-subnet-groups"] => Ok(json!({"DBSubnetGroups": [{
                 "DBSubnetGroupName":argument(args,"--db-subnet-group-name"), "VpcId":"vpc-1234abc2",
@@ -156,12 +221,13 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
                 let marker = argument(args, "--tags").split_once("Value=").unwrap().1;
                 restored.replace(Some(
                     json!({"DBInstanceArn":arn("db","test-db"),"DBInstanceStatus":"available",
-                    "PubliclyAccessible":false, "DBSubnetGroup":{"DBSubnetGroupName":group},
+                    "Engine":engine,"EngineVersion":version,"PubliclyAccessible":false,
+                    "DBSubnetGroup":{"DBSubnetGroupName":group,"VpcId":"vpc-1234abc2"},
                     "VpcSecurityGroups":[{"VpcSecurityGroupId":security_group}],
                     "TagList":[{"Key":"AirgapRestore","Value":marker}]}),
                 ));
                 starts.borrow_mut().push("restore".into());
-                Ok(Value::Null)
+                Err("Fixture lost the restore submission response".into())
             }
             _ => panic!("Unexpected fake AWS command: {args:?}"),
         }
@@ -171,6 +237,13 @@ fn exercise_rds(kind: &str, engine: &str, version: &str) {
     let obj = &scan.objects[0];
     assert_eq!(obj.kind, "database");
     assert!(cfg.restore_label(obj).is_some());
+    if sql {
+        let error = aws_config(kind)
+            .backup_with(&fake, obj, "run-1")
+            .unwrap_err();
+        assert!(error.contains("destination option group"));
+        assert_eq!(starts.borrow().as_slice(), ["create-db-snapshot"]);
+    }
     let receipt = cfg.backup_with(&fake, obj, "run-1").unwrap();
     assert_eq!(receipt["storage"], "provider_hosted");
     assert_eq!(receipt["scope"], cfg.scope());
@@ -191,6 +264,24 @@ unsafe"
     assert!(cfg.verify_with(&fake, obj, &forged).is_err());
     deleted.set(true);
     cfg.verify_with(&fake, obj, &receipt).unwrap();
+    let name = receipt["name"].as_str().unwrap().to_owned();
+    if sql {
+        let original = ("us-east-1".into(), name.clone());
+        let copied = ("us-west-2".into(), name);
+        key_enabled.set(false);
+        assert!(cfg.verify_with(&fake, obj, &receipt).is_err());
+        assert!(cfg.restore_with(&fake, obj, &receipt, "test-db").is_err());
+        key_enabled.set(true);
+        snapshots.borrow_mut().get_mut(&copied).unwrap()["DbiResourceId"] =
+            json!("db-BCDEFGHIJKLMNOPQRSTUVWXYZA");
+        assert!(cfg.verify_with(&fake, obj, &receipt).is_err());
+        snapshots.borrow_mut().get_mut(&copied).unwrap()["DbiResourceId"] = Value::Null;
+        cfg.verify_with(&fake, obj, &receipt).unwrap();
+        snapshots.borrow_mut().remove(&original).unwrap();
+        assert!(cfg.verify_with(&fake, obj, &receipt).is_err());
+        snapshots.borrow_mut().get_mut(&copied).unwrap()["DbiResourceId"] = json!(DB_ID);
+        cfg.verify_with(&fake, obj, &receipt).unwrap();
+    }
     assert!(cfg.restore_with(&fake, obj, &receipt, "prod-db").is_err());
     let restored_id = cfg.restore_with(&fake, obj, &receipt, "test-db").unwrap();
     assert!(restored_id.ends_with(":db:test-db"));
@@ -198,6 +289,11 @@ unsafe"
         restored_id,
         cfg.restore_with(&fake, obj, &receipt, "test-db").unwrap()
     );
+    let mut restored = restored.borrow_mut();
+    let row = restored.as_mut().unwrap();
+    row["EngineVersion"] = json!("99.0");
+    drop(restored);
+    assert!(cfg.restore_with(&fake, obj, &receipt, "test-db").is_err());
     assert_eq!(
         starts.borrow().iter().filter(|op| *op == "restore").count(),
         1
@@ -323,7 +419,7 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
     let dns = arm(
         "isolated",
         "Microsoft.Network/privateDnsZones",
-        "recovery.test",
+        "recovery.postgres.database.azure.com",
     );
     let source_subnet = arm(
         "prod",
@@ -343,7 +439,15 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
     let restored = RefCell::new(None::<Value>);
     let writes = Cell::new(0);
     let same_vnet = Cell::new(false);
-    let fake = Fake(|program: &str, args: &[&str]| {
+    let delegated = Cell::new(true);
+    let source_replaced = Cell::new(false);
+    let paging = Cell::new("valid");
+    let backup_list = format!("{source}/backups");
+    let next = format!(
+        "https://management.azure.com{backup_list}?api-version=2025-08-01&%24skiptoken=page%2B2"
+    );
+    let vnet = subnet.rsplitn(3, '/').nth(2).unwrap();
+    let fake = CliFixture::new("az", |program: &str, args: &[&str]| {
         assert_eq!(program, "az");
         assert_eq!(argument(args, "--subscription"), SUB);
         match &args[..2] {
@@ -367,18 +471,45 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
                     .0;
                 if method == "get" && id == source {
                     return Ok(
-                        json!({"id":source,"location":"eastus","systemData":{"createdAt":NOW},
+                        json!({"id":source,"location":"eastus","systemData":{"createdAt":
+                              if source_replaced.get() {"2026-12-13T00:00:00Z"} else {NOW}},
                         "properties":{"state":"Ready","network":{"publicNetworkAccess":"Disabled",
                             "delegatedSubnetResourceId":if same_vnet.get() {&subnet} else {&source_subnet}}}}),
                     );
                 }
-                if method == "get" && id == format!("{source}/backups") {
+                if method == "get" && id == backup_list {
                     let mut rows = points.borrow_mut();
-                    let previous = json!({"value": *rows});
+                    if url != next {
+                        let continuation = match paging.get() {
+                            "wrong_host" => next.replace(
+                                "management.azure.com",
+                                "management.azure.com.example.invalid",
+                            ),
+                            "wrong_source" => next.replace("/prod-db/", "/other-db/"),
+                            _ => next.clone(),
+                        };
+                        return Ok(json!({"value": if paging.get() == "duplicate" {
+                            rows.clone()
+                        } else { Vec::new() }, "nextLink": continuation}));
+                    }
+                    let mut previous = json!({"value": *rows});
+                    if paging.get() == "cycle" {
+                        previous["nextLink"] = json!(next);
+                    }
                     for row in rows.iter_mut() {
                         row["properties"]["completedTime"] = json!(NOW);
                     }
                     return Ok(previous);
+                }
+                if method == "get" && id == vnet {
+                    return Ok(json!({"id":vnet,"location":"eastus"}));
+                }
+                if method == "get" && id == subnet {
+                    return Ok(json!({"id":subnet,"properties":{
+                        "provisioningState":"Succeeded",
+                        "delegations":if delegated.get() {
+                            vec![json!({"properties":{"serviceName":kind}})]
+                        } else { Vec::new() }}}));
                 }
                 if method == "get" && id == recovery {
                     return Ok(restored.borrow().clone().unwrap());
@@ -388,12 +519,14 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
                 writes.set(writes.get() + 1);
                 if let Some(name) = id.strip_prefix(&format!("{source}/backups/")) {
                     assert!(name.starts_with("airgap-"));
+                    assert!(!args.contains(&"--body"));
                     assert!(points.borrow().is_empty());
                     points.borrow_mut().push(json!({"name":name,"id":id,"properties":{
                         "backupType":"Customer On-Demand","source":"Customer Initiated","completedTime":null}}));
                 } else {
                     assert_eq!(id, recovery);
                     let mut body: Value = serde_json::from_str(argument(args, "--body")).unwrap();
+                    assert_eq!(body["properties"]["createMode"], "PointInTimeRestore");
                     assert_eq!(body["properties"]["pointInTimeUTC"], NOW);
                     assert_eq!(body["properties"]["sourceServerResourceId"], source);
                     assert_eq!(
@@ -409,7 +542,7 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
                     body["properties"]["state"] = json!("Ready");
                     restored.replace(Some(body));
                 }
-                Ok(Value::Null)
+                Err("Fixture lost the ARM submission response".into())
             }
             _ => panic!("Unexpected fake Azure command: {args:?}"),
         }
@@ -422,6 +555,24 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
         receipt,
         cfg.backup_with(&fake, object, "run-azure-pg").unwrap()
     );
+    for invalid in ["wrong_host", "wrong_source", "duplicate", "cycle"] {
+        paging.set(invalid);
+        assert!(
+            cfg.verify_with(&fake, object, &receipt).is_err(),
+            "{invalid}"
+        );
+    }
+    paging.set("valid");
+    source_replaced.set(true);
+    assert!(cfg.verify_with(&fake, object, &receipt).is_err());
+    source_replaced.set(false);
+    delegated.set(false);
+    assert!(
+        cfg.restore_with(&fake, object, &receipt, "test-db")
+            .is_err()
+    );
+    assert_eq!(writes.get(), 1);
+    delegated.set(true);
     same_vnet.set(true);
     assert!(
         cfg.restore_with(&fake, object, &receipt, "test-db")
@@ -437,6 +588,11 @@ fn azure_postgres_uses_a_named_backup_completion_time_and_private_subnet() {
         cfg.restore_with(&fake, object, &receipt, "test-db")
             .unwrap(),
         recovery
+    );
+    restored.borrow_mut().as_mut().unwrap()["tags"]["airgap-restore"] = json!("unrelated");
+    assert!(
+        cfg.restore_with(&fake, object, &receipt, "test-db")
+            .is_err()
     );
     assert_eq!(writes.get(), 2);
     points.borrow_mut().clear();

@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 const POSTGRES: &str = "Microsoft.DBforPostgreSQL/flexibleServers";
 const VM: &str = "Microsoft.Compute/virtualMachines";
 const PSQL_API: &str = "2025-08-01";
+const NETWORK_API: &str = "2024-05-01";
+const ARM_ORIGIN: &str = "https://management.azure.com";
+const MAX_BACKUP_PAGES: usize = 32;
 const VM_API: &str = "2025-04-01";
 const RESTORE_TAG: &str = "airgap-restore";
 
@@ -263,6 +266,7 @@ impl Cloud for Azure {
                 "Azure Flexible Server restore requires a distinct private virtual network".into(),
             );
         }
+        self.postgres_recovery_subnet(cli, &recovery.subnet_id)?;
         let source_id = self.target_id(target);
         let id = self.id(&recovery.resource_group, POSTGRES, destination_name);
         let at = &receipt.points[0].captured_at;
@@ -404,8 +408,18 @@ impl Azure {
         api: &str,
         body: Option<&Value>,
     ) -> Res<Value> {
-        let url = format!("https://management.azure.com{id}?api-version={api}");
-        let mut command = vec!["rest", "--method", method, "--url", &url];
+        let url = format!("{ARM_ORIGIN}{id}?api-version={api}");
+        self.arm_request(cli, method, &url, body)
+    }
+
+    fn arm_request(
+        &self,
+        cli: &dyn Runner,
+        method: &str,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Res<Value> {
+        let mut command = vec!["rest", "--method", method, "--url", url];
         if method == "put" {
             command.extend(["--headers", "If-None-Match=*"]);
         }
@@ -473,22 +487,49 @@ impl Azure {
         Ok(())
     }
 
+    fn postgres_recovery_subnet(&self, cli: &dyn Runner, subnet: &str) -> Res<()> {
+        let network_id = vnet(subnet);
+        let network = self.arm_call(cli, "get", network_id, NETWORK_API, None)?;
+        if !equals(&network["id"], network_id) || !equals(&network["location"], &self.region) {
+            return Err("Azure recovery virtual network is outside the configured region".into());
+        }
+        let row = self.arm_call(cli, "get", subnet, NETWORK_API, None)?;
+        let props = &row["properties"];
+        let delegation = one(&props["delegations"])?;
+        if !equals(&row["id"], subnet)
+            || props["provisioningState"] != "Succeeded"
+            || !delegation.is_some_and(|d| equals(&d["properties"]["serviceName"], POSTGRES))
+        {
+            return Err("Azure recovery subnet must be delegated to Flexible Server".into());
+        }
+        Ok(())
+    }
+
     fn pg_backups(&self, cli: &dyn Runner, t: &Target, name: &str) -> Res<Option<Value>> {
         let list = format!("{}/backups", self.target_id(t));
-        let row = self.arm_call(cli, "get", &list, PSQL_API, None)?;
+        let mut url = format!("{ARM_ORIGIN}{list}?api-version={PSQL_API}");
+        let mut visited = BTreeSet::new();
         let mut found = None;
-        for row in row["value"].as_array().ok_or("Invalid Azure backup list")? {
-            if row["name"] == name {
-                if found.is_some() {
+        for _ in 0..MAX_BACKUP_PAGES {
+            if !visited.insert(url.clone()) {
+                return Err("Azure backup list repeats a continuation".into());
+            }
+            let response = self.arm_request(cli, "get", &url, None)?;
+            for row in response["value"]
+                .as_array()
+                .ok_or("Invalid Azure backup list")?
+            {
+                if row["name"] == name && found.replace(row.clone()).is_some() {
                     return Err("Azure returned duplicate on-demand backups".into());
                 }
-                found = Some(row.clone());
             }
+            if response["nextLink"].is_null() {
+                return Ok(found);
+            }
+            let next = required_backup_page(&response["nextLink"], &list)?;
+            url = next.into();
         }
-        if found.is_none() && !row["nextLink"].is_null() {
-            return Err("Azure backup list is incomplete for an exact name lookup".into());
-        }
-        Ok(found)
+        Err("Azure backup list exceeds the exact lookup page limit".into())
     }
 
     fn pg_ready(&self, row: &Value, id: &str, name: &str) -> Res<bool> {
@@ -505,6 +546,27 @@ impl Azure {
         timestamp(required(p, "completedTime")?)?;
         Ok(true)
     }
+}
+
+fn required_backup_page<'a>(value: &'a Value, list: &str) -> Res<&'a str> {
+    let next = value
+        .as_str()
+        .filter(|s| s.len() <= 8_192 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'#'))
+        .ok_or("Invalid Azure backup list continuation")?;
+    let (path, query) = next
+        .strip_prefix(ARM_ORIGIN)
+        .and_then(|suffix| suffix.split_once('?'))
+        .ok_or("Azure backup list continuation is outside the configured scope")?;
+    let mut versions = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("api-version="));
+    if !path.eq_ignore_ascii_case(list)
+        || versions.next() != Some(PSQL_API)
+        || versions.next().is_some()
+    {
+        return Err("Azure backup list continuation is outside the configured scope".into());
+    }
+    Ok(next)
 }
 
 fn equals(value: &Value, expected: &str) -> bool {

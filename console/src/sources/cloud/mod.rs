@@ -229,6 +229,12 @@ struct Process;
 
 impl Runner for Process {
     fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value> {
+        Self::invoke(program, home, args)
+    }
+}
+
+impl Process {
+    fn invoke(program: &str, home: &str, args: &[&str]) -> Res<Value> {
         const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
         let mut child = crate::sys::isolated_cmd("timeout")
             .env(
