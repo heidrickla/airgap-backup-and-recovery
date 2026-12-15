@@ -70,7 +70,11 @@ impl Target {
         };
         workload.origin = Some(origin);
         workload.consistency = consistency;
-        Self::seal(&stage, workload, log)
+        let point = Self::seal(&stage, workload, log)?;
+        if point.workload.lineage.platform == "cloud" {
+            remember(&point, true)?;
+        }
+        Ok(point)
     }
 }
 
@@ -86,7 +90,44 @@ pub(super) fn receipt(bundle: &Path) -> Res<Value> {
         .map_err(|_| "Cannot decode provider receipt".into())
 }
 
+// A provider check expires independently of local repository verification.
+// Key it by the entire sealed descriptor, never by a mutable display name.
+fn proof_file(p: &Point) -> Res<String> {
+    let key =
+        crate::repository::checksum(&serde_json::to_vec(p).map_err(|_| "Invalid cloud point")?);
+    Ok(format!("{STATE_DIR}/provider-{key}.json"))
+}
+
+fn remember(point: &Point, passed: bool) -> Res<()> {
+    let bytes = serde_json::to_vec(&ProviderCheck { at: now(), passed })
+        .map_err(|_| "Invalid provider observation")?;
+    sys::write_atomic(&proof_file(point)?, &bytes, 0o640, sys::gid_of(GROUP))
+}
+
+pub(crate) fn provider_check(p: &Point) -> Option<ProviderCheck> {
+    if p.workload.lineage.platform != "cloud" {
+        return None;
+    }
+    let file = fs::File::open(proof_file(p).ok()?).ok()?;
+    if file.metadata().ok()?.len() > 256 {
+        return None;
+    }
+    serde_json::from_reader(file).ok()
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProviderCheck {
+    pub at: i64,
+    pub passed: bool,
+}
+
 pub(super) fn verify_provider(point: &Point) -> Res<String> {
+    let result = check_provider(point);
+    remember(point, result.is_ok())?;
+    result
+}
+
+fn check_provider(point: &Point) -> Res<String> {
     let catalog = load(Path::new(CATALOG))?;
     let profiles = connections(&catalog)?;
     let source = catalog.get(&point.workload.lineage.source)?;

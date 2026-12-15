@@ -2,6 +2,7 @@
 mod docker;
 pub(super) mod hyperv;
 mod managed;
+pub(crate) use managed::{ProviderCheck, provider_check};
 pub(super) mod proxmox;
 pub(super) mod vmware;
 mod wire;
@@ -403,7 +404,7 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
             });
             json!({
                 "snapshot":point.snapshot,"time":point.workload.origin.as_ref().map(|o|crate::timefmt::iso(o.captured)).unwrap_or_else(||point.time.clone()),"bytes":point.bytes,
-                "origin":point.workload.origin,"committed":point.time,
+                "origin":point.workload.origin,"committed":point.time,"provider_check":provider_check(&point),
                 "name":point.workload.name,"source":lineage.source,"object":lineage.object,
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
@@ -526,9 +527,11 @@ impl Task {
             );
         }
         let valid = match target.profile.platform {
-            Platform::Cloud | Platform::Export => {
-                key(destination) && !destination.eq_ignore_ascii_case(&target.name)
+            Platform::Cloud => {
+                cloud::valid_destination(destination)
+                    && !destination.eq_ignore_ascii_case(&target.name)
             }
+            Platform::Export => key(destination) && !destination.eq_ignore_ascii_case(&target.name),
             Platform::Proxmox => {
                 proxmox::valid_destination(destination)
                     && !target.object.ends_with(&format!(":{destination}"))

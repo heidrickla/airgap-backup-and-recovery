@@ -789,6 +789,7 @@ function ivNativeRecovery(points, selected) {
       ["Object ID",p.object],["Account or tenant",managedPlatform(p.platform) ? p.instance : null],
       ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
       ["Format",p.origin?.format],
+      ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+when(p.provider_check.at) : "No recent evidence"):null],
       ["Stored in Airgap",p.platform==="cloud"?"Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys.":p.platform==="export"?"Encrypted data. Recovery writes a new file for the original application or archive tool.":null],
       ["Consistency",consistency],
       ["Capture method",storage?"Coordinated storage snapshots":null],
@@ -822,7 +823,7 @@ function ivNativeRestore(p) {
   const hyperv=p.platform==="hyperv";
   const cloud=p.platform==="cloud", file=p.platform==="export";
   const field=cloud?"New resource name":file?"New export name":pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
-  const limit=pve?9:(hyperv || file || cloud)?64:p.platform==="docker"?128:80;
+  const limit=pve?9:cloud?63:(hyperv || file)?64:p.platform==="docker"?128:80;
   const notice=cloud?"The provider will create a private recovery resource. It may start immediately and incur charges.":file?"Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application.":"Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
@@ -830,6 +831,7 @@ function ivNativeRestore(p) {
      <label>${field}<input id="iv-native-destination" required autofocus maxlength="${limit}" inputmode="${pve?"numeric":"text"}"></label>`,
     "Review restore",()=>{
       const destination=$("iv-native-destination").value.trim();
+      if (cloud && !/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(destination)) throw new Error("Start with a lowercase letter. Use lowercase letters, digits and internal hyphens only.");
       const valid=pve ? /^[1-9][0-9]{2,8}$/.test(destination) && !p.object.endsWith(":"+destination)
         : destination.length<=limit && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination) &&
           (!(hyperv || cloud || file) || destination.toLowerCase()!==p.name.toLowerCase());

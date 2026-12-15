@@ -75,7 +75,12 @@ fn ingest(
     bytes: u64,
     now: u64,
 ) -> Res<Point> {
-    if !workload.valid_capture() {
+    if !workload.valid_capture()
+        || workload
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.captured as u64 > now)
+    {
         return Err("Invalid native capture metadata".into());
     }
     let mut snapshot = Snapshot {

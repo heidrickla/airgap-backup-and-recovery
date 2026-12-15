@@ -92,6 +92,8 @@ struct Point {
     kind: &'static str,
     time: i64,
     boot_check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_check: Option<crate::sources::native::ProviderCheck>,
 }
 
 #[derive(Default)]
@@ -178,7 +180,7 @@ impl Evidence {
         let live: BTreeSet<_> = inv.engine.snapshots.iter().map(String::as_str).collect();
         let mut indexed = rejected.clone();
         let mut candidates = BTreeMap::<String, Option<(Identity, Point)>>::new();
-        let mut append = |key, id: &str, kind, time: i64| {
+        let mut append = |key, id: &str, kind, time: i64, provider_check| {
             let Some((stamp, _)) = crate::engine::split_snapshot(id) else {
                 return;
             };
@@ -187,7 +189,9 @@ impl Evidence {
             };
             if crate::timefmt::stamp(run_start) != stamp
                 || run_start <= 0
-                || !(run_start..=t).contains(&time)
+                || run_start > t
+                || !(1..=t).contains(&time)
+                || (kind == "engine" && time < run_start)
                 || !live.contains(id)
                 || rejected.contains(id)
             {
@@ -202,6 +206,7 @@ impl Evidence {
                 kind,
                 time,
                 boot_check,
+                provider_check,
             };
             candidates
                 .entry(id.into())
@@ -226,7 +231,7 @@ impl Evidence {
                 && let Some(identity) = canonical_vmware(&record["vmware_identity"])
                 && let Some(time) = record["captured_at"].as_i64()
             {
-                append(Identity::VMware(identity), id, "engine", time);
+                append(Identity::VMware(identity), id, "engine", time, None);
             }
         }
         for record in native {
@@ -237,7 +242,16 @@ impl Evidence {
                 && let Some(identity) = Identity::from_lineage(&point.workload.lineage)
                 && let Some(time) = crate::timefmt::parse_iso(&point.time)
             {
-                append(identity, &point.snapshot, "native", time);
+                // A new import is not a new capture. Never reset the recovery age
+                // of an old provider snapshot or export by sealing it again.
+                let captured = point.workload.origin.as_ref().map_or(time, |o| o.captured);
+                append(
+                    identity,
+                    &point.snapshot,
+                    "native",
+                    captured,
+                    crate::sources::native::provider_check(&point),
+                );
             }
         }
         for (key, point) in candidates.into_values().flatten() {
@@ -333,11 +347,19 @@ impl Target<'_> {
                 "Refresh this source to check the workload identity.",
             )
         } else if identity.is_none()
-            || !matches!(self.object["kind"].as_str(), Some("vm" | "container"))
+            || !(matches!(self.object["kind"].as_str(), Some("vm" | "container"))
+                || matches!(self.source["platform"].as_str(), Some("export" | "cloud")))
         {
             (
                 Status::Unknown,
                 "This workload needs a recovery source that can identify its points.",
+            )
+        } else if self.source["platform"] == "cloud"
+            && latest.is_some_and(|p| !p.provider_current(t))
+        {
+            (
+                Status::Unknown,
+                "The provider snapshot needs a fresh check. Verify the point in Recovery.",
             )
         } else if let Some(point) = latest
             && t - point.time <= i64::from(policy.max_age_hours) * HOUR
@@ -362,7 +384,10 @@ impl Target<'_> {
                 "No qualifying point matches this workload identity.",
             )
         };
-        let retention_met = if policy.retention_days == 0 || status == Status::Unknown {
+        let retention_met = if policy.retention_days == 0
+            || status == Status::Unknown
+            || (self.source["platform"] == "cloud" && points.iter().any(|p| !p.provider_current(t)))
+        {
             None
         } else if oldest.is_some_and(|time| t - time >= i64::from(policy.retention_days) * DAY) {
             Some(true)
@@ -380,13 +405,28 @@ impl Target<'_> {
     }
 }
 
+impl Point {
+    fn provider_current(&self, t: i64) -> bool {
+        self.provider_check.is_some_and(|check| {
+            check.passed && check.at >= self.time && (0..=DAY).contains(&t.saturating_sub(check.at))
+        })
+    }
+}
+
 fn targets(infra: &Value) -> impl Iterator<Item = Target<'_>> {
     values(&infra["sources"]).flat_map(|source| {
         values(&source["objects"])
             .filter(|object| {
                 matches!(
                     object["kind"].as_str(),
-                    Some("vm" | "container" | "server" | "volume")
+                    Some(
+                        "vm" | "container"
+                            | "server"
+                            | "volume"
+                            | "database"
+                            | "application"
+                            | "share"
+                    )
                 )
             })
             .map(move |object| Target { source, object })
@@ -707,6 +747,8 @@ fn document(
         row["source_label"] = source["label"].clone();
         row["platform"] = source["platform"].clone();
         row["object"] = object["id"].clone();
+        row["scope"] = source["instance"].clone();
+        row["kind"] = object["kind"].clone();
         row["name"] = object["name"].clone();
         row["domain_controller"] = json!(role.is_some());
         row["policy"] = json!(policy);
@@ -770,6 +812,62 @@ mod tests {
         let doc = json!({"vmware_identity_version":1,"vms":{"old name":rows},
             "native":[], "health":{"damaged_snapshots":[],"unreadable_snapshots":[]}});
         Evidence::from_index(&inv, &doc, &checks, true, clock())
+    }
+
+    #[test]
+    fn aging_an_export_uses_its_source_time_and_receipts_need_recent_provider_proof() {
+        for platform in ["export", "cloud"] {
+            let lineage = native_point::Lineage {
+                source: SOURCE.into(),
+                object: "app-a".into(),
+                platform: platform.into(),
+                instance: Some("tenant/site".into()),
+                identity: "stable-app".into(),
+            };
+            let object = json!({"id":"app-a","identity":"stable-app","kind":"database"});
+            let source =
+                json!({"id":SOURCE,"current":true,"platform":platform,"instance":"tenant/site"});
+            let target = Target {
+                source: &source,
+                object: &object,
+            };
+            let committed = clock() - 100;
+            let sid = format!(
+                "{}_{}",
+                crate::timefmt::stamp(committed),
+                lineage.slot().unwrap()
+            );
+            let mut inv = Inventory {
+                generated: clock() - 1,
+                ..Default::default()
+            };
+            inv.engine.listed = true;
+            inv.engine.snapshots = vec![sid.clone()];
+            let captured = committed - 2 * DAY;
+            let doc = json!({"vms":{},"native":[{"snapshot":sid,"time":crate::timefmt::iso(committed),"bytes":100,
+                "workload":{"name":"A","label":"production","lineage":lineage,"origin":{"captured":captured,"format":"export","kind":"database"}}}],
+                "health":{"damaged_snapshots":[],"unreadable_snapshots":[]}});
+            let mut index = Evidence::from_index(&inv, &doc, &BTreeMap::new(), true, clock());
+            let assessment = target.assessment(&index, Policy::default(), clock());
+            assert_eq!(assessment.latest.unwrap().time, captured);
+            if platform == "export" {
+                assert_eq!(assessment.status, Status::Overdue);
+            } else {
+                assert_eq!(assessment.status, Status::Unknown);
+                for (passed, at, expected) in [
+                    (true, clock(), Status::Overdue),
+                    (false, clock(), Status::Unknown),
+                    (true, clock() - DAY - 1, Status::Unknown),
+                ] {
+                    index.points.values_mut().next().unwrap()[0].provider_check =
+                        Some(crate::sources::native::ProviderCheck { passed, at });
+                    assert_eq!(
+                        target.assessment(&index, Policy::default(), clock()).status,
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     fn member(id: &str, selection: &str, name: &str) -> Member {

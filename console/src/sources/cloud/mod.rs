@@ -103,7 +103,7 @@ impl Config {
         value: &Value,
         destination: &str,
     ) -> Res<String> {
-        if !label(destination, 63) {
+        if !valid_destination(destination) {
             return Err("Invalid cloud restore destination".into());
         }
         let p = self.connected(cli)?;
@@ -418,6 +418,10 @@ fn state(value: &str, done: &str, pending: &[&str]) -> Res<bool> {
     } else {
         Err("Provider recovery resource is in an unsuccessful state".into())
     }
+}
+
+pub(super) fn valid_destination(value: &str) -> bool {
+    label(value, 63)
 }
 
 fn label(value: &str, max: usize) -> bool {

@@ -45,6 +45,35 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
   });
   const errors=pageErrors().length;
   try {
+    await check("cloud and export recovery identify the account, billing and where data lives",async()=>{
+      await evaluate('load().then(()=>go("inventory"))');
+      const results=await evaluate(`(()=>{
+        const result=[];
+        for(const platform of ["cloud","export"]){
+          const p={...ivNativePoints(D)[0],platform,instance:"org/site/department",origin:{format:"application archive"}};
+          ivNativeRecovery([p]);
+          const facts=$("iv-native-details").innerText;
+          const button=$("iv-native-restore").textContent;
+          $("iv-native-restore").click();
+          const instructions=$("ir-fields").innerText;
+          let error="";
+          if(platform==="cloud"){
+            $("iv-native-destination").value="invalid.name";
+            $("ir-ok").click();
+            error=$("ir-error").textContent;
+          }
+          $("ir-dialog").close();
+          result.push({facts,button,instructions,error});
+        }
+        return result;
+      })()`);
+      const [cloud,file]=results;
+      expect(cloud.facts.includes("org/site/department") && cloud.facts.includes("Encrypted receipt only") &&
+        cloud.button==="Restore in cloud" && cloud.instructions.includes("incur charges") &&
+        cloud.error.includes("lowercase"),JSON.stringify(cloud));
+      expect(file.facts.includes("Encrypted data") && file.instructions.includes(".bundle") &&
+        !file.instructions.includes("stopped") && file.button==="Recover file",JSON.stringify(file));
+    });
     await check("native workload recovery opens the exact verified point from Inventory and the job receipt",async()=>{
       await evaluate('load().then(()=>go("inventory"))');
       const inventory=await evaluate(`(()=>{
