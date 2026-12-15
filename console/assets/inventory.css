@@ -143,6 +143,11 @@
 .iv-coverage-row { border-top: 1px solid var(--line); align-items: start; }
 .iv-coverage-row small { display: block; color: var(--muted); margin-top: 4px; }
 .iv-coverage-jobs button { white-space: normal; text-align: left; max-width: 100%; }
+#iv-forests { margin-top: 16px; }
+.iv-forest { border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+.iv-forest > summary { cursor: pointer; }
+.iv-forest > summary .jb-status { margin-inline-start: 8px; }
+.iv-forest h4 { margin-bottom: 8px; }
 @media (max-width: 740px) {
   .iv-coverage > summary > small { display: block; margin: 4px 0 0; }
   .iv-coverage-row { grid-template-columns: repeat(2,minmax(0,1fr)); }

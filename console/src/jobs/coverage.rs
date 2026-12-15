@@ -309,11 +309,22 @@ impl Target<'_> {
     }
 
     fn assessment<'a>(&self, evidence: &'a Evidence, policy: Policy, t: i64) -> Assessment<'a> {
+        self.assess_after(evidence, policy, t, 1)
+    }
+
+    fn assess_after<'a>(
+        &self,
+        evidence: &'a Evidence,
+        policy: Policy,
+        t: i64,
+        from: i64,
+    ) -> Assessment<'a> {
         let identity = self.identity();
         let points = identity
             .as_ref()
             .and_then(|identity| evidence.points.get(identity))
             .map_or(&[][..], Vec::as_slice);
+        let points = &points[..points.partition_point(|point| point.time >= from)];
         let latest = points.first();
         let oldest = points.last().map(|point| point.time);
         let (status, reason) = if self.source["current"] != true {
@@ -385,31 +396,26 @@ fn targets(infra: &Value) -> impl Iterator<Item = Target<'_>> {
 pub(super) fn auto_members(
     infra: &Value,
     evidence: &Evidence,
-    job: &Job,
     members: &[Member],
     t: i64,
+    policy: impl Fn(&Member) -> Option<(Policy, i64)>,
 ) -> Vec<Member> {
-    if !job.coverage.automatic || !evidence.available {
+    if !evidence.available {
         return Vec::new();
     }
     targets(infra)
-        .filter(|target| {
-            target.object["job_available"] == true
+        .filter_map(|target| {
+            let member = members.iter().find(|member| target.matches(member))?;
+            let (policy, created_at) = policy(member).filter(|(policy, _)| policy.automatic)?;
+            let assessment = target.assess_after(evidence, policy, t, created_at);
+            (target.object["job_available"] == true
                 && match target.object["job_type"].as_str() {
                     Some("native") => true,
                     Some("engine") => evidence.vmware_dispatch,
                     _ => false,
                 }
-                && matches!(
-                    target.assessment(evidence, job.coverage, t).status,
-                    Status::Missing | Status::Overdue
-                )
-        })
-        .filter_map(|target| {
-            members
-                .iter()
-                .find(|member| target.matches(member))
-                .cloned()
+                && matches!(assessment.status, Status::Missing | Status::Overdue))
+            .then(|| member.clone())
         })
         .collect()
 }
@@ -466,9 +472,178 @@ impl DomainController {
     }
 }
 
+pub(super) fn declared_controllers(infra: &Value) -> Res<BTreeSet<(String, String)>> {
+    let roles = role_settings()?;
+    Ok(targets(infra)
+        .filter_map(|target| {
+            roles.iter().any(|role| role.matches(&target)).then_some((
+                target.source["id"].as_str()?.into(),
+                target.object["id"].as_str()?.into(),
+            ))
+        })
+        .collect())
+}
+
 pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64) -> Value {
     let evidence = Evidence::read(inv, t);
-    document(infra, jobs, &evidence, role_settings(), t)
+    let mut doc = document(infra, jobs, &evidence, role_settings(), t);
+    match forest::read() {
+        Ok(forests) => {
+            let scope = forest::Scope::new(forests, infra, t);
+            doc["forests"] = json!(forest_coverage(&scope, infra, &evidence, t));
+            if let Some(rows) = doc["rows"].as_array_mut() {
+                for row in rows {
+                    row["domain_controller"] = json!(
+                        row["domain_controller"] == true
+                            || scope.is_controller(
+                                row["source"].as_str().unwrap_or_default(),
+                                row["object"].as_str().unwrap_or_default()
+                            )
+                    );
+                }
+            }
+        }
+        Err(e) => doc["forest_error"] = json!(e),
+    }
+    doc
+}
+
+fn forest_coverage(
+    scope: &forest::Scope,
+    infra: &Value,
+    evidence: &Evidence,
+    t: i64,
+) -> Vec<Value> {
+    let objects: BTreeMap<_, _> = targets(infra)
+        .filter_map(|target| {
+            Some((
+                (target.source["id"].as_str()?, target.object["id"].as_str()?),
+                target,
+            ))
+        })
+        .collect();
+    scope.forests().iter().map(|forest| {
+        let policy = Policy {
+            max_age_hours: forest.policy.max_age_hours,
+            retention_days: forest.policy.retention_days,
+            automatic: forest.policy.automatic,
+        };
+        let fresh = forest.fresh(t);
+        let complete = forest.complete(t);
+        let domains: Vec<_> = forest.report.iter().flat_map(|report| &report.domains).map(|domain| {
+            let controllers: Vec<_> = domain.controllers.iter().map(|dc| {
+                let mapped = forest::mapping(infra, forest, dc)
+                    .filter(|mapping| scope.unique(mapping, &dc.guid));
+                let assessed = mapped.as_ref().and_then(|mapping| {
+                    let object = objects.get(&(mapping.member.source.as_str(), mapping.member.object.as_str()))?;
+                    fresh.then(|| object.assess_after(evidence, policy, t, dc.created_at))
+                });
+                let mut row = assessed.as_ref().map_or_else(|| json!({
+                    "status":Status::Unknown,
+                    "reason": if fresh { "A unique, authorized VMware identity is unavailable." }
+                        else { "Refresh Active Directory discovery." },
+                }), |assessment| json!(assessment));
+                row["guid"] = json!(dc.guid);
+                row["name"] = json!(dc.dns_name);
+                row["read_only"] = json!(dc.read_only);
+                row["mapped"] = json!(mapped.is_some());
+                row["powered_on"] = json!(mapped.as_ref().map(|mapping| mapping.powered_on));
+                row
+            }).collect();
+            json!({"dns_name":domain.dns_name,"complete":domain.complete,
+                "unresolved":domain.unresolved,"controllers":controllers})
+        }).collect();
+        let controllers: Vec<_> = domains.iter().flat_map(|domain| values(&domain["controllers"])).collect();
+        let compliant = controllers.iter().filter(|dc| dc["status"] == "current" && dc["retention_met"] == true).count();
+        let mapped = controllers.iter().filter(|dc| dc["mapped"] == true).count();
+        let gap = controllers.iter().any(|dc| matches!(dc["status"].as_str(), Some("missing" | "overdue"))
+            || dc["retention_met"] == false);
+        let state = if !complete || controllers.is_empty() {
+            "inventory_unknown"
+        } else if gap {
+            "backup_gap"
+        } else if compliant == controllers.len() {
+            "compliant"
+        } else {
+            "evidence_unknown"
+        };
+        json!({"id":forest.policy.id,"dns_name":forest.policy.dns_name,"policy":policy,
+            "job":forest.policy.job,"observed_at":forest.report.as_ref().map(|report| report.observed_at),
+            "inventory_complete":complete,"backup_compliance":state,"ad_recovery_verified":null,
+            "total":controllers.len(),"mapped":mapped,"compliant":compliant,"domains":domains,
+            "error":forest.error})
+    }).collect()
+}
+
+pub(crate) fn forest_alerts(workloads: &Value) -> Vec<crate::model::Alert> {
+    let problem = |key, title, detail, time, level: &str| crate::model::Alert {
+        key,
+        title,
+        detail,
+        time,
+        level: level.into(),
+    };
+    let mut alerts = Vec::new();
+    if let Some(error) = workloads["forest_error"].as_str() {
+        alerts.push(problem(
+            "forest:settings".into(),
+            "Active Directory forest settings unavailable".into(),
+            error.into(),
+            None,
+            "warn",
+        ));
+    }
+    for forest in values(&workloads["forests"]) {
+        let Some(id) = forest["id"].as_str() else {
+            continue;
+        };
+        let key = crate::repository::checksum(id.as_bytes());
+        let name = forest["dns_name"].as_str().unwrap_or(id);
+        let observed_at = forest["observed_at"].as_i64();
+        if forest["inventory_complete"] != true {
+            alerts.push(problem(
+                format!("forest:{key}:inventory"),
+                format!("{name} directory inventory incomplete"),
+                "Import a current report listing domain controllers in every domain.".into(),
+                observed_at,
+                "warn",
+            ));
+        }
+        for controller in
+            values(&forest["domains"]).flat_map(|domain| values(&domain["controllers"]))
+        {
+            let Some(guid) = controller["guid"].as_str() else {
+                continue;
+            };
+            let Some(dns_name) = controller["name"].as_str() else {
+                continue;
+            };
+            let status = controller["status"].as_str().unwrap_or_default();
+            let history_gap = controller["retention_met"] == false;
+            if status != "current" || history_gap {
+                let detail = if status == "current" && history_gap {
+                    "Retained recovery history does not meet the forest policy."
+                } else {
+                    controller["reason"]
+                        .as_str()
+                        .unwrap_or("Verify the controller's recovery point evidence.")
+                };
+                let identity = crate::repository::checksum(guid.as_bytes());
+                alerts.push(problem(
+                    format!("forest:{key}:{identity}"),
+                    format!("{dns_name} backup coverage"),
+                    detail.into(),
+                    controller["latest"]["time"].as_i64().or(observed_at),
+                    if matches!(status, "missing" | "overdue") || history_gap {
+                        "bad"
+                    } else {
+                        "warn"
+                    },
+                ));
+            }
+        }
+    }
+    alerts
 }
 
 fn document(
@@ -677,15 +852,25 @@ mod tests {
             window_minutes: 60,
             coverage: Policy::default(),
         };
-        assert!(auto_members(&infra, &evidence, &job, &selected, t).is_empty());
+        assert!(
+            auto_members(&infra, &evidence, &selected, t, |_| Some((job.coverage, 1))).is_empty()
+        );
         job.coverage.automatic = true;
         assert_eq!(
-            auto_members(&infra, &evidence, &job, &selected, t),
+            auto_members(&infra, &evidence, &selected, t, |_| Some((job.coverage, 1))),
             vec![selected[1].clone()]
         );
-        assert!(auto_members(&infra, &Evidence::default(), &job, &selected, t).is_empty());
+        assert!(
+            auto_members(&infra, &Evidence::default(), &selected, t, |_| Some((
+                job.coverage,
+                1
+            )))
+            .is_empty()
+        );
         infra["sources"][0]["current"] = json!(false);
-        assert!(auto_members(&infra, &evidence, &job, &selected, t).is_empty());
+        assert!(
+            auto_members(&infra, &evidence, &selected, t, |_| Some((job.coverage, 1))).is_empty()
+        );
     }
 
     #[test]
@@ -711,5 +896,107 @@ mod tests {
         assert_eq!(doc["counts"], json!({"not_observed":1,"unknown":1}));
         assert_eq!(doc["rows"][0]["domain_controller"], false);
         assert_eq!(doc["rows"][1]["domain_controller"], true);
+    }
+
+    #[test]
+    fn forest_requires_points_after_controller_promotion_and_all_controllers() {
+        let t = clock();
+        let identities = [("vm-2", BIOS), ("vm-3", REUSED)];
+        let infra = inventory(
+            identities
+                .iter()
+                .enumerate()
+                .map(|(index, (object, id))| vm(object, id, "selected", &format!("DC {index}")))
+                .collect(),
+        );
+        let windows = [
+            point(
+                t - 2 * DAY,
+                "dc1",
+                VmwareIdentity::new(INSTANCE, "vm-2", BIOS),
+            ),
+            point(t - HOUR, "dc1", VmwareIdentity::new(INSTANCE, "vm-2", BIOS)),
+            point(
+                t - HOUR,
+                "dc2",
+                VmwareIdentity::new(INSTANCE, "vm-3", REUSED),
+            ),
+        ];
+        let evidence = evidence(&windows, BTreeMap::new());
+        let ad_ids = [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+        ];
+        let forest = forest::Forest {
+            policy: forest::Policy {
+                id: "example".into(),
+                dns_name: "ad.example.test".into(),
+                directory_guid: INSTANCE.into(),
+                sources: vec![SOURCE.into()],
+                max_age_hours: 24,
+                retention_days: 1,
+                discovery_age_minutes: 90,
+                automatic: false,
+                job: None,
+            },
+            report: Some(forest::Report {
+                schema: 1,
+                dns_name: "ad.example.test".into(),
+                directory_guid: INSTANCE.into(),
+                observed_at: t - 8,
+                complete: true,
+                domains: vec![forest::Domain {
+                    dns_name: "ad.example.test".into(),
+                    directory_guid: Some(INSTANCE.into()),
+                    parent_dns_name: None,
+                    complete: true,
+                    unresolved: Vec::new(),
+                    controllers: vec![
+                        forest::Controller {
+                            guid: ad_ids[0].into(),
+                            dns_name: "dc1.ad.example.test".into(),
+                            read_only: false,
+                            created_at: t - 5 * DAY,
+                            vmware_bios_uuid: Some(BIOS.into()),
+                        },
+                        forest::Controller {
+                            guid: ad_ids[1].into(),
+                            dns_name: "rodc2.ad.example.test".into(),
+                            read_only: true,
+                            created_at: t - 30,
+                            vmware_bios_uuid: Some(REUSED.into()),
+                        },
+                    ],
+                }],
+            }),
+            pins: ad_ids
+                .into_iter()
+                .zip(identities)
+                .map(|(guid, (object, id))| {
+                    (
+                        guid.into(),
+                        forest::Pin {
+                            source: SOURCE.into(),
+                            vmware: VmwareIdentity::new(INSTANCE, object, id).unwrap(),
+                        },
+                    )
+                })
+                .collect(),
+            error: None,
+        };
+        let scope = forest::Scope::new(vec![forest], &infra, t);
+        let report = forest_coverage(&scope, &infra, &evidence, t);
+        assert_eq!(report[0]["backup_compliance"], "backup_gap");
+        assert_eq!(report[0]["total"], 2);
+        assert_eq!(report[0]["compliant"], 1);
+        assert_eq!(
+            report[0]["domains"][0]["controllers"][1]["status"],
+            "missing"
+        );
+        assert_eq!(report[0]["domains"][0]["controllers"][1]["read_only"], true);
+        assert!(report[0]["ad_recovery_verified"].is_null());
+        let alerts = forest_alerts(&json!({"forests":report}));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "rodc2.ad.example.test backup coverage");
     }
 }

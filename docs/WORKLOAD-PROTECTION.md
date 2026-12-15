@@ -22,7 +22,48 @@ Choose Automatic to authorize additional backups through this enabled job. Its p
 
 The catch-up timer checks existing job results first. When the job is idle and outside its prior backup window, it can start matching eligible VMware or native workloads with missing or overdue points. It waits at least one hour between starts of the same job. A result awaiting confirmation stays held. If two automatic jobs could select the same workload, use Audit on one of them or narrow their scope. A short history and an unavailable assessment are visible for review. Return to Audit to stop coverage-triggered runs or pause the job to stop its future scheduled and coverage-triggered starts. A run already started can finish.
 
-## Identify domain controllers
+## Discover an Active Directory forest
+
+Configure each forest under `console.ad_forests` in the site's JSON file. Pin the DNS name of the forest root and its AD domain object GUID. List the Inventory source IDs authorized to match VMware workloads. Set the maximum point age, required recovery history and maximum discovery age for that forest. Audit and alerts are the default.
+
+```json
+{
+  "console": {
+    "ad_forests": [
+      {
+        "id": "example-forest",
+        "dns_name": "corp.example.test",
+        "directory_guid": "aaaaaaaa-0000-4000-8000-aaaaaaaaaaaa",
+        "sources": ["20261117T011000-000001"],
+        "max_age_hours": 24,
+        "retention_days": 14,
+        "discovery_age_minutes": 90,
+        "automatic": false
+      }
+    ]
+  }
+}
+```
+
+Run [the forest collector](../tools/airgap-forest-inventory.ps1) on a Windows host with the ActiveDirectory PowerShell module. Its account needs directory read access to every domain and Kerberos CIM access to controllers whose VMware identity should be mapped. Schedule the collector and administrator import more often than the configured discovery age. Keep the JSON in the administrator's trusted transfer path.
+
+```powershell
+.\airgap-forest-inventory.ps1 -ForestDns corp.example.test -OutputPath C:\Airgap\example-forest.json
+```
+
+```sh
+sudo airgap-console import-forest example-forest < example-forest.json
+```
+
+The collector queries every domain and includes writable and read-only controllers. Its report carries domain topology, controller object GUIDs, and discovery completeness. Kerberos CIM checks the guest's AD domain and controller role before comparing VMware firmware identifiers. A verified BIOS UUID has to match one VM in the authorized inventory. Import pins that controller's AD GUID to the source, vCenter instance, managed object reference, and BIOS UUID. Duplicate BIOS UUIDs, a changed pin, a failed CIM check, and missing discovery remain visible for investigation. A controller can be visible even when VMware mapping is unavailable. A new import can fill a missing pin when verified inventory becomes available.
+
+In Inventory, expand Workload protection and open the forest under Active Directory forests. Backup compliance requires fresh complete directory discovery, every controller's exact mapping and qualifying point within the age objective, and enough retained history for every controller. Points taken before the AD computer and NTDS Settings objects existed do not count. Coverage gaps and discovery problems use the normal alert feed and alert mail.
+
+To authorize additional protection runs, set the forest's `automatic` to `true` and set `job` to one saved, enabled engine or managed job ID. Enable Automatic in that job and use its pinned systems or membership rules to define the allowed workloads and exclusions. A newly discovered controller can qualify on the next review when the rule already covers its exact VM identity. Airgap checks that the controller is powered on, tests its backup access, and dispatches only that workload through the selected job. Failed or unavailable proof leaves it on the report. Existing schedules follow their own job settings. Set the forest's `automatic` to `false` to return it to audit and alerts.
+
+The forest report measures machine backup compliance. Application-aware AD recovery requires its own verification. The forest UI displays the recovery evidence separately. [Microsoft forest enumeration](https://learn.microsoft.com/en-us/powershell/module/activedirectory/get-adforest), [Microsoft Kerberos CIM sessions](https://learn.microsoft.com/en-us/powershell/module/cimcmdlets/new-cimsession?view=powershell-5.1), [VMware BIOS UUID](https://knowledge.broadcom.com/external/article/380672/how-to-locate-the-uuid-of-a-virtual-mach.html).
+
+## Declare a controller manually
 
 An administrator can declare known controllers by copying their source ID, provider instance, object ID, and machine identity from Inventory. Set this optional list in the site's JSON file under `console.workload_protection.domain_controllers`:
 
@@ -49,6 +90,6 @@ An administrator can declare known controllers by copying their source ID, provi
 
 The name labels an absent mapping. Available controllers match on identity. To retire a mapping, remove its entry. To track a replacement, record the new controller's identity and review job membership.
 
-Airgap evaluates machine recovery points for declared domain controllers. Active Directory discovery, VSS application-aware verification, object recovery, and forest recovery require separate tooling. A point or isolated boot check does not certify an Active Directory restore. Veeam Backup & Replication 13.2 discovers forest inventory via LDAPS and checks job settings for application-aware processing, frequency, and retention. Veeam ONE’s Protected Computers report measures restore-point age. [Veeam forest SLA operation](https://helpcenter.veeam.com/docs/vbr/userguide/ad_forest_sla_hiw.html), [Veeam ONE Protected Computers](https://helpcenter.veeam.com/docs/one/userguide/protected_computers.html).
+Manual declarations label workload coverage for known identities. Use a forest report for forest completeness and forest-wide policy. Veeam Backup & Replication 13.2 discovers forest inventory via LDAPS and checks job settings for application-aware processing, frequency, and retention. Veeam ONE’s Protected Computers report measures restore-point age. [Veeam forest SLA operation](https://helpcenter.veeam.com/docs/vbr/userguide/ad_forest_sla_hiw.html), [Veeam ONE Protected Computers](https://helpcenter.veeam.com/docs/one/userguide/protected_computers.html).
 
-The monitoring endpoint `/api/status` includes workload coverage counts and source availability under `protection.workload_coverage`. Sign in to the console for workload identities, policy details, and points.
+The monitoring endpoint `/api/status` includes workload and forest coverage counts and source availability under `protection.workload_coverage`. Sign in to the console for workload identities, policy details, and points.

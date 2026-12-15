@@ -2,6 +2,7 @@
 //! selected in Inventory. A timer is never itself evidence that a backup ran.
 mod batch;
 pub(crate) mod coverage;
+pub(crate) mod forest;
 pub(crate) mod membership;
 mod receipts;
 mod runner;

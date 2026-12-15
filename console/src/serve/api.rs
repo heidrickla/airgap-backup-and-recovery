@@ -712,7 +712,10 @@ pub struct Gathered {
     pub engine_units: Vec<UnitInfo>,
     pub extra_backup_units: Vec<UnitInfo>,
     pub ev: engine::EngineView,
-    network: Result<Value, String>,
+    infrastructure: Value,
+    job_view: Value,
+    destinations: Value,
+    workload_protection: Value,
     pub assets: Vec<Asset>,
     pub actions: Vec<ActResult>,
     pub archive_actions: Vec<ActResult>,
@@ -755,6 +758,10 @@ pub async fn gather() -> Gathered {
     ));
     alerts.extend(crate::jobs::alerts());
     alerts.extend(mail_alert(ALERT_STATE));
+    let (infrastructure, job_view, destinations) = super::protection::views(network).await;
+    let workload_protection =
+        crate::jobs::coverage::view(&infrastructure, &job_view, Some(&inv), t);
+    alerts.extend(crate::jobs::coverage::forest_alerts(&workload_protection));
     Gathered {
         b2: crate::b2meta::load(crate::b2meta::B2_METRICS),
         t,
@@ -763,7 +770,10 @@ pub async fn gather() -> Gathered {
         engine_units,
         extra_backup_units,
         ev,
-        network,
+        infrastructure,
+        job_view,
+        destinations,
+        workload_protection,
         assets,
         actions,
         archive_actions,
@@ -791,15 +801,22 @@ pub async fn status(headers: HeaderMap) -> Response {
     }
     let g = gather().await;
     let mut doc = status_doc(&g);
-    let (inventory, jobs, storage) = super::protection::views(g.network).await;
-    doc["protection"] = super::protection::summary(&jobs, &storage);
-    let coverage = crate::jobs::coverage::view(&inventory, &jobs, Some(&g.inv), g.t);
+    doc["protection"] = super::protection::summary(&g.job_view, &g.destinations);
+    let coverage = &g.workload_protection;
+    let mut forests = std::collections::BTreeMap::<&str, usize>::new();
+    for row in coverage["forests"].as_array().into_iter().flatten() {
+        if let Some(state) = row["backup_compliance"].as_str() {
+            *forests.entry(state).or_default() += 1;
+        }
+    }
     doc["protection"]["workload_coverage"] = json!({
         "counts":coverage["counts"],
         "repository_available":coverage["repository_available"],
         "sources_available":coverage["source_error"].is_null(),
         "jobs_available":coverage["jobs_error"].is_null(),
         "roles_available":coverage["roles_error"].is_null(),
+        "forest_settings_available":coverage["forest_error"].is_null(),
+        "forests":forests,
     });
     Json(doc).into_response()
 }
@@ -861,12 +878,10 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     doc["maintenance"] = crate::maintenance::menu(&g.inv);
     doc["updates"] = crate::maintenance::updates::view();
     doc["media"] = crate::media::menu(&g.inv);
-    let (infrastructure, protection, destinations) = super::protection::views(g.network).await;
-    doc["workload_protection"] =
-        crate::jobs::coverage::view(&infrastructure, &protection, Some(&g.inv), g.t);
-    doc["infrastructure"] = infrastructure;
-    doc["protection"] = protection;
-    doc["destinations"] = destinations;
+    doc["workload_protection"] = g.workload_protection;
+    doc["infrastructure"] = g.infrastructure;
+    doc["protection"] = g.job_view;
+    doc["destinations"] = g.destinations;
     doc
 }
 
@@ -1923,7 +1938,10 @@ mod tests {
             engine_units,
             extra_backup_units: vec![],
             ev,
-            network: Ok(Value::Null),
+            infrastructure: Value::Null,
+            job_view: Value::Null,
+            destinations: Value::Null,
+            workload_protection: Value::Null,
             assets,
             actions,
             archive_actions: vec![],

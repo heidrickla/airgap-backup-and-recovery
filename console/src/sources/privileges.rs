@@ -34,7 +34,12 @@ fn effective<'a>(changes: &Value, roles: &'a Value) -> Res<BTreeSet<&'a str>> {
     Ok(out)
 }
 
-pub(super) fn permissions(profile: &Profile, o: &Object, checks: &mut Vec<Value>) -> Res<()> {
+pub(super) fn permissions(
+    profile: &Profile,
+    o: &Object,
+    checks: &mut Vec<Value>,
+    require_running: bool,
+) -> Res<()> {
     let read = |args: &[&str]| -> Res<Value> {
         serde_json::from_str(&collect::govc(profile, args)?)
             .map_err(|_| "Could not read the vSphere service account's privileges".into())
@@ -47,6 +52,7 @@ pub(super) fn permissions(profile: &Profile, o: &Object, checks: &mut Vec<Value>
         "config.uuid",
         "effectiveRole",
         "datastore",
+        "runtime.powerState",
     ])?;
     if property(&changes, "config.uuid")?
         .as_str()
@@ -55,6 +61,9 @@ pub(super) fn permissions(profile: &Profile, o: &Object, checks: &mut Vec<Value>
         || o.identity.is_none()
     {
         return Err("VM identity changed during permission check".into());
+    }
+    if require_running && property(&changes, "runtime.powerState")? != "poweredOn" {
+        return Err("The domain controller stopped before automatic backup.".into());
     }
     let privileges = effective(&changes, &roles)?;
     let mut test = |name: &str, ok: bool, role: &str| {
@@ -99,11 +108,14 @@ pub(super) fn permissions(profile: &Profile, o: &Object, checks: &mut Vec<Value>
             "effectiveRole",
         ])?;
         let privs = effective(&data, &roles)?;
-        test(
+        let browse = test(
             &format!("Browse {key}"),
             privs.contains("Datastore.Browse"),
             "Datastore.Browse",
         );
+        if require_running && !browse {
+            return Err("The backup account cannot browse a domain controller datastore.".into());
+        }
     }
     if !can_snapshot || !(read_disk || can_clone) {
         return Err(

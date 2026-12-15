@@ -533,7 +533,9 @@ async function ivCopyOriginalName() {
 
 function ivFocusKey(control) {
   const {row,scope,fold,iv,jobId,coverageJob,coveragePoint,coveragePage}=control.dataset;
-  if (coverageJob || coveragePoint || coveragePage) return JSON.stringify([coverageJob,coveragePoint,coveragePage]);
+  const forest = control.closest("[data-forest]")?.dataset.forest;
+  if (coverageJob || coveragePoint || coveragePage) return JSON.stringify([forest,coverageJob,coveragePoint,coveragePage]);
+  if (forest && control.tagName === "SUMMARY") return JSON.stringify(["forest",forest]);
   if (row != null) return JSON.stringify(["row",row]);
   if (control.matches("[data-menu-trigger]")) return JSON.stringify(["menu",control.closest("[data-menu-row]").dataset.menuRow]);
   if (scope != null) return JSON.stringify(["scope",scope]);
@@ -1058,6 +1060,7 @@ function renderWorkloadCoverage(doc) {
   const panel = $("iv-coverage");
   panel.hidden = !doc;
   if (!doc) return;
+  renderForestCoverage(doc);
   const counts = doc.counts || {};
   const gaps = (counts.overdue || 0) + (counts.missing || 0);
   const unknown = (counts.unknown || 0) + (counts.not_observed || 0);
@@ -1106,6 +1109,54 @@ function renderWorkloadCoverage(doc) {
   $("iv-coverage-page").textContent = `Page ${ivCoveragePage+1} of ${pages}`;
   $("iv-coverage-pages").querySelector('[data-coverage-page="-1"]').disabled = ivCoveragePage === 0;
   $("iv-coverage-pages").querySelector('[data-coverage-page="1"]').disabled = ivCoveragePage >= pages-1;
+}
+
+function renderForestCoverage(doc) {
+  const forests = doc.forests || [];
+  $("iv-forests").hidden = !forests.length && !doc.forest_error;
+  $("iv-forest-error").hidden = !doc.forest_error;
+  $("iv-forest-error").textContent = doc.forest_error || "";
+  const list = $("iv-forest-list");
+  const expanded = new Set([...list.querySelectorAll("details[open]")].map(element => element.dataset.forest));
+  const compliance = {
+    compliant:["Backup policy met","good"], backup_gap:["Backup gap","bad"],
+    inventory_unknown:["Directory inventory incomplete","warn"], evidence_unknown:["Backup evidence unavailable","warn"],
+  };
+  const body = forests.map(forest => {
+    const policy = forest.policy;
+    const state = compliance[forest.backup_compliance] || compliance.evidence_unknown;
+    const domains = forest.domains.map(domain => {
+      const rows = domain.controllers.map(dc => {
+        const current = IV_COVERAGE_STATES[dc.status] || IV_COVERAGE_STATES.unknown;
+        const history = dc.retention_met == null ? "History unknown" :
+          dc.retention_met ? "History meets objective" : "History below objective";
+        return `<li class="iv-coverage-row">
+          <div><strong>${esc(dc.name)}</strong><small>${dc.read_only ? "Read-only controller" : "Writable controller"}</small></div>
+          <div>${jobStatus(...current)}<small>${esc(dc.reason)}</small></div>
+          ${ivCoveragePoint(dc.latest)}
+          <div><small>${esc(history)}</small><small>${dc.mapped ? dc.powered_on ? "Running VM" : "VM stopped or unavailable" : "Unmapped"}</small></div>
+        </li>`;
+      }).join("");
+      const unresolved = domain.unresolved.map(name => `<li>${esc(name)} · Directory identity unavailable</li>`).join("");
+      return `<section><h4>${esc(domain.dns_name)} ${domain.complete ? "" : jobStatus("Incomplete","warn")}</h4>
+        ${rows || unresolved ? `<ul class="iv-coverage-list">${rows}${unresolved}</ul>` : "<p>No controllers listed.</p>"}</section>`;
+    }).join("");
+    const mode = policy.automatic ? "Automatic" : "Audit and alert";
+    const job = forest.job ? `<button type="button" class="g" data-coverage-job="${esc(forest.job)}">Open protection job</button>` : "";
+    const recovery = forest.ad_recovery_verified === true ? "AD recovery verified" : "AD recovery unverified";
+    const error = forest.error ? `<p>${esc(forest.error)}</p>` : "";
+    return `<details class="iv-forest" data-forest="${esc(forest.id)}"${expanded.has(forest.id) ? " open" : ""}>
+      <summary><strong>${esc(forest.dns_name)}</strong> ${jobStatus(...state)}</summary>
+      <p>${esc(forest.compliant)} of ${esc(forest.total)} controllers meet policy · ${esc(forest.mapped)} mapped</p>
+      <p>${esc(mode)} · ${esc(policy.max_age_hours)} hours maximum age · ${esc(policy.retention_days)} days minimum history</p>
+      <p>Directory report ${esc(jobDate(forest.observed_at))} · ${recovery}</p>
+      ${job}${error}${domains || "<p>Import a discovery report for this forest.</p>"}
+    </details>`;
+  }).join("");
+  if (list.forestHTML !== body) {
+    list.innerHTML = body;
+    list.forestHTML = body;
+  }
 }
 
 $("iv-coverage").addEventListener("input", () => {

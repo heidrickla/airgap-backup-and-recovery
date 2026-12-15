@@ -303,11 +303,11 @@ impl Batch {
     }
 
     pub fn due(&self, t: i64) -> bool {
-        self.queued() || self.awaiting_membership(t)
+        self.queued() || (!self.coverage && self.awaiting_membership(t))
     }
 
     pub fn eligible(&self, members: &[Member], retry: bool, t: i64) -> Vec<usize> {
-        if self.pending_membership.is_some() || (retry && !self.in_window(t)) {
+        if self.pending_membership.is_some() || (retry && (self.coverage || !self.in_window(t))) {
             return vec![];
         }
         self.results

@@ -415,6 +415,24 @@ impl Snapshot {
         document(&self.catalog, &self.profiles, now())
     }
 
+    pub(crate) fn test_automatic_controller(&self, selected: &Member) -> Res<()> {
+        let source = self.catalog.get(&selected.source)?;
+        let (object, _) = find(source, &selected.object, &self.profiles)?;
+        if source.platform != Platform::Vcenter || object.state.as_deref() != Some("poweredOn") {
+            return Err("Automatic controller backup requires a running VMware VM.".into());
+        }
+        match self.route(selected, &Resolution::Run)? {
+            Route::Engine => super::privileges::permissions(
+                source.profile(&self.profiles)?,
+                object,
+                &mut Vec::new(),
+                true,
+            ),
+            Route::Native(target) => target.preflight(),
+            _ => Err("The domain controller has no authorized VMware backup route.".into()),
+        }
+    }
+
     pub(crate) fn vmware_identity(
         &self,
         member: &Member,
@@ -681,7 +699,7 @@ fn check(
     }
     checks.push(json!({"name":"Target identity","ok":true,"message":"Matched the selected inventory object."}));
     match &b.route {
-        Route::Engine => super::privileges::permissions(profile, o, checks)?,
+        Route::Engine => super::privileges::permissions(profile, o, checks, false)?,
         Route::Workstation(alias, _) => {
             let status = crate::progress::host_status(&s.address, now());
             if status["fresh"] != true {

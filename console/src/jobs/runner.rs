@@ -243,16 +243,13 @@ pub(super) fn dispatch() -> Res<()> {
                 crate::maintenance::submit(&retry_unit(id), id)?;
             } else if coverage_due(id, job, batch.as_ref(), t) {
                 let inputs = monitor.get_or_insert_with(|| {
-                    access::Snapshot::read().map(|snapshot| {
-                        let inventory = snapshot.coverage_inventory();
-                        let evidence =
-                            coverage::Evidence::read(crate::inventory::current().as_ref(), t);
-                        (snapshot, inventory, evidence)
+                    access::Snapshot::read().and_then(|snapshot| {
+                        let input = CoverageContext::read(&snapshot, t)?;
+                        Ok((snapshot, input))
                     })
                 });
-                if let Ok((snapshot, inventory, evidence)) = inputs
-                    && !coverage_scope(&jobs, id, snapshot, inventory, evidence, batch.as_ref(), t)
-                        .is_empty()
+                if let Ok((snapshot, input)) = inputs
+                    && !coverage_scope(&jobs, id, snapshot, input, batch.as_ref(), t).is_empty()
                 {
                     crate::maintenance::submit(&retry_unit(id), id)?;
                 }
@@ -281,12 +278,33 @@ fn coverage_due(id: &str, job: &Job, previous: Option<&Batch>, t: i64) -> bool {
         })
 }
 
+struct CoverageContext {
+    inventory: Value,
+    evidence: coverage::Evidence,
+    forests: forest::Scope,
+    declared: BTreeSet<(String, String)>,
+}
+
+impl CoverageContext {
+    fn read(snapshot: &access::Snapshot, t: i64) -> Res<Self> {
+        let inventory = snapshot.coverage_inventory();
+        let evidence = coverage::Evidence::read(crate::inventory::current().as_ref(), t);
+        let forests = forest::Scope::new(forest::read()?, &inventory, t);
+        let declared = coverage::declared_controllers(&inventory)?;
+        Ok(Self {
+            inventory,
+            evidence,
+            forests,
+            declared,
+        })
+    }
+}
+
 fn coverage_scope(
     jobs: &Jobs,
     id: &str,
     snapshot: &access::Snapshot,
-    inventory: &Value,
-    evidence: &coverage::Evidence,
+    input: &CoverageContext,
     previous: Option<&Batch>,
     t: i64,
 ) -> Vec<Member> {
@@ -299,33 +317,52 @@ fn coverage_scope(
     let other_jobs: Vec<_> = jobs
         .iter()
         .filter(|(key, job)| key.as_str() != id && job.coverage.automatic)
-        .map(|(_, job)| (job, membership::cached(snapshot, job).ok()))
+        .map(|(key, job)| (key, job, membership::cached(snapshot, job).ok()))
         .collect();
-    coverage::auto_members(inventory, evidence, job, &scope, t)
-        .into_iter()
-        .filter(|member| {
-            let outstanding = previous
-                .into_iter()
-                .flat_map(|b| b.results.iter().chain(&b.outstanding))
-                .any(|row| {
-                    snapshot.same_identity(&row.member, member)
-                        && matches!(
-                            row.state,
-                            State::Unconfirmed | State::Queued | State::Running
-                        )
-                });
-            !outstanding
-                && !other_jobs.iter().any(|(job, scope)| {
-                    scope.as_ref().map_or_else(
+    coverage::auto_members(&input.inventory, &input.evidence, &scope, t, |member| {
+        if input
+            .declared
+            .contains(&(member.source.clone(), member.object.clone()))
+            && !input.forests.requires_probe(member)
+        {
+            return None;
+        }
+        let mut policy = job.coverage;
+        let (hours, created_at) = input
+            .forests
+            .objectives(member)
+            .unwrap_or((policy.max_age_hours, 1));
+        policy.max_age_hours = policy.max_age_hours.min(hours);
+        input
+            .forests
+            .permits(member, id, t)
+            .then_some((policy, created_at))
+    })
+    .into_iter()
+    .filter(|member| {
+        let outstanding = previous
+            .into_iter()
+            .flat_map(|b| b.results.iter().chain(&b.outstanding))
+            .any(|row| {
+                snapshot.same_identity(&row.member, member)
+                    && matches!(
+                        row.state,
+                        State::Unconfirmed | State::Queued | State::Running
+                    )
+            });
+        !outstanding
+            && !other_jobs.iter().any(|(key, job, scope)| {
+                input.forests.permits(member, key, t)
+                    && scope.as_ref().map_or_else(
                         || {
                             job.rules.iter().any(|rule| rule.source == member.source)
                                 || job.members.contains(member)
                         },
                         |members| members.contains(member),
                     )
-                })
-        })
-        .collect()
+            })
+    })
+    .collect()
 }
 
 pub(super) fn alerts() -> Vec<crate::model::Alert> {
@@ -483,6 +520,7 @@ struct Dispatch<'a> {
     scope: &'a [Member],
     snapshot: Option<&'a access::Snapshot>,
     initialize: bool,
+    forests: Option<&'a forest::Scope>,
 }
 
 fn reconcile_outstanding(id: &str, batch: &Batch, t: i64) -> Res<()> {
@@ -520,6 +558,7 @@ fn process(
         scope,
         snapshot,
         initialize,
+        forests,
     } = dispatch;
     let t = now();
     let retry = matches!(mode, Run::Catchup);
@@ -563,6 +602,15 @@ fn process(
     let mut others = vec![];
     let mut misses = vec![];
     for (&i, route) in selected.iter().zip(routes) {
+        let member = &b.results[i].member;
+        let route = route.and_then(|route| {
+            if forests.is_some_and(|forest| forest.requires_probe(member)) {
+                snapshot
+                    .ok_or("No current source for the controller")?
+                    .test_automatic_controller(member)?;
+            }
+            Ok(route)
+        });
         let reason = match route {
             Err(e) => e,
             Ok(Route::Engine) if id != IMAGE => {
@@ -743,23 +791,15 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
         _ => &[],
     };
     let coverage_members;
+    let mut coverage_context = None;
     if matches!(mode, Run::Coverage) {
         let snapshot = snapshot
             .as_ref()
             .ok_or("No coverage inventory scan")?
             .as_ref()
             .map_err(Clone::clone)?;
-        let inventory = snapshot.coverage_inventory();
-        let evidence = coverage::Evidence::read(crate::inventory::current().as_ref(), now());
-        coverage_members = coverage_scope(
-            &read()?,
-            id,
-            snapshot,
-            &inventory,
-            &evidence,
-            before.as_ref(),
-            now(),
-        );
+        let input = coverage_context.insert(CoverageContext::read(snapshot, now())?);
+        coverage_members = coverage_scope(&read()?, id, snapshot, input, before.as_ref(), now());
         if coverage_members.is_empty() {
             return Ok(String::new());
         }
@@ -876,6 +916,7 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
             scope,
             initialize,
             snapshot: snapshot.as_ref().and_then(|s| s.as_ref().ok()),
+            forests: coverage_context.as_ref().map(|input| &input.forests),
         },
         &worker,
         log,

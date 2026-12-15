@@ -53,6 +53,17 @@ export function withJobs(overview) {
   const point = d.engine.points.find(point => point.in_store && point.vm === "CertManager");
   d.workload_protection = {
     counts:{current:1,missing:1,not_observed:1},repository_available:true,
+    forests:[{
+      id:"example",dns_name:"corp.example.test",policy:{...coverage,retention_days:14},job:"nightly",
+      backup_compliance:"backup_gap",ad_recovery_verified:null,total:2,mapped:1,compliant:0,
+      observed_at:d.now-600,inventory_complete:true,
+      domains:[{dns_name:"corp.example.test",complete:true,unresolved:[],controllers:[
+        {name:"dc1.corp.example.test",status:"current",reason:"A committed point meets the recovery age objective.",
+          latest:{id:point.snapshot,kind:"engine",time:point.time,boot_check:"pass"},retention_met:false,mapped:true,powered_on:true},
+        {name:"rodc1.corp.example.test",status:"unknown",reason:"A unique, authorized VMware identity is unavailable.",
+          read_only:true,mapped:false},
+      ]}],
+    }],
     rows:[
       {name:"CertManager",source:PRIMARY, source_label:"Main site",platform:"vcenter",status:"current",reason:"A committed point meets the recovery age objective.",
         latest:{id:point.snapshot,kind:"engine",time:point.time,boot_check:"pass"},policy:coverage,jobs:[]},
@@ -117,7 +128,7 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
         const latest = document.querySelector("[data-coverage-point]");
         const original = latest.textContent;
         $("iv-coverage-dc").click();
-        const rows = [...document.querySelectorAll(".iv-coverage-row")].map(row => row.innerText);
+        const rows = [...document.querySelectorAll("#iv-coverage-rows .iv-coverage-row")].map(row => row.innerText);
         const overflow = document.documentElement.scrollWidth > innerWidth;
         document.querySelector("[data-coverage-job]").click();
         return {original,rows,overflow,job:$("jb-detail").innerText};
@@ -138,6 +149,27 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
         $("iv-coverage-dc").checked = false;
         $("iv-coverage").open = false;
       });
+    }
+  });
+  await check("forest coverage shows every controller, history gaps and separate recovery evidence on a phone", async () => {
+    const n = posted.length;
+    await s("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+    try {
+      const view = await js(() => {
+        go("inventory");
+        $("iv-coverage").open = true;
+        document.querySelector(".iv-forest > summary").click();
+        const forest = $("iv-forests");
+        return {text:forest.innerText,rows:forest.querySelectorAll(".iv-coverage-row").length,
+          overflow:document.documentElement.scrollWidth > innerWidth};
+      });
+      expect(view.rows === 2 && !view.overflow && view.text.includes("Read-only controller") &&
+        view.text.includes("Unmapped") && view.text.includes("History below objective") &&
+        view.text.includes("AD recovery unverified") && view.text.includes("Audit and alert") &&
+        posted.length === n,JSON.stringify(view));
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await js(() => { $("iv-coverage").open = false; });
     }
   });
   await check("Inventory access shows binding, access evidence, and tests the active assignment before the Jobs tab opens",async () => {
