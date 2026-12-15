@@ -69,7 +69,8 @@ jobs:
           fi
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           "${elevate[@]}" apt-get "${apt_options[@]}" update -qq
-          "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends sqlite3
+          "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends sqlite3 systemd
+          bash tests/systemd-hardening.sh
 
       - name: Rust and JavaScript gates
         timeout-minutes: 30

@@ -56,6 +56,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends sqlite3
 
+      - name: Verify scheduled service policy
+        if: matrix.crate == 'engine'
+        working-directory: .
+        run: bash tests/systemd-hardening.sh
+
       - name: Tests
         run: cargo test --offline --locked
 

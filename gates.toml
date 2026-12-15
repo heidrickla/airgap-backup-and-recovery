@@ -47,6 +47,11 @@ command = ["bash", "tools/gate.sh", "ui-test"]
 paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml"]
 
 [[gate]]
+name = "service-policy"
+command = ["bash", "tests/systemd-hardening.sh"]
+paths = ["tests/systemd-hardening*.sh", "etc/systemd/system/airgap-engine-*.service", "gates.toml"]
+
+[[gate]]
 name = "debian-package"
 command = ["make", "-f", "packaging/debian.mk", "check"]
 paths = ["packaging/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
