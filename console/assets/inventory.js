@@ -1,10 +1,10 @@
 // Infrastructure is independent of the recovery-point index. Source-scoped IDs
 // keep imported names from being used as authority for a backup.
 const IV = { scope: "", selected: "", folded: new Set(), page: 0, point: "", detailFromButton: false, busy: false, rows: [], tree: new Map() };
-const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage", cloud:"AWS, Azure and Google Cloud", export:"Vendor exports and file shares"};
+const PLATFORMS = {vcenter:"VMware vCenter", esxi:"Standalone ESXi", server:"Physical server or workstation", docker:"Docker", proxmox:"Proxmox VE", hyperv:"Microsoft Hyper-V", storage:"Storage", cloud:"AWS, Azure and Google Cloud", tenant:"Cloud Director, Morpheus and VCF", export:"Vendor exports and file shares"};
 const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacenter", cluster:"Cluster", node:"Node", host:"Host", server:"Server", container:"Container", volume:"Storage volume", database:"Database", application:"Application", share:"File share or object store"};
 const WORKLOADS = new Set(["vm", "server", "container", "template", "volume", "database", "application", "share"]);
-const managedPlatform = platform => platform==="cloud" || platform==="export";
+const managedPlatform = platform => ["cloud","export","tenant"].includes(platform);
 const PAGE_SIZE = 8;
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
@@ -310,6 +310,7 @@ function ivBranch(node,depth=0) {
 }
 
 function ivConnectionHelp(s) {
+  if (managedPlatform(s.platform)) return "<p>Check the account, tenant and workload IDs under console.inventory_connections on the backup server. Then rescan.</p>";
   const vmware=s.platform==="vcenter"||s.platform==="esxi";
   const example={platform:s.platform,address:s.address,...(vmware?{credential:"VCENTER_SITE",ca_bundle:"/etc/airgap/site-ca.pem"}:{ssh:s.connection})};
   return `<details><summary>Connection setup</summary><p>Bind this entry in console.inventory_connections on the backup server. Use the existing credential delivery for a dedicated VMware account or a pinned alias in inventory_ssh_config. Then rescan.</p><pre>${esc(JSON.stringify({[s.connection]:example},null,2))}</pre></details>`;
@@ -411,8 +412,8 @@ function ivActions(r) {
 function ivDetails(r) {
   if (!r) return '<h2>Object details</h2><p>Select an object to view its identity, backup status and available actions.</p>';
   const o=r.obj,s=r.src;
-  const data=ivFacts([["Source",s.label],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
-    ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],["OS",o.os]]);
+  const data=ivFacts([["Source",s.label],["Account or tenant",managedPlatform(s.platform)?s.instance:null],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
+    ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],[s.platform==="export"?"Export format":"OS",o.os]]);
   const memberships=(D.protection?.jobs||[]).filter(j=>jobEffective(j).some(m=>m.source===s.id&&m.object===o.id));
   const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
   <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${esc(jobState(j)[0])}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";

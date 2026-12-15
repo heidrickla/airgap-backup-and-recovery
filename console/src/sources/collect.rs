@@ -138,6 +138,7 @@ pub(super) fn ssh_command(alias: &str, timeout: &str, command: &str) -> Res<Comm
 pub(super) fn scan(p: &Profile) -> Res<Scan> {
     p.check()?;
     let objects = match p.platform {
+        Platform::Tenant => return super::native::tenant::scan(p),
         Platform::Cloud => {
             return p
                 .native

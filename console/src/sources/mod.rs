@@ -43,6 +43,7 @@ pub enum Platform {
     Storage,
     Cloud,
     Export,
+    Tenant,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -229,8 +230,14 @@ impl Profile {
                 .ok_or("Use Add storage for native snapshots".to_string())?
                 .validate();
         }
-        let vmware = matches!(self.platform, Platform::Vcenter | Platform::Esxi);
-        let managed = matches!(self.platform, Platform::Cloud | Platform::Export);
+        let vmware = matches!(
+            self.platform,
+            Platform::Vcenter | Platform::Esxi | Platform::Tenant
+        );
+        let managed = matches!(
+            self.platform,
+            Platform::Cloud | Platform::Export | Platform::Tenant
+        );
         if !endpoint(&self.address)
             || (managed && (self.native.is_none() || self.ssh.is_some() || !self.jobs.is_empty()))
             || self
@@ -399,7 +406,10 @@ impl Catalog {
                 || s.id == id
                 || (s.platform == p.platform
                     && s.address.eq_ignore_ascii_case(&p.address)
-                    && !matches!(p.platform, Platform::Cloud | Platform::Export))
+                    && !matches!(
+                        p.platform,
+                        Platform::Cloud | Platform::Export | Platform::Tenant
+                    ))
         }) {
             return Err("This server is already in inventory".into());
         }
@@ -608,6 +618,8 @@ fn enrollment_hint(p: &Profile) -> &'static str {
         "Supported virtual machines can use the primary vCenter backup engine."
     } else if p.report.is_some() {
         "Backup requires an enrolled workstation control channel."
+    } else if p.platform == Platform::Tenant {
+        "Check tenant ownership against the cloud management service before capturing the enrolled vSphere guests. Restores remain disconnected."
     } else if p.platform == Platform::Cloud {
         "Select workloads for provider snapshots. Encrypted receipts reference data held in the cloud account."
     } else if p.platform == Platform::Export {
@@ -626,7 +638,8 @@ fn document(catalog: &Catalog, profiles: &Profiles, t: i64) -> Value {
         .map(|(id,p)| {
             let scope = p.native.as_ref().and_then(|n|
                 n.cloud.as_ref().map(cloud::Config::scope)
-                    .or_else(|| n.export.as_ref().map(export::Config::scope)));
+                    .or_else(|| n.export.as_ref().map(export::Config::scope))
+                    .or_else(|| n.tenant.as_ref().map(native::tenant::Config::scope)));
             json!({"id":id,"platform":p.platform,"address":p.address,"label":p.report.as_ref().unwrap_or(&p.address),
                 "scope":scope,"protection_hint":enrollment_hint(p)})
         }).collect();
@@ -669,7 +682,7 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
                 || connection.starts_with("storage-")
                 || matches!(
                     platform,
-                    Platform::Storage | Platform::Cloud | Platform::Export
+                    Platform::Storage | Platform::Cloud | Platform::Export | Platform::Tenant
                 )
                 || !bounded(label, 96)
                 || label.trim() != label

@@ -84,6 +84,7 @@ pub(super) fn collect(
         | Platform::Vcenter
         | Platform::Esxi
         | Platform::Cloud
+        | Platform::Tenant
         | Platform::Export => {
             return Err("platform has no SSH inventory collector here".into());
         }

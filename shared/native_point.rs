@@ -20,9 +20,10 @@ impl Lineage {
         }
         if !matches!(
             self.platform.as_str(),
-            "vcenter" | "esxi" | "hyperv" | "proxmox" | "docker" | "cloud" | "export"
+            "vcenter" | "esxi" | "hyperv" | "proxmox" | "docker" | "cloud" | "export" | "tenant"
         ) || !field(&self.source, 64)
-            || (matches!(self.platform.as_str(), "cloud" | "export") && self.instance.is_none())
+            || (matches!(self.platform.as_str(), "cloud" | "export" | "tenant")
+                && self.instance.is_none())
             || !field(&self.object, 160)
             || !field(&self.identity, 512)
             || self.instance.as_ref().is_some_and(|v| !field(v, 512))

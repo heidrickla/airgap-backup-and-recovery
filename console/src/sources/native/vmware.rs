@@ -106,7 +106,7 @@ fn endpoint(target: &Target) -> Res<()> {
     let about = json_output(target, &["about", "-json"])?;
     let about = &about["about"];
     let instance = match (target.profile.platform, about["apiType"].as_str()) {
-        (Platform::Vcenter, Some("VirtualCenter")) => {
+        (Platform::Vcenter | Platform::Tenant, Some("VirtualCenter")) => {
             about["instanceUuid"].as_str().map(str::to_owned)
         }
         (Platform::Esxi, Some("HostAgent")) => {
@@ -125,9 +125,14 @@ fn endpoint(target: &Target) -> Res<()> {
         }
         _ => return Err("The VMware endpoint reported a different provider type".into()),
     };
+    let expected = if target.profile.platform == Platform::Tenant {
+        Some(super::tenant::enrolled(target)?.vcenter.as_str())
+    } else {
+        target.instance.as_deref()
+    };
     if instance
         .as_deref()
-        .zip(target.instance.as_deref())
+        .zip(expected)
         .is_none_or(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
     {
         return Err("The VMware endpoint reported a different instance identity".into());
@@ -152,6 +157,10 @@ fn reference_id(kind: &str, id: &str) -> bool {
 }
 
 fn reference(target: &Target) -> Res<String> {
+    if target.profile.platform == Platform::Tenant {
+        let binding = super::tenant::enrolled(target)?.member(&target.object, &target.identity)?;
+        return Ok(format!("VirtualMachine:{}", binding.moref));
+    }
     if !object_ref(&target.object) || !valid_uuid(&target.identity) {
         return Err("Invalid VMware workload identity".into());
     }
@@ -164,7 +173,7 @@ fn properties(target: &Target, object: &str, names: &[&str]) -> Res<Value> {
     parse_properties(&json_output(target, &args)?)
 }
 
-fn parse_properties(raw: &Value) -> Res<Value> {
+pub(super) fn parse_properties(raw: &Value) -> Res<Value> {
     let list = if raw.is_array() {
         raw
     } else {

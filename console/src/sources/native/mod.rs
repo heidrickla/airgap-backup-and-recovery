@@ -4,6 +4,7 @@ pub(super) mod hyperv;
 mod managed;
 pub(crate) use managed::{ProviderCheck, provider_check};
 pub(super) mod proxmox;
+pub(super) mod tenant;
 pub(super) mod vmware;
 mod wire;
 
@@ -29,6 +30,8 @@ pub(super) struct Settings {
     pub(super) cloud: Option<cloud::Config>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) export: Option<export::Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tenant: Option<tenant::Config>,
 }
 
 impl Settings {
@@ -36,6 +39,7 @@ impl Settings {
         if self.hyperv.is_some() != (platform == Platform::Hyperv)
             || self.cloud.is_some() != (platform == Platform::Cloud)
             || self.export.is_some() != (platform == Platform::Export)
+            || self.tenant.is_some() != (platform == Platform::Tenant)
             || self.nodes.len() > MAX_SOURCES
             || self
                 .nodes
@@ -81,7 +85,17 @@ impl Settings {
                     && !self.coordinated_storage
                     && self.vmware.is_none()
             }
-            Platform::Vcenter | Platform::Esxi => {
+            Platform::Vcenter | Platform::Esxi | Platform::Tenant => {
+                if let Some(config) = &self.tenant {
+                    config.check()?;
+                    if self
+                        .vmware
+                        .as_ref()
+                        .is_some_and(|v| v.replica_network.is_some())
+                    {
+                        return Err("Tenant recovery requires isolated placement".into());
+                    }
+                }
                 self.ssh.is_none()
                     && self.nodes.is_empty()
                     && node_settings
@@ -124,6 +138,16 @@ impl Target {
             })
             .map(|row| row.name.clone());
         let identity = match s.platform {
+            Platform::Tenant => {
+                let config = settings.tenant.as_ref()?;
+                config
+                    .member(&object.id, object.identity.as_deref()?)
+                    .ok()?;
+                if Some(config.scope()) != s.instance || object.kind != "vm" {
+                    return None;
+                }
+                object.identity.clone()?
+            }
             Platform::Cloud | Platform::Export if s.instance.is_some() => {
                 let scope = settings
                     .cloud
@@ -198,6 +222,7 @@ impl Target {
     pub(super) fn platform_label(&self) -> &'static str {
         match self.profile.platform {
             Platform::Cloud => "Cloud provider snapshot",
+            Platform::Tenant => "Tenant-scoped vSphere backup",
             Platform::Export => "Encrypted export backup",
             Platform::Proxmox if self.coordinated_storage() => {
                 "Proxmox VE coordinated storage backup"
@@ -241,6 +266,10 @@ impl Target {
     pub(super) fn preflight(&self) -> Res<()> {
         match self.profile.platform {
             Platform::Cloud => self.cloud()?.preflight(&self.subject()),
+            Platform::Tenant => {
+                tenant::confirm(self)?;
+                vmware::preflight(self)
+            }
             Platform::Export => self.export()?.preflight(&self.subject()),
             Platform::Proxmox => proxmox::preflight(self),
             Platform::Docker => docker::preflight(self),
@@ -273,6 +302,12 @@ impl Target {
         check()?;
         log.line(&format!("Collect {} from {}", self.name, self.label));
         let (consistency, coordinated_storage) = match self.profile.platform {
+            Platform::Tenant => {
+                tenant::confirm(self)?;
+                let result = vmware::capture(self, &bundle, false)?;
+                tenant::confirm(self)?;
+                (result, None)
+            }
             Platform::Proxmox => proxmox::capture(self, &bundle, stopped)?,
             Platform::Docker => {
                 docker::capture(self, &bundle)?;
@@ -458,6 +493,10 @@ fn restore_label(target: &Target) -> Option<String> {
         )),
         Platform::Docker => Some(target.label.clone()),
         Platform::Vcenter | Platform::Esxi => vmware::restore_label(target),
+        Platform::Tenant => {
+            let scope = tenant::enrolled(target).ok()?.scope();
+            Some(format!("{} · {}", scope, vmware::restore_label(target)?))
+        }
         Platform::Hyperv if settings.hyperv.as_ref().is_some_and(|s| s.restore) => {
             Some(target.label.clone())
         }
@@ -537,7 +576,9 @@ impl Task {
                     && !target.object.ends_with(&format!(":{destination}"))
             }
             Platform::Docker => docker::valid_destination(destination),
-            Platform::Vcenter | Platform::Esxi => vmware::valid_destination(destination),
+            Platform::Vcenter | Platform::Esxi | Platform::Tenant => {
+                vmware::valid_destination(destination)
+            }
             Platform::Hyperv => hyperv::valid_destination(destination, &target.name),
             _ => false,
         };
@@ -588,7 +629,9 @@ impl Task {
                 .restore(&target.subject(), bundle, &destination),
             Platform::Proxmox => proxmox::restore(&target, bundle, &destination),
             Platform::Docker => docker::restore(&target, bundle, &destination),
-            Platform::Vcenter | Platform::Esxi => vmware::restore(&target, bundle, &destination),
+            Platform::Vcenter | Platform::Esxi | Platform::Tenant => {
+                vmware::restore(&target, bundle, &destination)
+            }
             Platform::Hyperv => hyperv::restore(&target, bundle, &destination),
             _ => Err("No native restore adapter is available for this platform".into()),
         })

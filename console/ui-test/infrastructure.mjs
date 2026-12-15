@@ -132,7 +132,7 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
       return {platforms,choice};
     });
     await sleep(1050);
-    const expected=["vcenter","esxi","server","docker","proxmox","hyperv","cloud","export"];
+    const expected=["vcenter","esxi","server","docker","proxmox","hyperv","cloud","tenant","export"];
     expect(ready.platforms.length===expected.length && expected.every(v=>ready.platforms.includes(v)) && ready.choice==="extra4" && posted[n]?.kind==="inventory-register" && posted[n].address==="labs.example" &&
       posted[n].platform==="proxmox",JSON.stringify([ready,posted[n]]));
     await js(()=>{

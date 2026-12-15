@@ -160,6 +160,7 @@ impl<'a> Access<'a> {
             choices.push(Choice::new(
                 "native", label,
                 match s.platform {
+                    Platform::Tenant => "Check that both the provider and vCenter agree on the enrolled tenant VM before and after capture. Restore an isolated, powered-off VM.",
                     Platform::Cloud => "Store an encrypted receipt and check the provider snapshot. The cloud account retains the data and controls its lifetime.",
                     Platform::Export => "Read the selected export into encrypted storage. Recover a verified copy to a new location.",
                     _ => "Capture provider configuration and data together in the encrypted repository. Restore to a new stopped workload.",
