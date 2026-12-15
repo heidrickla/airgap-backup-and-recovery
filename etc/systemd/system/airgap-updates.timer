@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule enrolled Airgap maintenance
+
+[Timer]
+OnCalendar=Sat *-*-* 12:00:00 UTC
+RandomizedDelaySec=30min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply enrolled Airgap software and backup server OS updates
+ConditionPathExists=/etc/airgap-updates/config.json
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/airgap-engine updates run
+ExecStopPost=/bin/bash -c 'saved=/var/lib/airgap-updates/transaction/.recover-engine; if test -x "$$saved"; then exec "$$saved" updates recover; fi'
+StateDirectory=airgap-updates
+RuntimeDirectory=airgap-updates
+RuntimeDirectoryPreserve=yes
+Nice=10
+TimeoutStartSec=3h
+TimeoutStopSec=45min

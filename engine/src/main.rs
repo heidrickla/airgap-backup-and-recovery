@@ -50,6 +50,7 @@ mod space;
 mod store;
 #[cfg(test)]
 mod testdir;
+mod updates;
 mod util;
 mod vadp;
 mod winreg;
@@ -64,6 +65,7 @@ use crate::util::{Res, gb, log};
 
 const USAGE: &str = "\
 airgap-engine init                        create the store key (if absent) and the repository
+airgap-engine updates <run|status|recover>  maintain enrolled Airgap software and inspect its last result
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
@@ -146,7 +148,10 @@ fn main() -> ExitCode {
                     .map_err(|_| "non-UTF-8 option for this command".to_string())
             })
             .collect::<Res<Vec<_>>>()
-            .and_then(|args| destinations::run(&args, dispatch))
+            .and_then(|args| match args.as_slice() {
+                [cmd, rest @ ..] if cmd == "updates" => updates::command(rest),
+                _ => destinations::run(&args, dispatch),
+            })
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
