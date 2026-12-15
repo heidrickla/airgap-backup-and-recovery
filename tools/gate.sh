@@ -2,7 +2,7 @@
 # One named gate on the working tree, on Linux, with the cargo target outside the repo
 # (AIRGAP_GATE_TARGET, default ~/airgap-gate-target): bash tools/gate.sh <gate>
 # Gates: fmt, clippy, clippy-gpu, engine-test, engine-test-gpu, console-test, node-check,
-# ui-test, directory, postgres-matrix. ui-test needs Chromium or Google Chrome.
+# ui-test, directory, postgres-matrix, dependencies. ui-test needs Chromium or Google Chrome.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # A non-login shell lacks rustup's PATH and would pick up an older system cargo.
@@ -35,6 +35,24 @@ case "${1:-}" in
     cargo fmt --check
     cargo clippy --offline --locked --all-targets -- -D warnings
     cargo test --offline --locked ;;
+  dependencies)
+    # Licenses follow the artifacts. Security and provenance checks still see
+    # every locked platform dependency, including the inactive WASM graph.
+    audit_manifest() {
+      local manifest="$1" features="$2"
+      shift 2
+      local options=(--offline --locked --manifest-path "$manifest")
+      if [[ -n "$features" ]]; then options+=(--features "$features"); fi
+      cargo deny "${options[@]}" check advisories bans sources
+      cargo deny "${options[@]}" "$@" check licenses
+    }
+    linux=(--target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl)
+    windows=(--target x86_64-pc-windows-msvc --target x86_64-pc-windows-gnu)
+    audit_manifest console/Cargo.toml "" "${linux[@]}"
+    audit_manifest engine/Cargo.toml "" "${linux[@]}"
+    audit_manifest engine/Cargo.toml gpu --target x86_64-unknown-linux-gnu
+    audit_manifest tools/airgap-directory/Cargo.toml "" "${linux[@]}" "${windows[@]}"
+    audit_manifest tools/airgap-ntfs/Cargo.toml "" "${windows[@]}" ;;
   node-check)
     for f in console/assets/*.js console/ui-test/*.mjs; do node --check "$f"; echo "ok $f"; done ;;
   ui-test)
@@ -51,6 +69,6 @@ case "${1:-}" in
     AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
       node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
-    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory|postgres-matrix" >&2
+    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory|postgres-matrix|dependencies" >&2
     exit 2 ;;
 esac

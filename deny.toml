@@ -1,0 +1,20 @@
+# Shared by the engine, Console and directory manifests.
+# Audit the full lock graphs for advisories, bans and sources. Check licenses
+# for the actual release and development targets (see docs/SETUP.md).
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

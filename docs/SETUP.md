@@ -129,4 +129,8 @@ To run the additional engine tests, install `qemu-img`, `qemu-io` and `qemu-nbd`
 AIRGAP_PS_DUMP="$(mktemp -d)" cargo test --offline --locked --manifest-path engine/Cargo.toml -- --ignored --test-threads=1
 ```
 
+Run `bash tools/gate.sh dependencies` with cargo-deny and its local advisory database to audit the locked dependencies. The gate checks advisories, bans and source provenance across all platforms. Its license check covers x86-64 Linux builds for glibc and musl, the GPU feature for glibc, and x86-64 Windows recovery helpers. The root policy allows the permissive licenses in those builds. A direct unfiltered license check also examines inactive targets such as WASM. The GPU check resolves dependencies without using GPU hardware. [cargo-deny license configuration](https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html)
+
+Debian collects crate license and notice files from the locked static Linux dependencies, alongside the project and musl notices. The Arch recipe carries that same file into `/usr/share/licenses/airgap-backup-and-recovery/LICENSE`.
+
 The optional `engine-test-gpu` gate needs a Vulkan device or software driver. The [Windows NTFS helper](../tools/airgap-ntfs/README.md) has its own Cargo manifest and tests.
