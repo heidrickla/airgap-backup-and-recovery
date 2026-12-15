@@ -985,6 +985,25 @@ pub fn probe(id: &str) -> Res<String> {
 
 #[cfg(test)]
 #[test]
+fn documented_site_profiles_pass_the_enrollment_checks() {
+    for doc in [
+        include_str!("../../../docs/EXPORTS.md"),
+        include_str!("../../../docs/TENANT-BACKUPS.md"),
+    ] {
+        let sample = doc
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        let profile: Profile = serde_json::from_str(sample).unwrap();
+        profile.check().unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn independent_backup_requires_current_idle_capability_and_exact_committed_head() {
     use crate::workstation_ops::Task;
     let after = "20261214-013000-0123abcd";

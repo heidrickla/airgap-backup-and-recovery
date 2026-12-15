@@ -52,6 +52,8 @@ Import vCenter, standalone ESXi, Proxmox VE, Hyper-V, Docker and individual serv
 
 ![Inventory with seven sources, a selected VMware guest, its backup jobs, access checks and recovery options](docs/images/inventory.png)
 
+Use the [workload catalog](docs/WORKLOAD-CATALOG.md) to choose between a native backup, a remote snapshot and a staged export. Check [coverage](docs/WORKLOAD-PROTECTION.md) before relying on a job for recovery.
+
 - [Jobs](docs/INVENTORY.md#schedule-and-run-a-backup-job) can include individual VMs or [follow a vCenter folder, cluster or tag](docs/MEMBERSHIP.md). Preview changes before saving. Jobs continue past offline systems and can catch them up inside the backup window.
 - [Back up](docs/INVENTORY.md#vm-snapshot-consistency) lets you enable changed block tracking (CBT) and see whether the VM was powered off, quiesced or crash-consistent. [Storage snapshots](docs/INVENTORY.md#native-storage-sources) cover Ceph RBD, CephFS, thin LVM and ZFS.
 - [Workstations](docs/INVENTORY.md#workstation) resume encrypted ZFS backups from checkpoints. Track throughput and estimated finish time on desktop or mobile.
