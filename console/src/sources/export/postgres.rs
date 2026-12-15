@@ -546,6 +546,37 @@ impl Drop for Process {
     }
 }
 
+struct ArchiveVersions {
+    server: u8,
+    writer: u8,
+}
+
+impl ArchiveVersions {
+    fn from_toc(toc: &str) -> Res<Self> {
+        let major = |prefix| {
+            toc.lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .and_then(|v| v.split(['.', ' ']).next())
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|&v| v > 0)
+                .ok_or("Cannot identify the PostgreSQL source and archive writer versions")
+        };
+        let server = major(";     Dumped from database version: ")?;
+        let writer = major(";     Dumped by pg_dump version: ")?;
+        if writer < server {
+            return Err("PostgreSQL archive writer is older than its reported source".into());
+        }
+        Ok(Self { server, writer })
+    }
+
+    fn recovery_hint(&self) -> String {
+        format!(
+            "Source PostgreSQL {}. Archive written by pg_dump {}. Rehearse with pg_restore {} on PostgreSQL {} or newer.",
+            self.server, self.writer, self.writer, self.writer
+        )
+    }
+}
+
 struct Tools {
     bin: PathBuf,
     #[cfg(test)]
@@ -615,7 +646,7 @@ impl Tools {
         Ok(())
     }
 
-    fn verify(&self, path: &Path, binding: Option<(&str, u8)>) -> Res<()> {
+    fn verify(&self, path: &Path, binding: Option<(&str, u8)>) -> Res<ArchiveVersions> {
         let mut header = [0; 5];
         File::open(path)
             .and_then(|mut f| f.read_exact(&mut header))
@@ -643,19 +674,14 @@ impl Tools {
                 "The PostgreSQL archive is missing its registered identity table data".into(),
             );
         }
-        if let Some((database, major)) = binding {
-            let version = toc
-                .lines()
-                .find_map(|l| l.strip_prefix(";     Dumped from database version: "))
-                .and_then(|s| s.split('.').next())
-                .and_then(|s| s.parse::<u8>().ok());
-            if !toc
-                .lines()
-                .any(|l| l.strip_prefix(";     dbname: ") == Some(database))
-                || version != Some(major)
-            {
-                return Err("The PostgreSQL archive catalog does not match the enrolled database and major version".into());
-            }
+        let versions = ArchiveVersions::from_toc(toc)?;
+        if let Some((database, major)) = binding
+            && (versions.server != major
+                || !toc
+                    .lines()
+                    .any(|l| l.strip_prefix(";     dbname: ") == Some(database)))
+        {
+            return Err("The PostgreSQL archive catalog does not match the enrolled database and major version".into());
         }
         // Generate and discard the full restore script without connecting to a database.
         // This reads compressed table and large-object data as well as the table of contents.
@@ -668,7 +694,7 @@ impl Tools {
             .stderr(Stdio::null())
             .status();
         if status.is_ok_and(|s| s.success()) {
-            Ok(())
+            Ok(versions)
         } else {
             Err("PostgreSQL archive data could not be decoded completely".into())
         }
@@ -695,5 +721,9 @@ fn small_output(command: &mut Command, max: u64) -> Res<Vec<u8>> {
 }
 
 pub(crate) fn verify(path: &Path) -> Res<()> {
-    Tools::installed(None).verify(path, None)
+    Tools::installed(None).verify(path, None).map(drop)
+}
+
+pub(super) fn recovery_hint(path: &Path) -> Res<String> {
+    Ok(Tools::installed(None).verify(path, None)?.recovery_hint())
 }

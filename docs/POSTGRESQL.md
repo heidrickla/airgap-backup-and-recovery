@@ -1,6 +1,6 @@
 # Protect a PostgreSQL database
 
-Register a PostgreSQL database as an Export source to keep a logical copy of its schema and data in the encrypted Airgap repository. This workflow covers PostgreSQL 12–18 on a reachable server, including Amazon RDS for PostgreSQL and Azure Database for PostgreSQL Flexible Server. It can run alongside [provider snapshots](CLOUD.md). Those snapshots keep their data in the cloud while this job writes a PostgreSQL custom archive into Airgap.
+Register a PostgreSQL database as an Export source to keep a logical copy of its schema and data in the encrypted Airgap repository. This workflow accepts PostgreSQL major versions 12 through 18 on a reachable primary, including Amazon RDS for PostgreSQL and Azure Database for PostgreSQL Flexible Server. Check each provider's current version and extended support policy before provisioning a source or recovery target. [Amazon RDS PostgreSQL release calendar](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-release-calendar.html) · [Azure PostgreSQL version policy](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-version-policy) It can run alongside [provider snapshots](CLOUD.md). Those snapshots keep their data in the cloud while this job writes a PostgreSQL custom archive into Airgap.
 
 ## Pin the source and provision access
 
@@ -20,7 +20,7 @@ SHOW server_version_num;
 
 Keep exactly one row in the table. Rotate the marker before enrolling a clone or replacement database, including one restored from this archive. Use the primary server endpoint so the capture can include unlogged tables. The capture checks the role, database name, OID, UUID and major version inside the same read-only snapshot used by `pg_dump`. Physical failover can preserve the original identity when the endpoint, database OID and UUID stay the same.
 
-On the Airgap server install PostgreSQL clients with a matching `pg_dump` and `pg_restore` major version at least as new as the source. Airgap prefers the source major under `/usr/lib/postgresql/<major>/bin` when available. It otherwise looks for the highest supported version-specific installation or the system clients. Prefer the source major for same-version restores. If using a newer client, rehearse recovery into a server compatible with that client. [PostgreSQL pg_dump compatibility](https://www.postgresql.org/docs/18/app-pgdump.html)
+On the Airgap server install PostgreSQL clients with a matching `pg_dump` and `pg_restore` major version at least as new as the source. Airgap prefers the source major under `/usr/lib/postgresql/<major>/bin` when available. It otherwise looks for the highest supported version-specific installation or the system clients. Install the source major before capture when you need to restore into that major. If you capture with a newer client, use its major for `pg_restore` and rehearse on a server of that major or newer. PostgreSQL does not guarantee backward compatibility for the SQL produced by a newer client. [PostgreSQL pg_dump compatibility](https://www.postgresql.org/docs/18/app-pgdump.html)
 
 Create a root-owned libpq service file with mode 0600. Its parent directories must be owned by root and closed to other writers. For TCP use the database's TLS hostname and the provider's trusted root CA file, or `sslrootcert=system` if that trust store contains the required roots. Use a root-owned CA file at a regular, absolute path. Keep passwords in the separate libpq passfile, also root-owned with mode 0600. Provision or rotate authentication on the backup host. Airgap passes no password as a command argument and collects no client output for display. [PostgreSQL connection service file](https://www.postgresql.org/docs/18/libpq-pgservice.html), [Amazon RDS PostgreSQL TLS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html), [Azure PostgreSQL TLS](https://learn.microsoft.com/en-us/azure/postgresql/security/security-tls)
 
@@ -77,7 +77,7 @@ In Inventory, check and import the connection, then test backup access. Select t
 
 ## Verify and rehearse a recovery
 
-Open the point in Inventory or Restore and select Verify PostgreSQL archive. Airgap reads the exact encrypted point and decodes the archive offline. Recover PostgreSQL archive writes a new `.dump` in the private recovery directory, verifies the bytes and refuses an existing destination name. It leaves database application to an operator.
+Open the point in Inventory or Restore and select Verify PostgreSQL archive. Airgap reads the exact encrypted point and decodes the archive offline. Recover PostgreSQL archive writes a new `.dump` in the private recovery directory, verifies the bytes and refuses an existing destination name. The completed staging receipt shows the source server major and the major of the `pg_dump` that actually wrote that archive. Use the writer major to choose the recovery tools and target, including when the Airgap host's installed tools have changed since capture.
 
 Choose a separate PostgreSQL instance for rehearsal with no production access and a fresh database. Use a specifically provisioned recovery service alias. An archive can contain executable SQL definitions, so review the source and use an isolated recovery role. Run a restore and check the actual data and application behavior. [PostgreSQL pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
 
@@ -89,3 +89,34 @@ pg_restore --dbname='service=isolated-rehearsal dbname=ledger_rehearsal' \
 ```
 
 The UTF-8 archive contains one database's logical data and definitions. Keep role and tablespace definitions, replication publications and subscriptions, extensions and foreign data under separate recovery procedures. Keep provider snapshots or a physical and WAL backup strategy when transaction-log replay or point-in-time recovery is required. A decoded archive proves readability. The isolated rehearsal proves what restored on the version and configuration used for that exercise.
+
+## Run the local release matrix
+
+The matrix works with self-managed, disposable PostgreSQL binaries. It binds each instance to a private Unix socket and creates fresh fixture databases. It requires a complete set of server and client binaries as well as any required shared libraries. Choose trusted packages for your host, such as the signed [PostgreSQL Global Development Group packages](https://wiki.postgresql.org/wiki/Apt). Use an unprivileged user and a short, private temporary path whose parents are closed to other writers.
+
+Point a local JSON file at the binaries. Each `bin` contains `initdb`, `postgres`, `pg_isready`, `psql`, `pg_dump` and `pg_restore` from that major. Add an optional absolute `library` directory to a release entry when using separately extracted library packages.
+
+```json
+{
+  "releases": {
+    "12": {"bin": "/usr/lib/postgresql/12/bin"},
+    "13": {"bin": "/usr/lib/postgresql/13/bin"},
+    "14": {"bin": "/usr/lib/postgresql/14/bin"},
+    "15": {"bin": "/usr/lib/postgresql/15/bin"},
+    "16": {"bin": "/usr/lib/postgresql/16/bin"},
+    "17": {"bin": "/usr/lib/postgresql/17/bin"},
+    "18": {"bin": "/usr/lib/postgresql/18/bin"}
+  }
+}
+```
+
+```sh
+mkdir -p -m 0700 "$HOME/.airgap-pg-lab"
+TMPDIR="$HOME/.airgap-pg-lab" \
+AIRGAP_TEST_POSTGRES_MATRIX="$HOME/postgres-matrix.json" \
+CARGO_BUILD_JOBS=2 bash tools/gate.sh postgres-matrix
+```
+
+The gate checks the actual source and tool versions, captures and stages Airgap archives, and uses `pg_restore` on fresh targets. It compares 5,000 rows, the identity table, primary key, sequence state and an unlogged table. In the local run on 2026-12-15, both the matched-client same-major restore and the PostgreSQL 18 client restore into PostgreSQL 18 succeeded for 12.22, 13.23, 14.25, 15.20, 16.16, 17.12 and 18.7.
+
+The gate also reports what happens when a PostgreSQL 18-written archive is applied to its older source major. In this fixture, PostgreSQL 12 through 16 rejected the client's `transaction_timeout` setting and rolled back the restore. PostgreSQL 17 accepted this fixture, within PostgreSQL's general limit on backward compatibility. The version evidence comes from stock PostgreSQL on Unix sockets. AWS and Azure account, TLS and managed extension behavior require separate exercises. [PostgreSQL pg_dump compatibility](https://www.postgresql.org/docs/18/app-pgdump.html)

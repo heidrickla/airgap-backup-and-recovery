@@ -490,7 +490,9 @@ impl Config {
             );
         }
         if pg {
-            postgres::verify(bundle)?;
+            let guidance = postgres::recovery_hint(bundle)?;
+            let staged = recover_file(dir, bundle, destination, "dump")?;
+            return Ok(format!("{staged} {guidance}"));
         }
         if (format == Some(kubernetes::POINT_FORMAT)) != a.kubernetes.is_some() {
             return Err(
@@ -504,7 +506,7 @@ impl Config {
                 "{staged} Recheck original cluster, namespace and live CSI snapshot identities before recovery. Volume data remains with the CSI provider."
             ));
         }
-        let staged = recover_file(dir, bundle, destination, if pg { "dump" } else { "bundle" })?;
+        let staged = recover_file(dir, bundle, destination, "bundle")?;
         Ok(format!(
             "{staged} Use the vendor restore tool for application recovery."
         ))

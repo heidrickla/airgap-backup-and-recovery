@@ -1,3 +1,5 @@
+mod matrix;
+
 use super::*;
 use crate::testdir::TempDir;
 use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt, thread};
@@ -40,6 +42,20 @@ fn rejects_service_indirection_ambiguous_profiles_and_password_fields() {
     assert!(uuid(MARKER));
     assert!(hostname("db-west.example.test"));
     assert!(!hostname("db.example.test,localhost"));
+}
+
+#[test]
+fn archive_writer_major_guides_target_and_cannot_precede_source() {
+    let catalog = ";     Dumped from database version: 12.22 (Ubuntu build)
+;     Dumped by pg_dump version: 18.7";
+    let versions = ArchiveVersions::from_toc(catalog).unwrap();
+    assert_eq!((versions.server, versions.writer), (12, 18));
+    assert_eq!(
+        versions.recovery_hint(),
+        "Source PostgreSQL 12. Archive written by pg_dump 18. Rehearse with pg_restore 18 on PostgreSQL 18 or newer."
+    );
+    assert!(ArchiveVersions::from_toc(&catalog.replace("18.7", "11.22")).is_err());
+    assert!(ArchiveVersions::from_toc(catalog.lines().next().unwrap()).is_err());
 }
 
 struct Cluster {
@@ -142,7 +158,15 @@ impl Cluster {
             port,
         };
         for _ in 0..160 {
-            if instance.socket.join(format!(".s.PGSQL.{port}")).exists() {
+            if instance.socket.join(format!(".s.PGSQL.{port}")).exists()
+                && tools
+                    .command("pg_isready", "1s", None)
+                    .args(["--quiet", "--host"])
+                    .arg(&instance.socket)
+                    .args(["--port", &port.to_string()])
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
                 return instance;
             }
             assert!(

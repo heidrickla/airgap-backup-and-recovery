@@ -2,7 +2,7 @@
 # One named gate on the working tree, on Linux, with the cargo target outside the repo
 # (AIRGAP_GATE_TARGET, default ~/airgap-gate-target): bash tools/gate.sh <gate>
 # Gates: fmt, clippy, clippy-gpu, engine-test, engine-test-gpu, console-test, node-check,
-# ui-test, directory. ui-test needs Chromium or Google Chrome and fails without it.
+# ui-test, directory, postgres-matrix. ui-test needs Chromium or Google Chrome.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # A non-login shell lacks rustup's PATH and would pick up an older system cargo.
@@ -24,6 +24,11 @@ case "${1:-}" in
     cd engine && CARGO_TARGET_DIR="$target/engine-gpu" cargo test --offline --features gpu ;;
   console-test)
     cd console && CARGO_TARGET_DIR="$target/console" cargo test --offline ;;
+  postgres-matrix)
+    : "${AIRGAP_TEST_POSTGRES_MATRIX:?Set AIRGAP_TEST_POSTGRES_MATRIX to the local PostgreSQL release matrix JSON}"
+    cd console
+    CARGO_TARGET_DIR="$target/console" cargo test --offline --bin airgap-console \
+      sources::export::postgres::tests::matrix::postgres_release_matrix -- --ignored --exact --nocapture ;;
   directory)
     cd tools/airgap-directory
     export CARGO_TARGET_DIR="$target/directory"
@@ -46,6 +51,6 @@ case "${1:-}" in
     AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
       node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
-    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory" >&2
+    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory|postgres-matrix" >&2
     exit 2 ;;
 esac
