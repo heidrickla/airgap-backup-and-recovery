@@ -8,6 +8,10 @@ param(
 Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# Every operation names a reviewed DC explicitly. A pristine replacement has no
+# default domain and the AD provider's automatic drive tries the wrong lookup.
+$env:ADPS_LoadDefaultDrive = '0'
+$stage = 'local identity and isolation'
 $request = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
 $target = $request.target
 $isolation = $request.isolation
@@ -90,14 +94,18 @@ function Local-Observation {
 function Assert-Isolation($observation) {
     if ($observation.machine_uuid -ne $target.machine_uuid -or $observation.hardware -ne $target.hardware -or $observation.default_route -or $observation.unexpected_route) { throw 'Windows identity or network route does not match the selected isolated target' }
     if ($request.step -eq 'bare-metal') {
-        if (!$observation.winre -or !$observation.backup_read_only -or $observation.other_internal_disks -or (@($observation.empty_disks).Count -ne @($target.empty_disks).Count)
-            -or @(Compare-Object -ReferenceObject @($target.empty_disks) -DifferenceObject @($observation.empty_disks)).Count -ne 0) { throw 'WinRE did not find the signed empty disks' }
+        if (!$observation.winre -or !$observation.backup_read_only -or $observation.other_internal_disks -or
+            @($observation.empty_disks).Count -ne @($target.empty_disks).Count -or
+            @(Compare-Object -ReferenceObject @($target.empty_disks) -DifferenceObject @($observation.empty_disks)).Count -ne 0) {
+            throw 'WinRE did not find the signed empty disks'
+        }
         if ($observation.network.Count -eq 0) { return }
     }
     if ($observation.network.Count -ne 1) { throw 'Only the reviewed isolated adapter may be active' }
     $nic = $observation.network[0]
     if ($nic.mac -ne $target.mac -or $nic.addresses.Count -ne 1 -or $nic.addresses[0] -ne $target.ipv4 -or $nic.routable_ipv6) { throw 'Unexpected recovery adapter or addressing' }
     $allowed = @($isolation.peers.PSObject.Properties.Value) + @($target.ipv4)
+    if ($request.step -eq 'verify' -and $observation.dc) { $allowed += '127.0.0.1' }
     if (@($nic.dns | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected recovery DNS server' }
 }
 
@@ -116,8 +124,8 @@ function Candidate-Proof {
     $dnsOk = @($records | Where-Object { $_.Type -eq 'SRV' -and $_.NameTarget.TrimEnd('.') -ieq $name }).Count -ne 0
     $diag = & "$env:SystemRoot\System32\dcdiag.exe" /q "/s:$name" /test:Advertising /test:SysVolCheck /test:NetLogons 2>&1
     $diagOk = $LASTEXITCODE -eq 0 -and @($diag | Where-Object { "$_".Trim() }).Count -eq 0
-    $failures = @(Get-ADReplicationFailure -Target $name -Scope Server)
-    $partners = @(foreach ($replication in @(Get-ADReplicationPartnerMetadata -Target $name -Scope Server -PartnerType Inbound -Partition '*')) {
+    $failures = @(Get-ADReplicationFailure -Target $name -Scope Server -EnumeratingServer $name)
+    $partners = @(foreach ($replication in @(Get-ADReplicationPartnerMetadata -Target $name -Scope Server -EnumerationServer $name -PartnerType Inbound -Partition '*')) {
         if ($replication.Partner -notmatch '^CN=NTDS Settings,(CN=.+)$') { throw 'Unknown replication peer identity' }
         $peerObject = Get-ADObject -Identity $Matches[1] -Server $name -Properties dNSHostName
         $peerName = $peerObject.dNSHostName.ToLowerInvariant()
@@ -150,7 +158,10 @@ try {
     }
     if ($Action -eq 'Observe') {
         if ($request.step -eq 'verify' -and $observed.dc) {
-            try { Assert-Isolation $observed; $observed.proof = Candidate-Proof } catch { $observed.proof = $null }
+            try { Assert-Isolation $observed; $observed.proof = Candidate-Proof } catch {
+                Write-Warning "Could not verify directory health at adapter line $($_.InvocationInfo.ScriptLineNumber)."
+                $observed.proof = $null
+            }
         }
         $observed.observed_at = Epoch ([datetime]::UtcNow)
         Save-Result $observed
@@ -158,6 +169,7 @@ try {
     }
     Assert-Isolation $observed
     if ($request.step -eq 'bare-metal' -and $target.method.kind -eq 'seed' -and $target.method.point.format.kind -eq 'bare-metal') {
+        $stage = 'Windows bare-metal recovery'
         $point = $target.method.point.format
         & "$env:SystemRoot\System32\wbadmin.exe" start sysrecovery "-version:$($point.version)" "-backupTarget:$($point.volume)" "-machine:$($point.machine)" -restoreAllVolumes
         if ($LASTEXITCODE -ne 0) { throw 'Native whole-server recovery failed' }
@@ -167,9 +179,16 @@ try {
     if ($request.step -ne 'promote' -or $target.method.kind -ne 'replica' -or $observed.winre -or !$observed.windows_server -or $observed.domain_member -or $observed.dc -or $observed.computer_name -ine $target.computer_name) { throw 'Native promotion requires the selected pristine Windows Server' }
     $source = $target.method.source
     if ($observed.source_answers.Count -ne 1 -or $observed.source_answers[0] -ne (DirectoryValue $isolation.peers $source)) { throw 'Selected source does not resolve to its authorized address' }
-    $credential = Get-Credential -Message 'Enter the authorized directory promotion credential for the isolated recovery domain'
+    $stage = 'local credential entry'
+    # Keep all prompts on the same local console, including Server Core.
+    $user = Read-Host 'Authorized promotion account for the isolated recovery domain (DOMAIN\user)'
+    if ([string]::IsNullOrWhiteSpace($user)) { throw 'Promotion credential entry was canceled' }
+    $password = Read-Host 'Directory promotion password' -AsSecureString
+    if ($null -eq $password -or $password.Length -eq 0) { throw 'Promotion credential entry was canceled' }
+    $credential = [pscredential]::new($user, $password)
     $dsrm = Read-Host 'Enter the DSRM password for the new domain controller' -AsSecureString
-    if ($null -eq $credential -or $null -eq $dsrm -or $dsrm.Length -eq 0) { throw 'Promotion credential entry was canceled' }
+    if ($null -eq $dsrm -or $dsrm.Length -eq 0) { throw 'DSRM entry was canceled' }
+    $stage = 'writable source identity'
     Import-Module ActiveDirectory
     $dc = Get-ADDomainController -Identity $source -Server $source -Credential $credential
     $sourceAccount = Get-ADComputer -Identity $dc.ComputerObjectDN -Server $source -Credential $credential
@@ -185,7 +204,9 @@ try {
     if ($dc.IsReadOnly -or ([Guid]$sourceAccount.ObjectGUID).ToString('D') -ne $expectedGuid -or
         ([Guid]$sourceDomain.ObjectGUID).ToString('D') -ne $domainSpec.directory_guid -or
         ([Guid]$sourceRoot.ObjectGUID).ToString('D') -ne $request.forest.directory_guid) { throw 'Selected replica has the wrong directory identity' }
-    if (@(Get-ADReplicationFailure -Target $source -Scope Server -Credential $credential).Count -ne 0) { throw 'Selected replica reports a directory replication failure' }
+    $stage = 'source replication health'
+    if (@(Get-ADReplicationFailure -Target $source -Scope Server -EnumeratingServer $source -Credential $credential).Count -ne 0) { throw 'Selected replica reports a directory replication failure' }
+    $stage = 'AD DS prerequisites'
     if (!(Get-WindowsFeature -Name AD-Domain-Services).Installed) {
         $feature = Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools
         if (!$feature.Success -or $feature.RestartNeeded -eq 'Yes') { throw 'Windows AD DS prerequisite installation did not finish' }
@@ -194,9 +215,10 @@ try {
     $parameters = @{ DomainName = $target.domain; ReplicationSourceDC = $source; Credential = $credential; SafeModeAdministratorPassword = $dsrm; InstallDns = $true }
     Assert-Isolation (Local-Observation)
     Test-ADDSDomainControllerInstallation @parameters | Out-Null
+    $stage = 'domain controller promotion'
     Install-ADDSDomainController @parameters -NoRebootOnCompletion -Force | Out-Null
     Save-Result @{ applied = $true }
 } catch {
-    Write-Error 'Windows recovery did not complete the guarded operation. Review the local Windows recovery and directory event logs.' -ErrorAction Continue
+    Write-Error "Windows recovery stopped during $stage at adapter line $($_.InvocationInfo.ScriptLineNumber). Review the local Windows recovery and directory event logs." -ErrorAction Continue
     exit 1
 }

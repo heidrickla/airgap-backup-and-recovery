@@ -318,6 +318,32 @@ fn failed_native_mutation_contains_only_the_signed_target() {
 }
 
 #[test]
+fn dns_loopback_is_local_to_a_promoted_controller_only() {
+    let plan = plan();
+    let mut adapter = Dummy {
+        observation: observation(),
+        fail: false,
+        calls: Vec::new(),
+    };
+    adapter.observation.network[0]
+        .dns
+        .insert(Ipv4Addr::LOCALHOST);
+    let promotion = paired(&plan, Step::Promote);
+    assert!(execute(&promotion, &mut adapter, || panic!("unexpected write")).is_err());
+    assert_eq!(adapter.calls, ["inspect"]);
+    adapter.observation.dc = true;
+    adapter.observation.proof = Some(proof());
+    let verify = paired(&plan, Step::Verify);
+    let receipt = execute(&verify, &mut adapter, || panic!("unexpected write")).unwrap();
+    assert_eq!(receipt.outcome, Outcome::Replicated);
+    adapter.observation.network[0]
+        .dns
+        .insert(Ipv4Addr::new(127, 0, 0, 2));
+    let receipt = execute(&verify, &mut adapter, || panic!("unexpected write")).unwrap();
+    assert_eq!(receipt.outcome, Outcome::Contained);
+}
+
+#[test]
 fn fresh_replication_from_the_selected_source_is_required_for_any_scope_receipt() {
     let plan = plan();
     let req = paired(&plan, Step::Verify);

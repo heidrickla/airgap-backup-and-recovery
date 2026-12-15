@@ -64,11 +64,27 @@ jobs:
       - name: Tests
         run: cargo test --offline --locked
 
-      - name: Check Windows helpers
-        if: startsWith(matrix.crate, 'tools/')
+  windows:
+    name: Windows recovery helpers
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Windows PowerShell compatibility
+        shell: powershell
+        run: ./tests/windows-helpers.ps1
+      - name: Build Windows helpers
+        shell: pwsh
         run: |
-          rustup target add x86_64-pc-windows-msvc
-          cargo check --offline --locked --target x86_64-pc-windows-msvc --all-targets
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tool in 'airgap-ntfs','airgap-directory') {
+            cargo "+$env:RUST_VERSION" build --locked --manifest-path "tools/$tool/Cargo.toml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
   debian:
     name: Debian package (amd64)

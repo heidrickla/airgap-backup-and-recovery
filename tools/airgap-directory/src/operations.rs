@@ -266,7 +266,10 @@ fn validate_local(plan: &Plan, target: &Target, step: Step, observed: &Observati
         || interface.addresses != BTreeSet::from([target.ipv4])
         || interface.routable_ipv6
         || interface.dns.iter().any(|ip| {
-            *ip != target.ipv4 && !plan.isolation.peers.values().any(|expected| expected == ip)
+            let local_dns = step == Step::Verify && observed.dc && *ip == Ipv4Addr::LOCALHOST;
+            !local_dns
+                && *ip != target.ipv4
+                && !plan.isolation.peers.values().any(|expected| expected == ip)
         })
     {
         return Err(

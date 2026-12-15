@@ -59,9 +59,9 @@ For a staged VM image, `ARTIFACT` is the existing image. For a bare-metal point,
 Use the Windows binary locally on the designated destination. For clean promotion, prepare the Active Directory PowerShell management module on the clean Windows image. For BMR, use recovery media with the Windows Server Backup command and PowerShell, CIM and networking cmdlets. Mount the backup disk read-only and confirm the signed disk identities are still pristine. Native BMR prompts for its own confirmation. The workflow keeps the destination isolated after restoration.
 
 ```powershell
-airgap-directory.exe windows bare-metal plan.json plan.sig target-dc target-dc bare-metal.json
-airgap-directory.exe windows promote plan.json plan.sig target-dc target-dc promotion.json
-airgap-directory.exe windows verify plan.json plan.sig target-dc target-dc replication.json review.json review.sig
+airgap-directory.exe windows bare-metal plan.json plan.sig target-dc target-dc "$env:USERPROFILE\bare-metal.json"
+airgap-directory.exe windows promote plan.json plan.sig target-dc target-dc "$env:USERPROFILE\promotion.json"
+airgap-directory.exe windows verify plan.json plan.sig target-dc target-dc "$env:USERPROFILE\replication.json" review.json review.sig
 ```
 
 Promotion checks the local target and queries the selected source through the approved DNS address. Windows prompts for authorized directory credentials and the new controller's DSRM password. The adapter passes them directly to the AD DS command and leaves reboot to the operator. On failure after a matched operation, it closes the selected recovery adapter and checks whether any other adapters remain active. `containment-required` means the operator must immediately check the destination's isolation. [Install-ADDSDomainController](https://learn.microsoft.com/en-us/powershell/module/addsdeployment/install-addsdomaincontroller) [Windows BMR](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wbadmin-start-sysrecovery)

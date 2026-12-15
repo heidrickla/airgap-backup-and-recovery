@@ -169,7 +169,7 @@ fn ensure_new(path: &Path) -> Result<()> {
     {
         Ok(())
     } else {
-        Err("Airgap stage output must be a new absolute path".into())
+        Err("Recovery output must be a new absolute path".into())
     }
 }
 
