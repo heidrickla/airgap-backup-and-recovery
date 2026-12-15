@@ -21,6 +21,7 @@ import { testMenus } from "./menus.mjs";
 import { testNative } from "./native.mjs";
 import { testHyperv } from "./hyperv.mjs";
 import { testReplication } from "./replication.mjs";
+import { cleanroomFixture, testCleanroom } from "./cleanroom.mjs";
 import { withArchive, testArchive } from "./archive.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
@@ -45,11 +46,16 @@ const assets = assetsArg || path.join(import.meta.dirname, "..", "assets");
 let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
 const repoFixture = repositoryFixture();
+const cleanrooms = cleanroomFixture();
 const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
-const script = [read("app.js"), read("guest-files.js"), read("application-recovery.js"), read("layout.js"), read("inventory.js"), read("operations.js"), read("jobs.js"), read("job-rules.js"), read("storage.js"), read("menus.js"), read("metrics.js"), read("archive.js"), read("dashboard.js"), read("repo-setup.js"), read("portable.js"), read("workspace.js")].join("\n");
+const scripts = ["app.js", "guest-files.js", "application-recovery.js", "directory-recovery.js", "cleanroom.js",
+  "layout.js", "inventory.js", "operations.js", "jobs.js", "job-rules.js", "storage.js", "menus.js",
+  "metrics.js", "archive.js", "dashboard.js", "repo-setup.js", "portable.js", "workspace.js"];
+const optional = new Set(["directory-recovery.js", "cleanroom.js"]);
+const script = scripts.filter(name=>!optional.has(name) || fs.existsSync(path.join(assets,name))).map(read).join("\n");
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const HOLD = 800; // longer than layout.js's 450 ms hold
@@ -65,7 +71,11 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname.startsWith("/api/portable/")) return portableRequest(req, res, url, send);
-  if (url.pathname === "/api/approvals") return send(200, "application/json", JSON.stringify(repoFixture.queue()));
+  if (url.pathname === "/api/approvals") {
+    const queue = repoFixture.queue();
+    return send(200, "application/json", JSON.stringify({...queue, records:[...queue.records,...cleanrooms.queue()]}));
+  }
+  if (url.pathname === "/api/cleanrooms") return send(200, "application/json", JSON.stringify(cleanrooms.list()));
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   const applicationFixture = process.env.AIRGAP_APPLICATION_UI;
   if (applicationFixture && url.pathname === "/api/download/" + applicationFixtureDownload) {
@@ -86,6 +96,8 @@ const server = http.createServer((req, res) => {
     req.on("end",()=>{
       const { action } = JSON.parse(payload);
       posted.push(action);
+      const cleanroomAction = cleanrooms.action(action);
+      if (cleanroomAction) return send(200,"application/json",JSON.stringify({id:cleanroomAction,summary:"Cleanroom fixture action"}));
       const repositoryAction = repoFixture.action(action);
       if (repositoryAction) return send(200,"application/json",JSON.stringify({id:repositoryAction,summary:"Repository fixture action"}));
       const id = action.kind === "inventory-probe" ? PROBE_ACTION :
@@ -97,6 +109,8 @@ const server = http.createServer((req, res) => {
   }
   const repositoryResult = url.pathname.startsWith("/api/actions/") && repoFixture.result(url.pathname.split("/")[3]);
   if (repositoryResult) return send(200,"application/json",JSON.stringify(repositoryResult));
+  const cleanroomResult = url.pathname.startsWith("/api/actions/") && cleanrooms.result(url.pathname.split("/")[3]);
+  if (cleanroomResult) return send(200,"application/json",JSON.stringify(cleanroomResult));
   if(url.pathname==="/api/actions/20261117T020000-aaaaaa") return send(200,"application/json",JSON.stringify({id:"20261117T020000-aaaaaa",state:"ok",message:"Imported"}));
   if (url.pathname===`/api/actions/${STAGE_ACTION}`) {
     const op=posted.findLast(a=>a.kind==="archive-recovery").task.op;
@@ -267,7 +281,8 @@ async function main() {
     cdp.events
       .filter((e) => e.method === "Runtime.exceptionThrown" || (e.method === "Runtime.consoleAPICalled" && e.params.type === "error"))
       .map((e) => (e.method === "Runtime.exceptionThrown" ? e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text : e.params.args.map((a) => a.value ?? a.description).join(" ")));
-  await s("Page.navigate", { url: origin + "/" });
+  const navigation = await s("Page.navigate", { url: origin + "/" });
+  if (navigation.errorText) throw new Error("the fixture page could not open: " + navigation.errorText);
   const t0 = Date.now();
   while (!(await evaluate(`typeof D !== "undefined" && D !== null && !!document.querySelector("#runs tr[data-open]")`).catch(() => false))) {
     if (Date.now() - t0 > 15000) throw new Error("the page did not render the overview in 15 s: " + pageErrors().join(" | "));
@@ -894,6 +909,7 @@ async function main() {
   await testNative(controls,serve);
   await testHyperv(controls,serve);
   await testReplication(controls,serve);
+  await testCleanroom(controls,serve,cleanrooms);
   overview=withDestinations(overview);
   await testDestinations(controls);
   await testCapacity(controls,serve);

@@ -605,10 +605,7 @@ impl Task {
             if point.workload.lineage.platform == "cloud" {
                 return managed::verify_provider(&point);
             }
-            let read = engine(&["native-read", &point.snapshot], &[])?;
-            if read != point {
-                return Err("Repository returned a different native workload".into());
-            }
+            verify_point(&point)?;
             return Ok(format!(
                 "Verified {} bytes for {}",
                 point.bytes, point.workload.name
@@ -636,6 +633,13 @@ impl Task {
             _ => Err("No native restore adapter is available for this platform".into()),
         })
     }
+}
+
+pub(crate) fn verify_point(point: &Point) -> Res<()> {
+    if engine(&["native-read", &point.snapshot], &[])? != *point {
+        return Err("Repository returned a different native workload".into());
+    }
+    Ok(())
 }
 
 pub(super) fn replica_node(source: &Source, profiles: &Profiles) -> Res<String> {

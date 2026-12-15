@@ -392,6 +392,13 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
 #ir-dialog h2{font-size:20px}
 #ir-fields{display:grid;gap:14px;margin:13px 0 21px;min-width:0}
 #ir-fields>*{min-width:0}
+#cleanroom{margin-top:14px}
+#cleanroom summary{cursor:pointer}
+#cleanroom fieldset{min-width:0;margin:14px 0;padding:12px;border:1px solid var(--edge)}
+#cleanroom .cleanroom-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:10px;margin-block:10px}
+#cleanroom .cleanroom-fields label{display:grid;align-content:start;gap:5px;min-width:0}
+#cleanroom .cleanroom-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-block:10px}
+#cleanroom pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 #ir-dialog label{display:block;font-size:13px}
 #ir-dialog label :is(input:not([type=checkbox]),select,textarea){display:block;margin-top:5px}
 #ir-dialog input[type=checkbox]{accent-color:var(--cyan)}
@@ -905,6 +912,76 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       </section>
     </div>
     <div id="rs-files" hidden></div>
+    <details class="card" id="cleanroom">
+      <summary>Cleanroom orchestration</summary>
+      <p>Recover exact native VM points at an enrolled, isolated recovery site. Execution, resuming and containment require a second administrator.</p>
+      <div class="cleanroom-fields">
+        <label>Saved plan<select id="cleanroom-plan"><option value="">Choose a plan</option></select></label>
+      </div>
+      <div class="cleanroom-buttons">
+        <button type="button" class="g" id="cleanroom-refresh">Refresh evidence</button>
+        <button type="button" class="g" id="cleanroom-new">New plan</button>
+        <button type="button" class="g" id="cleanroom-edit" hidden>Edit draft</button>
+      </div>
+      <p id="cleanroom-status" role="status"></p>
+      <section id="cleanroom-record" aria-labelledby="cleanroom-record-title" hidden>
+        <h3 id="cleanroom-record-title"></h3>
+        <p id="cleanroom-progress"></p>
+        <ol id="cleanroom-outcomes"></ol>
+        <details>
+          <summary>Review evidence and action history</summary>
+          <pre id="cleanroom-evidence" tabindex="0"></pre>
+        </details>
+        <div class="cleanroom-buttons" id="cleanroom-operations">
+          <button type="button" data-cleanroom="validate">Validate plan</button>
+          <button type="button" data-cleanroom="dry-run">Verify dry run</button>
+          <button type="button" data-cleanroom="execute">Request execution</button>
+          <button type="button" data-cleanroom="resume">Request resume</button>
+          <button type="button" data-cleanroom="contain" class="d">Request containment</button>
+        </div>
+      </section>
+      <form id="cleanroom-form" aria-labelledby="cleanroom-form-title" hidden>
+        <h3 id="cleanroom-form-title">New cleanroom plan</h3>
+        <div class="cleanroom-fields">
+          <label>Plan name<input id="cleanroom-label" required maxlength="96"></label>
+        </div>
+        <p>List steps in recovery order. Dependencies use the IDs of earlier steps.</p>
+        <div id="cleanroom-steps"></div>
+        <div class="cleanroom-buttons">
+          <button type="button" class="g" id="cleanroom-add-restore">Add VM recovery</button>
+          <button type="button" class="g" id="cleanroom-add-directory">Add Active Directory evidence gate</button>
+          <button type="button" class="g" id="cleanroom-cancel">Close draft</button>
+          <button type="submit">Save draft</button>
+        </div>
+      </form>
+      <template id="cleanroom-step-template">
+        <fieldset>
+          <legend></legend>
+          <div class="cleanroom-fields">
+            <label>Step ID<input name="id" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" autocapitalize="off"></label>
+            <label>Earlier step IDs, comma-separated<input name="after" maxlength="1176" autocapitalize="off"></label>
+          </div>
+          <div class="cleanroom-buttons"><button type="button" data-remove class="g">Remove step</button></div>
+        </fieldset>
+      </template>
+      <template id="cleanroom-restore-template">
+        <div class="cleanroom-fields">
+          <label>Enrolled replica plan<select name="replica" required></select></label>
+          <label>Exact native recovery point<select name="snapshot" required></select></label>
+          <label>Unused recovery VMID or VM name<input name="destination" required maxlength="80" autocapitalize="off"></label>
+        </div>
+        <label><input type="checkbox" name="boot"> Start the copy with its network adapter removed</label>
+      </template>
+      <template id="cleanroom-directory-template">
+        <p>Import and review signed Active Directory replication receipts through the directory recovery tools before this gate runs.</p>
+        <div class="cleanroom-fields">
+          <label>Signed directory plan ID<input name="plan" required maxlength="64" autocapitalize="off"></label>
+          <label>Signed plan SHA-256<input name="sha256" required minlength="64" maxlength="64" pattern="[0-9a-f]{64}" autocapitalize="off"></label>
+          <label>Verified DNS domain<input name="domain" required maxlength="253" autocapitalize="off"></label>
+          <label>Directory isolation ID<input name="isolation" required maxlength="64" autocapitalize="off"></label>
+        </div>
+      </template>
+    </details>
   </div>
 </section>
 

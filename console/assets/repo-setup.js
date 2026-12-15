@@ -94,6 +94,16 @@ const RepositorySetup = (() => {
     const statuses = {pending:"Awaiting approval", approved:"Approval recorded", rejected:"Rejected", expired:"Expired"};
     detail.append(element("summary", row.summary + " · " + statuses[row.status]));
     detail.append(element("p", `Requested by ${row.requested_by} · Expires ${when(row.expires_at)}`));
+    if (row.action.kind === "cleanroom") {
+      const review = element("button", "Review cleanroom plan");
+      review.type = "button";
+      review.className = "g";
+      review.addEventListener("click", () => {
+        go("restore");
+        cleanroom.open(row.action.task.plan, row.action.task.revision);
+      });
+      detail.append(review);
+    }
     detail.append(element("pre", JSON.stringify(row.action, null, 2)));
     if (row.decided_by) detail.append(element("p", `${row.decided_by} · ${when(row.decided_at)} · Action receipt ${row.receipt}`));
     for (const [decision, available] of [["approve",row.can_approve],["reject",row.can_reject]]) {
@@ -116,9 +126,10 @@ const RepositorySetup = (() => {
       const data = await api("/api/approvals");
       const requirements = data.policy.require;
       const names = {repository:"repository changes", retention:"retention and schedules", "live-recovery":"live recovery"};
-      policy.textContent = requirements.length
-        ? `A different administrator reviews ${requirements.map(name => names[name] || name).join(", ")} within ${data.policy.window_minutes} minutes.`
-        : "Second approval is disabled. An administrator can configure the approval policy on this server.";
+      const configured = requirements.filter(name => name !== "cleanroom");
+      policy.textContent = (configured.length
+        ? `A different administrator reviews ${configured.map(name => names[name] || name).join(", ")} within ${data.policy.window_minutes} minutes. `
+        : "") + "Cleanroom execution, resuming and containment always require a different administrator.";
       const open = new Set([...approvalList.querySelectorAll("details[open]")].map(row => row.dataset.approval));
       if (data.records.length) approvalList.replaceChildren(...data.records.map(row => record(row, open)));
       else approvalList.replaceChildren(element("p", "No requests to review."));

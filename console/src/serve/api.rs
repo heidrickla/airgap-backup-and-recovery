@@ -1114,6 +1114,16 @@ pub async fn approvals(State(state): State<Shared>, headers: HeaderMap) -> Respo
     }
 }
 
+pub async fn cleanrooms(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if auth::session(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    match blocking_read(crate::cleanroom::list).await {
+        Ok(records) => Json(records).into_response(),
+        Err(error) => bad(error),
+    }
+}
+
 pub async fn membership_preview(
     State(state): State<Shared>,
     headers: HeaderMap,

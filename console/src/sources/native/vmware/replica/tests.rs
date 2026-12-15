@@ -327,6 +327,31 @@ fn vmware_replica_drill_loses_its_nic_before_boot_and_requires_manual_shutdown()
 }
 
 #[test]
+fn cleanroom_drill_readback_refuses_running_vmware_with_a_disconnected_nic() -> Res<()> {
+    let (site, mut vm) = fixture();
+    vm.annotation = Some(vm.receipt(OWNER));
+    let mut f = FakeVm::new(vm, site)?;
+    f.pin.drill = true;
+    let observe = || Operation::InspectDrill {
+        owner: OWNER.into(),
+    };
+    assert!(!f.run(Some(OWNER), observe())?.running);
+    f.vm.borrow_mut().running = true;
+    assert!(f.run(Some(OWNER), observe()).is_err());
+    assert!(f.writes.borrow().is_empty());
+    f.vm.borrow_mut().running = false;
+    f.run(
+        Some(OWNER),
+        Operation::Drill {
+            owner: OWNER.into(),
+        },
+    )?;
+    assert!(f.run(Some(OWNER), observe())?.running);
+    assert_eq!(*f.writes.borrow(), ["device.remove", "vm.power"]);
+    Ok(())
+}
+
+#[test]
 fn vmware_replica_network_states_require_all_link_flags() {
     let (_, mut vm) = fixture();
     for running in [false, true] {

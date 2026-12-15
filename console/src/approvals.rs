@@ -30,6 +30,7 @@ enum Category {
     Repository,
     Retention,
     LiveRecovery,
+    Cleanroom,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +60,10 @@ impl Policy {
 
     fn fingerprint(&self) -> Res<String> {
         fingerprint(self)
+    }
+
+    fn enforces(&self, category: Category) -> bool {
+        category == Category::Cleanroom || self.require.contains(&category)
     }
 }
 
@@ -116,6 +121,7 @@ fn category(action: &Action) -> Option<Category> {
             task: crate::workstation_ops::Task::Restore { .. },
             ..
         } => Category::LiveRecovery,
+        Action::Cleanroom { task, .. } if task.approval_required() => Category::Cleanroom,
         _ => return None,
     })
 }
@@ -451,7 +457,7 @@ impl Store {
             }
             if record.policy != policy.fingerprint()?
                 || category(&record.request.action)
-                    .is_none_or(|category| !policy.require.contains(&category))
+                    .is_none_or(|category| !policy.enforces(category))
             {
                 return Err("Approval policy changed. Submit the operation again.".into());
             }
@@ -470,7 +476,7 @@ impl Store {
 }
 
 pub fn required(action: &Action) -> Res<bool> {
-    category(action).map_or(Ok(false), |c| Ok(Policy::load()?.require.contains(&c)))
+    category(action).map_or(Ok(false), |c| Ok(Policy::load()?.enforces(c)))
 }
 
 pub fn queue(request: &Request, now: i64) -> Res<bool> {
@@ -479,7 +485,7 @@ pub fn queue(request: &Request, now: i64) -> Res<bool> {
     };
     let policy = Policy::load()?;
     let store = Store::system();
-    if !policy.require.contains(&category) {
+    if !policy.enforces(category) {
         if store.record(&request.id)?.is_some() {
             return Err("An approval already used this request ID.".into());
         }

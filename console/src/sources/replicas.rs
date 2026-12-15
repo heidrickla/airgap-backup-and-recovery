@@ -13,6 +13,8 @@ use super::{
 use crate::native_point::{Lineage, Point};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+pub(crate) mod cleanroom;
+
 fn state_file() -> String {
     format!("{STATE_DIR}/replicas.json")
 }

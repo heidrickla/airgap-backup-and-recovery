@@ -711,9 +711,10 @@ fn transition(
 ) -> Res<State> {
     let requested = match &operation {
         Operation::Inspect { owner } | Operation::Fence { owner } => owner.as_deref(),
-        Operation::Stop { owner } | Operation::Drill { owner } | Operation::Promote { owner } => {
-            Some(owner.as_str())
-        }
+        Operation::InspectDrill { owner }
+        | Operation::Stop { owner }
+        | Operation::Drill { owner }
+        | Operation::Promote { owner } => Some(owner.as_str()),
         _ => return Err("Unsupported VMware replica operation".into()),
     };
     if requested != owner {
@@ -734,6 +735,16 @@ fn transition(
     let reference = format!("VirtualMachine:{}", pin.object);
     match operation {
         Operation::Inspect { .. } => return Ok(vm.state()),
+        Operation::InspectDrill { .. } if pin.drill && !vm.fenced => {
+            let state = vm.state();
+            if state.isolated && (!state.running || vm.nic.is_none()) {
+                return Ok(state);
+            }
+            return Err(
+                "The VMware drill has no verified isolation or is running with a network adapter"
+                    .into(),
+            );
+        }
         Operation::Stop { .. } | Operation::Fence { .. } => {
             if vm.running {
                 return Err("Shut down the VMware guest gracefully in vSphere, then resume".into());

@@ -174,6 +174,7 @@ pub fn main(id: Option<&String>) -> ExitCode {
             Action::ApprovalDecision { .. }
                 | Action::RepositorySetup { .. }
                 | Action::ApplicationRecovery { .. }
+                | Action::Cleanroom { .. }
         ) =>
         {
             Inventory::default()
@@ -652,6 +653,7 @@ fn execute(
         Action::StorageAdd { target } => crate::sources::storage::enroll(&req.id, target),
         Action::NativeRecovery { task, .. } => task.execute(log),
         Action::Replica { task, .. } => task.execute(id, log),
+        Action::Cleanroom { task, .. } => task.execute(id, &req.requested_by, log),
         Action::Maintenance { task, .. } => task.execute(log),
         Action::Media { task, .. } => task.execute(id, log, res),
         Action::Workstation { source, task } => {

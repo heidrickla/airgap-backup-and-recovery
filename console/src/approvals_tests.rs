@@ -134,6 +134,106 @@ fn review(id: &str, actor: char, digest: &str) -> Request {
 }
 
 #[test]
+fn cleanroom_requires_a_distinct_approval_even_with_the_default_policy() {
+    use crate::cleanroom::Task;
+    let temp = TempDir::new("cleanroom-approval");
+    let store = ledger(&temp);
+    let policy = Policy::default();
+    let action = Action::Cleanroom {
+        task: Task::Execute {
+            plan: ORIGINAL.into(),
+            revision: SECOND.into(),
+            proof: "b".repeat(64),
+        },
+        confirm: format!("START {ORIGINAL}"),
+    };
+    assert_eq!(category(&action), Some(Category::Cleanroom));
+    assert!(policy.enforces(Category::Cleanroom));
+    assert!(!policy.enforces(Category::LiveRecovery));
+    assert!(crate::validate::confirmation_ok(&action));
+    let original = request(ORIGINAL, 'a', action);
+    let fingerprint = fingerprint(&original).unwrap();
+    store.queue(&original, &policy, NOW).unwrap();
+    let same = review(SECOND, 'a', &fingerprint);
+    assert!(
+        store
+            .decide(
+                &policy,
+                &same,
+                ORIGINAL,
+                &fingerprint,
+                Decision::Approve,
+                NOW + 1
+            )
+            .is_err()
+    );
+    let independent = review(THIRD, 'b', &fingerprint);
+    assert!(
+        store
+            .decide(
+                &policy,
+                &independent,
+                ORIGINAL,
+                &fingerprint,
+                Decision::Approve,
+                NOW + 2
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .decide(
+                &policy,
+                &independent,
+                ORIGINAL,
+                &fingerprint,
+                Decision::Approve,
+                NOW + 3
+            )
+            .is_err()
+    );
+
+    for task in [
+        Task::Validate {
+            plan: ORIGINAL.into(),
+            revision: SECOND.into(),
+        },
+        Task::DryRun {
+            plan: ORIGINAL.into(),
+            revision: SECOND.into(),
+        },
+    ] {
+        assert_eq!(
+            category(&Action::Cleanroom {
+                task,
+                confirm: String::new()
+            }),
+            None
+        );
+    }
+    for task in [
+        Task::Resume {
+            plan: ORIGINAL.into(),
+            revision: SECOND.into(),
+            proof: "b".repeat(64),
+        },
+        Task::Contain {
+            plan: ORIGINAL.into(),
+            revision: SECOND.into(),
+        },
+    ] {
+        assert_eq!(
+            category(&Action::Cleanroom {
+                task,
+                confirm: String::new()
+            }),
+            Some(Category::Cleanroom)
+        );
+    }
+}
+
+#[test]
 fn review_uses_verified_subject_and_exact_request_and_survives_reopening() {
     let root = TempDir::new("approvals-durable");
     let original = request(ORIGINAL, 'a', stage());

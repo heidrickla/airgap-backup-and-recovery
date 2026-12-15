@@ -531,7 +531,7 @@ async function load() {
   D = r;
   D.sent = sent;
   staleCheck();
-  const parts = [renderHeader, renderKpis, renderActivityChart, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace];
+  const parts = [renderHeader, renderKpis, renderActivityChart, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace, cleanroom.update];
   for (const f of parts) {
     try { f(D); } catch (e) { console.error(f.name, e); }
   }

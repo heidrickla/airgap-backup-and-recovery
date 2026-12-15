@@ -67,9 +67,8 @@ fn plan_directory(id: &str) -> Option<PathBuf> {
 }
 
 async fn verify<'a>(operation: &str, files: impl IntoIterator<Item = &'a FsPath>) -> Option<Value> {
-    let mut command = tokio::process::Command::new(VERIFIER);
+    let mut command = tokio::process::Command::from(crate::sys::isolated_cmd(VERIFIER));
     command
-        .env_clear()
         .arg(operation)
         .args(files)
         .kill_on_drop(true)

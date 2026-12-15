@@ -71,6 +71,7 @@ Use [native backup and isolated recovery](docs/NATIVE.md) for additional vCenter
 - [Add volumes and forecast capacity](docs/REPOSITORY-CAPACITY.md) within one working repository.
 - [Capture a Proxmox VM and its disks together](docs/PROXMOX-STORAGE.md) on Ceph RBD, LVM-thin and ZFS.
 - [Recover selected SQLite rows](docs/APPLICATION-RECOVERY.md) to a separate database. Install SQLite 3.37 or later on the console server for this workflow.
+- [Orchestrate a cleanroom recovery](docs/CLEANROOM.md) with ordered native VM restores, isolated boot checks and separate administrator approvals.
 - [Export encrypted settings](docs/PORTABLE.md) for a rebuild and [require a second administrator](docs/REPOSITORY-SETUP.md) to approve selected changes.
 
 | Workflow | Airgap | Veeam Backup & Replication | NAKIVO Backup & Replication |

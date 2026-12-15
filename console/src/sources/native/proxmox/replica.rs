@@ -8,6 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 pub(in crate::sources) enum Command {
     Site,
     Inspect { owner: Option<String> },
+    InspectDrill { owner: String },
     Find { owner: String },
     Import { owner: String, bytes: u64 },
     Fence { owner: Option<String> },
@@ -359,16 +360,23 @@ fn import(
 fn control(guest: &Guest<'_>, uid: &str, bridge: &str, command: Command) -> Res<State> {
     let owner = match &command {
         Command::Inspect { owner } | Command::Fence { owner } => owner.as_deref(),
-        Command::Drill { owner } | Command::Stop { owner } | Command::Promote { owner } => {
-            Some(owner.as_str())
-        }
+        Command::InspectDrill { owner }
+        | Command::Drill { owner }
+        | Command::Stop { owner }
+        | Command::Promote { owner } => Some(owner.as_str()),
         _ => return Err("Invalid replica control operation".into()),
     };
-    let no_nic_ok = matches!(command, Command::Drill { .. } | Command::Stop { .. });
+    let no_nic_ok = matches!(
+        command,
+        Command::InspectDrill { .. } | Command::Drill { .. } | Command::Stop { .. }
+    );
     let check = || observe(guest, Some(uid), owner, false, no_nic_ok, &get);
     let (state, config) = check()?;
     match command {
         Command::Inspect { .. } => return Ok(state),
+        Command::InspectDrill { .. } if drill_readback(&state, &config) => {
+            return Ok(state);
+        }
         Command::Fence { .. } if !state.running => {
             if !state.isolated && !state.fenced {
                 set(
@@ -400,7 +408,7 @@ fn control(guest: &Guest<'_>, uid: &str, bridge: &str, command: Command) -> Res<
                 wire::run(wire::provider_command(QM, "2m").args(["start", guest.id]))?;
             }
             let (after, config) = check()?;
-            if after.running && after.isolated && !after.fenced && config["net0"].is_null() {
+            if after.running && drill_readback(&after, &config) {
                 return Ok(after);
             }
         }
@@ -453,6 +461,10 @@ fn control(guest: &Guest<'_>, uid: &str, bridge: &str, command: Command) -> Res<
         _ => {}
     }
     Err("Proxmox did not confirm the requested replica power, fence or network state".into())
+}
+
+fn drill_readback(state: &State, config: &Value) -> bool {
+    state.isolated && !state.fenced && (!state.running || config["net0"].is_null())
 }
 
 pub(super) struct Request {
@@ -515,6 +527,25 @@ pub(super) fn receive(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cleanroom_drill_readback_requires_no_nic_on_a_running_proxmox_copy() {
+        let mut state = State {
+            identity: "recovery".into(),
+            running: true,
+            fenced: false,
+            isolated: true,
+        };
+        let disconnected = json!({"net0":"virtio=BC:24:11:01:02:03,bridge=vmbr0,link_down=1"});
+        let no_nic = json!({});
+        assert!(!drill_readback(&state, &disconnected));
+        assert!(drill_readback(&state, &no_nic));
+        state.fenced = true;
+        assert!(!drill_readback(&state, &no_nic));
+        state.fenced = false;
+        state.running = false;
+        assert!(drill_readback(&state, &disconnected));
+    }
 
     #[test]
     fn staged_config_uses_only_a_complete_successful_vma_header() -> Res<()> {

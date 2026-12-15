@@ -102,6 +102,11 @@ pub enum Action {
         #[serde(default)]
         confirm: String,
     },
+    Cleanroom {
+        task: crate::cleanroom::Task,
+        #[serde(default)]
+        confirm: String,
+    },
     NativeRecovery {
         task: crate::sources::native::Task,
         #[serde(default)]
@@ -410,6 +415,7 @@ impl Action {
             Action::StorageAdd { .. } => "storage-add",
             Action::NativeRecovery { .. } => "native-recovery",
             Action::Replica { .. } => "replica",
+            Action::Cleanroom { .. } => "cleanroom",
             Action::Maintenance {
                 task: crate::maintenance::Task::TestAlertDelivery {},
                 ..
@@ -488,6 +494,7 @@ impl Action {
             Action::StorageChange { change } => change.summary(),
             Action::StorageAdd { target } => format!("add storage volume {}", target.name),
             Action::Replica { task, .. } => task.summary(),
+            Action::Cleanroom { task, .. } => task.summary(),
             Action::NativeRecovery { task, .. } => task.summary(),
             Action::Maintenance { task, .. } => task.summary(),
             Action::Media { task, .. } => task.summary(),
@@ -657,6 +664,7 @@ pub fn expected_confirmation_at(a: &Action, at: i64) -> Option<String> {
         Action::EngineRollup { snapshot, .. } => Some(snapshot.clone()),
         Action::Media { task, .. } => task.confirmation(),
         Action::Replica { task, .. } => task.confirmation(),
+        Action::Cleanroom { task, .. } => task.confirmation(),
         Action::NativeRecovery { task, .. } => task.confirmation(),
         Action::DeployVm { vm, point, .. } => Some(restored_name(vm, point)),
         Action::HaRollback { path, .. } => Some(path.clone()),
@@ -677,6 +685,7 @@ fn confirmation_ok_at(a: &Action, at: i64) -> bool {
         | Action::EngineRollup { confirm, .. }
         | Action::Media { confirm, .. }
         | Action::Replica { confirm, .. }
+        | Action::Cleanroom { confirm, .. }
         | Action::NativeRecovery { confirm, .. }
         | Action::DeployVm { confirm, .. }
         | Action::HaRollback { confirm, .. }
@@ -867,6 +876,7 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Action::StorageChange { change } => change.validate(),
         Action::StorageAdd { target } => target.validate(),
         Action::Replica { task, .. } => task.validate(),
+        Action::Cleanroom { task, .. } => task.validate(),
         Action::NativeRecovery { task, .. } => task.validate(),
         Action::Maintenance { task, .. } => task.validate(inv),
         Action::Media { task, .. } => task.validate(inv),
