@@ -1,5 +1,7 @@
 //! A bounded, read-only archive view of current objects in a complete B2 version listing.
 
+mod scratch;
+
 use crate::timefmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +15,8 @@ const LAST_SECOND: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 pub struct Archive {
     pub groups: Vec<Group>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scratch: Option<scratch::Scratch>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -69,10 +73,21 @@ pub(super) struct Rollup {
     points: BTreeMap<(i64, u64), (usize, Point)>,
     seen_points: u64,
     truncated: bool,
+    scratch: scratch::Rollup,
 }
 
 impl Rollup {
+    pub(super) fn new(at: i64) -> Self {
+        Self {
+            scratch: scratch::Rollup::new(at),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record(&mut self, name: &str, bytes: u64, row: &Value) {
+        if self.scratch.record(name, bytes, row) {
+            return;
+        }
         let (key, point) =
             classify(name).unwrap_or_else(|| (GroupKey::other("Other objects"), None));
         let when = millis(&row["uploadTimestamp"]).or(point.map(|(_, time)| time));
@@ -132,6 +147,7 @@ impl Rollup {
         Archive {
             groups: self.groups,
             truncated: self.truncated,
+            scratch: Some(self.scratch.finish()),
         }
     }
 }
@@ -256,14 +272,18 @@ fn repository_label(parts: &[&str]) -> Option<String> {
             {
                 return None;
             }
-            let digest = ring::digest::digest(&ring::digest::SHA256, root.as_bytes());
-            let fingerprint: String = digest.as_ref()[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            Some(format!("Repository {fingerprint}"))
+            Some(private_repository_name(&root))
         }
     }
+}
+
+fn private_repository_name(root: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, root.as_bytes());
+    let fingerprint: String = digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("Repository {fingerprint}")
 }
 
 fn hex(text: &str, len: usize) -> bool {
@@ -288,7 +308,14 @@ fn millis(value: &Value) -> Option<i64> {
         .map(|n| n / 1000)
 }
 
-fn point_from_row(id: &str, time: i64, bytes: u64, row: &Value) -> Point {
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct LockEvidence {
+    retention_mode: Option<String>,
+    retain_until: Option<i64>,
+    legal_hold: Option<bool>,
+}
+
+fn lock_evidence(row: &Value) -> LockEvidence {
     let retention = &row["fileRetention"];
     let retention_value = &retention["value"];
     let (retention_mode, retain_until) = match (
@@ -313,6 +340,19 @@ fn point_from_row(id: &str, time: i64, bytes: u64, row: &Value) -> Point {
         (Some(true), Some("off")) => Some(false),
         _ => None,
     };
+    LockEvidence {
+        retention_mode,
+        retain_until,
+        legal_hold,
+    }
+}
+
+fn point_from_row(id: &str, time: i64, bytes: u64, row: &Value) -> Point {
+    let LockEvidence {
+        retention_mode,
+        retain_until,
+        legal_hold,
+    } = lock_evidence(row);
     Point {
         id: id.into(),
         time: Some(time),

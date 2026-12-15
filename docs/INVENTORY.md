@@ -283,6 +283,12 @@ Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storag
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
 5. `Export review` saves the matching points across all pages, active filters, source timestamps and bucket context as JSON. Each system retains its overall totals and date range. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
 
+Expand `Benchmark and lock-test data` to review objects under `benchmarks/airgap/<source-id>/<16 lowercase hexadecimal characters>` or the exact `airgap-lock-test` namespace. The hourly version listing separates these objects from systems and recovery points. The summary shows counts and bytes for current uploads, with repository identifiers shown as private fingerprints. Storage totals cover the listed objects. Reclaimable storage is outside the scope of this view.
+
+Each repository shows packs, metadata including `repository.json` when present, and the newest recognized backup run records. Missing start, manifest or commit markers are shown as partial metadata. Pack totals apply to the repository because object names alone cannot establish which runs share a pack. Lock counts use the listing date. Missing lock dates or legal hold status remain unknown. Failed refreshes retain the last completed listing with its original time.
+
+`Export review` includes the scratch listings separately from filtered systems. Older cached listings can show unclassified repositories in the systems view until the next complete hourly listing. Their recovery controls remain available under the same conditions.
+
 For example, to review a decommissioned VM, select `Missing from inventory`, search for the old name and set the cutoff date. Save the review and compare it with the retirement record and any replacement system. Clear the date filter and check for newer or undated backups before you approve any cleanup. Keep the last required recovery point and check the retention and legal hold status in the provider. If the listing is stale or a hold is unknown, leave the data in place.
 
 ![B2 archive with systems grouped by backup source and a review of individual points](images/b2-archive.png)

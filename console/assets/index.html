@@ -1122,6 +1122,11 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       <p>Profiles may cover the same objects as the indexed buckets or use other accounts. Review cached sets separately and refresh them in Storage.</p>
       <div id="ar-profile-list"></div>
     </details>
+    <details class="ar-more" id="ar-scratch" hidden>
+      <summary id="ar-scratch-title">Benchmark and lock-test data</summary>
+      <p>Counts cover current objects in the listed buckets. Lock evidence comes from the same listing. Pack totals are repository-wide. Reclaimable space is outside this view.</p>
+      <div id="ar-scratch-repositories"></div>
+    </details>
     <details class="ar-more" id="ar-capacity"><summary>Storage by bucket, shared packs and older versions</summary><div id="ar-buckets"></div></details>
     <details class="ar-more"><summary>Storage estimate and pricing</summary><div id="b2-rates"></div></details>
     <details class="ar-more"><summary>How to review old backups</summary>
@@ -1129,7 +1134,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       <p>Check the system identity and job history. A VM may have been renamed, moved or temporarily hidden. Name matches can also be reused.</p>
       <p>Check the required recovery window and whether another copy is usable. An offsite manifest records a point. Confirming that it can be restored requires its data packs and keys.</p>
       <p>Object Lock and legal holds can apply to individual objects or versions. The dates here cover the listed manifest or marker only. Several systems can share packs, so no size here estimates how much space deletion would free.</p>
-      <p>Export review saves the matching backup points from every page, with full system totals and source times. This view never removes files or changes retention.</p>
+      <p>Export review saves the matching backup points, system totals, source times and benchmark listings. This view never removes files or changes retention.</p>
     </details>
   </section>
   <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>

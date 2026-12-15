@@ -700,6 +700,9 @@ fn count_page(
         let action = f["action"]
             .as_str()
             .ok_or("b2_list_file_versions: a row has no action")?;
+        if last.as_deref().is_some_and(|previous| previous > name) {
+            return Err("b2_list_file_versions: file names went out of order".into());
+        }
         let first = last.as_deref() != Some(name);
         match action {
             "upload" => {
@@ -788,9 +791,9 @@ impl<T: Transport> Collector<'_, T> {
     }
 
     /// The whole bucket, published only once a page reaches the listing's explicit end.
-    fn usage(&mut self, s: &Session, bucket_id: &str) -> Result<Usage, String> {
+    fn usage(&mut self, s: &Session, bucket_id: &str, at: i64) -> Result<Usage, String> {
         let mut u = Usage::default();
-        let mut archive = archive::Rollup::default();
+        let mut archive = archive::Rollup::new(at);
         let mut last = None;
         let mut start: Option<(String, String)> = None;
         loop {
@@ -978,7 +981,7 @@ fn gather<T: Transport>(
         }
         let mut errors = Vec::new();
         for s in &cands {
-            match c.usage(s, &b.id) {
+            match c.usage(s, &b.id, t) {
                 Ok(u) => {
                     b.usage = Measured::known(u, t, &s.label, STALE_S);
                     break;
@@ -1876,6 +1879,107 @@ mod tests {
     }
 
     #[test]
+    fn scratch_uses_only_current_versions_and_survives_an_incomplete_listing() {
+        use serde_json::json;
+
+        let pack = "airgap-lock-test/packs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pack";
+        let descriptor = "airgap-lock-test/repository.json";
+        let backup = "airgap-store/snapshots/20261213-050000_Visible.snap";
+        let pages = [
+            page(
+                json!([
+                    {"fileName":pack,"action":"start"},
+                    {"fileName":pack,"action":"upload","contentLength":200}
+                ]),
+                json!({"nextFileName":pack,"nextFileId":"old-pack"}),
+            ),
+            page(
+                json!([
+                    {"fileName":pack,"action":"upload","contentLength":400,
+                     "legalHold":{"isClientAuthorizedToRead":true,"value":"on"}},
+                    {"fileName":descriptor,"action":"upload","contentLength":20,
+                     "legalHold":{"isClientAuthorizedToRead":true,"value":"on"}},
+                    {"fileName":backup,"action":"upload","contentLength":40}
+                ]),
+                end(),
+            ),
+        ];
+        let pages = std::cell::RefCell::new(pages.into_iter());
+        let mut fixture = with(move |r| {
+            (call_of(r) == "b2_list_file_versions" && !is_vmimages(r))
+                .then(|| (200, pages.borrow_mut().next().unwrap()))
+        });
+        let m = collect(&keys(), &mut fixture, &B2Meta::default(), T);
+        let u = bucket(&m, "lh-airgap-store").usage.value.as_ref().unwrap();
+        assert_eq!(
+            (u.bytes, u.current_bytes, u.files, u.unfinished),
+            (660, 260, 3, 1)
+        );
+        let archive = u.archive.as_ref().unwrap();
+        assert_eq!(archive.groups.len(), 1);
+        assert_eq!(archive.groups[0].name, "Visible");
+        let scratch = serde_json::to_value(archive.scratch.as_ref()).unwrap();
+        assert_eq!(scratch["repositories_seen"], 1);
+        assert_eq!(scratch["contents"]["packs"]["bytes"], 200);
+        assert_eq!(scratch["contents"]["packs"]["unknown_holds"], 1);
+        assert_eq!(scratch["contents"]["packs"]["legal_holds"], 0);
+        assert_eq!(scratch["contents"]["metadata"]["legal_holds"], 1);
+        assert_eq!(scratch["repositories"][0]["descriptor"]["bytes"], 20);
+
+        for broken in [
+            page(
+                json!([{"fileName":pack,"action":"upload","contentLength":10}]),
+                json!({}),
+            ),
+            page(
+                json!([
+                    {"fileName":pack,"action":"upload","contentLength":u64::MAX},
+                    {"fileName":descriptor,"action":"upload","contentLength":1}
+                ]),
+                end(),
+            ),
+            page(
+                json!([
+                    {"fileName":pack,"action":"upload","contentLength":10},
+                    {"fileName":descriptor,"action":"upload","contentLength":20},
+                    {"fileName":pack,"action":"upload","contentLength":30}
+                ]),
+                end(),
+            ),
+        ] {
+            let mut fixture = with(move |r| {
+                (call_of(r) == "b2_list_file_versions" && !is_vmimages(r))
+                    .then(|| (200, broken.clone()))
+            });
+            let next = collect(&keys(), &mut fixture, &m, T + 3600);
+            let usage = &bucket(&next, "lh-airgap-store").usage;
+            assert_eq!(usage.at, Some(T));
+            assert!(!usage.why.is_empty());
+            assert_eq!(usage.value.as_ref(), Some(u));
+        }
+    }
+
+    #[test]
+    fn old_archive_cache_preserves_generic_rows_until_relisted() {
+        let old: Usage = serde_json::from_value(serde_json::json!({
+            "bytes": 120, "files": 1, "archive":{
+                "truncated": false, "groups":[{
+                    "kind":"workstation", "name":"Workstation backup", "prefix":"Repository 3bcc419313b9f17e",
+                    "files":1, "bytes":120, "points":[{"id":"20261112-050000-00000000","bytes":120}]
+                }]
+            }
+        })).unwrap();
+        let archive = old.archive.as_ref().unwrap();
+        assert_eq!(archive.groups[0].kind, "workstation");
+        assert!(archive.scratch.is_none());
+        assert!(
+            serde_json::to_value(old).unwrap()["archive"]
+                .get("scratch")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn usage_from_before_the_archive_scan_has_no_rollup() {
         let old: Usage = serde_json::from_str(r#"{"bytes":40,"files":1}"#).unwrap();
         assert_eq!((old.bytes, old.files), (40, 1));
@@ -1937,7 +2041,7 @@ mod tests {
             prefix: None,
             list_files: true,
         };
-        let e = c.usage(&s, "bucket-airgap").unwrap_err();
+        let e = c.usage(&s, "bucket-airgap", T).unwrap_err();
         assert!(e.starts_with("not counted this run"), "{e}");
     }
 

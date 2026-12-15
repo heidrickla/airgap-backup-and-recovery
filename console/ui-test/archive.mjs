@@ -27,7 +27,20 @@ export function withArchive(overview) {
     group("archive","Archive sets",[point("Weekly",now-3*day)],"Repository 72ec4651fec7cc32"),
     {...group("packs","Shared packs",[]),files:2012,bytes:187060000000}
   ];
-  Object.assign(store.usage.value,{files:2019,versions:2021,current_bytes:187060008750,bytes:187060018750});
+  const totals=(files=0,bytes=0,evidence={})=>({files,bytes,active_retention:0,unknown_retention:0,
+    legal_holds:0,unknown_holds:0,latest_retain_until:null,...evidence});
+  const packs=totals(3,44000,{active_retention:1,unknown_retention:2,legal_holds:1,unknown_holds:1,latest_retain_until:now+day});
+  const metadata=totals(3,1480,{unknown_retention:2,unknown_holds:1});
+  const run={id:"20261115-013008-6000e755",time:now-day,objects:totals(2,1280,{unknown_retention:2,unknown_holds:1}),
+    start:true,manifest:false,commit:true};
+  archive.scratch={at:now,repositories_seen:2,contents:{packs,metadata:totals(4,1540,{unknown_retention:3,unknown_holds:2})},repositories:[
+    {kind:"benchmark",name:"Repository f2dfe2a003ace591",contents:{packs,metadata},
+      descriptor:{time:now-day,bytes:200,retention_mode:"none",retain_until:null,legal_hold:false},
+      first:now-day,latest:now,runs_seen:1,runs:[run]},
+    {kind:"lock-test",name:"Repository 364cee2bd7ae972a",contents:{packs:totals(),metadata:totals(1,60,{unknown_retention:1,unknown_holds:1})},
+      descriptor:null,first:now-day,latest:now-day,runs_seen:0,runs:[]}
+  ]};
+  Object.assign(store.usage.value,{files:2026,versions:2028,current_bytes:187060054290,bytes:187060064290});
   Object.assign(meta.buckets[0].usage.value,{files:12,versions:16,current_bytes:26500000000,bytes:29000000000});
   return JSON.stringify(d);
 }
@@ -45,6 +58,54 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
     });
     expect(JSON.stringify(r.matches)===JSON.stringify([["CertManager","Name matches"],["Lab gateway","Missing from inventory"],
       ["Netbox","Check identity"],["zabbix","Name matches"]]) && r.remote===2 && r.other && r.first==="Lab gateway",JSON.stringify(r));
+  });
+  await check("B2 scratch disclosures stay outside system and recovery views, with keyboard and mobile access",async()=>{
+    const enter=async()=>{
+      for (const type of ["keyDown","keyUp"]) {
+        await s("Input.dispatchKeyEvent",{type,key:"Enter",code:"Enter",windowsVirtualKeyCode:13,text:type==="keyDown"?"\r":""});
+      }
+    };
+    try {
+      await js(()=>$("ar-scratch-title").focus());
+      await enter();
+      await sleep(40);
+      await js(()=>$("ar-scratch-repositories").querySelector("summary").focus());
+      await enter();
+      await sleep(40);
+      await s("Emulation.setDeviceMetricsOverride",{width:320,height:850,deviceScaleFactor:1,mobile:true});
+      const r=await js(async()=>{
+        const panel=$("ar-scratch"), row=panel.querySelector(".ar-scratch-repository");
+        await load();
+        const model=ArchiveView.data;
+        return {open:panel.open && row.open,focused:document.activeElement===row.querySelector("summary"),
+          text:panel.innerText,writeControls:panel.querySelectorAll("button,a,[data-pt]").length,
+          overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,
+          mixed:model.rows.some(r=>r.name?.includes("f2dfe2a003ace591")) ||
+            model.storage.some(b=>b.shared.some(g=>g.name?.includes("f2dfe2a003ace591")))};
+      });
+      expect(r.open && r.focused && r.overflow<=0 && !r.mixed && r.writeControls===0 &&
+        ["2 repositories","3 packs","Benchmark trial","Lock test","repository.json","1 with active retention","2 retention unknown",
+          "1 with legal hold","1 hold unknown","Partial run metadata","repository-wide","Reclaimable"].every(x=>r.text.includes(x)),
+        JSON.stringify(r));
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await js(()=>{$("ar-scratch").open=false;});
+    }
+  });
+  await check("Older cache keeps its system rows and recent but failed listings keep stale scratch evidence",async()=>{
+    const r=await js(()=>{
+      const old=structuredClone(D), failed=structuredClone(D);
+      delete old.b2meta.buckets[1].usage.value.archive.scratch;
+      failed.b2meta.buckets[1].usage.why="Timed out";
+      const legacy=archiveModel(old,old.now), stale=archiveModel(failed,failed.now);
+      return {legacy:legacy.scratch.length===0 && legacy.scratchPending.length===1 &&
+          legacy.messages.some(x=>x.includes("predate")) &&
+          legacy.rows.length===ArchiveView.data.rows.length &&
+          legacy.rows.some(r=>r.points.some(p=>p.where==="Also in current store" || p.restore)),
+        stale:stale.scratch.length===1 && !stale.scratch[0].current &&
+          stale.scratch[0].at===failed.now && stale.scratch[0].repositories_seen===2};
+    });
+    expect(r.legacy && r.stale,JSON.stringify(r));
   });
   await check("An inaccessible inventory entry with a VMX path does not turn into an apparent deletion",async()=>{
     const flags=await js(()=>{
@@ -229,7 +290,7 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
       set("ar-filter","unmatched");
       const missing=names();
       set("ar-search","missing-text","input");
-      const none=$("ar-export").disabled;
+      const none=!$("ar-export").disabled && ArchiveView.rows.length===0;
       set("ar-search","20260908","input");
       const runSearch=points();
       set("ar-search","Lab gateway","input");
@@ -263,7 +324,7 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
       opened.open=false;
       return {collapsed,reset,open,old,missing,remote,remotePoints,runSearch,none,filename,scope:data.scope,before,details,summary,preview,
         systems:data.systems.length,name:system.name,pointCount:system.point_count,ids:system.points.map(p=>p.id),
-        stamp:data.vmware_at,older:data.buckets[1].older,shared:data.buckets.flatMap(b=>b.shared).filter(g=>g.name==="Shared packs").length};
+        scratch:data.scratch_listing, pending:data.scratch_breakdown_pending, stamp:data.vmware_at,older:data.buckets[1].older,shared:data.buckets.flatMap(b=>b.shared).filter(g=>g.name==="Shared packs").length};
     });
     expect(r.collapsed && r.reset && r.open && r.old.join()==="Lab gateway" && r.missing.join()===r.old.join() &&
       r.runSearch.join()==="20260908-060000" && r.remote.sort().join()==="CertManager,Netbox" &&
@@ -272,7 +333,8 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
       r.scope.point_evidence==="incomplete" && r.systems===1 && r.name==="Lab gateway" && r.pointCount===2 &&
       r.ids.join()===r.preview.join() && r.ids.join()==="20261009-060000" && r.summary.includes("1 of 2 points") &&
       r.details.includes("20261009-060000") && !r.details.includes("20260908-060000") &&
-      r.stamp && r.older===10000 && r.shared===1 && before===posted.length,JSON.stringify(r));
+      r.scratch.length===1 && r.scratch[0].repositories_seen===2 && !r.pending.length &&
+      r.scratch[0].repositories.every(repo=>!repo.name.includes("/")) && r.stamp && r.older===10000 && r.shared===1 && before===posted.length,JSON.stringify(r));
   });
   await check("B2 profiles open their own cached sets in Storage without issuing a refresh",async()=>{
     const r=await js(()=>{

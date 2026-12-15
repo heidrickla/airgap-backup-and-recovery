@@ -1,7 +1,7 @@
 // The B2 inventory already comes with the authenticated overview. No calls to
 // storage here. A listing establishes object presence, never restore validity.
 const ArchiveView = {
-  data: null, page: 0, limit: 16, rows: [], expires: null, anchor: null, expanded: new Map(),
+  data: null, scratchSignature: null, page: 0, limit: 16, rows: [], expires: null, anchor: null, expanded: new Map(),
   clock: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, hour:"2-digit", minute:"2-digit", second:"2-digit"}),
   date: new Intl.DateTimeFormat("en-GB", {timeZone:TZ, day:"2-digit", month:"short", year:"numeric"}),
   day: new Intl.DateTimeFormat("en-CA", {timeZone:TZ, year:"numeric", month:"2-digit", day:"2-digit"}),
@@ -63,19 +63,26 @@ function archiveModel(d, now) {
   const local = new Set(inv.engine?.snapshots || []);
   if (localOK) deadlines.push(inv.generated+2400);
   const off = d.engine?.offsite_production;
-  const storage = [];
+  const storage = [], scratch = [], scratchPending = [];
   const bucketNames=new Set(buckets.map(b=>b.name));
   let coverage = current && !!buckets.length && !!meta.keys?.length && !meta.why &&
     arFresh(meta.at,now,meta.every) && meta.keys.every(k=>k.ok && !k.discovery && (!k.bucket || bucketNames.has(k.bucket)));
   if (coverage) deadlines.push(meta.at+meta.every);
   for (const b of buckets) {
     const usage=b.usage, u=usage?.value, archive=u?.archive;
-    const ok=current && !!archive && !archive.truncated && !usage.why && !b.error &&
+    const listingCurrent=current && !!archive && !usage.why && !b.error &&
       usage.at===meta.at && arFresh(usage.at,now,usage.every);
+    const ok=listingCurrent && !archive.truncated;
     coverage &&= ok;
     if (ok) deadlines.push(usage.at+usage.every);
     else if (archive?.truncated) messages.add(b.name+" reached its display limit. Some groups or points are omitted. The byte totals include them.");
     else messages.add(b.name+" has no current complete object index. The hourly B2 listing updates this view.");
+    if (archive?.scratch?.repositories_seen) {
+      scratch.push({bucket:b.name,current:listingCurrent,...archive.scratch});
+      if (listingCurrent && !ok) deadlines.push(usage.at+usage.every);
+    } else if (archive && !archive.scratch && archive.groups.some(g=>g.prefix.startsWith("Repository "))) {
+      scratchPending.push(b.name);
+    }
     const capacity={name:b.name,listed:usage?.at,current:ok,bytes:u?.current_bytes,files:u?.files,
       older:u ? u.bytes-u.current_bytes : null, versions:u ? u.versions-u.files : null,
       hidden:u?.hidden,unfinished:u?.unfinished,shared:[]};
@@ -104,6 +111,7 @@ function archiveModel(d, now) {
       }
     }
   }
+  if (scratchPending.length) messages.add("Some cached repositories predate the benchmark breakdown. The next complete hourly listing will identify benchmark and lock-test data.");
   if (!coverage) messages.add("The bucket index is incomplete. Inventory and local store comparisons are paused.");
   if (!localOK) messages.add("Local engine listing unavailable. Local copies cannot be compared.");
   const canLocate=!!(coverage && localOK && off?.scope==="production" && off.repository && bucketNames.has(off.bucket));
@@ -155,7 +163,7 @@ function archiveModel(d, now) {
   const folders=[...(image.folders||[])];
   for (const name of image.other || []) if (!folders.some(f=>f.name===name)) folders.push({name});
   return {now,sourceTime,canLocate,localTime:localOK ? inv.generated : null, imageTime:image.listed_at,
-    imageBucket,folders,storage,profiles,rows,counts,messages:[...messages],
+    imageBucket,folders,storage,profiles,scratch,scratchPending,rows,counts,messages:[...messages],
     comparable:comparable && coverage && imagesFresh,
     expires:deadlines.length ? Math.min(...deadlines) : null};
 }
@@ -215,7 +223,7 @@ function arCapacity(m) {
   const lines=m.storage.map(b=>{
     const old=b.older==null ? "Listing unavailable" :
       arSize(b.older)+" in "+n0(b.versions)+" previous versions · "+n0(b.hidden)+" hidden names · "+n0(b.unfinished)+" unfinished uploads";
-    return `<div><strong>${esc(b.name)}</strong><p>${esc(arSize(b.bytes))} current · ${esc(n0(b.files))} objects · ${esc(old)}</p>
+    return `<div><strong>${esc(b.name)}</strong><p>${esc(arSize(b.bytes))} current in bucket · ${esc(n0(b.files))} objects · ${esc(old)}</p>
       <p>${b.current?"Listed":"Last reading"} ${esc(when(b.listed))} CT</p>
       ${b.shared.map(g=>`<p>${esc([g.prefix,g.name].filter(Boolean).join(" / "))} · ${esc(arSize(g.bytes))} · ${n0(g.files)} objects</p>`).join("")}</div>`;
   });
@@ -223,6 +231,106 @@ function arCapacity(m) {
     ${m.folders.map(f=>`<p>${esc(f.name)} · ${esc(arSize(f.bytes))}${f.files!=null?" · "+n0(f.files)+" files":""}${f.newest?" · Last modified "+arDate(f.newest):""}</p>`).join("")}</div>`);
   return lines.join("") || "<p>Waiting for the first bucket listing.</p>";
 }
+
+function arScratchLocks(totals) {
+  return n0(totals.active_retention)+" with active retention · "+
+    n0(totals.unknown_retention)+" retention unknown · "+
+    n0(totals.legal_holds)+" with legal hold · "+n0(totals.unknown_holds)+" hold unknown";
+}
+
+function arScratchTotals(totals) {
+  return esc(n0(totals.files)+" objects · "+arSize(totals.bytes))+
+    `<small>${esc(arScratchLocks(totals))}</small>`+
+    (totals.latest_retain_until?`<small>Latest reported retention date ${esc(arDate(totals.latest_retain_until))} CT</small>`:"");
+}
+
+const arScratchKey = (bucket, repo) => JSON.stringify([bucket.bucket,repo.name]);
+
+function arScratchDetails(bucket, repo) {
+  const descriptor=repo.descriptor;
+  const runs=repo.runs.map(run=>{
+    const listed=[run.start && "Start",run.manifest && "Manifest",run.commit && "Commit marker"].filter(Boolean);
+    return `<li><div><strong>${esc(arDate(run.time))}</strong><small>${esc(run.id)}</small></div>
+      <div>${esc(listed.join(" · "))}<small>${esc(run.start && run.manifest && run.commit ?
+        "Expected run metadata listed" : "Partial run metadata")}</small></div>
+      <div>${arScratchTotals(run.objects)}</div></li>`;
+  }).join("");
+  return `<dl class="ar-scratch-totals">
+    <dt>Packs</dt><dd>${arScratchTotals(repo.contents.packs)}</dd>
+    <dt>Metadata and other objects</dt><dd>${arScratchTotals(repo.contents.metadata)}</dd>
+    <dt>Repository descriptor</dt><dd>${descriptor ?
+      `repository.json · ${esc(arSize(descriptor.bytes))}<small>${esc(arEvidence({...descriptor,current:bucket.current}))}</small>` :
+      "Descriptor absent from this listing"}</dd>
+    <dt>Upload dates</dt><dd>${repo.first!=null && repo.latest!=null ?
+      esc(arDate(repo.first)+" through "+arDate(repo.latest)+" CT") : "Upload dates unavailable"}</dd>
+    </dl>${runs?`<p>${repo.runs_seen>repo.runs.length ?
+      "Showing "+n0(repo.runs.length)+" of "+n0(repo.runs_seen)+" listed backup runs" :
+      n0(repo.runs.length)+" listed backup "+(repo.runs.length===1?"run":"runs")}</p>
+      <ul class="ar-scratch-runs">${runs}</ul>`:"<p>No backup run metadata in this listing.</p>"}`;
+}
+
+function arScratch(m) {
+  const panel=$("ar-scratch"), list=$("ar-scratch-repositories"), summary=$("ar-scratch-title");
+  if (!m.scratch.length) {
+    const focused=panel.contains(document.activeElement);
+    panel.hidden=true;
+    if (focused) $("ar-search").focus({preventScroll:true});
+    return;
+  }
+  panel.hidden=false;
+  const counts=m.scratch.reduce((a,b)=>{
+    a.repos+=b.repositories_seen;
+    a.objects+=b.contents.packs.files+b.contents.metadata.files;
+    a.bytes+=b.contents.packs.bytes+b.contents.metadata.bytes;
+    return a;
+  },{repos:0,objects:0,bytes:0});
+  const heading="Benchmark and lock-test data · "+n0(counts.repos)+" "+
+    (counts.repos===1?"repository":"repositories")+" · "+n0(counts.objects)+" "+
+    (counts.objects===1?"object":"objects")+" · "+arSize(counts.bytes);
+  if (summary.textContent!==heading) summary.textContent=heading;
+  if (!panel.open) return;
+  const signature=JSON.stringify(m.scratch);
+  if (ArchiveView.scratchSignature===signature) return;
+  const previous=[...list.querySelectorAll("details[data-ar-scratch-repo]")];
+  const focused=document.activeElement.closest("summary")?.parentElement.dataset.arScratchRepo;
+  const open=new Set(previous.filter(e=>e.open).map(e=>e.dataset.arScratchRepo));
+  list.innerHTML=m.scratch.map(bucket=>`<div class="ar-scratch-bucket">
+    <h3>${esc(bucket.bucket)}</h3><p>${bucket.current?"Listed":"Last completed listing"} ${esc(when(bucket.at))} CT</p>
+    <p>Packs · ${arScratchTotals(bucket.contents.packs)}</p><p>Metadata and other objects · ${arScratchTotals(bucket.contents.metadata)}</p>
+    ${bucket.repositories_seen>bucket.repositories.length?
+      `<p>Showing ${n0(bucket.repositories.length)} of ${n0(bucket.repositories_seen)} scratch repositories. Totals include all listed objects.</p>`:""}
+    ${bucket.repositories.map(repo=>{
+      const key=arScratchKey(bucket,repo), expanded=open.has(key);
+      return `<details class="ar-scratch-repository" data-ar-scratch-repo="${esc(key)}"${expanded?" open":""}>
+        <summary><strong>${esc(repo.name)}</strong>
+          <small>${repo.kind==="lock-test"?"Lock test":"Benchmark trial"} · ${esc(arSize(repo.contents.packs.bytes+repo.contents.metadata.bytes))} · ${n0(repo.contents.packs.files)} packs</small>
+        </summary><div class="ar-scratch-detail">${expanded?arScratchDetails(bucket,repo):""}</div></details>`;
+    }).join("")}</div>`).join("");
+  ArchiveView.scratchSignature=signature;
+  if (focused) {
+    const row=[...list.querySelectorAll("details")].find(e=>e.dataset.arScratchRepo===focused);
+    (row?.querySelector("summary") || summary).focus({preventScroll:true});
+  }
+}
+
+$("ar-scratch").addEventListener("toggle",e=>{
+  const detail=e.target;
+  if (!detail.open || !ArchiveView.data) return;
+  if (detail===$("ar-scratch")) {
+    arScratch(ArchiveView.data);
+    return;
+  }
+  const key=detail.dataset.arScratchRepo;
+  const body=detail.querySelector(".ar-scratch-detail");
+  if (!key || body?.firstChild) return;
+  for (const bucket of ArchiveView.data.scratch) {
+    const repo=bucket.repositories.find(r=>arScratchKey(bucket,r)===key);
+    if (repo) {
+      body.innerHTML=arScratchDetails(bucket,repo);
+      break;
+    }
+  }
+},true);
 
 function arProfiles({profiles}) {
   const panel=$("ar-profiles"), list=$("ar-profile-list");
@@ -327,7 +435,7 @@ function arList(keepPage=true) {
   const points=n0(count)+(count===m.counts.points ? "" : " of "+n0(m.counts.points));
   $("ar-count").textContent=n0(rows.length)+" of "+n0(m.rows.length)+" groups · "+points+" points · "+
     (m.comparable ? n0(m.counts.unmatched)+" missing from inventory" : "Matching incomplete");
-  $("ar-export").disabled=!rows.length;
+  $("ar-export").disabled=!rows.length && !m.scratch.length;
   const slice=rows.slice(a.page*a.limit,(a.page+1)*a.limit);
   if (slice.length) a.anchor=slice[0].key;
   el.innerHTML=slice.map(r=>arRow(r,a.expanded.has(r.key))).join("") ||
@@ -347,7 +455,7 @@ function arList(keepPage=true) {
     const replacement=active.matches("ol") ? matching?.querySelector("ol") :
       point && matching && [...matching.querySelectorAll("[data-pt]")].find(e=>e.dataset.pt===point);
     (replacement || matching?.querySelector("summary") || $("ar-search")).focus({preventScroll:true});
-  } else if ((active===$("ar-clear") && !filtered) || (active===$("ar-export") && !rows.length)) {
+  } else if ((active===$("ar-clear") && !filtered) || (active===$("ar-export") && $("ar-export").disabled)) {
     $("ar-search").focus({preventScroll:true});
   }
 }
@@ -366,6 +474,7 @@ function renderArchive(d) {
   $("ar-notices").innerHTML=notes.map(msg=>"<p>"+esc(msg)+"</p>").join("");
   $("ar-buckets").innerHTML=arCapacity(m);
   arProfiles(m);
+  arScratch(m);
   arList();
 }
 
@@ -392,13 +501,13 @@ for (const [id,step] of [["ar-prev",-1],["ar-next",1]]) {
   });
 }
 $("ar-export").addEventListener("click",()=>{
-  if (!ArchiveView.data || !ArchiveView.rows.length) return;
+  if (!ArchiveView.data) return;
   if (D) renderArchive(D);
-  if (!ArchiveView.rows.length) return;
   const m=ArchiveView.data;
+  if (!ArchiveView.rows.length && !m.scratch.length) return;
   const report={generated:new Date().toISOString(), vmware_at:m.sourceTime, local_at:m.localTime,
     images_at:m.imageTime, issues:m.messages, systems:ArchiveView.rows, buckets:m.storage, folders:m.folders,
-    independent_profiles:m.profiles,
+    independent_profiles:m.profiles, scratch_listing:m.scratch, scratch_breakdown_pending:m.scratchPending,
     scope:ArchiveView.scope,
     comparison:"Only the indexed buckets are compared with the current engine store and VMware inventory by name. Independent profiles may overlap. Check for moves, renames, reused names, retention and shared data before cleanup.",
     sizes:"Image bytes are before encryption. Manifests and commit markers exclude shared packs. No sizes estimate reclaimable space."};
