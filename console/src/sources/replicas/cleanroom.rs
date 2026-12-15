@@ -297,6 +297,7 @@ pub(crate) fn fixture_pin(selection: &Selection) -> Pin {
             label: "synthetic".into(),
             consistency: None,
             coordinated_storage: None,
+            origin: None,
         },
     };
     Pin {
