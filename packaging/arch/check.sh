@@ -34,6 +34,8 @@ cmp "$work/debian/usr/share/doc/$name/copyright" "$root/usr/share/licenses/$name
 cmp "$recipe/../../docs/ARCH.md" "$root/usr/share/doc/$name/ARCH.md"
 test ! -e "$root/etc"
 "$root/usr/bin/airgap-engine" --help > "$work/engine-help"
+"$root/usr/bin/airgap-directory" --help | grep -qF 'airgap-directory verify-scope'
+test -f "$root/usr/share/airgap/windows-recovery.ps1"
 grep -Fq 'airgap-engine tree-backup' "$work/engine-help"
 now=$(date +%s)
 printf '{"observed_at":%s,"job":{"phase":"running","started":%s,"read_bytes":333}}\n' "$now" "$now" |
@@ -51,4 +53,5 @@ for path in etc/airgap/site.json etc/systemd/system/airgap-console.service.d/sit
 done
 test ! -e "$root/usr/bin/airgap-engine"
 test ! -e "$root/usr/bin/airgap-console"
+test ! -e "$root/usr/bin/airgap-directory"
 test ! -e "$root/usr/lib/systemd/system/airgap-console.service"

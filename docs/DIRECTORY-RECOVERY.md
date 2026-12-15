@@ -2,6 +2,18 @@
 
 Use a signed plan to select a Windows Server destination in an isolated network. When a known writable DC is healthy, `airgap-directory` can promote a clean server from that DC. When a domain has lost its writable DCs, recover the first controller from an eligible point, finish Microsoft's forest recovery checks, and promote additional clean servers from the recovered seed. A seed can be an isolated VM even when the final replacement is physical. [Microsoft forest recovery guide](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-guide) [Redeploy remaining DCs](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-restore-additional-dcs)
 
+## Install the recovery helper
+
+The Debian and Arch packages install `/usr/bin/airgap-directory` for preview, staging and verification. The Windows runner embeds the PowerShell adapter at build time. Build it on a trusted Windows host with Rust and the Microsoft C++ build tools, then take the executable and its independently recorded SHA-256 digest into isolation.
+
+```powershell
+cd tools/airgap-directory
+cargo build --release --locked
+Get-FileHash .\target\release\airgap-directory.exe -Algorithm SHA256
+```
+
+Check the digest again at the destination. Run `airgap-directory.exe --version` and provision the operator's public key as described below before transferring the signed plan. A replacement controller still needs the supported Windows roles and recovery tools for the selected method.
+
 ## Select a scope and point
 
 | Scope `kind` | Selection |

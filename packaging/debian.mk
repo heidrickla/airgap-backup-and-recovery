@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 4
+revision := 5
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -31,9 +31,11 @@ deb:
 	share="$$root/usr/share/airgap"
 	units="$$root/usr/lib/systemd/system"
 	install -d "$$root/DEBIAN" "$$root/usr/bin" "$$doc" "$$share/workstation" "$$units"
-	for crate in engine console; do
-		cargo build --manifest-path "$$crate/Cargo.toml" --locked --release --target $(target)
-		cargo metadata --manifest-path "$$crate/Cargo.toml" --locked --format-version 1 --filter-platform $(target) > "$$dir/$$crate.json"
+	for crate in engine console directory; do
+		manifest="$$crate/Cargo.toml"
+		if [[ "$$crate" == directory ]]; then manifest="tools/airgap-directory/Cargo.toml"; fi
+		cargo build --manifest-path "$$manifest" --locked --release --target $(target)
+		cargo metadata --manifest-path "$$manifest" --locked --format-version 1 --filter-platform $(target) > "$$dir/$$crate.json"
 		jq -e '.resolve.root as $$id | .packages[] | select(.id == $$id) | .version == "$(version)"' "$$dir/$$crate.json" > /dev/null
 		exe="$(bin)/airgap-$$crate"
 		readelf -d "$$exe" > "$$dir/dynamic"
@@ -48,10 +50,10 @@ deb:
 		install -m644 "$$unit" "$$dest/"
 	done
 	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
-	install -m644 tools/hyperv-native.ps1 tools/airgap-forest-inventory.ps1 "$$share/"
+	install -m644 tools/hyperv-native.ps1 tools/airgap-forest-inventory.ps1 tools/airgap-directory/windows-recovery.ps1 "$$share/"
 	install -m644 $(filter-out docs/ARCH.md,$(wildcard docs/*.md)) engine/NOTICE "$$doc/"
 	install -m644 packaging/README.Debian "$$doc/"
-	# Carry the license terms of the locked crates used by both static builds.
+	# Carry the license terms of the locked crates used by the static builds.
 	jq -r '.packages[] | select(.source != null) | .manifest_path' "$$dir/"*.json | sort -u > "$$dir/deps"
 	{
 		echo "Source: https://github.com/heidrickla/airgap-backup-and-recovery"
@@ -92,6 +94,7 @@ check: deb
 	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
 	cmp tools/hyperv-native.ps1 "$$dir/usr/share/airgap/hyperv-native.ps1"
 	cmp tools/airgap-forest-inventory.ps1 "$$dir/usr/share/airgap/airgap-forest-inventory.ps1"
+	cmp tools/airgap-directory/windows-recovery.ps1 "$$dir/usr/share/airgap/windows-recovery.ps1"
 	if grep -rl '/usr/local/bin/airgap-' "$$dir/usr/lib" "$$dir/usr/share/airgap"; then exit 1; fi
 	for unit in etc/systemd/system/airgap-*.{service,timer}; do
 		file=$$(basename "$$unit")
@@ -99,9 +102,10 @@ check: deb
 		if [ ! -e "$$installed" ]; then installed="$$dir/usr/share/airgap/workstation/$$file"; fi
 		cmp "$$unit" "$$installed"
 	done
-	for exe in engine console; do
+	for exe in engine console directory; do
 		cmp "$(bin)/airgap-$$exe" "$$dir/usr/bin/airgap-$$exe"
 	done
+	"$$dir/usr/bin/airgap-directory" --version | grep -Fx "airgap-directory $(version)"
 	# Both workstation probes require successful help on stdout from the installed engine.
 	"$$dir/usr/bin/airgap-engine" --help > "$$dir/commands"
 	grep -qF 'airgap-engine tree-backup [--full-after LAST_RUN]' "$$dir/commands"

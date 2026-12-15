@@ -66,6 +66,8 @@ Use the [workload catalog](docs/WORKLOAD-CATALOG.md) to choose between a native 
 
 [Reports](docs/REPORTS.md) tracks backup outcomes, workload protection, repository growth and operational changes. Filter the history or schedule recurring reports to the private Console archive.
 
+Use a [cleanroom](docs/CLEANROOM.md) to rehearse recovery in isolation. For [Active Directory recovery](docs/DIRECTORY-RECOVERY.md), select a controller, a domain or a forest and check replication across the selected scope.
+
 ## How Airgap compares
 
 Use [native backup and isolated recovery](docs/NATIVE.md) for additional vCenters, standalone ESXi, Proxmox VE and stopped Docker containers. [Hyper-V](docs/HYPERV.md) uses a Windows receiver. Other workloads can use [mapped services](docs/INVENTORY.md#site-connections).

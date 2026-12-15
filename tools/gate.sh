@@ -2,7 +2,7 @@
 # One named gate on the working tree, on Linux, with the cargo target outside the repo
 # (AIRGAP_GATE_TARGET, default ~/airgap-gate-target): bash tools/gate.sh <gate>
 # Gates: fmt, clippy, clippy-gpu, engine-test, engine-test-gpu, console-test, node-check,
-# ui-test. ui-test needs Chromium or Google Chrome and fails without it.
+# ui-test, directory. ui-test needs Chromium or Google Chrome and fails without it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # A non-login shell lacks rustup's PATH and would pick up an older system cargo.
@@ -24,6 +24,12 @@ case "${1:-}" in
     cd engine && CARGO_TARGET_DIR="$target/engine-gpu" cargo test --offline --features gpu ;;
   console-test)
     cd console && CARGO_TARGET_DIR="$target/console" cargo test --offline ;;
+  directory)
+    cd tools/airgap-directory
+    export CARGO_TARGET_DIR="$target/directory"
+    cargo fmt --check
+    cargo clippy --offline --locked --all-targets -- -D warnings
+    cargo test --offline --locked ;;
   node-check)
     for f in console/assets/*.js console/ui-test/*.mjs; do node --check "$f"; echo "ok $f"; done ;;
   ui-test)
@@ -40,6 +46,6 @@ case "${1:-}" in
     AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
       node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
-    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test" >&2
+    echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory" >&2
     exit 2 ;;
 esac

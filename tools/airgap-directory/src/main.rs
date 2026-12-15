@@ -31,28 +31,59 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<()> {
     match args {
+        [flag] if flag == "--version" => {
+            println!("airgap-directory {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        [flag] if flag == "--help" => {
+            println!(
+                "airgap-directory preview PLAN SIGNATURE PUBLIC_KEY\n\
+                      airgap-directory stage PLAN SIGNATURE PUBLIC_KEY TARGET ARTIFACT\n\
+                      airgap-directory verify-scope PLAN SIGNATURE PUBLIC_KEY REVIEW REVIEW_SIGNATURE"
+            );
+            #[cfg(windows)]
+            println!(
+                "airgap-directory windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]"
+            );
+            Ok(())
+        }
         [command, plan, sig, public] if command == "preview" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
-            print(&serde_json::json!({"schema":1,"plan":plan,"plan_sha256":hash,"domains":plan.selected_domains()?}))
+            print(
+                &serde_json::json!({"schema":1,"plan":plan,"plan_sha256":hash,"domains":plan.selected_domains()?}),
+            )
         }
         [command, plan, sig, public, review, review_sig] if command == "verify-scope" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
             let review = review_from(review, review_sig, public)?;
             let domains = operations::review_scope(&plan, &hash, &review, now())?;
-            print(&serde_json::json!({"schema":1,"plan_sha256":hash,"verified_domains":domains,"network":"isolated"}))
+            print(
+                &serde_json::json!({"schema":1,"plan_sha256":hash,"verified_domains":domains,"network":"isolated"}),
+            )
         }
         [command, plan, sig, public, target, output] if command == "stage" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
             let target = plan.target(target)?;
-            let Method::Seed { point } = &target.method else { return Err("Only a selected first-controller point can be staged".into()); };
+            let Method::Seed { point } = &target.method else {
+                return Err("Only a selected first-controller point can be staged".into());
+            };
             let artifact = Path::new(output);
             stage(&point.format, artifact)?;
-            print(&serde_json::json!({"schema":1,"plan_sha256":hash,"target":target.id,"artifact_verified":true,"isolation":plan.isolation.id}))
+            print(
+                &serde_json::json!({"schema":1,"plan_sha256":hash,"target":target.id,"artifact_verified":true,"isolation":plan.isolation.id}),
+            )
         }
-        [command, step, plan, sig, target, confirm, output, review @ ..] if command == "windows" => {
-            windows_run(step, plan, sig, target, confirm, output, review)
-        }
-        _ => Err("Usage: airgap-directory preview PLAN SIGNATURE PUBLIC_KEY | stage PLAN SIGNATURE PUBLIC_KEY TARGET ARTIFACT | verify-scope PLAN SIGNATURE PUBLIC_KEY REVIEW REVIEW_SIGNATURE | windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]".into()),
+        [
+            command,
+            step,
+            plan,
+            sig,
+            target,
+            confirm,
+            output,
+            review @ ..,
+        ] if command == "windows" => windows_run(step, plan, sig, target, confirm, output, review),
+        _ => Err("Run airgap-directory --help for command syntax".into()),
     }
 }
 
