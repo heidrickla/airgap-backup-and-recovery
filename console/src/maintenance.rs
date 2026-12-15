@@ -1,4 +1,5 @@
 //! Fixed operator actions for the local backup server.
+pub(crate) mod updates;
 
 use crate::act::{Log, stream_observe, stream_redacted};
 use crate::model::Inventory;
@@ -24,15 +25,27 @@ pub enum Task {
     BenchHash {},
     GpuAdapters {},
     Proxies {},
-    ProxyEnsure { host: String },
+    ProxyEnsure {
+        host: String,
+    },
     ProxyCleanup {},
     Cleanup {},
     ReconcileDryRun {},
     Reconcile {},
     ReconcileSweep {},
-    RestoreGuardCheck { vm: String },
+    RestoreGuardCheck {
+        vm: String,
+    },
     TestAlertDelivery {},
-    RunJob { job: String },
+    UpdateNow {},
+    UpdateSchedule {
+        schedule: Option<crate::timers::Schedule>,
+        enabled: bool,
+        revision: String,
+    },
+    RunJob {
+        job: String,
+    },
 }
 
 const LOCAL_JOBS: &[(&str, &str)] = &[
@@ -142,6 +155,16 @@ impl Task {
                 "Test alert delivery",
                 "Send one test email to the backup server's configured alert recipient.",
             ),
+            Self::UpdateNow {} => (
+                "Software",
+                "Check and install updates",
+                "Apply the enrolled host policy when backups are idle. The console may reconnect.",
+            ),
+            Self::UpdateSchedule { .. } => (
+                "Software",
+                "Change update schedule",
+                "Set the maintenance window for this enrolled server.",
+            ),
             Self::RunJob { job } => (
                 "Jobs",
                 job_label(job).unwrap_or("Run job"),
@@ -163,6 +186,8 @@ impl Task {
             Self::Reconcile {} => Some("RECONCILE"),
             Self::ReconcileSweep {} => Some("SWEEP"),
             Self::TestAlertDelivery {} => Some("SEND TEST ALERT"),
+            Self::UpdateNow {} => Some("INSTALL UPDATES"),
+            Self::UpdateSchedule { .. } => Some("CHANGE SCHEDULE"),
             _ => None,
         }
         .map(str::to_string)
@@ -185,7 +210,10 @@ impl Task {
             Self::Reconcile {} => vec!["reconcile"],
             Self::ReconcileSweep {} => vec!["reconcile", "--sweep"],
             Self::RestoreGuardCheck { vm } => vec!["restore-guard-check", vm],
-            Self::RunJob { .. } | Self::TestAlertDelivery {} => return None,
+            Self::RunJob { .. }
+            | Self::TestAlertDelivery {}
+            | Self::UpdateNow {}
+            | Self::UpdateSchedule { .. } => return None,
         })
     }
 
@@ -194,6 +222,9 @@ impl Task {
     }
 
     fn validate_with(&self, catalog: &Catalog) -> Result<(), String> {
+        if matches!(self, Self::UpdateNow {} | Self::UpdateSchedule { .. }) {
+            return updates::validate(self);
+        }
         if matches!(self, Self::TestAlertDelivery {}) {
             return Ok(());
         }
@@ -232,6 +263,9 @@ impl Task {
     }
 
     pub fn execute(&self, log: &mut Log) -> Result<String, String> {
+        if matches!(self, Self::UpdateNow {} | Self::UpdateSchedule { .. }) {
+            return updates::execute(self);
+        }
         if matches!(self, Self::TestAlertDelivery {}) {
             return crate::alertmail::test_delivery();
         }

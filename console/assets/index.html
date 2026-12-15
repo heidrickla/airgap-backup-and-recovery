@@ -802,6 +802,18 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
         <button type="button" id="repo-setup-prepare" hidden>Prepare isolated repository</button>
       </section>
     </section>
+    <section class="ir-panel portable-panel" aria-labelledby="patch-title">
+      <h2 id="patch-title">Software updates</h2>
+      <p id="patch-status" role="status"></p>
+      <div id="patch-details"></div>
+      <div class="infra-tools">
+        <button type="button" id="patch-schedule" hidden>Edit schedule</button>
+        <button type="button" class="g" id="patch-run" hidden>Check and install</button>
+      </div>
+      <details><summary>What gets updated</summary>
+        <p>The backup server applies its local policy for operating system packages and signed Airgap releases. Managed workers install only enrolled Airgap components. Updates wait for active work to finish and never request a reboot.</p>
+      </details>
+    </section>
     <section class="ir-panel portable-panel" aria-labelledby="approval-heading">
       <h2 id="approval-heading">Approvals</h2>
       <p id="approval-policy"></p>

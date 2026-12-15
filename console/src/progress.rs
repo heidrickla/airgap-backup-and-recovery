@@ -101,6 +101,8 @@ pub(crate) fn request_receipt(
 #[serde(deny_unknown_fields)]
 struct Report {
     observed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updates: Option<crate::maintenance::updates::Receipt>,
     job: Option<Observation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     committed_points: Vec<CommittedPoint>,
@@ -417,6 +419,7 @@ fn host_report(r: Report, t: i64) -> serde_json::Value {
     let points = reported_points(r.committed_points, &r.receipts, t);
     let full_after = r.full_requests.then(|| latest_commit(&points)).flatten();
     serde_json::json!({"observed_at":r.observed_at,"fresh":fresh(t,r.observed_at),"busy":r.job.is_some() || r.rollup_busy,
+        "updates":r.updates,
         "points":points,"request_receipts":r.request_receipts,"receipts":r.receipts,
         "full_requests":r.full_requests,"full_after":full_after,"rollup_requests":r.rollup_requests})
 }
@@ -455,6 +458,10 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
     }
     let report: Report = serde_json::from_slice(&bytes)?;
     if report.observed_at <= 0
+        || report
+            .updates
+            .as_ref()
+            .is_some_and(|u| !u.worker(report.observed_at))
         || report
             .job
             .as_ref()
@@ -1011,6 +1018,10 @@ fn observe(services: &[String], rollup: bool) -> Result<Report, Box<dyn std::err
     }
     Ok(Report {
         observed_at: t,
+        updates: crate::maintenance::updates::receipt()
+            .ok()
+            .flatten()
+            .filter(|u| u.worker(t)),
         job,
         committed_points,
         request_receipts: request_receipts_enabled,
@@ -1510,6 +1521,7 @@ mod tests {
         };
         let report = Report {
             observed_at: i64::MAX,
+            updates: None,
             request_receipts: true,
             full_requests: true,
             rollup_requests: false,

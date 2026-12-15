@@ -54,6 +54,26 @@ export function portableRequest(req, _res, url, send) {
 
 export async function testPortable({check, expect, evaluate, sleep}) {
   if (!fixture) return;
+  await check("Software updates retain the schedule and distinguish local and worker status", async () => {
+    const result = await evaluate(`(() => {
+      go("configuration");
+      const d={protection:{admin:true},updates:{installed:true,enrolled:true,revision:"schedule",
+          timer:{installed:true,schedule:{days:[6],time:"12:00",zone:"UTC",every_hours:0},active:true,enabled:true},
+          status:{state:"rolled-back",message:"Current release preserved.",updated_at:1770000000}},
+          infrastructure:{sources:[{label:"Lab worker",status:{fresh:false,updates:{state:"deferred",updated_at:1770000000}}}]}};
+      renderUpdates(d);
+      const before=$("patch-status").textContent+" "+$("patch-details").textContent;
+      $("patch-schedule").click();
+      const values=jobReadSchedule();
+      $("ir-dialog").close();
+      renderUpdates({...d,protection:{admin:false}});
+      const refused=$("patch-run").hidden && $("patch-schedule").hidden;
+      renderUpdates(D);
+      return {before,values,refused};
+    })()`);
+    expect(result.before.includes("Rolled back") && result.before.includes("Lab worker") && result.before.includes("Last known report"),"local or worker status lost");
+    expect(result.refused && result.values.days.join()==="6" && result.values.time==="12:00" && result.values.zone==="UTC", "incorrect maintenance scope or schedule");
+  });
   const until = async expression => {
     for (let i = 0; i < 100; ++i) {
       if (await evaluate(expression)) return;

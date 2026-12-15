@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 2
+revision := 3
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -86,6 +86,9 @@ check: deb
 	units="$$dir/usr/lib/systemd/system"
 	test -f "$$units/airgap-console.service"
 	test -f "$$units/airgap-engine-backup.service"
+	test -f "$$units/airgap-updates.service"
+	test -f "$$units/airgap-updates.timer"
+	test -f "$$dir/usr/share/doc/$(package)/UPDATES.md"
 	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
 	cmp tools/hyperv-native.ps1 "$$dir/usr/share/airgap/hyperv-native.ps1"
 	if grep -rl '/usr/local/bin/airgap-' "$$dir/usr/lib" "$$dir/usr/share/airgap"; then exit 1; fi

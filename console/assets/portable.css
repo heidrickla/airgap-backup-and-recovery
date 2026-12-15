@@ -81,3 +81,15 @@
 #approval-requests button + button {
   margin-inline-start: .5rem;
 }
+
+#patch-details dl {
+  display: grid;
+  grid-template-columns: minmax(5em, 1fr) minmax(0, 2fr);
+  column-gap: 1rem;
+  row-gap: .55rem;
+  margin-block: .85rem;
+  font-size: .875rem;
+}
+#patch-details dd { margin: 0; }
+#patch-details dt { color: var(--muted, currentColor); }
+#patch-details + .infra-tools { flex-wrap: wrap; margin-block: .75rem; }

@@ -9,6 +9,7 @@ Type=oneshot
 ExecStart=/usr/bin/airgap-engine updates run
 ExecStopPost=/bin/bash -c 'saved=/var/lib/airgap-updates/transaction/.recover-engine; if test -x "$$saved"; then exec "$$saved" updates recover; fi'
 StateDirectory=airgap-updates
+StateDirectoryMode=0755
 RuntimeDirectory=airgap-updates
 RuntimeDirectoryPreserve=yes
 Nice=10

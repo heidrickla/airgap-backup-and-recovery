@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the enrolled maintenance check after the console action exits
+ConditionPathExists=/etc/airgap-updates/config.json
+
+[Timer]
+Unit=airgap-updates.service
+OnActiveSec=12s
+AccuracySec=1s
+RemainAfterElapse=no

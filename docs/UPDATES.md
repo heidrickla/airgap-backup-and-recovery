@@ -4,6 +4,10 @@ Airgap maintenance is opt-in. The server role can apply a reviewed Airgap packag
 
 ## Enrollment
 
+Configuration shows the local result, the next maintenance window and the most recent worker reports. The schedule editor and Check and install require administrative access. They use the repository approval policy. The manual check starts after the console action has exited so that it can detect other active operations. Changing a schedule does not change the allowed packages, verification key, roles or feed. A deferred run retries at the next scheduled check.
+
+Use root-owned directories with mode 0755 for `/etc/airgap-updates` and `/var/lib/airgap-updates`. The console only needs to see whether the policy is installed and to read the public status file. Keep the configuration file at mode 0600 and incoming and transaction directories at 0700. Upgrade the receiving console before enabling worker status on newer agents.
+
 Install the updater and its systemd units. On a worker, keep the reviewed updater at `/usr/bin/airgap-engine`, outside the worker replacement paths. Create a root-owned `/etc/airgap-updates` directory and `config.json` with these settings. Replace `public_key` with the 64 hexadecimal characters of the release signer's raw Ed25519 public key. Use a site-unique `target`, which the signer includes in each authorization.
 
 ```json

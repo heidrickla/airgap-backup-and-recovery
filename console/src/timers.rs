@@ -177,7 +177,7 @@ impl Timer {
             && id
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && crate::jobs::existing_timer(id);
+            && (crate::jobs::existing_timer(id) || id == "airgap-updates");
         if !owned && !known {
             return Err("Unknown backup timer.".into());
         }

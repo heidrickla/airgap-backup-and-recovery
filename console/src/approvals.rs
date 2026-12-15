@@ -74,7 +74,7 @@ fn category(action: &Action) -> Option<Category> {
         }
         | Action::StorageAdd { .. }
         | Action::Maintenance {
-            task: Maintain::StoreInit {},
+            task: Maintain::StoreInit {} | Maintain::UpdateNow {} | Maintain::UpdateSchedule { .. },
             ..
         }
         | Action::RepositorySetup { prepare: true, .. } => Category::Repository,
