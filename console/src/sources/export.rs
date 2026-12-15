@@ -1,6 +1,7 @@
 //! A vendor export is a data-bearing recovery point. Keep the account, workload,
 //! export format and original capture time bound to the encrypted bundle.
 //! The importing operator is trusted to produce a complete, consistent export.
+mod postgres;
 mod publish;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(super) const POSTGRES_FORMAT: &str = "PostgreSQL custom archive";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
@@ -26,7 +29,8 @@ pub(super) struct Config {
     project: String,
     #[serde(default)]
     namespace: Option<String>,
-    spool: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spool: Option<PathBuf>,
     #[serde(default)]
     recovery: Option<PathBuf>,
     max_age_seconds: i64,
@@ -42,6 +46,16 @@ struct Asset {
     format: String,
     #[serde(default)]
     mount: Option<Mount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    postgresql: Option<postgres::Database>,
+}
+
+impl Asset {
+    fn lineage_identity(&self) -> String {
+        self.postgresql
+            .as_ref()
+            .map_or_else(|| self.identity.clone(), |p| p.identity(&self.identity))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,7 +116,8 @@ fn category(provider: &str) -> Option<&'static str> {
         "aix" | "linux" | "macos" | "windows" | "solaris" | "bsd" => "server",
         "smb" | "nfs" | "nas" | "s3" | "azure-blob" | "file-server" | "object-storage" => "share",
         "oracle-rman" | "sap-hana" | "sap-oracle" | "sap-maxdb" | "sql-server" | "db2"
-        | "mongodb" | "postgresql" | "mysql" | "rds" | "azure-sql" | "cloud-sql" => "database",
+        | "mongodb" | "postgresql" | "mysql" | "rds" | "azure-postgresql" | "azure-sql"
+        | "cloud-sql" => "database",
         "epic" | "exchange" | "sharepoint" | "active-directory" | "entra-id" | "microsoft-365"
         | "dynamics-365" | "salesforce" | "kubernetes" | "openshift" => "application",
         "docker" => "container",
@@ -182,9 +197,14 @@ impl Config {
             .all(|s| segment(s))
             || self.namespace.as_ref().is_some_and(|s| !segment(s))
             || (self.provider == "vcf-automation" && self.namespace.is_none())
-            || !location(&self.spool)
+            || self.spool.as_ref().is_some_and(|p| !location(p))
+            || (self.spool.is_none() && self.workloads.iter().any(|a| a.postgresql.is_none()))
             || self.recovery.as_ref().is_some_and(|p| {
-                !location(p) || p.starts_with(&self.spool) || self.spool.starts_with(p)
+                !location(p)
+                    || self
+                        .spool
+                        .as_ref()
+                        .is_some_and(|s| p.starts_with(s) || s.starts_with(p))
             })
             || !(1..=31_536_000).contains(&self.max_age_seconds)
             || self.workloads.is_empty()
@@ -208,11 +228,23 @@ impl Config {
                         || !bounded(&m.remote, 512)
                         || m.remote.contains(['@', '\\'])
                         || m.remote.chars().any(char::is_whitespace)
-                        || self.spool.starts_with(&m.directory)
-                        || m.directory.starts_with(&self.spool)
+                        || self.spool.as_ref().is_some_and(|s| {
+                            s.starts_with(&m.directory) || m.directory.starts_with(s)
+                        })
                 })
             {
                 return Err("Invalid or duplicate export member, format or read-only share".into());
+            }
+            if let Some(pg) = &a.postgresql {
+                if !matches!(
+                    self.provider.as_str(),
+                    "postgresql" | "rds" | "azure-postgresql"
+                ) || a.mount.is_some()
+                    || a.format != "pg-custom"
+                {
+                    return Err("PostgreSQL capture requires a PostgreSQL export source".into());
+                }
+                pg.check(&a.identity)?;
             }
         }
         Ok(())
@@ -236,14 +268,20 @@ impl Config {
             .iter()
             .find(|a| {
                 a.id == o.id
-                    && Some(&a.identity) == o.identity.as_ref()
+                    && o.identity.as_deref() == Some(a.lineage_identity().as_str())
                     && Some(o.kind.as_str()) == category(&self.provider)
             })
             .ok_or_else(|| "The enrolled workload has changed".into())
     }
 
+    fn spool(&self) -> Res<&Path> {
+        self.spool
+            .as_deref()
+            .ok_or_else(|| "This export source has no file spool".into())
+    }
+
     fn manifest(&self, a: &Asset, t: i64) -> Res<(Manifest, File)> {
-        let (f, size) = source(&self.spool.join(format!("{}.json", a.id)))?;
+        let (f, size) = source(&self.spool()?.join(format!("{}.json", a.id)))?;
         if size > 8192 {
             return Err("Oversized export manifest".into());
         }
@@ -262,7 +300,7 @@ impl Config {
         {
             return Err("Export is stale or belongs to another workload, tenant or format".into());
         }
-        let (data, n) = source(&self.spool.join(m.filename()))?;
+        let (data, n) = source(&self.spool()?.join(m.filename()))?;
         if n != m.bytes {
             return Err("Export size changed".into());
         }
@@ -271,7 +309,7 @@ impl Config {
 
     pub(super) fn scan(&self) -> Res<Scan> {
         self.check()?;
-        let root_ok = private(&self.spool).is_ok();
+        let root_ok = self.spool().and_then(private).is_ok();
         let t = now();
         let kind = category(&self.provider)
             .ok_or("Unknown workload family")?
@@ -280,7 +318,9 @@ impl Config {
             .workloads
             .iter()
             .map(|a| {
-                let result = if !root_ok {
+                let result = if a.postgresql.is_some() {
+                    Ok(None)
+                } else if !root_ok {
                     Err("Spool unavailable".to_owned())
                 } else if let Some(m) = &a.mount {
                     m.check(&self.provider).map(|_| None)
@@ -290,7 +330,7 @@ impl Config {
                 Object {
                     id: a.id.clone(),
                     name: a.name.clone(),
-                    identity: Some(a.identity.clone()),
+                    identity: Some(a.lineage_identity()),
                     kind: kind.clone(),
                     os: Some(format!("{} / {}", self.provider, a.format)),
                     state: Some(
@@ -314,9 +354,33 @@ impl Config {
         .validated()
     }
 
+    /// An explicit import probes each pinned database. Periodic catalog reads
+    /// reuse its registered identities and backup preflight checks live access.
+    pub(super) fn enroll(&self) -> Res<Scan> {
+        let scan = self.scan()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for a in &self.workloads {
+            if let Some(pg) = &a.postgresql {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err("PostgreSQL enrollment checks exceeded their time budget".into());
+                }
+                pg.probe(&a.identity, left)?;
+            }
+        }
+        Ok(scan)
+    }
+
+    pub(super) fn logical_postgresql(&self, o: &Object) -> bool {
+        self.asset(o).is_ok_and(|asset| asset.postgresql.is_some())
+    }
+
     pub(super) fn preflight(&self, o: &Object) -> Res<()> {
         let asset = self.asset(o)?;
-        private(&self.spool)?;
+        if let Some(pg) = &asset.postgresql {
+            return pg.probe(&asset.identity, std::time::Duration::from_secs(15));
+        }
+        private(self.spool()?)?;
         if let Some(m) = &asset.mount {
             m.check(&self.provider)
         } else {
@@ -331,12 +395,15 @@ impl Config {
         capacity: u64,
     ) -> Res<(Origin, Option<Consistency>)> {
         let a = self.asset(o)?;
-        private(&self.spool)?;
-        let captured = if let Some(m) = &a.mount {
+        let captured = if let Some(pg) = &a.postgresql {
+            pg.capture(&a.identity, path, capacity)?
+        } else if let Some(m) = &a.mount {
+            private(self.spool()?)?;
             let t = now();
             m.capture(&self.provider, path, capacity)?;
             t
         } else {
+            private(self.spool()?)?;
             let (m, f) = self.manifest(a, now())?;
             m.copy(f, path, capacity)?;
             m.captured
@@ -344,7 +411,11 @@ impl Config {
         Ok((
             Origin {
                 kind: o.kind.clone(),
-                format: a.format.clone(),
+                format: if a.postgresql.is_some() {
+                    POSTGRES_FORMAT.into()
+                } else {
+                    a.format.clone()
+                },
                 captured,
             },
             None,
@@ -352,19 +423,39 @@ impl Config {
     }
 
     pub(super) fn restore_label(&self, o: &Object) -> Option<String> {
-        self.asset(o).ok()?;
+        let asset = self.asset(o).ok()?;
         self.recovery.as_ref()?;
-        Some(format!("Private export recovery for {}", self.scope()))
+        let method = if asset.postgresql.is_some() {
+            "PostgreSQL archive staging"
+        } else {
+            "export recovery"
+        };
+        Some(format!("Private {method} for {}", self.scope()))
     }
 
-    pub(super) fn restore(&self, o: &Object, bundle: &Path, destination: &str) -> Res<String> {
-        self.asset(o)?;
+    pub(super) fn restore(
+        &self,
+        o: &Object,
+        bundle: &Path,
+        destination: &str,
+        format: Option<&str>,
+    ) -> Res<String> {
+        let a = self.asset(o)?;
         let dir = self
             .recovery
             .as_deref()
             .ok_or("No private recovery directory configured")?;
         private(dir)?;
-        recover_file(dir, bundle, destination)
+        let pg = format == Some(POSTGRES_FORMAT);
+        if pg != a.postgresql.is_some() {
+            return Err(
+                "The PostgreSQL recovery point format does not match its enrolled source".into(),
+            );
+        }
+        if pg {
+            postgres::verify(bundle)?;
+        }
+        recover_file(dir, bundle, destination, if pg { "dump" } else { "bundle" })
     }
 }
 
@@ -385,12 +476,12 @@ impl Manifest {
     }
 }
 
-fn recover_file(dir: &Path, bundle: &Path, destination: &str) -> Res<String> {
+fn recover_file(dir: &Path, bundle: &Path, destination: &str, extension: &str) -> Res<String> {
     if !key(destination) {
         return Err("Invalid export recovery name".into());
     }
     let (input, limit) = source(bundle)?;
-    let name = format!("{destination}.bundle");
+    let name = format!("{destination}.{extension}");
     let (temp, mut file) = publish::temp(dir)?;
     let expected = hash_copy(input, &mut file, limit)?;
     file.sync_all()
@@ -408,4 +499,5 @@ fn recover_file(dir: &Path, bundle: &Path, destination: &str) -> Res<String> {
     ))
 }
 
+pub(super) use postgres::verify as verify_postgres;
 pub(crate) use publish::command;

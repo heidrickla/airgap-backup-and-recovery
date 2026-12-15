@@ -35,15 +35,16 @@ fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String
     let a = config
         .workloads
         .iter()
-        .find(|a| a.id == id && a.mount.is_none())
-        .ok_or("Choose a registered file export, not a mount")?;
+        .find(|a| a.id == id && a.mount.is_none() && a.postgresql.is_none())
+        .ok_or("Choose a workload registered for file import")?;
+    let spool = config.spool()?;
     let t = now();
     if captured <= 0 || captured > t || t - captured > config.max_age_seconds {
         return Err("Export capture time is outside policy".into());
     }
     let (mut data, bytes) = source(input)?;
     let before = data.metadata().map_err(|_| "Cannot inspect source")?;
-    let (tmp, mut file) = temp(&config.spool)?;
+    let (tmp, mut file) = temp(spool)?;
     let (n, sha256) = hash_copy(&mut data, &mut file, bytes)?;
     let after = data.metadata().map_err(|_| "Cannot inspect source")?;
     if n != bytes
@@ -65,9 +66,9 @@ fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String
         bytes,
         sha256,
     };
-    let dest = config.spool.join(m.filename());
+    let dest = spool.join(m.filename());
     // Serialize only the final pointer change for producers sharing this spool.
-    let lock = File::open(&config.spool).map_err(|_| "Cannot open spool")?;
+    let lock = File::open(spool).map_err(|_| "Cannot open spool")?;
     lock.lock().map_err(|_| "Cannot lock export spool")?;
     if let Ok((previous, _)) = config.manifest(a, t)
         && (previous.captured > captured
@@ -76,15 +77,15 @@ fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String
         return Err("A newer or conflicting export is already registered".into());
     }
     fs::rename(&tmp.0, dest).map_err(|_| "Cannot publish export data")?;
-    sync(&config.spool)?;
-    let (temp, mut pointer) = temp(&config.spool)?;
+    sync(spool)?;
+    let (temp, mut pointer) = temp(spool)?;
     serde_json::to_writer(&mut pointer, &m).map_err(|_| "Cannot encode export manifest")?;
     pointer
         .sync_all()
         .map_err(|_| "Cannot persist export manifest")?;
-    fs::rename(&temp.0, config.spool.join(format!("{id}.json")))
+    fs::rename(&temp.0, spool.join(format!("{id}.json")))
         .map_err(|_| "Cannot publish export manifest")?;
-    sync(&config.spool)?;
+    sync(spool)?;
     Ok(format!(
         "Registered {} bytes for {id} captured {}. Run its backup job to commit the export.",
         bytes,
@@ -108,7 +109,7 @@ fn publish_args(args: &[String]) -> Res<String> {
         .as_ref()
         .and_then(|n| n.export.as_ref())
         .ok_or("Choose an export connection")?;
-    private(&config.spool)?;
+    private(config.spool()?)?;
     let t =
         crate::timefmt::provider_time(iso).ok_or("Supply a capture timestamp with time zone")?;
     publish(config, id, t, Path::new(input))

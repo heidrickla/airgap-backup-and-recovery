@@ -2,6 +2,8 @@
 
 Choose an export when the source platform already produces a complete backup. Airgap validates the registered workload, original capture time, size and SHA-256 of the export. It seals the data into the engine repository. Test the recovered file with the platform's own importer.
 
+Use the [PostgreSQL logical backup adapter](POSTGRESQL.md) to generate an archive during a scheduled Export job. Use the [SQL Server file guide](SQL-SERVER-EXPORT.md) to prepare and validate an operator-produced full backup for file import.
+
 ## Register a producer
 
 Create separate, root-owned directories with mode 0700 for the spool and recovery. Keep their parents root-owned and closed to other writers. Mount them on persistent filesystems with room for a complete export. Choose one spool per connection. Under [site connections](INVENTORY.md#site-connections), add a connection such as `finance`.

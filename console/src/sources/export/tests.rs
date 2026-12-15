@@ -9,7 +9,7 @@ pub(super) fn config(root: &Path) -> Config {
         tenant: "tenant-a".into(),
         project: "prod".into(),
         namespace: Some("ns2".into()),
-        spool: root.to_path_buf(),
+        spool: Some(root.to_path_buf()),
         recovery: None,
         max_age_seconds: 300,
         workloads: vec![Asset {
@@ -18,6 +18,7 @@ pub(super) fn config(root: &Path) -> Config {
             name: "Accounting".into(),
             format: "ova".into(),
             mount: None,
+            postgresql: None,
         }],
     }
 }
@@ -67,10 +68,10 @@ fn preserve_all_tenant_coordinates_and_block_cross_tenant_or_old_data() -> Res<(
         m.copy(source(&payload)?.0, &root.join("corrupt"), 1000)
             .is_err()
     );
-    let out = recover_file(&root, &copy, "rehearsal")?;
+    let out = recover_file(&root, &copy, "rehearsal", "bundle")?;
     assert!(out.contains(&m.sha256));
-    assert!(recover_file(&root, &copy, "rehearsal").is_err());
-    assert!(recover_file(&root, &copy, "../new").is_err());
+    assert!(recover_file(&root, &copy, "rehearsal", "bundle").is_err());
+    assert!(recover_file(&root, &copy, "../new", "bundle").is_err());
     assert_eq!(fs::read(root.join("rehearsal.bundle")).unwrap(), data);
     let link = root.join("link");
     symlink(&copy, &link).unwrap();
@@ -97,5 +98,43 @@ fn reject_ambiguous_source_but_keep_each_missing_member_visible() -> Res<()> {
     c.workloads.pop();
     c.project = "../tenant-b".into();
     assert!(c.check().is_err());
+    Ok(())
+}
+
+#[test]
+fn bind_postgres_workload_to_exact_source_and_keep_connection_settings_private() -> Res<()> {
+    let doc = include_str!("../../../../docs/POSTGRESQL.md");
+    let sample = doc
+        .split_once("```json\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let v: serde_json::Value = serde_json::from_str(sample).unwrap();
+    let registered = v["native"]["export"].clone();
+    let config: Config = serde_json::from_value(registered.clone()).unwrap();
+    let object = config.scan()?.objects.remove(0);
+    assert_eq!(object.kind, "database");
+    assert!(config.logical_postgresql(&object));
+    let view = serde_json::to_string(&object).unwrap();
+    assert!(!view.contains("ledger-backup") && !view.contains("/etc/airgap"));
+    for field in ["database", "database_oid", "endpoint"] {
+        let mut changed = registered.clone();
+        let config = &mut changed["workloads"][0]["postgresql"];
+        config[field] = match field {
+            "database" => "other".into(),
+            "database_oid" => 16391.into(),
+            _ => serde_json::json!({"transport":"tls","host":"other.example.test","port":5432}),
+        };
+        let changed: Config = serde_json::from_value(changed).unwrap();
+        assert!(changed.asset(&object).is_err(), "{field}");
+    }
+    let mut unsafe_socket = registered;
+    unsafe_socket["workloads"][0]["postgresql"]["endpoint"] = serde_json::json!({
+        "transport":"socket","directory":"/var/run/postgresql,db.example.test","port":5432,"peer":"postgres"
+    });
+    let unsafe_socket: Config = serde_json::from_value(unsafe_socket).unwrap();
+    assert!(unsafe_socket.check().is_err());
     Ok(())
 }

@@ -623,7 +623,7 @@ fn enrollment_hint(p: &Profile) -> &'static str {
     } else if p.platform == Platform::Cloud {
         "Select workloads for provider snapshots. Encrypted receipts reference data held in the cloud account."
     } else if p.platform == Platform::Export {
-        "Import complete vendor exports or protected file trees into the encrypted repository."
+        "Capture enrolled PostgreSQL databases, complete vendor exports or protected file trees into the encrypted repository."
     } else if p.native.is_some() {
         "Test native backup access on an eligible workload after import."
     } else if p.jobs.is_empty() {
@@ -761,7 +761,7 @@ pub fn validate(a: &Action) -> Res<()> {
 
 pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
     if let Action::InventoryProbe { connection } = a {
-        return probe_preview(connection, &profiles()?, collect::scan);
+        return probe_preview(connection, &profiles()?, collect::enroll);
     }
     let guard = lock()?;
     let mut c = load(Path::new(CATALOG))?;
@@ -804,7 +804,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
         }
         Action::InventoryAdd { connection, label } => {
             let p = &profiles[connection];
-            c.add(id, connection, label, p, || collect::scan(p))?
+            c.add(id, connection, label, p, || collect::enroll(p))?
         }
         Action::InventoryRemove { source, confirm } => {
             crate::jobs::can_remove_source(source)?;
@@ -975,7 +975,7 @@ fn probe_preview(
 pub fn probe(id: &str) -> Res<String> {
     let profiles = profiles()?;
     let p = probe_profile(id, &profiles)?;
-    let scan = collect::scan(p)?.validated()?;
+    let scan = collect::enroll(p)?.validated()?;
     let mut counts = BTreeMap::new();
     for o in scan.objects {
         *counts.entry(o.kind).or_insert(0usize) += 1;
@@ -988,6 +988,7 @@ pub fn probe(id: &str) -> Res<String> {
 fn documented_site_profiles_pass_the_enrollment_checks() {
     for doc in [
         include_str!("../../../docs/EXPORTS.md"),
+        include_str!("../../../docs/POSTGRESQL.md"),
         include_str!("../../../docs/TENANT-BACKUPS.md"),
     ] {
         let sample = doc

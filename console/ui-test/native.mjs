@@ -49,11 +49,12 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
       await evaluate('load().then(()=>go("inventory"))');
       const results=await evaluate(`(()=>{
         const result=[];
-        for(const platform of ["cloud","export"]){
-          const p={...ivNativePoints(D)[0],platform,instance:"org/site/department",origin:{format:"application archive"}};
+        for(const [platform,format] of [["cloud","application archive"],["export","application archive"],["export","PostgreSQL custom archive"]]){
+          const p={...ivNativePoints(D)[0],platform,instance:"org/site/department",origin:{format}};
           ivNativeRecovery([p]);
           const facts=$("iv-native-details").innerText;
           const button=$("iv-native-restore").textContent;
+          const verification=$("iv-native-verify").textContent;
           $("iv-native-restore").click();
           const instructions=$("ir-fields").innerText;
           let error="";
@@ -63,16 +64,20 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
             error=$("ir-error").textContent;
           }
           $("ir-dialog").close();
-          result.push({facts,button,instructions,error});
+          result.push({facts,button,instructions,error,verification});
         }
         return result;
       })()`);
-      const [cloud,file]=results;
+      const [cloud,file,postgres]=results;
       expect(cloud.facts.includes("org/site/department") && cloud.facts.includes("Encrypted receipt only") &&
         cloud.button==="Restore in cloud" && cloud.instructions.includes("incur charges") &&
         cloud.error.includes("lowercase"),JSON.stringify(cloud));
       expect(file.facts.includes("Encrypted data") && file.instructions.includes(".bundle") &&
         !file.instructions.includes("stopped") && file.button==="Recover file",JSON.stringify(file));
+      expect(postgres.facts.includes("Encrypted PostgreSQL schema and data") &&
+        postgres.button==="Recover PostgreSQL archive" && postgres.verification==="Verify PostgreSQL archive" &&
+        postgres.instructions.includes(".dump") && postgres.instructions.includes("isolated PostgreSQL"),
+        JSON.stringify(postgres));
     });
     await check("native workload recovery opens the exact verified point from Inventory and the job receipt",async()=>{
       await evaluate('load().then(()=>go("inventory"))');

@@ -781,6 +781,7 @@ function ivNativeRecovery(points, selected) {
   const repaint=()=>{
     const p=point();
     const storage=p.coordinated_storage;
+    const postgres=p.platform==="export" && p.origin?.format==="PostgreSQL custom archive";
     const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
     const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
     const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
@@ -791,16 +792,16 @@ function ivNativeRecovery(points, selected) {
       ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
       ["Format",p.origin?.format],
       ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+when(p.provider_check.at) : "No recent evidence"):null],
-      ["Stored in Airgap",p.platform==="cloud"?"Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys.":p.platform==="export"?"Encrypted data. Recovery writes a new file for the original application or archive tool.":null],
+      ["Stored in Airgap",p.platform==="cloud"?"Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys.":postgres?"Encrypted PostgreSQL schema and data. Recover a .dump file for pg_restore.":p.platform==="export"?"Encrypted data. Recovery writes a new file for the original application or archive tool.":null],
       ["Consistency",consistency],
-      ["Capture method",storage?"Coordinated storage snapshots":null],
+      ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
       ["Disk storage",media],
       ["Restore destination",p.restore?.label]
     ]);
     $("iv-native-restore").hidden=!p.restore;
-    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":p.platform==="export"?"Recover file":"Restore as copy";
-    $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":"Verify point";
+    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":p.platform==="export"?"Recover file":"Restore as copy";
+    $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":postgres?"Verify PostgreSQL archive":"Verify point";
   };
   if (selector) selector.onchange=repaint;
   $("iv-native-verify").onclick=()=>{
@@ -823,9 +824,10 @@ function ivNativeRestore(p) {
   const pve=p.platform==="proxmox";
   const hyperv=p.platform==="hyperv";
   const cloud=p.platform==="cloud", file=p.platform==="export";
+  const postgres=file && p.origin?.format==="PostgreSQL custom archive";
   const field=cloud?"New resource name":file?"New export name":pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
   const limit=pve?9:cloud?63:(hyperv || file)?64:p.platform==="docker"?128:80;
-  const notice=cloud?"The provider will create a private recovery resource. It may start immediately and incur charges.":file?"Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application.":"Airgap verifies the point before creating a stopped, isolated copy.";
+  const notice=cloud?"The provider will create a private recovery resource. It may start immediately and incur charges.":postgres?"Airgap will verify the archive and save a new .dump file in private staging. Use pg_restore with an isolated PostgreSQL database.":file?"Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application.":"Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
      <p>${notice}</p>

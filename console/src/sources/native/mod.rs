@@ -223,6 +223,7 @@ impl Target {
         match self.profile.platform {
             Platform::Cloud => "Cloud provider snapshot",
             Platform::Tenant => "Tenant-scoped vSphere backup",
+            Platform::Export if self.logical_postgresql() => "Encrypted PostgreSQL logical backup",
             Platform::Export => "Encrypted export backup",
             Platform::Proxmox if self.coordinated_storage() => {
                 "Proxmox VE coordinated storage backup"
@@ -233,6 +234,11 @@ impl Target {
             Platform::Hyperv => "Hyper-V native backup",
             _ => "Native workload backup",
         }
+    }
+
+    pub(super) fn logical_postgresql(&self) -> bool {
+        self.export()
+            .is_ok_and(|cfg| cfg.logical_postgresql(&self.subject()))
     }
 
     fn coordinated_storage(&self) -> bool {
@@ -605,6 +611,19 @@ impl Task {
             if point.workload.lineage.platform == "cloud" {
                 return managed::verify_provider(&point);
             }
+            if point.workload.lineage.platform == "export"
+                && point
+                    .workload
+                    .origin
+                    .as_ref()
+                    .is_some_and(|o| o.format == export::POSTGRES_FORMAT)
+            {
+                with_verified_bundle(&point, export::verify_postgres)?;
+                return Ok(format!(
+                    "Verified {} bytes and decoded the PostgreSQL archive for {}",
+                    point.bytes, point.workload.name
+                ));
+            }
             verify_point(&point)?;
             return Ok(format!(
                 "Verified {} bytes for {}",
@@ -621,9 +640,16 @@ impl Task {
                     .cloud()?
                     .restore(&target.subject(), &managed::receipt(bundle)?, &destination)
             }
-            Platform::Export => target
-                .export()?
-                .restore(&target.subject(), bundle, &destination),
+            Platform::Export => target.export()?.restore(
+                &target.subject(),
+                bundle,
+                &destination,
+                point
+                    .workload
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.format.as_str()),
+            ),
             Platform::Proxmox => proxmox::restore(&target, bundle, &destination),
             Platform::Docker => docker::restore(&target, bundle, &destination),
             Platform::Vcenter | Platform::Esxi | Platform::Tenant => {

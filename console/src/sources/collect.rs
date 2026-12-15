@@ -135,6 +135,15 @@ pub(super) fn ssh_command(alias: &str, timeout: &str, command: &str) -> Res<Comm
     Ok(ssh)
 }
 
+pub(super) fn enroll(p: &Profile) -> Res<Scan> {
+    if let Some(export) = p.native.as_ref().and_then(|n| n.export.as_ref()) {
+        p.check()?;
+        export.enroll()
+    } else {
+        scan(p)
+    }
+}
+
 pub(super) fn scan(p: &Profile) -> Res<Scan> {
     p.check()?;
     let objects = match p.platform {
