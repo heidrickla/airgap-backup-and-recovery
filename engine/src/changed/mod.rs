@@ -15,6 +15,7 @@ use crate::{
     paths::valid_vm_name,
     store::{
         self, IngestStats, Repo,
+        crypto::to_hex,
         snapshot::{self, FileEntry, Snapshot},
     },
     util::{self, Res},
@@ -296,7 +297,7 @@ fn ingest_point(
         return Err("image size outside manifest bounds".into());
     }
     let mut dirty = vec![false; count as usize];
-    let mut disk = match delta {
+    let (mut disk, mut whole) = match delta {
         Some((mut base, ranges))
             if base.files[0].size == size
                 && ranges
@@ -307,15 +308,18 @@ fn ingest_point(
             for (offset, n) in ranges {
                 dirty[(offset / BLOCK) as usize..(offset + n).div_ceil(BLOCK) as usize].fill(true);
             }
-            base.files.remove(0)
+            (base.files.remove(0), None)
         }
         _ => {
             dirty.fill(true);
-            FileEntry {
-                name: "disk.raw".into(),
-                size,
-                chunks: vec![([0; 32], 0); count as usize],
-            }
+            (
+                FileEntry {
+                    name: "disk.raw".into(),
+                    size,
+                    chunks: vec![([0; 32], 0); count as usize],
+                },
+                Some(blake3::Hasher::new()),
+            )
         }
     };
     let mut writer = repo.writer();
@@ -331,6 +335,9 @@ fn ingest_point(
             let i = (group * 16 + j) as u64;
             let mut data = vec![0; block_len(i, size) as usize];
             src.read(i * BLOCK, &mut data)?;
+            if let Some(hash) = &mut whole {
+                hash.update(&data);
+            }
             bytes += data.len() as u64;
             positions.push(i as usize);
             blocks.push(data);
@@ -347,6 +354,10 @@ fn ingest_point(
         }
     }
     src.finish()?;
+    let has_whole_hash = whole.is_some();
+    if let Some(hash) = whole {
+        s.meta["blake3"][&disk.name] = json!(to_hex(hash.finalize().as_bytes()));
+    }
     s.meta["read_bytes"] = json!(bytes);
     s.meta["reused_bytes"] = json!(size - bytes);
     s.files.push(disk);
@@ -356,7 +367,18 @@ fn ingest_point(
     }
     if s.meta["consistency"] == "crash-consistent" {
         for file in &s.files {
-            repo.restore_file(file, &mut std::io::sink()).map_err(|e| {
+            let mut sink = std::io::sink();
+            let checked = if has_whole_hash {
+                crate::backup::restore_checked(repo, &s, file, &mut sink).and_then(|proof| {
+                    proof
+                        .compared
+                        .then_some(())
+                        .ok_or_else(|| "whole-image comparison was unavailable".into())
+                })
+            } else {
+                repo.restore_file(file, &mut sink).map(|_| ())
+            };
+            checked.map_err(|e| {
                 format!(
                     "Snapshot {} committed but verification failed: {e}",
                     s.name()
@@ -416,17 +438,28 @@ mod tests {
         )?;
         let first = prior(&repo, &manifest(1).name(), "rbd-test", "rbd")?;
         assert!(prior(&repo, &first.name(), "rbd-other", "rbd").is_err());
+        assert!(crate::backup::check_restore(&repo, &first.name())?[0].compared);
+        let mut legacy = Snapshot {
+            run: util::stamp(0),
+            time: util::rfc3339(0),
+            ..first.clone()
+        };
+        legacy.meta.as_object_mut().unwrap().remove("blake3");
+        repo.writer().commit(&legacy)?;
+        assert!(!crate::backup::check_restore(&repo, &legacy.name())?[0].compared);
         data[BLOCK as usize..].fill(0);
         ingest(
             &mut repo,
             manifest(2),
             Memory(data.clone(), true),
             size,
-            Some((first.clone(), vec![(BLOCK, BLOCK + 31)])),
+            Some((legacy.clone(), vec![(BLOCK, BLOCK + 31)])),
         )?;
         repo.delete_snapshot(&first.name())?;
+        repo.delete_snapshot(&legacy.name())?;
         let second = prior(&repo, &manifest(2).name(), "rbd-test", "rbd")?;
         assert_eq!(second.meta["reused_bytes"], BLOCK);
+        assert!(!crate::backup::check_restore(&repo, &second.name())?[0].compared);
         let mut restored = vec![];
         repo.restore_file(&second.files[0], &mut restored)?;
         assert_eq!(restored, data);
@@ -440,6 +473,7 @@ mod tests {
         )?;
         let third = prior(&repo, &manifest(3).name(), "rbd-test", "rbd")?;
         assert_eq!(third.meta["read_bytes"], size);
+        assert!(crate::backup::check_restore(&repo, &third.name())?[0].compared);
         assert!(
             ingest(
                 &mut repo,

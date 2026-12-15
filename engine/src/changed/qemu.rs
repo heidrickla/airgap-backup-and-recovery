@@ -425,4 +425,133 @@ mod tests {
         fs::write(&path, []).unwrap();
         assert!(full.finish().is_err());
     }
+
+    #[test]
+    #[ignore = "requires qemu-img, qemu-io and qemu-nbd"]
+    fn full_image_proof_covers_guest_holes_discard_and_short_last_block() -> Res<()> {
+        use crate::changed::{Source, disk_manifest, ingest_point};
+        use crate::{backup::check_restore, store::Repo, vadp::BLOCK};
+
+        struct OnePass(Image, u64);
+        impl Source for OnePass {
+            fn read(&mut self, offset: u64, bytes: &mut [u8]) -> Res<()> {
+                assert_eq!(offset, self.1);
+                self.0.read(offset, bytes)?;
+                self.1 += bytes.len() as u64;
+                Ok(())
+            }
+
+            fn finish(self) -> Res<()> {
+                assert_eq!(self.1, self.0.size);
+                self.0.finish()
+            }
+        }
+
+        let dir = TempDir::new("qcow2-proof");
+        let path = dir.join("disk.qcow2");
+        let size = 5 * BLOCK + 512;
+        assert!(qemu(
+            "qemu-img",
+            &["create", "-f", "qcow2", "-o", &format!("size={size}")],
+            &path,
+        ));
+        assert!(qemu(
+            "qemu-io",
+            &[
+                "-f",
+                "qcow2",
+                "-d",
+                "unmap",
+                "-c",
+                "write -P 17 64k 64k",
+                "-c",
+                "write -P 88 2M 64k",
+                "-c",
+                "discard 2M 64k",
+                "-c",
+                "write -P 33 5M 512",
+            ],
+            &path,
+        ));
+        let expected_path = dir.join("expected.raw");
+        assert!(
+            Command::new("qemu-img")
+                .args(["convert", "-f", "qcow2", "-O", "raw"])
+                .arg(&path)
+                .arg(&expected_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut expected = fs::read(&expected_path).unwrap();
+        assert_eq!(expected.len() as u64, size);
+        assert!(expected[..64 << 10].iter().all(|&b| b == 0));
+        assert!(expected[64 << 10..128 << 10].iter().all(|&b| b == 17));
+        assert!(expected[128 << 10..5 << 20].iter().all(|&b| b == 0));
+        assert!(expected[5 << 20..].iter().all(|&b| b == 33));
+
+        let root = dir.join("repo");
+        Repo::init(&root, &[62; 32], 1 << 20, 8 << 20)?;
+        let mut repo = Repo::open(&root, &[62; 32])?;
+        let snapshot = disk_manifest(&repo, "qemu-proof".into(), "qemu")?;
+        let name = snapshot.name();
+        let image = Image::open(&path, None)?;
+        let receipt = ingest_point(&mut repo, snapshot, OnePass(image, 0), size, None)?;
+        assert_eq!(receipt["snapshot"], name);
+        assert_eq!(receipt["read_bytes"], size);
+        assert_eq!(receipt["reused_bytes"], 0);
+
+        let snapshot = repo.load_snapshot(&name)?;
+        let file = snapshot.file("disk.raw").unwrap();
+        let mut restored = Vec::new();
+        repo.restore_file(file, &mut restored)?;
+        assert_eq!(restored, expected);
+        assert_eq!(
+            snapshot.meta["blake3"]["disk.raw"],
+            blake3::hash(&expected).to_hex().as_str()
+        );
+        let report = check_restore(&repo, &name)?;
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].bytes, size);
+        assert!(report[0].compared);
+
+        let bitmap = receipt["next_bitmap"].as_str().unwrap();
+        assert!(
+            Command::new("qemu-img")
+                .args(["bitmap", "--add", "-f", "qcow2"])
+                .arg(&path)
+                .arg(bitmap)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(qemu(
+            "qemu-io",
+            &["-f", "qcow2", "-c", "write -P 78 1M 64k"],
+            &path,
+        ));
+        expected[BLOCK as usize..(BLOCK + (64 << 10)) as usize].fill(78);
+        let mut image = Image::open(&path, Some(bitmap))?;
+        let ranges = std::mem::take(&mut image.ranges);
+        assert_eq!(ranges, [(BLOCK, 64 << 10)]);
+        let t = crate::util::unix_now() + 1;
+        let delta = crate::store::snapshot::Snapshot {
+            vm: snapshot.vm.clone(),
+            run: crate::util::stamp(t),
+            time: crate::util::rfc3339(t),
+            meta: json!({"source_kind":"qemu"}),
+            files: vec![],
+        };
+        let delta_name = delta.name();
+        let receipt = ingest_point(&mut repo, delta, image, size, Some((snapshot, ranges)))?;
+        assert_eq!(receipt["read_bytes"], BLOCK);
+        assert_eq!(receipt["reused_bytes"], size - BLOCK);
+        let delta = repo.load_snapshot(&delta_name)?;
+        assert!(delta.meta.get("blake3").is_none());
+        restored.clear();
+        repo.restore_file(delta.file("disk.raw").unwrap(), &mut restored)?;
+        assert_eq!(restored, expected);
+        assert!(!check_restore(&repo, &delta_name)?[0].compared);
+        Ok(())
+    }
 }
