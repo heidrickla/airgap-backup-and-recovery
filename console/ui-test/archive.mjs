@@ -77,13 +77,27 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
         const panel=$("ar-scratch"), row=panel.querySelector(".ar-scratch-repository");
         await load();
         const model=ArchiveView.data;
-        return {open:panel.open && row.open,focused:document.activeElement===row.querySelector("summary"),
+        const flags={open:panel.open && row.open,focused:document.activeElement===row.querySelector("summary"),
           text:panel.innerText,writeControls:panel.querySelectorAll("button,a,[data-pt]").length,
+          runList:!!panel.querySelector("ul.ar-scratch-runs[role=list]"),
           overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,
           mixed:model.rows.some(r=>r.name?.includes("f2dfe2a003ace591")) ||
             model.storage.some(b=>b.shared.some(g=>g.name?.includes("f2dfe2a003ace591")))};
+        const archive=D.b2meta.buckets[1].usage.value.archive;
+        const scratch=archive.scratch;
+        try {
+          delete archive.scratch;
+          renderArchive(D);
+          const search=$("ar-search"), target=search.getBoundingClientRect();
+          flags.recoveredFocus=panel.hidden && document.activeElement===search &&
+            target.top>=0 && target.bottom<=window.innerHeight;
+        } finally {
+          archive.scratch=scratch;
+          renderArchive(D);
+        }
+        return flags;
       });
-      expect(r.open && r.focused && r.overflow<=0 && !r.mixed && r.writeControls===0 &&
+      expect(r.open && r.focused && r.runList && r.recoveredFocus && r.overflow<=0 && !r.mixed && r.writeControls===0 &&
         ["2 repositories","3 packs","Benchmark trial","Lock test","repository.json","1 with active retention","2 retention unknown",
           "1 with legal hold","1 hold unknown","Partial run metadata","repository-wide","Reclaimable"].every(x=>r.text.includes(x)),
         JSON.stringify(r));

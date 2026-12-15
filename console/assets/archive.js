@@ -266,7 +266,7 @@ function arScratchDetails(bucket, repo) {
     </dl>${runs?`<p>${repo.runs_seen>repo.runs.length ?
       "Showing "+n0(repo.runs.length)+" of "+n0(repo.runs_seen)+" listed backup runs" :
       n0(repo.runs.length)+" listed backup "+(repo.runs.length===1?"run":"runs")}</p>
-      <ul class="ar-scratch-runs">${runs}</ul>`:"<p>No backup run metadata in this listing.</p>"}`;
+      <ul class="ar-scratch-runs" role="list">${runs}</ul>`:"<p>No backup run metadata in this listing.</p>"}`;
 }
 
 function arScratch(m) {
@@ -274,7 +274,7 @@ function arScratch(m) {
   if (!m.scratch.length) {
     const focused=panel.contains(document.activeElement);
     panel.hidden=true;
-    if (focused) $("ar-search").focus({preventScroll:true});
+    if (focused) $("ar-search").focus();
     return;
   }
   panel.hidden=false;
@@ -309,7 +309,8 @@ function arScratch(m) {
   ArchiveView.scratchSignature=signature;
   if (focused) {
     const row=[...list.querySelectorAll("details")].find(e=>e.dataset.arScratchRepo===focused);
-    (row?.querySelector("summary") || summary).focus({preventScroll:true});
+    if (row) row.querySelector("summary").focus({preventScroll:true});
+    else summary.focus();
   }
 }
 
