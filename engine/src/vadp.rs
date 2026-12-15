@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::exec::{self, FINAL, LOCAL, Spec, UNAVAILABLE, UNKNOWN};
-use crate::govc::{Capture, Govc, Hardware, Quiesce, SourceState, VmPlace, disks};
+use crate::govc::{BackupSource, Capture, Govc, Hardware, Quiesce, SourceState, VmPlace, disks};
 use crate::hash::{HashBackend, Id};
 use crate::journal::{self, Resource};
 use crate::paths::{CLONE_PREFIX, CREDS_ENV};
@@ -936,12 +936,14 @@ pub struct Ctx<'a> {
 pub fn backup_vm(
     g: &Govc,
     w: &mut Writer<'_>,
-    vm: &str,
+    source: &BackupSource<'_>,
     run: &str,
     prev: Option<&Snapshot>,
     cx: &mut Ctx<'_>,
 ) -> Res<VadpOut> {
-    let info = g.vm_info(vm)?.ok_or_else(|| format!("VM {vm} not found"))?;
+    let vm = source.name;
+    let target = source.selector.as_str();
+    let info = source.info(g)?;
     let moref = info["self"]["value"]
         .as_str()
         .ok_or("vm.info has no moref")?
@@ -951,28 +953,36 @@ pub fn backup_vm(
     let clone = format!("{CLONE_PREFIX}{vm}");
     let snap = format!("{SNAP_PREFIX}{run}");
     let snap_res = Resource::Snapshot {
-        vm: vm.to_string(),
+        vm: target.to_string(),
         name: snap.clone(),
     };
     let clone_res = Resource::Vm {
         name: clone.clone(),
     };
     let prev = base_unless_fix_snapshot(vm, prev, &info);
-    remove_own_snapshots(g, vm, &info)?;
+    remove_own_snapshots(g, target, &info)?;
     g.destroy_if_present(&clone)?;
     let vc = Vc::login()?;
     let r = (|| {
         crate::backup::step("vadp: CBT check");
-        let cbt_changes = ensure_cbt(g, &vc, vm, &moref, &info)?;
-        let devls = g.run(&["device.ls", "-vm", vm], "device.ls")?;
-        let info = g.vm_info(vm)?.ok_or("VM vanished")?;
+        let cbt_changes = ensure_cbt(g, &vc, target, &moref, &info)?;
+        let devls = g.run(&["device.ls", "-vm", target], "device.ls")?;
+        let info = source.info(g)?;
         let hw = Hardware::of(&info, &devls);
         let before = SourceState::of(&info);
         crate::backup::step("vadp: snapshot");
         journal::acquire(snap_res.clone())?;
+        let mut captured_at = unix_now();
         let quiesce = if before.can_quiesce() {
             match g.run(
-                &["snapshot.create", "-vm", vm, "-m=false", "-q=true", &snap],
+                &[
+                    "snapshot.create",
+                    "-vm",
+                    target,
+                    "-m=false",
+                    "-q=true",
+                    &snap,
+                ],
                 "snapshot",
             ) {
                 Ok(_) => Quiesce::Unconfirmed,
@@ -989,13 +999,21 @@ pub fn backup_vm(
             Quiesce::NotRequested
         };
         if !matches!(quiesce, Quiesce::Unconfirmed) {
+            captured_at = unix_now();
             g.run(
-                &["snapshot.create", "-vm", vm, "-m=false", "-q=false", &snap],
+                &[
+                    "snapshot.create",
+                    "-vm",
+                    target,
+                    "-m=false",
+                    "-q=false",
+                    &snap,
+                ],
                 "snapshot",
             )?;
         }
         let r = (|| {
-            let now = g.vm_info(vm)?.ok_or("VM vanished")?;
+            let now = source.info(g)?;
             let s = snapshots(&now)
                 .into_iter()
                 .find(|s| s.name == snap)
@@ -1006,12 +1024,25 @@ pub fn backup_vm(
                 quiesce: quiesce.with_confirmation(s.quiesced),
             };
             let vmx_path = now["config"]["files"]["vmPathName"].as_str().unwrap_or("");
-            let mut out =
-                with_snapshot(g, &vc, w, vm, vmx_path, &moref, &s, &place, &hw, prev, cx)?;
+            let mut out = with_snapshot(
+                g,
+                &vc,
+                w,
+                source,
+                captured_at,
+                vmx_path,
+                &moref,
+                &s,
+                &place,
+                &hw,
+                prev,
+                cx,
+            )?;
             capture.write_meta(&mut out.meta);
+            out.meta["captured_at"] = json!(captured_at);
             Ok(out)
         })();
-        let cleanup = finish(g, vm, &snap, &clone);
+        let cleanup = finish(g, target, &snap, &clone);
         let mut out = match (r, cleanup) {
             (Ok(mut out), Err(c)) => {
                 // The read is good; only the cleanup failed. The snapshot stays journaled.
@@ -1036,8 +1067,8 @@ pub fn backup_vm(
     // Whatever failed above, one more try at leaving nothing of ours on the source VM; what is
     // still there is a cleanup error and stays in the journal for reconcile.
     if journal::is_held(&snap_res) || journal::current_job().is_none() {
-        let left = g.vm_info(vm).and_then(|i| match i {
-            Some(i) => remove_own_snapshots(g, vm, &i).map(|_| ()),
+        let left = g.vm_info(target).and_then(|i| match i {
+            Some(i) => remove_own_snapshots(g, target, &i).map(|_| ()),
             None => Ok(()),
         });
         match left {
@@ -1152,7 +1183,8 @@ fn with_snapshot(
     g: &Govc,
     vc: &Vc,
     w: &mut Writer<'_>,
-    vm: &str,
+    source: &BackupSource<'_>,
+    captured_at: u64,
     vmx_path: &str,
     moref: &str,
     s: &VmSnap,
@@ -1161,6 +1193,8 @@ fn with_snapshot(
     prev: Option<&Snapshot>,
     cx: &mut Ctx<'_>,
 ) -> Res<VadpOut> {
+    let vm = source.name;
+    let target = source.selector.as_str();
     let snap = s.name.as_str();
     let sdisks = snapshot_disks(g, &s.moref)?;
     let mut plans = Vec::new();
@@ -1249,7 +1283,7 @@ fn with_snapshot(
     if read.is_none() && matches!(cx.via, ReadVia::Auto | ReadVia::Http) {
         let clone = format!("{CLONE_PREFIX}{vm}");
         let t = Instant::now();
-        let r = clone_snapshot(g, vm, &s.moref, place, &clone).and_then(|cdisks| {
+        let r = clone_snapshot(g, target, &s.moref, place, &clone).and_then(|cdisks| {
             clone_secs = Some(t.elapsed().as_secs_f64());
             read_http(vc, w, vm, place, &plans, &cdisks, &prev_of, cx)
         });
@@ -1307,7 +1341,7 @@ fn with_snapshot(
         .to_string();
     // The disks are read; from here a failure is not a transport's, so no clone would help.
     let fin = |e: String| exec::tag(FINAL, e);
-    let small = small_files(g, vm, &vmx_dir, vm, place, hw).map_err(fin)?;
+    let small = small_files(g, source, captured_at, &vmx_dir, place, hw).map_err(fin)?;
     for (n, data) in &small {
         out_files.push(
             w.ingest(n, &data[..], &crate::hash::Cpu, cx.st)
@@ -1319,7 +1353,7 @@ fn with_snapshot(
         // The proof run: each disk of the same snapshot read whole through a clone, for
         // check-restore to compare against the image assembled from CBT blocks.
         let clone = format!("{CLONE_PREFIX}{vm}");
-        let r = clone_snapshot(g, vm, &s.moref, place, &clone).and_then(|cdisks| {
+        let r = clone_snapshot(g, target, &s.moref, place, &clone).and_then(|cdisks| {
             for (d, cd) in hw.disks.iter().zip(&cdisks) {
                 let (h, n) = hash_whole(g, place, &cd.flat_path())?;
                 if n != d.capacity {
@@ -1611,21 +1645,23 @@ fn read_nbdssl(
 }
 
 /// The hardware manifest and the VM's .vmx and .nvram from `<dir>/<stem>.vmx`.
-pub fn small_files(
+fn small_files(
     g: &Govc,
-    vm: &str,
+    source: &BackupSource<'_>,
+    captured_at: u64,
     dir: &str,
-    stem: &str,
     place: &VmPlace,
     hw: &Hardware,
 ) -> Res<Vec<(String, Vec<u8>)>> {
+    let vm = source.name;
     let manifest = serde_json::to_vec_pretty(&json!({
-        "schema": 1, "vm": vm, "taken": rfc3339(unix_now()),
+        "schema": 1, "vm": vm, "taken": rfc3339(captured_at),
         "source_datastore": place.datastore, "source_host": place.host_path, "hardware": hw,
+        "vmware_identity": source.identity,
     }))
     .map_err(|e| e.to_string())?;
     let mut out = vec![("manifest.json".to_string(), manifest)];
-    for (ext, b) in vm_files(g, vm, &place.datastore, dir, stem, &hw.firmware)? {
+    for (ext, b) in vm_files(g, vm, &place.datastore, dir, vm, &hw.firmware)? {
         out.push((format!("{vm}.{ext}"), b));
     }
     Ok(out)

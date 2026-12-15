@@ -791,8 +791,16 @@ pub async fn status(headers: HeaderMap) -> Response {
     }
     let g = gather().await;
     let mut doc = status_doc(&g);
-    let (_, jobs, storage) = super::protection::views(g.network).await;
+    let (inventory, jobs, storage) = super::protection::views(g.network).await;
     doc["protection"] = super::protection::summary(&jobs, &storage);
+    let coverage = crate::jobs::coverage::view(&inventory, &jobs, Some(&g.inv), g.t);
+    doc["protection"]["workload_coverage"] = json!({
+        "counts":coverage["counts"],
+        "repository_available":coverage["repository_available"],
+        "sources_available":coverage["source_error"].is_null(),
+        "jobs_available":coverage["jobs_error"].is_null(),
+        "roles_available":coverage["roles_error"].is_null(),
+    });
     Json(doc).into_response()
 }
 
@@ -853,6 +861,8 @@ pub async fn build_overview(who: &str) -> serde_json::Value {
     doc["maintenance"] = crate::maintenance::menu(&g.inv);
     doc["media"] = crate::media::menu(&g.inv);
     let (infrastructure, protection, destinations) = super::protection::views(g.network).await;
+    doc["workload_protection"] =
+        crate::jobs::coverage::view(&infrastructure, &protection, Some(&g.inv), g.t);
     doc["infrastructure"] = infrastructure;
     doc["protection"] = protection;
     doc["destinations"] = destinations;

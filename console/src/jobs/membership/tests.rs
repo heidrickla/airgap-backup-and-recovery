@@ -85,6 +85,7 @@ fn reviewed_rules_are_bounded_and_cannot_be_reused_with_other_members() {
         name: "Daily".into(),
         window_minutes: 60,
         options: Default::default(),
+        coverage: Default::default(),
         members: vec![],
         rules: vec![base],
     };
@@ -230,6 +231,7 @@ fn retries_keep_the_frozen_set_and_hold_unconfirmed_receipts_across_discovery() 
         name: "Daily".into(),
         window_minutes: 5,
         options: Default::default(),
+        coverage: Default::default(),
         members: vec![],
         rules: vec![rule(&snapshot, PRIMARY, Kind::Cluster, "Compute", false)],
     };

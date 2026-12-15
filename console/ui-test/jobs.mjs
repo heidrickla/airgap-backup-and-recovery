@@ -31,6 +31,7 @@ export function withJobs(overview) {
     return {source:source.id,object:id,name:object.name,selection:object.selection};
   };
   const options = {transport:"auto",read:"auto",verify_full:false};
+  const coverage = {max_age_hours:24,retention_days:0,automatic:false};
   const timer = (enabled = true) => ({
     installed:true,enabled,active:enabled,calendar:"Mon..Fri 01:00 UTC",
     schedule:{days:[1,2,3,4,5],time:"01:00",zone:"UTC",every_hours:0},
@@ -38,6 +39,7 @@ export function withJobs(overview) {
   });
   d.protection = {admin:true,jobs:[
     {id:"nightly",name:"Nightly workloads",kind:"managed",description:"Primary site",revision:"job-nightly-r1",window_minutes:120,
+      coverage,coverage_editable:true,
       members:[member(main,"vm-1"),member(main,"vm-2")],options,timer:timer(),running:false,
       last:{time:d.now-3600,ok:true,message:"Completed both systems."}},
     {id:"lone",name:"Single runner",kind:"managed",description:"Paused by an administrator",revision:"job-lone-r1",
@@ -48,6 +50,18 @@ export function withJobs(overview) {
       {source:"retired",object:"previous",selection:"retired-receipt",name:"Missing VM"}
     ],options,timer:timer(false),running:false,last:null}
   ]};
+  const point = d.engine.points.find(point => point.in_store && point.vm === "CertManager");
+  d.workload_protection = {
+    counts:{current:1,missing:1,not_observed:1},repository_available:true,
+    rows:[
+      {name:"CertManager",source:PRIMARY, source_label:"Main site",platform:"vcenter",status:"current",reason:"A committed point meets the recovery age objective.",
+        latest:{id:point.snapshot,kind:"engine",time:point.time,boot_check:"pass"},policy:coverage,jobs:[]},
+      {name:"Netbox",source:PRIMARY, source_label:"Main site",platform:"vcenter",status:"missing",reason:"No qualifying point matches this workload identity.",
+        domain_controller:true,policy:coverage,jobs:[{id:"nightly",name:"Nightly workloads"}]},
+      {name:"Expected controller",source:EDGE,source_label:"Edge server",platform:"esxi",status:"not_observed",reason:"The configured domain controller identity is absent from the inventory.",
+        domain_controller:true,policy:coverage,jobs:[]},
+    ]
+  };
   return JSON.stringify(d);
 }
 
@@ -94,6 +108,38 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
   const inventory = (source,id) => evaluate(`go("inventory"); ivNavigate(${JSON.stringify(source)}); document.querySelector(${JSON.stringify(`[data-row="${source}|${id}"]`)}).click()`);
 
   await evaluate('load().then(()=>go("inventory"))');
+  await check("workload coverage filters controllers and opens the assigned job before an automatic policy can be saved", async () => {
+    const n = posted.length;
+    await s("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+    try {
+      const view = await js(() => {
+        $("iv-coverage-toggle").click();
+        const latest = document.querySelector("[data-coverage-point]");
+        const original = latest.textContent;
+        $("iv-coverage-dc").click();
+        const rows = [...document.querySelectorAll(".iv-coverage-row")].map(row => row.innerText);
+        const overflow = document.documentElement.scrollWidth > innerWidth;
+        document.querySelector("[data-coverage-job]").click();
+        return {original,rows,overflow,job:$("jb-detail").innerText};
+      });
+      expect(view.original && view.rows.length === 2 && !view.overflow &&
+        view.rows.some(row => row.includes("Missing point")) && view.rows.some(row => row.includes("Identity absent")) &&
+        view.job.includes("Nightly workloads") && view.job.includes("Audit"),JSON.stringify(view));
+      expect(posted.length === n,"Browsing coverage should not submit an action");
+      await useAction("coverage");
+      await evaluate('$("jb-coverage-mode").value="automatic";$("jb-coverage-age").value="12";$("jb-coverage-retention").value="14"');
+      await submit();
+      await confirm();
+      await checkAction(n,{op:"coverage",id:"nightly",revision:"job-nightly-r1",
+        policy:{automatic:true,max_age_hours:12,retention_days:14}});
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await js(() => {
+        $("iv-coverage-dc").checked = false;
+        $("iv-coverage").open = false;
+      });
+    }
+  });
   await check("Inventory access shows binding, access evidence, and tests the active assignment before the Jobs tab opens",async () => {
     const n = posted.length;
     await inventory(PRIMARY,"vm-2");

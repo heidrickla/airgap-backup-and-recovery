@@ -99,6 +99,7 @@ fn changed_schedule_or_membership_invalidates_an_open_editor() {
         members: vec![],
         rules: vec![],
         options: Default::default(),
+        coverage: Default::default(),
     };
     let t = json!({"calendar":["*-*-* 02:00:00 UTC"],"next":"tomorrow","enabled":true});
     let rev = revision(ENGINE, &j, &t);
@@ -134,6 +135,7 @@ fn sample_job() -> Job {
     Job {
         name: "Nightly".into(),
         options: Default::default(),
+        coverage: Default::default(),
         window_minutes: 5,
         rules: vec![],
         members: (0..3)

@@ -131,3 +131,21 @@
     align-content: center;
   }
 }
+.iv-coverage { margin-block: 0 16px; }
+.iv-coverage > summary { cursor: pointer; padding: 12px 16px; }
+.iv-coverage > summary > small { margin-inline-start: 12px; color: var(--muted); }
+.iv-coverage-body { padding: 0 16px 16px; }
+.iv-coverage-body .iv-toolbar { margin: 0; align-items: center; flex-wrap: wrap; }
+.iv-coverage-body .iv-toolbar label { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
+.iv-coverage-list { list-style: none; margin: 0 0 10px; padding: 0; }
+.iv-coverage-row, .iv-coverage-head { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(0,1.55fr) minmax(0,.9fr) minmax(0,1fr); gap: 12px; padding: 10px 0; overflow-wrap: anywhere; }
+.iv-coverage-head { color: var(--muted); font-size: .8rem; margin-top: 8px; }
+.iv-coverage-row { border-top: 1px solid var(--line); align-items: start; }
+.iv-coverage-row small { display: block; color: var(--muted); margin-top: 4px; }
+.iv-coverage-jobs button { white-space: normal; text-align: left; max-width: 100%; }
+@media (max-width: 740px) {
+  .iv-coverage > summary > small { display: block; margin: 4px 0 0; }
+  .iv-coverage-row { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .iv-coverage-head { display: none; }
+  .iv-coverage-body .iv-toolbar > input, .iv-coverage-body .iv-toolbar > select { width: 100%; }
+}

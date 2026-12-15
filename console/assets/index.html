@@ -691,6 +691,28 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <div class="infra-tools"><button class="g" id="iv-native" hidden>Native recovery points</button><button class="g" id="iv-replication">Replication</button><button class="g" id="iv-export">Export JSON</button><button class="g" id="iv-storage">Add storage</button><button class="ir-primary" id="iv-add">Add server</button></div>
   </div>
   <p id="iv-notice" role="status" hidden></p>
+  <details class="ir-panel iv-coverage" id="iv-coverage" hidden>
+    <summary id="iv-coverage-toggle"><span>Workload protection</span><small id="iv-coverage-count"></small></summary>
+    <div class="iv-coverage-body">
+      <p id="iv-coverage-note" role="status"></p>
+      <div class="iv-toolbar">
+        <input id="iv-coverage-search" type="search" aria-label="Search workload protection" placeholder="Search workload or source">
+        <select id="iv-coverage-status" aria-label="Coverage state">
+          <option value="all">All states</option><option value="attention">Needs attention</option>
+          <option value="current">Within objective</option><option value="overdue">Overdue</option>
+          <option value="missing">Missing point</option><option value="unknown">Evidence unavailable</option>
+          <option value="not_observed">Identity absent</option>
+        </select>
+        <label><input id="iv-coverage-dc" type="checkbox"> Domain controllers</label>
+      </div>
+      <div id="iv-coverage-rows"></div>
+      <nav class="infra-tools" id="iv-coverage-pages" aria-label="Coverage pages" hidden>
+        <button type="button" class="g" data-coverage-page="-1">Previous</button>
+        <small id="iv-coverage-page"></small>
+        <button type="button" class="g" data-coverage-page="1">Next</button>
+      </nav>
+    </div>
+  </details>
   <div class="iv-shell">
     <nav class="ir-panel iv-left" aria-label="Inventory sources">
       <label class="ir-cap" for="iv-scope-select">Sources</label><div id="iv-tree"></div><select id="iv-scope-select"></select>

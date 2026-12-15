@@ -53,6 +53,8 @@ mod testdir;
 mod updates;
 mod util;
 mod vadp;
+#[path = "../../shared/vmware_identity.rs"]
+mod vmware_identity;
 mod winreg;
 mod workstation;
 

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::exec::{self, Spec};
 use crate::paths::{CREDS_ENV, OWN_PREFIX};
 use crate::util::{Res, log, read_env_file};
+use crate::vmware_identity::VmwareIdentity;
 
 /// How long a govc call may run and whether it may be repeated, from its verb. Reads are retried
 /// over about two minutes; a change is tried once (again only if it never reached vCenter), with
@@ -123,12 +124,55 @@ impl Govc {
 
     /// `vm.info -json` of one VM, `None` when vCenter has no VM by that name.
     pub fn vm_info(&self, name: &str) -> Res<Option<Value>> {
+        Ok(self.vm_info_rows(name)?.into_iter().next())
+    }
+
+    fn vm_info_rows(&self, name: &str) -> Res<Vec<Value>> {
         let s = self.run(&["vm.info", "-json", name], &format!("vm.info {name}"))?;
-        let v: Value = serde_json::from_str(&s).map_err(|e| format!("vm.info {name}: {e}"))?;
-        Ok(v["virtualMachines"]
-            .as_array()
-            .and_then(|a| a.first())
-            .cloned())
+        let mut v: Value = serde_json::from_str(&s).map_err(|e| format!("vm.info {name}: {e}"))?;
+        Ok(match v["virtualMachines"].take() {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        })
+    }
+
+    fn backup_info(&self, name: &str) -> Res<Value> {
+        let mut rows = self.vm_info_rows(name)?;
+        match rows.len() {
+            0 => Err(format!("VM {name} not found")),
+            1 => Ok(rows.pop().expect("one VM")),
+            _ => Err(format!("vm.info {name}: more than one VM matched")),
+        }
+    }
+
+    pub(crate) fn vcenter_instance(&self) -> Res<Option<String>> {
+        let doc = self.json(&["about", "-json"], "vCenter identity")?;
+        Ok(doc["about"]["instanceUuid"]
+            .as_str()
+            .filter(|_| doc["about"]["apiType"] == "VirtualCenter")
+            .map(str::to_owned))
+    }
+
+    pub(crate) fn backup_source<'a>(
+        &self,
+        name: &'a str,
+        instance: Option<&str>,
+        expected: Option<&VmwareIdentity>,
+    ) -> Res<BackupSource<'a>> {
+        let info = self.backup_info(name)?;
+        let identity = instance.and_then(|instance| vmware_identity(instance, &info));
+        if expected.is_some() && expected != identity.as_ref() {
+            return Err("The VM identity changed after inventory selection".into());
+        }
+        let selector = identity.as_ref().map_or_else(
+            || name.into(),
+            |identity| format!("VirtualMachine:{}", identity.object),
+        );
+        Ok(BackupSource {
+            name,
+            selector,
+            identity,
+        })
     }
 
     pub fn host_path_of_ref(&self, host_ref: &str) -> Res<String> {
@@ -147,6 +191,7 @@ impl Govc {
         let place = VmPlace::of(&info)?;
         let host = self.host_path_of_ref(&place.host_ref)?;
         let before = SourceState::of(&info);
+        let captured_at = crate::util::unix_now();
         self.run(
             &[
                 "vm.clone",
@@ -169,6 +214,7 @@ impl Govc {
             }
         };
         Ok(ClonedVm {
+            captured_at,
             place: VmPlace {
                 host_path: host,
                 ..place
@@ -217,6 +263,35 @@ impl Govc {
     }
 }
 
+pub(crate) struct BackupSource<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) selector: String,
+    pub(crate) identity: Option<VmwareIdentity>,
+}
+
+impl BackupSource<'_> {
+    pub(crate) fn info(&self, g: &Govc) -> Res<Value> {
+        let info = g.backup_info(&self.selector)?;
+        if let Some(expected) = &self.identity
+            && vmware_identity(&expected.instance, &info).as_ref() != Some(expected)
+        {
+            return Err("The source VM identity changed during capture".into());
+        }
+        Ok(info)
+    }
+}
+
+fn vmware_identity(instance: &str, info: &Value) -> Option<VmwareIdentity> {
+    if info["self"]["type"] != "VirtualMachine" || info["config"]["template"] == true {
+        return None;
+    }
+    VmwareIdentity::new(
+        instance,
+        info["self"]["value"].as_str()?,
+        info["config"]["uuid"].as_str()?,
+    )
+}
+
 /// Engine-created VMs carry the `zz-` prefix; destructive calls refuse anything else.
 pub fn require_own(name: &str) -> Res<()> {
     if name.starts_with(OWN_PREFIX) && name.len() > OWN_PREFIX.len() {
@@ -229,6 +304,7 @@ pub fn require_own(name: &str) -> Res<()> {
 }
 
 pub struct ClonedVm {
+    pub captured_at: u64,
     pub place: VmPlace,
     pub capture: Capture,
 }
@@ -686,6 +762,54 @@ mod tests {
             assert_eq!(meta["source_power_before"], before["runtime"]["powerState"]);
             assert_eq!(meta["source_power_after"], after["runtime"]["powerState"]);
         }
+    }
+
+    #[test]
+    fn backup_source_uses_a_managed_reference_and_rejects_a_replacement() {
+        let dir = crate::testdir::TempDir::new("backup-source");
+        let bin = dir.join("govc");
+        crate::testdir::stub(
+            &bin,
+            r#"#!/bin/sh
+case "$1:$2:$3" in
+    about:-json:) printf '{"about":{"apiType":"VirtualCenter","instanceUuid":"aaaaaaaa-0000-4000-8000-aaaaaaaaaaaa"}}\n' ;;
+    vm.info:-json:source) cat "$CAPTURE_DIR/initial" ;;
+    vm.info:-json:VirtualMachine:vm-7) cat "$CAPTURE_DIR/current" ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
+        let instance = "aaaaaaaa-0000-4000-8000-aaaaaaaaaaaa";
+        let bios = "bbbbbbbb-0000-4000-8000-bbbbbbbbbbbb";
+        let mut row = json!({"self":{"type":"VirtualMachine","value":"vm-7"},
+            "config":{"uuid":bios.to_ascii_uppercase(),"template":false}});
+        let write = |file, rows| {
+            std::fs::write(dir.join(file), json!({"virtualMachines":rows}).to_string()).unwrap();
+        };
+        write("initial", vec![row.clone()]);
+        write("current", vec![row.clone()]);
+        let env = BTreeMap::from([("CAPTURE_DIR".into(), dir.display().to_string())]);
+        let g = Govc::fake(&bin.to_string_lossy(), env);
+        let actual_endpoint = g.vcenter_instance().unwrap();
+        assert_eq!(actual_endpoint.as_deref(), Some(instance));
+        let wanted = VmwareIdentity::new(instance, "vm-7", bios).unwrap();
+        let source = g
+            .backup_source("source", actual_endpoint.as_deref(), Some(&wanted))
+            .unwrap();
+        assert_eq!(source.selector, "VirtualMachine:vm-7");
+        assert_eq!(source.identity, Some(wanted));
+        assert_eq!(source.info(&g).unwrap()["self"]["value"], "vm-7");
+
+        row["config"]["uuid"] = json!("cccccccc-0000-4000-8000-cccccccccccc");
+        write("current", vec![row.clone()]);
+        assert!(source.info(&g).unwrap_err().contains("identity changed"));
+        write("initial", vec![row.clone(), row]);
+        assert!(
+            g.backup_source("source", Some(instance), None)
+                .err()
+                .unwrap()
+                .contains("more than one VM")
+        );
     }
 
     #[test]

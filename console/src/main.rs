@@ -52,6 +52,8 @@ mod testdir;
 mod timefmt;
 mod timers;
 mod validate;
+#[path = "../../shared/vmware_identity.rs"]
+mod vmware_identity;
 mod workstation_ops;
 
 use std::process::ExitCode;

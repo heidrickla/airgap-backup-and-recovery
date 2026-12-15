@@ -140,8 +140,11 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
   const unknown="20261115-010000_Netbox";
   const fixture=()=>evaluate(`(()=>{
     const vm="Netbox";
+    const source=D.infrastructure.sources.find(source=>source.primary);
+    const object=source.objects.find(object=>object.engine_vm===vm);
+    const identity={instance:source.instance,object:object.id,identity:object.identity};
     const pt=(snapshot,time,rollup,extra={})=>({
-      vm,run:snapshot.split("_")[0],snapshot,time,in_store:true,disks:["disk0"],rollup,...extra
+      vm,run:snapshot.split("_")[0],snapshot,time,in_store:true,disks:["disk0"],rollup,vmware_identity:identity,...extra
     });
     const utc=iso=>Date.parse(iso)/1000;
     D=structuredClone(D);

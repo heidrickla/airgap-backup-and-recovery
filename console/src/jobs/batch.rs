@@ -165,6 +165,8 @@ pub(super) struct Batch {
     pub started: i64,
     pub until: i64,
     pub scheduled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coverage: bool,
     pub results: Vec<Entry>,
     pub issue: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +228,7 @@ impl Batch {
             started,
             until: started + i64::from(job.window_minutes) * 60,
             scheduled,
+            coverage: false,
             results,
             issue: None,
             pending_membership: None,

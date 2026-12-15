@@ -290,6 +290,8 @@ pub struct PointView {
     pub vm: String,
     pub snapshot: String,
     pub run: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vmware_identity: Option<crate::vmware_identity::VmwareIdentity>,
     pub time: Option<i64>,
     pub in_store: bool,
     /// The VM's disks, the size a read is measured against.
@@ -1217,6 +1219,8 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
             vm: vm.to_string(),
             snapshot: name.clone(),
             run: run.to_string(),
+            vmware_identity: brow
+                .and_then(|r| serde_json::from_value(r["vmware_identity"].clone()).ok()),
             time: brow
                 .and_then(|r| time(r, "time"))
                 .or_else(|| rrow.and_then(|(l, _)| time(l, "finished")))
@@ -1505,6 +1509,13 @@ fn boot_row(c: &Value) -> BootRow {
 
 /// The newest evidence belongs to an exact VM and run. A manual check can
 /// update a point badge without replacing the scheduled VM health result.
+pub(crate) fn coverage_checks(files: &Files) -> BTreeMap<String, String> {
+    point_checks(files, &bootchecks(files.get("bootchecks.json")))
+        .into_iter()
+        .map(|(snapshot, check)| (snapshot, check.result))
+        .collect()
+}
+
 fn point_checks(files: &Files, boot: &BootView) -> BTreeMap<String, BootRow> {
     let mut checked = BTreeMap::<String, BootRow>::new();
     let history = ["bootchecks.json", "point-checks.json"]

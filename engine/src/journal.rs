@@ -156,7 +156,11 @@ impl Resource {
 pub fn allowed(r: &Resource) -> Res<()> {
     let ok = match r {
         Resource::Snapshot { vm, name } => {
-            crate::paths::valid_vm_name(vm) && name.starts_with(crate::vadp::SNAP_PREFIX)
+            let target = crate::paths::valid_vm_name(vm)
+                || vm
+                    .strip_prefix("VirtualMachine:")
+                    .is_some_and(crate::vmware_identity::vmware_object);
+            target && name.starts_with(crate::vadp::SNAP_PREFIX)
         }
         Resource::Vm { name } => crate::govc::require_own(name).is_ok(),
         Resource::ProxyDisk { proxy, .. } | Resource::ProxyOn { proxy } => {

@@ -145,10 +145,12 @@ function jbJobDetail(job, admin, systems) {
       ${timer.error ? `<p class="jb-warning">${esc(timer.error)}</p>` : ""}
     </section>
     ${jobRulesDetail(job)}
+    ${jobCoverageSection(job, admin)}
     ${job.kind === "service" ? "" : `<section class="jb-section"><h3>Systems <small>${job.membership_error ? "Unknown" : members.length}</small></h3>
       ${members.length ? `<ul class="jb-members">${members.join("")}</ul>` : `<p>${job.membership_error ? "Current membership is unavailable." : "No systems match this job."}</p>`}
     </section>`}
     <section class="jb-section"><h3>Latest result</h3>
+      ${job.last?.coverage ? "<p>Automatic coverage run</p>" : ""}
       ${jobLatest(job)}
       ${earlier.length ? `<details><summary>Systems outside current membership (${earlier.length})</summary><ul class="jb-members">${earlier.map(r => renderedMember(r.member,r)).join("")}</ul></details>` : ""}
       ${admin && job.retry?.members?.length && !job.running ? jobAction("retry","Retry unsuccessful systems") : ""}
@@ -274,6 +276,7 @@ function jobClick(op) {
   if (!job) return;
   if (op === "edit" || op === "clone") return jobEdit(job,{clone:op === "clone"});
   if (op === "retry") return jobRetry(job);
+  if (op === "coverage") return jobCoverageEdit(job);
   const task = {op,id:job.id,revision:job.revision};
   if (op === "run") return jobSubmit(task,"Run backup job",`Start ${job.name} now.${job.rules?.length ? " Airgap will refresh inventory before applying the membership rules." : ""}`,"Run now");
   if (op === "toggle") {
@@ -286,6 +289,42 @@ function jobClick(op) {
     task.confirm = job.id;
     return jobSubmit(task,"Remove backup job",`Remove the schedule for ${job.name}? Existing backups are retained.`,"Remove",job.name);
   }
+}
+
+function jobCoverageSection(job, admin) {
+  if (!job.coverage || !["managed","engine"].includes(job.kind)) return "";
+  const policy = job.coverage;
+  const automation = policy.automatic ? job.timer?.active && job.timer.enabled ? "Automatic" : "Automatic paused" : "Audit";
+  return `<section class="jb-section"><h3>Workload protection</h3>
+    <dl class="jb-facts"><dt>Mode</dt><dd>${esc(automation)}</dd>
+      <dt>Maximum point age</dt><dd>${esc(policy.max_age_hours)} hours</dd>
+      <dt>Minimum history</dt><dd>${policy.retention_days ? esc(policy.retention_days) + " days" : "Off"}</dd></dl>
+    ${admin && job.coverage_editable ? jobAction("coverage","Edit coverage policy") : ""}
+  </section>`;
+}
+
+function jobCoverageEdit(job) {
+  const policy = job.coverage;
+  const permitted = job.timer?.active && job.timer.enabled;
+  const fields = `<p>${esc(job.name)} uses its saved systems and membership rules.</p>
+    ${irField("jb-coverage-mode","Mode", [["audit","Audit"],["automatic","Automatic"]])}
+    <label>Maximum recovery point age in hours<input type="number" id="jb-coverage-age" min="1" max="8760" required value="${esc(policy.max_age_hours)}"></label>
+    <label>Minimum history in days (0 to disable)<input type="number" id="jb-coverage-retention" min="0" max="3650" required value="${esc(policy.retention_days)}"></label>
+    <p>${permitted ? "Automatic runs use this job to back up matching workloads with missing or overdue points." : "Enable the schedule to select Automatic."}</p>`;
+  irDialog("Workload protection", fields, "Review policy", () => {
+    const task = {op:"coverage", id:job.id, revision:job.revision, policy:{
+      automatic:$("jb-coverage-mode").value === "automatic",
+      max_age_hours:$("jb-coverage-age").valueAsNumber,
+      retention_days:$("jb-coverage-retention").valueAsNumber,
+    }};
+    jobConfirmCurrent(task);
+    const mode = task.policy.automatic ? "Automatic" : "Audit";
+    return () => jobSubmit(task,"Save coverage policy",
+      `Set ${job.name} to ${mode} with a maximum point age of ${task.policy.max_age_hours} hours and ${task.policy.retention_days} days of minimum history?`,
+      "Save policy");
+  });
+  $("jb-coverage-mode").value = policy.automatic && permitted ? "automatic" : "audit";
+  $("jb-coverage-mode").options[1].disabled = !permitted;
 }
 
 function jobRetry(job) {

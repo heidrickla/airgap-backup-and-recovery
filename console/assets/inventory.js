@@ -238,12 +238,12 @@ function ivIndex(d) {
     if (!native.has(key)) native.set(key,[]);
     native.get(key).push(p);
   }
-  for (const [kind, entries] of [["engine",pointsOf(d,"engine")],["vm",pointsOf(d,"vm")]]) {
-    for (const point of entries) {
-      if (kind==="vm" && !point.raw.complete) continue;
-      if (!points.has(point.vm)) points.set(point.vm,[]);
-      points.get(point.vm).push({...point,kind});
-    }
+  for (const point of pointsOf(d,"engine")) {
+    const identity = point.raw.vmware_identity;
+    if (!identity) continue;
+    const key = JSON.stringify([identity.instance,identity.object,identity.identity]);
+    if (!points.has(key)) points.set(key,[]);
+    points.get(key).push({...point,kind:"engine"});
   }
   for (const group of points.values()) group.sort((a,b)=>b.time-a.time);
   const media=pointsOf(d,"media");
@@ -257,7 +257,9 @@ function ivIndex(d) {
       const ordinary = src.report ? (src.status?.points || [])
         .map(pt=>({...pt,key:pt.run,kind:"tree",time:workstationRunTime(pt.run)})).sort(newestPointFirst)
         : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
-        : o.engine_vm && points.get(o.engine_vm) || [];
+        : src.platform === "vcenter" && src.primary
+          ? points.get(JSON.stringify([src.instance?.toLowerCase(),o.id,o.identity?.toLowerCase()])) || []
+          : [];
       const identity=o.identity || (src.platform==="docker" ? o.id : null);
       const nativeHistory=(native.get(jobKey(src.id,o.id)) || []).filter(p=>p.identity===identity && p.instance===(src.instance ?? null));
       const history=nativeHistory.length ? ordinary.concat(nativeHistory).sort(newestPointFirst) : ordinary;
@@ -530,7 +532,8 @@ async function ivCopyOriginalName() {
 }
 
 function ivFocusKey(control) {
-  const {row,scope,fold,iv,jobId}=control.dataset;
+  const {row,scope,fold,iv,jobId,coverageJob,coveragePoint,coveragePage}=control.dataset;
+  if (coverageJob || coveragePoint || coveragePage) return JSON.stringify([coverageJob,coveragePoint,coveragePage]);
   if (row != null) return JSON.stringify(["row",row]);
   if (control.matches("[data-menu-trigger]")) return JSON.stringify(["menu",control.closest("[data-menu-row]").dataset.menuRow]);
   if (scope != null) return JSON.stringify(["scope",scope]);
@@ -549,6 +552,7 @@ function renderInventory(d) {
 }
 
 function paintInventory(d) {
+  renderWorkloadCoverage(d.workload_protection);
   const sources=ivIndex(d), loads=IV.rows.filter(r=>r.workload);
   const points=loads.filter(r=>r.history.length).length;
   if (!IV.tree.has(IV.scope)) IV.scope="";
@@ -1036,6 +1040,101 @@ function ivReplicaAction(plan, op, copy, drill) {
 }
 
 $("iv-replication").onclick=ivReplication;
+const IV_COVERAGE_STATES = {
+  current:["Within objective","good"], overdue:["Overdue","bad"], missing:["Missing point","bad"],
+  unknown:["Evidence unavailable","warn"], not_observed:["Identity absent","warn"]
+};
+const IV_COVERAGE_PAGE = 10;
+let ivCoveragePage = 0;
+
+function ivCoveragePoint(point) {
+  if (!point) return "<span>—</span>";
+  const check = point.boot_check === "pass" ? "Boot check passed" : "Committed point";
+  const key = JSON.stringify([point.kind, point.id]);
+  return `<div><button type="button" class="g" data-coverage-point="${esc(key)}">${esc(jobDate(point.time))}</button><small>${check}</small></div>`;
+}
+
+function renderWorkloadCoverage(doc) {
+  const panel = $("iv-coverage");
+  panel.hidden = !doc;
+  if (!doc) return;
+  const counts = doc.counts || {};
+  const gaps = (counts.overdue || 0) + (counts.missing || 0);
+  const unknown = (counts.unknown || 0) + (counts.not_observed || 0);
+  $("iv-coverage-count").textContent = [
+    `${counts.current || 0} within objective`, `${gaps} missing or overdue`, `${unknown} unknown`
+  ].join(" · ");
+  const note = doc.source_error || doc.jobs_error || doc.roles_error ||
+    (!doc.repository_available ? "The working repository needs a fresh, complete inventory." : "");
+  $("iv-coverage-note").hidden = !note;
+  $("iv-coverage-note").textContent = note || "";
+  const filter = $("iv-coverage-status").value;
+  const dc = $("iv-coverage-dc").checked;
+  const query = $("iv-coverage-search").value.trim().toLowerCase();
+  const rows = (doc.rows || []).filter(row =>
+    (!dc || row.domain_controller) &&
+    (filter === "all" || filter === row.status ||
+      (filter === "attention" && (row.status !== "current" || row.retention_met === false))) &&
+    (!query || [row.name,row.source_label,PLATFORMS[row.platform] || row.platform].some(text =>
+      String(text || "").toLowerCase().includes(query)))
+  ).toSorted((a,b) => Number(a.status === "current") - Number(b.status === "current") ||
+     a.name.localeCompare(b.name) || String(a.source_label).localeCompare(String(b.source_label)));
+  const pages = Math.max(1,Math.ceil(rows.length / IV_COVERAGE_PAGE));
+  ivCoveragePage = Math.min(ivCoveragePage,pages-1);
+  const display = rows.slice(ivCoveragePage * IV_COVERAGE_PAGE, (ivCoveragePage+1) * IV_COVERAGE_PAGE);
+  const result = display.map(row => {
+    const state = IV_COVERAGE_STATES[row.status] || IV_COVERAGE_STATES.unknown;
+    const jobs = row.jobs.map(job => `<button type="button" class="g" data-coverage-job="${esc(job.id)}">${esc(job.name)}</button>`).join("");
+    const retention = row.retention_met == null ? "" :
+      `<small>History ${row.retention_met ? "meets objective" : "below objective"} (${esc(row.policy.retention_days)} days)</small>`;
+    return `<li class="iv-coverage-row">
+      <div><strong>${esc(row.name)}</strong><small>${esc(row.source_label || row.source)} · ${esc(PLATFORMS[row.platform] || row.platform)}</small>
+        ${row.domain_controller ? "<small>Domain controller · AD recovery evidence unavailable</small>" : ""}</div>
+      <div>${jobStatus(...state)}<small>${esc(row.reason)}</small>${retention}</div>
+      ${ivCoveragePoint(row.latest)}
+      <div class="infra-tools iv-coverage-jobs">${jobs || "<small>No assigned job</small>"}</div>
+    </li>`;
+  }).join("");
+  const body = result ? `<div class="iv-coverage-head" aria-hidden="true"><span>Workload</span><span>Coverage</span><span>Latest point</span><span>Assigned jobs</span></div><ul class="iv-coverage-list">${result}</ul>`
+    : "<p>No workloads match these filters.</p>";
+  const list = $("iv-coverage-rows");
+  if (list.coverageHTML !== body) {
+    list.innerHTML = body;
+    list.coverageHTML = body;
+  }
+  $("iv-coverage-pages").hidden = pages === 1;
+  $("iv-coverage-page").textContent = `Page ${ivCoveragePage+1} of ${pages}`;
+  $("iv-coverage-pages").querySelector('[data-coverage-page="-1"]').disabled = ivCoveragePage === 0;
+  $("iv-coverage-pages").querySelector('[data-coverage-page="1"]').disabled = ivCoveragePage >= pages-1;
+}
+
+$("iv-coverage").addEventListener("input", () => {
+  ivCoveragePage = 0;
+  renderWorkloadCoverage(D?.workload_protection);
+});
+$("iv-coverage").addEventListener("click", event => {
+  const control = event.target.closest("button");
+  if (!control || control.disabled) return;
+  const {coveragePage,coverageJob,coveragePoint} = control.dataset;
+  if (coveragePage) {
+    ivCoveragePage += Number(coveragePage);
+    renderWorkloadCoverage(D?.workload_protection);
+    if (control.disabled) $("iv-coverage-pages").querySelector("button:not(:disabled)")?.focus();
+  } else if (coverageJob) {
+    JOBS_UI.selected = coverageJob;
+    go("jobs");
+  } else if (coveragePoint) {
+    const [kind,key] = JSON.parse(coveragePoint);
+    if (kind === "native") {
+      const point = ivNativePoints(D).find(point => point.key === key);
+      return point ? ivNativeRecovery([point], key) : toast("The recovery point is unavailable.",true);
+    }
+    const point = pointsOf(D,kind).find(point => point.key === key);
+    if (!point) return toast("The recovery point is unavailable.",true);
+    pick(kind,key,point.vm);
+    go("restore");
+  }
+});
 $("iv-storage").onclick=()=>storageDialog();
 $("iv-native").onclick=()=>ivNativeRecovery(ivNativePoints(D));
 $("iv-export").onclick=ivExport;

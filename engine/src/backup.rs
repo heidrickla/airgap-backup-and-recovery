@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::exec::{self, LOCAL, Spec};
-use crate::govc::{ClonedVm, Govc, Hardware};
+use crate::govc::{BackupSource, ClonedVm, Govc, Hardware};
 use crate::hash::HashBackend;
 use crate::hashsel::{self, Plan};
 use crate::journal::{self, Journal, Resource};
@@ -22,6 +22,7 @@ use crate::store::retention::POLICY;
 use crate::store::snapshot::{FileEntry, Snapshot, split_name};
 use crate::store::{IngestStats, Repo};
 use crate::util::{Res, append_jsonl, gb, log, rfc3339, stamp, unix_now};
+use crate::vmware_identity::VmwareIdentity;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VmResult {
@@ -182,6 +183,21 @@ fn run_locked(
         journal::acquire(resource.clone())?;
     }
     let g = Govc::from_creds()?;
+    let expected = match std::env::var("AIRGAP_VM_IDENTITIES") {
+        Ok(value) => {
+            serde_json::from_str::<std::collections::BTreeMap<String, VmwareIdentity>>(&value)
+                .map_err(|_| "Invalid selected VM identities")?
+        }
+        Err(std::env::VarError::NotPresent) => Default::default(),
+        Err(_) => return Err("Invalid selected VM identities".into()),
+    };
+    let instance = match g.vcenter_instance() {
+        Ok(instance) => instance,
+        Err(e) => {
+            log(&format!("Cannot establish vCenter identity: {e}"));
+            None
+        }
+    };
     // The inventory always covers the default list, so a run of a few VMs keeps the others' rows.
     let mut listed = crate::paths::default_vms()?;
     listed.extend(
@@ -213,7 +229,9 @@ fn run_locked(
         let plan = workers.plan_for(vm);
         log(&format!("{vm}: hashing on {} ({})", plan.name(), plan.why));
         step("preflight");
-        let mut r = backup_vm(&g, &mut repo, vm, run, &plan, opts, &mut proxies);
+        let mut r = g
+            .backup_source(vm, instance.as_deref(), expected.get(vm))
+            .and_then(|source| backup_vm(&g, &mut repo, &source, run, &plan, opts, &mut proxies));
         workers.absorb(&plan);
         // Remote hashes are sample-checked per batch; a snapshot any worker hashed is also
         // restored on the CPU against the whole-file hashes taken while reading, before it counts.
@@ -508,6 +526,8 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
             "stats": s.meta["stats"],
             "ingest_bytes_per_s": s.meta["ingest_bytes_per_s"],
             "hash_backend": s.meta["hash_backend"],
+            "vmware_identity": s.meta["vmware_identity"],
+            "captured_at": s.meta["captured_at"],
             "map_fingerprint": fingerprint,
             "rollup": crate::store::rollup::status(&s, hold, now),
         });
@@ -541,6 +561,7 @@ pub fn write_state(repo: &Repo, last: Option<Value>) -> Res<()> {
         };
         Ok(json!({
             "schema": 1,
+            "vmware_identity_version": 1,
             "updated": rfc3339(unix_now()),
             "store": store_state(repo, unix_now()),
             "last_run": last,
@@ -896,17 +917,18 @@ pub struct Options {
 fn backup_vm(
     g: &Govc,
     repo: &mut Repo,
-    vm: &str,
+    source: &BackupSource<'_>,
     run: &str,
     plan: &Plan,
     o: &Options,
     proxies: &mut crate::proxy::Session,
 ) -> Res<(String, IngestStats, f64)> {
+    let vm = source.name;
     // A full store disk fails every transport the same way: refused here, and never retried
     // through the full-clone fallback.
     repo.preflight_pack().map_err(|e| exec::tag(LOCAL, e))?;
     if o.transport != Transport::Clone {
-        match backup_vadp(g, repo, vm, run, plan, o, proxies) {
+        match backup_vadp(g, repo, source, run, plan, o, proxies) {
             Ok(r) => return Ok(r),
             // Only a failure of the VADP read itself falls back: not the store or a worker on
             // this VM, not a full disk, not vCenter still down after retries, not a change of
@@ -926,9 +948,10 @@ fn backup_vm(
     };
     journal::acquire(clone_res.clone())?;
     step("full clone download");
-    let result = g
-        .clone_off(vm, &clone)
-        .and_then(|cloned| snapshot_clone(g, repo, vm, &clone, &cloned, run, plan));
+    let result = g.clone_off(&source.selector, &clone).and_then(|cloned| {
+        source.info(g)?;
+        snapshot_clone(g, repo, source, &clone, &cloned, run, plan)
+    });
     log(&format!("{vm}: destroying {clone}"));
     match g.destroy_if_present(&clone) {
         Ok(_) => journal::release(&clone_res, "destroyed"),
@@ -940,18 +963,20 @@ fn backup_vm(
 fn backup_vadp(
     g: &Govc,
     repo: &mut Repo,
-    vm: &str,
+    source: &BackupSource<'_>,
     run: &str,
     plan: &Plan,
     o: &Options,
     proxies: &mut crate::proxy::Session,
 ) -> Res<(String, IngestStats, f64)> {
+    let vm = source.name;
     // A snapshot awaiting deletion (it failed its restore check) is never the base.
     step("CBT base");
     let prev = journal::pending_store_deletions()
         .and_then(|pending| cbt_base(repo, vm, &pending))
         .map_err(|e| exec::tag(LOCAL, e))?;
-    let prev = base_after_revert(vm, prev, crate::readyfix::cbt_floor(vm).as_deref());
+    let prev = base_after_revert(vm, prev, crate::readyfix::cbt_floor(vm).as_deref())
+        .filter(|base| matches_source(base, source.identity.as_ref()));
     let mut st = IngestStats::default();
     let mut w = repo.writer();
     let mut cx = crate::vadp::Ctx {
@@ -961,7 +986,7 @@ fn backup_vadp(
         via: o.via,
         proxies,
     };
-    let out = match crate::vadp::backup_vm(g, &mut w, vm, run, prev.as_ref(), &mut cx) {
+    let out = match crate::vadp::backup_vm(g, &mut w, source, run, prev.as_ref(), &mut cx) {
         Ok(o) => o,
         Err(e) => {
             w.abandon();
@@ -975,6 +1000,7 @@ fn backup_vadp(
         0.0
     };
     let mut meta = out.meta;
+    meta["vmware_identity"] = json!(source.identity);
     meta["hardware"] = json!(out.hw);
     meta["source_host"] = json!(out.place.host_path);
     meta["source_datastore"] = json!(out.place.datastore);
@@ -997,15 +1023,23 @@ fn backup_vadp(
     Ok((name, st, rate))
 }
 
+fn matches_source(snapshot: &Snapshot, identity: Option<&VmwareIdentity>) -> bool {
+    match serde_json::from_value::<VmwareIdentity>(snapshot.meta["vmware_identity"].clone()) {
+        Ok(previous) => identity == Some(&previous),
+        Err(_) => identity.is_none() && snapshot.meta["vmware_identity"].is_null(),
+    }
+}
+
 fn snapshot_clone(
     g: &Govc,
     repo: &mut Repo,
-    vm: &str,
+    source: &BackupSource<'_>,
     clone: &str,
     cloned: &ClonedVm,
     run: &str,
     plan: &Plan,
 ) -> Res<(String, IngestStats, f64)> {
+    let vm = source.name;
     let place = &cloned.place;
     let info = g
         .vm_info(clone)?
@@ -1075,8 +1109,9 @@ fn snapshot_clone(
         }
         // The hardware manifest, .vmx and .nvram: small, read whole, hashed on the CPU.
         let manifest = serde_json::to_vec_pretty(&json!({
-            "schema": 1, "vm": vm, "run": run, "taken": rfc3339(unix_now()),
+            "schema": 1, "vm": vm, "run": run, "taken": rfc3339(cloned.captured_at),
             "source_datastore": place.datastore, "source_host": place.host_path, "hardware": hw,
+            "vmware_identity": source.identity,
         }))
         .map_err(|e| e.to_string())?;
         let mut small: Vec<(String, Vec<u8>)> = vec![("manifest.json".into(), manifest)];
@@ -1105,6 +1140,8 @@ fn snapshot_clone(
             "ingest_bytes_per_s": rate,
             "hash_backend": plan.name(),
             "read_via": "clone-download",
+            "vmware_identity": source.identity,
+            "captured_at": cloned.captured_at,
         });
         cloned.capture.write_meta(&mut meta);
         let snap = Snapshot {

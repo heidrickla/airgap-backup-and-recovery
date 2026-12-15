@@ -17,7 +17,7 @@ export function withInfrastructure(overview) {
       host("host-10","192.0.2.11","cluster"),host("host-20","192.0.2.12","cluster"),
       primary(1,"CertManager","host-10"),primary(2,"Netbox","host-10"),primary(3,"zabbix","host-20"),
       primary(4,"Studio","host-20"),{...primary(5,"Runner","host-20"),state:"poweredOff"}
-    ],{primary:true,connection:"primary"}),
+    ],{primary:true,connection:"primary",instance:"01234567-89ab-cdef-8123-0123456789ab"}),
     server(2,"esxi","Edge server",[host("host-1","192.0.2.21"),vm(1,"Netbox","host-1")]),
     server(3,"server","Design workstation",[{id:"server",name:"Design workstation",kind:"server",address:"design.example.test"}],
       {report:"Design workstation",control:true,status:{fresh:true,busy:false,observed_at:d.now-30,points}}),
@@ -26,6 +26,12 @@ export function withInfrastructure(overview) {
     server(6,"hyperv","Windows lab",[vm(9,"Windows lab",null,{os:"Windows Server",state:"Running"})]),
   ];
   const choices=sources.map((s,n)=>({id:"extra"+n,label:"Extra "+s.label,address:"extra"+n+".example.test",platform:s.platform}));
+  for (const point of d.engine.points) {
+    const object = sources[0].objects.find(o => o.engine_vm === point.vm);
+    if (object && point.in_store) {
+      point.vmware_identity = {instance:sources[0].instance,object:object.id,identity:object.identity};
+    }
+  }
   choices[0].protection_hint = "Supported virtual machines can use the primary vCenter backup engine.";
   d.infrastructure={sources,choices};
   const raw="20261117-013008_rbd-data";

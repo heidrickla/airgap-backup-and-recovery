@@ -411,6 +411,31 @@ impl Snapshot {
         Ok(Self { catalog, profiles })
     }
 
+    pub(crate) fn coverage_inventory(&self) -> Value {
+        document(&self.catalog, &self.profiles, now())
+    }
+
+    pub(crate) fn vmware_identity(
+        &self,
+        member: &Member,
+    ) -> Option<crate::vmware_identity::VmwareIdentity> {
+        let source = self.catalog.get(&member.source).ok()?;
+        let object = source
+            .objects
+            .iter()
+            .find(|object| object.id == member.object)?;
+        if source.platform != Platform::Vcenter
+            || token(source, object, "system") != member.selection
+        {
+            return None;
+        }
+        crate::vmware_identity::VmwareIdentity::new(
+            source.instance.as_deref()?,
+            &object.id,
+            object.identity.as_deref()?,
+        )
+    }
+
     pub(crate) fn refresh(sources: &BTreeSet<&str>) -> Res<Self> {
         let _guard = lock()?;
         let mut snapshot = Self::read()?;

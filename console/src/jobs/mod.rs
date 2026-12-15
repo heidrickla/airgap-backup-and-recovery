@@ -1,6 +1,7 @@
 //! The console operates the host's timers. A definition captures the identities
 //! selected in Inventory. A timer is never itself evidence that a backup ran.
 mod batch;
+pub(crate) mod coverage;
 pub(crate) mod membership;
 mod receipts;
 mod runner;
@@ -67,6 +68,8 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rules: Vec<membership::Rule>,
     options: BackupOptions,
+    #[serde(default)]
+    coverage: coverage::Policy,
 }
 pub(crate) type Jobs = BTreeMap<String, Job>;
 
@@ -83,6 +86,7 @@ pub(crate) fn validate_portable(jobs: &Jobs) -> Res<()> {
         }
         check_window(job.window_minutes)?;
         job.options.validate()?;
+        job.coverage.validate()?;
     }
     Ok(())
 }
@@ -136,6 +140,11 @@ pub enum Task {
         revision: String,
         run: String,
         members: Vec<usize>,
+    },
+    Coverage {
+        id: String,
+        revision: String,
+        policy: coverage::Policy,
     },
     Access {
         source: String,
@@ -316,6 +325,7 @@ fn definitions(jobs: &Jobs, infra: &Value) -> Jobs {
                 rules: vec![],
                 options: BackupOptions::default(),
                 window_minutes: default_window(),
+                coverage: coverage::Policy::default(),
             },
         );
     }
@@ -387,7 +397,7 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
     json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"rules":j.rules,
         "effective_members":effective.as_ref().and_then(|r|r.as_ref().ok()),
         "membership_error":effective.as_ref().and_then(|r|r.as_ref().err()),
-        "kind":kind(id),"options":j.options,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
+        "kind":kind(id),"options":j.options,"coverage":j.coverage,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
 }
 
 pub fn view(infra: &Value) -> Value {
@@ -401,7 +411,12 @@ pub fn view(infra: &Value) -> Value {
         .then(access::Snapshot::read);
     let mut rows: Vec<_> = definitions(&saved, infra)
         .iter()
-        .map(|(id, j)| describe(id, j, snapshot.as_ref().filter(|_| !j.rules.is_empty())))
+        .map(|(id, j)| {
+            let mut row = describe(id, j, snapshot.as_ref().filter(|_| !j.rules.is_empty()));
+            row["coverage_editable"] =
+                json!(saved.contains_key(id) && matches!(kind(id), "managed" | "engine"));
+            row
+        })
         .filter(|row| row["timer"]["installed"] == true || row["kind"] != "service")
         .collect();
     rows.sort_by_key(|r| match r["kind"].as_str() {
@@ -507,6 +522,7 @@ impl Task {
             Self::Remove { id, .. } => format!("remove backup job {id}"),
             Self::Run { id, .. } => format!("run backup job {id}"),
             Self::Retry { id, .. } => format!("retry selected systems in backup job {id}"),
+            Self::Coverage { id, .. } => format!("set workload protection policy for {id}"),
             Self::Access { object, .. } => format!("assign and test backup access for {object}"),
             Self::TestAccess { object, .. } => format!("test backup access for {object}"),
         }
@@ -539,6 +555,7 @@ impl Task {
             | Self::Toggle { id, revision, .. }
             | Self::Remove { id, revision, .. }
             | Self::Run { id, revision }
+            | Self::Coverage { id, revision, .. }
             | Self::Retry { id, revision, .. } => (id, revision),
         };
         if let Self::Save { window_minutes, .. } = self {
@@ -568,6 +585,27 @@ impl Task {
         }
         match self {
             Self::Save { .. } => check_save(self, &all),
+            Self::Coverage { id, policy, .. } => {
+                policy.validate()?;
+                let saved = read()?;
+                let job = saved
+                    .get(id)
+                    .filter(|_| matches!(kind(id), "managed" | "engine"))
+                    .ok_or("Save the engine or managed job before setting a coverage policy.")?;
+                if policy.automatic {
+                    let timer = timers::view(id);
+                    if timer["installed"] != true
+                        || timer["enabled"] != true
+                        || timer["active"] != true
+                    {
+                        return Err(
+                            "Enable the job schedule before enabling automatic protection.".into(),
+                        );
+                    }
+                    cached_members(job)?;
+                }
+                Ok(())
+            }
             Self::Remove { confirm, .. } if !timers::is_job_id(id) || confirm != id => {
                 Err("Confirm removal of a console-created job".into())
             }
@@ -613,6 +651,19 @@ impl Task {
         let mut jobs = read()?;
         let original = jobs.clone();
         match self {
+            Self::Coverage { id, policy, .. } => {
+                let job = jobs
+                    .get_mut(id)
+                    .ok_or("The saved job is no longer available.")?;
+                job.coverage = *policy;
+                write(&jobs)?;
+                Ok(if policy.automatic {
+                    "Automatic protection enabled for the job’s current membership."
+                } else {
+                    "Workload protection set to audit."
+                }
+                .into())
+            }
             Self::Toggle { id, enabled, .. } => {
                 timers::apply(id, None, *enabled)?;
                 Ok(if *enabled {
@@ -661,6 +712,18 @@ impl Task {
                     rules: rules.clone(),
                     options: options.clone(),
                     window_minutes: *window_minutes,
+                    coverage: original
+                        .get(&job_id)
+                        .map_or_else(coverage::Policy::default, |old| {
+                            let mut policy = old.coverage;
+                            if old.members != *members
+                                || old.rules != *rules
+                                || old.options != *options
+                            {
+                                policy.automatic = false;
+                            }
+                            policy
+                        }),
                 };
                 let overlay = runner::install(&job_id)?;
                 let result = (|| {

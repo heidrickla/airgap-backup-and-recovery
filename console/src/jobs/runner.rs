@@ -47,7 +47,14 @@ pub(super) fn status(id: &str) -> (bool, Value) {
         {
             last = settled;
         }
-        return (running || retry_running(&last), last);
+        let coverage_running = last["coverage"] == true
+            && last["results"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| matches!(row["state"].as_str(), Some("waiting" | "running")))
+            })
+            && serde_json::from_value::<Worker>(last["worker"].clone())
+                .is_ok_and(|worker| !worker.has_stopped());
+        return (running || coverage_running || retry_running(&last), last);
     }
     (
         running,
@@ -223,11 +230,32 @@ fn enabled(id: &str) -> bool {
 }
 pub(super) fn dispatch() -> Res<()> {
     let mut issues = Vec::new();
-    for id in read()?.keys() {
-        let check = || -> Res<()> {
-            let Some(b) = load(id)? else { return Ok(()) };
-            if b.due(now()) && (b.queued() || !b.scheduled || enabled(id)) {
+    let jobs = read()?;
+    let t = now();
+    let mut monitor = None;
+    for (id, job) in &jobs {
+        let mut check = || -> Res<()> {
+            let batch = load(id)?;
+            if batch
+                .as_ref()
+                .is_some_and(|b| b.due(t) && (b.queued() || !b.scheduled || enabled(id)))
+            {
                 crate::maintenance::submit(&retry_unit(id), id)?;
+            } else if coverage_due(id, job, batch.as_ref(), t) {
+                let inputs = monitor.get_or_insert_with(|| {
+                    access::Snapshot::read().map(|snapshot| {
+                        let inventory = snapshot.coverage_inventory();
+                        let evidence =
+                            coverage::Evidence::read(crate::inventory::current().as_ref(), t);
+                        (snapshot, inventory, evidence)
+                    })
+                });
+                if let Ok((snapshot, inventory, evidence)) = inputs
+                    && !coverage_scope(&jobs, id, snapshot, inventory, evidence, batch.as_ref(), t)
+                        .is_empty()
+                {
+                    crate::maintenance::submit(&retry_unit(id), id)?;
+                }
             }
             Ok(())
         };
@@ -240,6 +268,64 @@ pub(super) fn dispatch() -> Res<()> {
     } else {
         Err(issues.join(" / "))
     }
+}
+
+fn coverage_due(id: &str, job: &Job, previous: Option<&Batch>, t: i64) -> bool {
+    job.coverage.validate().is_ok()
+        && job.coverage.automatic
+        && matches!(kind(id), "managed" | "engine")
+        && enabled(id)
+        && !status(id).0
+        && previous.is_none_or(|batch| {
+            !batch.due(t) && !batch.in_window(t) && t.saturating_sub(batch.started) >= 3600
+        })
+}
+
+fn coverage_scope(
+    jobs: &Jobs,
+    id: &str,
+    snapshot: &access::Snapshot,
+    inventory: &Value,
+    evidence: &coverage::Evidence,
+    previous: Option<&Batch>,
+    t: i64,
+) -> Vec<Member> {
+    let Some(job) = jobs.get(id) else {
+        return Vec::new();
+    };
+    let Ok(scope) = membership::cached(snapshot, job) else {
+        return Vec::new();
+    };
+    let other_jobs: Vec<_> = jobs
+        .iter()
+        .filter(|(key, job)| key.as_str() != id && job.coverage.automatic)
+        .map(|(_, job)| (job, membership::cached(snapshot, job).ok()))
+        .collect();
+    coverage::auto_members(inventory, evidence, job, &scope, t)
+        .into_iter()
+        .filter(|member| {
+            let outstanding = previous
+                .into_iter()
+                .flat_map(|b| b.results.iter().chain(&b.outstanding))
+                .any(|row| {
+                    snapshot.same_identity(&row.member, member)
+                        && matches!(
+                            row.state,
+                            State::Unconfirmed | State::Queued | State::Running
+                        )
+                });
+            !outstanding
+                && !other_jobs.iter().any(|(job, scope)| {
+                    scope.as_ref().map_or_else(
+                        || {
+                            job.rules.iter().any(|rule| rule.source == member.source)
+                                || job.members.contains(member)
+                        },
+                        |members| members.contains(member),
+                    )
+                })
+        })
+        .collect()
 }
 
 pub(super) fn alerts() -> Vec<crate::model::Alert> {
@@ -303,7 +389,13 @@ fn export(name: &str, stamp: &str, log: &mut Log) -> Res<String> {
     Ok("Image export finished".into())
 }
 
-fn vm_group(b: &mut Batch, indices: &[usize], job: &Job, log: &mut Log) {
+fn vm_group(
+    b: &mut Batch,
+    indices: &[usize],
+    job: &Job,
+    snapshot: Option<&access::Snapshot>,
+    log: &mut Log,
+) {
     let names: Vec<String> = indices
         .iter()
         .map(|&i| b.results[i].member.name.clone())
@@ -315,6 +407,34 @@ fn vm_group(b: &mut Batch, indices: &[usize], job: &Job, log: &mut Log) {
         let registry = crate::cloud::Registry::load()?;
         let mut command = job.options.command_for(&names)?;
         command.env("AIRGAP_JOB_REQUEST", &request);
+        let cached;
+        let snapshot = match snapshot {
+            Some(snapshot) => Some(snapshot),
+            None => {
+                cached = access::Snapshot::read().ok();
+                cached.as_ref()
+            }
+        };
+        let identities: BTreeMap<_, _> = indices
+            .iter()
+            .filter_map(|&i| {
+                let member = &b.results[i].member;
+                snapshot?
+                    .vmware_identity(member)
+                    .map(|identity| (member.name.as_str(), identity))
+            })
+            .collect();
+        if b.coverage && identities.len() != names.len() {
+            return Err(
+                "Automatic protection requires a current identity for each VMware VM.".into(),
+            );
+        }
+        if !identities.is_empty() {
+            command.env(
+                "AIRGAP_VM_IDENTITIES",
+                serde_json::to_string(&identities).map_err(|e| e.to_string())?,
+            );
+        }
         let result = stream_redacted(&mut command, log, &sys::cred_values()?);
         matching = receipts::engine(&request, &names, registry.primary.as_deref());
         result
@@ -349,6 +469,7 @@ fn vm_group(b: &mut Batch, indices: &[usize], job: &Job, log: &mut Log) {
 enum Run<'a> {
     Start,
     Catchup,
+    Coverage,
     Manual {
         revision: &'a str,
         run: &'a str,
@@ -522,7 +643,7 @@ fn process(
             b.results[i].begin(now(), Some(worker));
         }
         publish(id, b, &engines)?;
-        vm_group(b, &engines, job, log);
+        vm_group(b, &engines, job, snapshot, log);
         publish(id, b, &engines)?;
     }
     Ok(())
@@ -557,7 +678,7 @@ pub(super) fn manual(
     )
 }
 
-fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
+fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
     if !timers::is_job_id(id) && !matches!(id, ENGINE | IMAGE) {
         return Err("Unknown job".into());
     }
@@ -590,17 +711,24 @@ fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
     check_window(job.window_minutes)?;
     let started = now();
     let before = load(id)?;
-    let needs_scan = !job.rules.is_empty()
-        && match mode {
-            Run::Catchup => before.as_ref().is_some_and(|b| {
-                b.awaiting_membership(started)
-                    && (!b.scheduled || enabled(id))
-                    && b.pending_membership
-                        .as_ref()
-                        .is_none_or(|key| *key == membership::generation(&job))
-            }),
-            _ => true,
-        };
+    if matches!(mode, Run::Catchup) && before.as_ref().is_none_or(|batch| !batch.due(started)) {
+        if !coverage_due(id, &job, before.as_ref(), started) {
+            return Ok(String::new());
+        }
+        mode = Run::Coverage;
+    }
+    let needs_scan = matches!(mode, Run::Coverage)
+        || (!job.rules.is_empty()
+            && match mode {
+                Run::Catchup => before.as_ref().is_some_and(|b| {
+                    b.awaiting_membership(started)
+                        && (!b.scheduled || enabled(id))
+                        && b.pending_membership
+                            .as_ref()
+                            .is_none_or(|key| *key == membership::generation(&job))
+                }),
+                _ => true,
+            });
     // Source removal takes the source lock before the job lock. Discovery runs
     // outside the job lock, then the dispatcher checks the saved definition again.
     let snapshot = needs_scan.then(|| membership::refresh(&job));
@@ -609,11 +737,34 @@ fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
             .map_err(Clone::clone)
             .and_then(|s| membership::expand(s, &job.members, &job.rules))
     });
-    let scope = match &effective {
+    let mut scope = match &effective {
         Some(Ok(plan)) => plan.members.as_slice(),
         _ if job.rules.is_empty() => job.members.as_slice(),
         _ => &[],
     };
+    let coverage_members;
+    if matches!(mode, Run::Coverage) {
+        let snapshot = snapshot
+            .as_ref()
+            .ok_or("No coverage inventory scan")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let inventory = snapshot.coverage_inventory();
+        let evidence = coverage::Evidence::read(crate::inventory::current().as_ref(), now());
+        coverage_members = coverage_scope(
+            &read()?,
+            id,
+            snapshot,
+            &inventory,
+            &evidence,
+            before.as_ref(),
+            now(),
+        );
+        if coverage_members.is_empty() {
+            return Ok(String::new());
+        }
+        scope = &coverage_members;
+    }
     let mut initialize = false;
     let mut batch = {
         let _guard = lock()?;
@@ -653,7 +804,12 @@ fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
                     batch
                 }
             }
-            Run::Start => {
+            Run::Start | Run::Coverage => {
+                if matches!(mode, Run::Coverage)
+                    && !coverage_due(id, &job, previous.as_ref(), now())
+                {
+                    return Ok(String::new());
+                }
                 let scheduled = enabled(id);
                 let mut batch = match &effective {
                     None => Batch::start(&job, scheduled, started, previous.as_ref()),
@@ -672,6 +828,7 @@ fn run_mode(id: &str, mode: Run<'_>, log: &mut Log) -> Res<String> {
                     }
                 };
                 batch.worker = Some(worker.clone());
+                batch.coverage = matches!(mode, Run::Coverage);
                 use ring::rand::{SecureRandom, SystemRandom};
                 let mut random = [0u8; 16];
                 SystemRandom::new()

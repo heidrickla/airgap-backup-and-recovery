@@ -325,9 +325,14 @@ fn points_at(state: &Path) -> Vec<Point> {
         .and_then(|state| state["native"].as_array())
         .into_iter()
         .flatten()
-        .filter_map(|value| serde_json::from_value::<Point>(value.clone()).ok())
-        .filter(valid_point)
+        .filter_map(decode_point)
         .collect()
+}
+
+pub(crate) fn decode_point(value: &Value) -> Option<Point> {
+    serde_json::from_value::<Point>(value.clone())
+        .ok()
+        .filter(valid_point)
 }
 
 pub(super) fn points() -> Vec<Point> {
