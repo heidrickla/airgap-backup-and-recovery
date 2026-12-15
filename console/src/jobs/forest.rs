@@ -3,6 +3,9 @@
 use super::*;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+mod recovery;
+pub(super) use recovery::evidence as recovery_evidence;
+
 const MAX_REPORT: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -18,6 +21,7 @@ pub(crate) struct Policy {
     #[serde(default)]
     pub automatic: bool,
     pub job: Option<String>,
+    pub recovery_plan: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,6 +71,7 @@ struct Cache {
     pins: BTreeMap<String, Pin>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Forest {
     pub policy: Policy,
     pub report: Option<Report>,
@@ -83,7 +88,22 @@ impl Forest {
     }
 
     pub fn complete(&self, t: i64) -> bool {
-        self.fresh(t) && self.report.as_ref().is_some_and(|report| report.complete)
+        self.fresh(t)
+            && self.report.as_ref().is_some_and(|report| {
+                report.complete
+                    && report
+                        .domains
+                        .iter()
+                        .all(|domain| domain.directory_guid.is_some())
+            })
+    }
+
+    pub fn discovery_valid_until(&self) -> Option<i64> {
+        self.report.as_ref().map(|report| {
+            report
+                .observed_at
+                .saturating_add(i64::from(self.policy.discovery_age_minutes) * 60)
+        })
     }
 }
 
@@ -143,6 +163,10 @@ fn settings() -> Res<Vec<Policy>> {
                 || !(1..=3650).contains(&policy.retention_days)
                 || !(5..=2880).contains(&policy.discovery_age_minutes)
                 || (policy.automatic && (policy.job.is_none() || policy.sources.is_empty()))
+                || policy
+                    .recovery_plan
+                    .as_ref()
+                    .is_some_and(|id| !crate::validate::name_ok(id, 64))
                 || policy
                     .job
                     .as_ref()

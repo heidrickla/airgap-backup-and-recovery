@@ -37,10 +37,14 @@ struct Observation {
     storage_evidence: bool,
     #[serde(default)]
     incomplete: bool,
+    #[serde(default)]
+    replica_evidence: bool,
     jobs: Vec<Job>,
     workloads: Vec<Workload>,
     forests: Vec<Forest>,
     repos: Vec<Repository>,
+    #[serde(default)]
+    replicas: Vec<Replica>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +67,8 @@ struct Workload {
     platform: String,
     status: String,
     jobs: Vec<String>,
+    #[serde(default)]
+    job_ids: Vec<String>,
     automatic: bool,
     max_age_hours: Option<u64>,
     retention_days: Option<u64>,
@@ -72,6 +78,10 @@ struct Workload {
     point: Option<String>,
     boot_check: Option<String>,
     controller: bool,
+    #[serde(default)]
+    source_valid_until: Option<i64>,
+    #[serde(default)]
+    provider_checked_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +98,21 @@ struct Forest {
     max_age_hours: Option<u64>,
     retention_days: Option<u64>,
     controllers: Vec<Controller>,
+    #[serde(default)]
+    valid_until: Option<i64>,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    recovery: Option<DirectoryReview>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DirectoryReview {
+    state: String,
+    plan: String,
+    domains: Vec<String>,
+    checked_at: Option<i64>,
+    plan_expires_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,6 +125,28 @@ struct Controller {
     read_only: bool,
     retention_met: Option<bool>,
     boot_check: Option<String>,
+    #[serde(default)]
+    enrollment: Option<String>,
+    #[serde(default)]
+    source_valid_until: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Replica {
+    id: String,
+    name: String,
+    origin: String,
+    recovery: String,
+    serving: String,
+    source_valid_until: Option<i64>,
+    recovery_valid_until: Option<i64>,
+    point_at: Option<i64>,
+    point: Option<String>,
+    prepared_at: Option<i64>,
+    max_age_hours: Option<u64>,
+    workload: Option<String>,
+    operation: Option<String>,
+    interrupted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +178,7 @@ enum Outcome {
     Succeeded,
     Failed,
     Partial,
+    Skipped,
     Unknown,
 }
 
@@ -140,6 +188,7 @@ impl Outcome {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Partial => "partial",
+            Self::Skipped => "skipped",
             Self::Unknown => "unknown",
         }
     }
@@ -159,6 +208,31 @@ struct Session {
     scheduled: Option<bool>,
     members: Vec<Member>,
     members_omitted: u64,
+    #[serde(default)]
+    missed: Option<u64>,
+    #[serde(default)]
+    unconfirmed: Option<u64>,
+    #[serde(default)]
+    pending: Option<u64>,
+}
+
+impl Session {
+    fn reported_outcome(&self) -> Outcome {
+        if self.outcome == Outcome::Succeeded {
+            if self.source == "engine_offsite" && self.pending != Some(0) {
+                return Outcome::Unknown;
+            }
+            if matches!(self.source.as_str(), "engine" | "protection_job") {
+                if self.members.iter().any(|row| row.outcome != "succeeded") {
+                    return Outcome::Partial;
+                }
+                if self.members.is_empty() {
+                    return Outcome::Unknown;
+                }
+            }
+        }
+        self.outcome
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ pub(crate) enum Kind {
     Coverage,
     Repositories,
     Forests,
+    Replicas,
     Changes,
 }
 
@@ -24,6 +25,7 @@ impl Kind {
             Self::Coverage => "Workload protection",
             Self::Repositories => "Repository capacity",
             Self::Forests => "Active Directory forest protection",
+            Self::Replicas => "Replica evidence",
             Self::Changes => "Changes and audit",
         }
     }
@@ -133,9 +135,12 @@ impl Filter {
                 status,
                 "failed"
                     | "partial"
+                    | "skipped"
                     | "overdue"
                     | "missing"
                     | "backup_gap"
+                    | "replica_interrupted"
+                    | "replica_missing"
                     | "retention_gap"
                     | "low_space"
                     | "refused"
@@ -145,7 +150,12 @@ impl Filter {
             }
             State::Unknown => matches!(
                 status,
-                "unknown" | "not_observed" | "evidence_unknown" | "inventory_unknown"
+                "unknown"
+                    | "not_observed"
+                    | "evidence_unknown"
+                    | "inventory_unknown"
+                    | "replica_unverified"
+                    | "replica_pending"
             ),
         }
     }
@@ -286,8 +296,8 @@ impl Report {
         let mut notes = Vec::new();
         let observed = (ledger.latest.at > 0).then_some(ledger.latest.at);
         if let Some(at) = observed {
-            if t - at > 2 * 3_600 {
-                notes.push("The last collection is older than two hours. Treat current-state rows as historical observations.".into());
+            if !current_at(at, t) {
+                notes.push("The last collection is stale. Current job and protection state is unavailable.".into());
             }
             if ledger.latest.incomplete {
                 notes.push(
@@ -298,9 +308,9 @@ impl Report {
             if ledger
                 .latest
                 .inventory_at
-                .is_none_or(|inventory| t - inventory > 2 * 3_600)
+                .is_none_or(|inventory| !current_at(inventory, t))
             {
-                notes.push("The underlying backup inventory is unavailable or older than two hours. Check the individual evidence timestamps.".into());
+                notes.push("The working backup inventory is stale or unavailable. Point timestamps show the last observation.".into());
             }
         } else {
             notes.push(
@@ -326,6 +336,7 @@ impl Report {
             Kind::Coverage => report.coverage(ledger),
             Kind::Repositories => report.repositories(ledger),
             Kind::Forests => report.forests(ledger),
+            Kind::Replicas => report.replicas(ledger),
             Kind::Changes => report.changes(ledger),
         }
         report
@@ -382,22 +393,32 @@ impl Report {
 
     fn overview(&mut self, ledger: &Ledger) {
         let observation = &ledger.latest;
-        let covered = CoverageCount::observe(&observation.workloads);
         let open = observation
             .workloads
             .iter()
-            .filter(|row| has_gap(row))
+            .filter(|row| {
+                matches!(
+                    self.workload_status(row, observation),
+                    "overdue" | "missing" | "retention_gap"
+                )
+            })
             .count();
         self.card(
             "Workloads with a protection gap",
-            json!(self.observed.map(|_| open)),
+            json!(self.workload_scope_current(observation).then_some(open)),
             Format::Number,
             "Overdue, missing or short of retained recovery points.",
             Some(Link::new(Kind::Coverage, "", "Open workload protection")),
         );
         self.card(
             "Workloads with unknown coverage",
-            json!(self.observed.map(|_| covered.unknown)),
+            json!(
+                (self.observed.is_some() && !observation.workloads.is_empty()).then(|| observation
+                    .workloads
+                    .iter()
+                    .filter(|row| is_unknown(self.workload_status(row, observation)))
+                    .count())
+            ),
             Format::Number,
             "Review stale discovery and missing recovery evidence.",
             Some(Link::new(Kind::Coverage, "", "Open workload protection")),
@@ -409,7 +430,10 @@ impl Report {
             .count();
         self.card(
             "Volumes short of writable headroom",
-            json!(self.observed.map(|_| low_space)),
+            json!(
+                (observation.storage_evidence && current_at(observation.at, self.generated))
+                    .then_some(low_space)
+            ),
             Format::Number,
             "Check available space and writers in Repository capacity.",
             Some(Link::new(
@@ -421,14 +445,50 @@ impl Report {
         let forest_gap = observation
             .forests
             .iter()
-            .filter(|row| row.status == "backup_gap")
+            .filter(|row| self.forest_status(row, observation) == "backup_gap")
             .count();
         self.card(
             "Forests with backup gaps",
-            json!(self.observed.map(|_| forest_gap)),
+            json!(
+                (current_at(observation.at, self.generated) && observation.forest_evidence)
+                    .then_some(forest_gap)
+            ),
             Format::Number,
             "Backup posture for mapped controllers.",
             Some(Link::new(Kind::Forests, "", "Open forest protection")),
+        );
+        self.card(
+            "Forests with unknown protection",
+            json!(observation.forest_evidence.then(|| {
+                observation
+                    .forests
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            self.forest_status(row, observation),
+                            "inventory_unknown" | "evidence_unknown"
+                        )
+                    })
+                    .count()
+            })),
+            Format::Number,
+            "Review discovery, identity mapping and controller backup evidence.",
+            Some(Link::new(Kind::Forests, "", "Open forest protection")),
+        );
+        let replica_attention = observation
+            .replicas
+            .iter()
+            .filter(|row| self.replica_status(row, observation) != "replica_unverified")
+            .count();
+        self.card(
+            "Replica plans with observed gaps",
+            json!(
+                (observation.replica_evidence && current_at(observation.at, self.generated))
+                    .then_some(replica_attention)
+            ),
+            Format::Number,
+            "Review missing or aging copies, interrupted operations and unavailable catalogs.",
+            Some(Link::new(Kind::Replicas, "", "Open replica evidence")),
         );
         if self.observed.is_some() && !observation.workload_evidence {
             self.notes
@@ -437,8 +497,8 @@ impl Report {
         let mut issues: Vec<_> = observation
             .workloads
             .iter()
-            .filter(|row| has_gap(row) || is_unknown(&row.status))
-            .filter(|row| self.matches_workload(row))
+            .filter(|row| self.workload_status(row, observation) != "current")
+            .filter(|row| self.matches_workload(row, observation))
             .collect();
         issues.sort_by_key(|row| (!has_gap(row), row.name.to_lowercase()));
         let rows = issues
@@ -447,9 +507,9 @@ impl Report {
                 Row::new(json!([
                     row.name,
                     row.source,
-                    workload_display_status(row),
+                    self.workload_status(row, observation),
                     row.latest,
-                    recommendation(row)
+                    recommendation(row, self.workload_status(row, observation))
                 ]))
                 .with_link(Link::new(Kind::Coverage, &row.id, "Workload detail"))
             })
@@ -467,18 +527,26 @@ impl Report {
             ],
             rows,
         ));
-        let rows =
-            self.sessions(ledger)
-                .into_iter()
-                .filter(|r| matches!(r.outcome, Outcome::Failed | Outcome::Partial))
-                .map(|r| {
-                    Row::new(json!([r.job, r.source, r.began, r.outcome.name()]))
-                        .with_link(Link::new(Kind::Jobs, &r.id, "Session detail"))
-                })
-                .collect();
-        self.tables.push(Table::new("failures", "Failed and partial sessions",
+        let rows = self
+            .sessions(ledger)
+            .into_iter()
+            .filter(|r| r.reported_outcome() != Outcome::Succeeded)
+            .map(|r| {
+                Row::new(json!([
+                    r.job,
+                    r.source,
+                    r.began,
+                    r.reported_outcome().name(),
+                    r.missed,
+                    r.pending
+                ]))
+                .with_link(Link::new(Kind::Jobs, &r.id, "Session detail"))
+            })
+            .collect();
+        self.tables.push(Table::new("failures", "Sessions requiring follow-up",
             "Observed service, backup and copy records in the selected window. Different evidence sources can describe the same operation.",
-            &[("Job", Format::Text), ("Evidence", Format::Text), ("Started", Format::Time), ("Outcome", Format::Status)], rows));
+            &[("Job", Format::Text), ("Evidence", Format::Text), ("Started", Format::Time), ("Outcome", Format::Status),
+                ("Missed members", Format::Number), ("Pending offsite objects", Format::Number)], rows));
     }
 
     fn sessions<'a>(&self, ledger: &'a Ledger) -> Vec<&'a Session> {
@@ -488,7 +556,7 @@ impl Report {
             .filter(|r| {
                 (self.from..=self.generated).contains(&r.began)
                     && self.filter.basis.matches(&r.source)
-                    && self.filter.matches_outcome(r.outcome)
+                    && self.filter.matches_outcome(r.reported_outcome())
                     && self.filter.matches_text(&[&r.job, &r.source])
                     && (self.filter.detail.is_empty()
                         || self.filter.detail == r.job_id
@@ -500,10 +568,12 @@ impl Report {
     }
 
     fn jobs(&mut self, ledger: &Ledger) {
+        let settings_current =
+            current_at(ledger.latest.at, self.generated) && ledger.latest.job_evidence;
         if self.observed.is_some() && !ledger.latest.job_evidence {
             self.notes.push("The current job catalog could not be read. Session history may still be available.".into());
         }
-        self.notes.push("Success rates use known outcomes within each evidence source. Partial sessions count as non-success. Rates do not infer skipped or unobserved schedules.".into());
+        self.notes.push("Success rates use known outcomes within each evidence source. Partial sessions count as non-success. Observed skips are shown separately. Unobserved triggers cannot establish a missed session.".into());
         let sessions = self.sessions(ledger);
         let mut sums = BTreeMap::<(&str, &str), Metrics>::new();
         let mut weeks = BTreeMap::<(i64, &str), Metrics>::new();
@@ -539,7 +609,9 @@ impl Report {
                     m.p95(),
                     m.bytes,
                     m.throughput(),
-                    m.latest.map(|row| row.began)
+                    m.latest.map(|row| row.began),
+                    m.skipped,
+                    m.missed,
                 ]))
                 .with_link(Link::new(Kind::Jobs, job, "Job detail"))
             })
@@ -550,7 +622,7 @@ impl Report {
                 ("Partial", Format::Number), ("Unknown", Format::Number), ("Success rate", Format::Percent),
                 ("Mean duration", Format::Duration), ("95th percentile duration", Format::Duration),
                 ("Stored or uploaded bytes", Format::Bytes), ("Measured read throughput", Format::Rate),
-                ("Latest run", Format::Time)], rows));
+                ("Latest run", Format::Time), ("Skipped", Format::Number), ("Missed members", Format::Number)], rows));
         let catalog = ledger
             .latest
             .jobs
@@ -565,11 +637,11 @@ impl Report {
                 Row::new(json!([
                     row.name,
                     row.kind,
-                    row.enabled,
-                    row.active,
-                    row.running,
-                    row.next,
-                    row.members
+                    settings_current.then_some(row.enabled).flatten(),
+                    settings_current.then_some(row.active).flatten(),
+                    settings_current.then_some(row.running).flatten(),
+                    settings_current.then_some(row.next.as_deref()).flatten(),
+                    settings_current.then_some(row.members).flatten()
                 ]))
                 .with_link(Link::new(Kind::Jobs, &row.id, "Job detail"))
             })
@@ -597,23 +669,25 @@ impl Report {
             .find(|row| row.id == self.filter.detail)
         {
             self.title = format!("{} job detail", job.name);
+            let current =
+                current_at(ledger.latest.at, self.generated) && ledger.latest.job_evidence;
             self.card(
                 "Next trigger",
-                json!(job.next),
+                json!(current.then_some(job.next.as_deref()).flatten()),
                 Format::Text,
                 "From the latest Inventory collection.",
                 None,
             );
             self.card(
                 "Assigned members",
-                json!(job.members),
+                json!(current.then_some(job.members).flatten()),
                 Format::Number,
                 "Effective membership when available.",
                 None,
             );
             self.card(
                 "Timer enabled",
-                json!(job.enabled),
+                json!(current.then_some(job.enabled).flatten()),
                 Format::Bool,
                 "Current job configuration.",
                 None,
@@ -643,7 +717,9 @@ impl Report {
                     m.partial,
                     m.unknown,
                     m.rate(),
-                    m.average()
+                    m.average(),
+                    m.skipped,
+                    m.missed,
                 ]))
             })
             .collect();
@@ -660,6 +736,8 @@ impl Report {
                 ("Unknown", Format::Number),
                 ("Success rate", Format::Percent),
                 ("Mean duration", Format::Duration),
+                ("Skipped", Format::Number),
+                ("Missed members", Format::Number),
             ],
             trend,
         ));
@@ -674,12 +752,15 @@ impl Report {
                     r.job,
                     r.source,
                     r.began,
-                    r.outcome.name(),
+                    r.reported_outcome().name(),
                     r.scheduled,
                     r.duration,
                     r.read,
                     r.stored,
-                    rate
+                    rate,
+                    r.missed,
+                    r.unconfirmed,
+                    r.pending,
                 ]))
                 .with_link(Link::new(Kind::Jobs, &r.id, "Session detail"))
             })
@@ -698,6 +779,9 @@ impl Report {
                 ("Read bytes", Format::Bytes),
                 ("Stored or uploaded bytes", Format::Bytes),
                 ("Measured read throughput", Format::Rate),
+                ("Missed members", Format::Number),
+                ("Unconfirmed members", Format::Number),
+                ("Pending offsite objects", Format::Number),
             ],
             rows,
         ));
@@ -729,9 +813,51 @@ impl Report {
         }
     }
 
-    fn matches_workload(&self, row: &Workload) -> bool {
+    fn workload_scope_current(&self, observed: &Observation) -> bool {
+        observed.workload_evidence
+            && current_at(observed.at, self.generated)
+            && observed
+                .inventory_at
+                .is_some_and(|at| current_at(at, self.generated))
+    }
+
+    fn workload_status<'a>(&self, row: &'a Workload, observed: &Observation) -> &'a str {
+        if !current_at(observed.at, self.generated)
+            || observed
+                .inventory_at
+                .is_none_or(|at| !current_at(at, self.generated))
+            || row
+                .source_valid_until
+                .is_some_and(|until| until < self.generated)
+            || (row.platform == "cloud"
+                && row.latest.is_some()
+                && row
+                    .provider_checked_at
+                    .is_none_or(|at| !(0..=DAY).contains(&(self.generated - at))))
+        {
+            return "unknown";
+        }
+        if row.status == "current"
+            && let Some((point, hours)) = row.latest.zip(row.max_age_hours)
+            && self.generated.saturating_sub(point)
+                > i64::try_from(hours)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(3_600)
+        {
+            return if self.workload_scope_current(observed) {
+                "overdue"
+            } else {
+                "unknown"
+            };
+        }
+        workload_display_status(row)
+    }
+
+    fn matches_workload(&self, row: &Workload, observed: &Observation) -> bool {
         (self.filter.detail.is_empty() || self.filter.detail == row.id)
-            && self.filter.matches_status(workload_display_status(row))
+            && self
+                .filter
+                .matches_status(self.workload_status(row, observed))
             && (self
                 .filter
                 .matches_text(&[&row.name, &row.source, &row.platform])
@@ -750,7 +876,7 @@ impl Report {
         let mut workloads: Vec<_> = observation
             .workloads
             .iter()
-            .filter(|row| self.matches_workload(row))
+            .filter(|row| self.matches_workload(row, observation))
             .collect();
         workloads.sort_by_key(|row| {
             (
@@ -789,20 +915,42 @@ impl Report {
                 vec![Row::new(json!([workload.latest, workload.point, workload.boot_check, workload.retention_met, workload.controller]))]));
             self.tables
                 .push(self.posture_changes(ledger, "workload_protection", &workload.id));
+            if !workload.job_ids.is_empty() {
+                let rows = observation
+                    .jobs
+                    .iter()
+                    .filter(|job| workload.job_ids.contains(&job.id))
+                    .map(|job| {
+                        Row::new(json!([job.name, job.kind])).with_link(Link::new(
+                            Kind::Jobs,
+                            &job.id,
+                            "Job detail",
+                        ))
+                    })
+                    .collect();
+                self.tables.push(Table::new(
+                    "assigned_jobs",
+                    "Assigned protection jobs",
+                    "Effective membership observed for this workload identity.",
+                    &[("Job", Format::Text), ("Kind", Format::Text)],
+                    rows,
+                ));
+            }
         }
         let rows = workloads
             .iter()
             .map(|row| {
+                let status = self.workload_status(row, observation);
                 Row::new(json!([
                     row.name,
                     row.source,
                     row.platform,
-                    workload_display_status(row),
+                    status,
                     row.latest,
-                    row.retention_met,
-                    row.automatic,
+                    (!is_unknown(status)).then_some(row.retention_met).flatten(),
+                    current_at(observation.at, self.generated).then_some(row.automatic),
                     row.jobs.join(", "),
-                    recommendation(row)
+                    recommendation(row, status)
                 ]))
                 .with_link(Link::new(Kind::Coverage, &row.id, "Workload detail"))
             })
@@ -1006,6 +1154,64 @@ impl Report {
             .collect()
     }
 
+    fn forest_status<'a>(&self, forest: &'a Forest, observed: &Observation) -> &'a str {
+        if !observed.forest_evidence
+            || !forest.complete
+            || !current_at(observed.at, self.generated)
+            || forest
+                .valid_until
+                .is_some_and(|until| until < self.generated)
+        {
+            "inventory_unknown"
+        } else if observed
+            .inventory_at
+            .is_none_or(|at| !current_at(at, self.generated))
+        {
+            "evidence_unknown"
+        } else if forest.status == "compliant" {
+            if forest
+                .controllers
+                .iter()
+                .any(|dc| self.controller_status(dc, forest) == "unknown")
+            {
+                "evidence_unknown"
+            } else if forest
+                .controllers
+                .iter()
+                .any(|dc| self.controller_status(dc, forest) == "overdue")
+            {
+                "backup_gap"
+            } else {
+                &forest.status
+            }
+        } else {
+            &forest.status
+        }
+    }
+
+    fn controller_status<'a>(&self, controller: &'a Controller, forest: &Forest) -> &'a str {
+        if controller
+            .source_valid_until
+            .is_some_and(|until| until < self.generated)
+        {
+            return "unknown";
+        }
+        if controller.status == "current"
+            && controller
+                .latest
+                .zip(forest.max_age_hours)
+                .is_some_and(|(point, hours)| {
+                    self.generated.saturating_sub(point)
+                        > i64::try_from(hours)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(3_600)
+                })
+        {
+            return "overdue";
+        }
+        &controller.status
+    }
+
     fn forests(&mut self, ledger: &Ledger) {
         let observation = &ledger.latest;
         if self.observed.is_some() && !observation.forest_evidence {
@@ -1013,7 +1219,7 @@ impl Report {
                 "Forest configuration or discovery could not be collected completely.".into(),
             );
         }
-        self.notes.push("Forest posture uses controller backup evidence. Active Directory recovery exercise results are unavailable in this report.".into());
+        self.notes.push("Forest backup policy and signed directory replication reviews measure separate recovery requirements.".into());
         let forests: Vec<_> = observation
             .forests
             .iter()
@@ -1022,7 +1228,9 @@ impl Report {
                     && self
                         .filter
                         .matches_text(&[&row.name, row.job.as_deref().unwrap_or("")])
-                    && self.filter.matches_status(&row.status)
+                    && self
+                        .filter
+                        .matches_status(self.forest_status(row, observation))
             })
             .collect();
         let rows = forests
@@ -1030,15 +1238,17 @@ impl Report {
             .map(|row| {
                 Row::new(json!([
                     row.name,
-                    row.status,
+                    self.forest_status(row, observation),
                     row.seen,
-                    row.complete,
+                    (self.forest_status(row, observation) != "inventory_unknown")
+                        .then_some(row.complete),
                     row.total,
                     row.mapped,
-                    row.compliant,
+                    (self.forest_status(row, observation) == row.status).then_some(row.compliant),
                     row.job,
                     row.max_age_hours,
-                    row.retention_days
+                    row.retention_days,
+                    self.directory_review(row, observation)
                 ]))
                 .with_link(Link::new(Kind::Forests, &row.id, "Forest detail"))
             })
@@ -1048,23 +1258,67 @@ impl Report {
             &[("Forest", Format::Text), ("Status", Format::Status), ("Discovery time", Format::Time),
                 ("Complete inventory", Format::Bool), ("Controllers", Format::Number), ("Mapped", Format::Number),
                 ("Compliant", Format::Number), ("Assigned job", Format::Text),
-                ("Age objective hours", Format::Number), ("Retention objective", Format::Days)], rows));
+                ("Age objective hours", Format::Number), ("Retention objective", Format::Days),
+                ("Directory review", Format::Status)], rows));
         if let Some(row) = forests.first().filter(|_| !self.filter.detail.is_empty()) {
             self.title = format!("{} forest detail", row.name);
+            if let Some(id) = row.job_id.as_deref()
+                && let Some(job) = observation.jobs.iter().find(|job| job.id == id)
+            {
+                self.card(
+                    "Assigned protection job",
+                    json!(job.name),
+                    Format::Text,
+                    "Review membership, timer state and observed outcomes.",
+                    Some(Link::new(Kind::Jobs, id, "Job detail")),
+                );
+            }
+            if let Some(review) = &row.recovery {
+                self.tables.push(Table::new(
+                    "directory_review",
+                    "Signed directory recovery review",
+                    "Verifier readback for the selected recovery scope and exact forest topology.",
+                    &[
+                        ("Plan", Format::Text),
+                        ("Status", Format::Status),
+                        ("Verified domains", Format::Text),
+                        ("Checked", Format::Time),
+                        ("Plan expiry", Format::Time),
+                    ],
+                    vec![Row::new(json!([
+                        review.plan,
+                        self.directory_review(row, observation),
+                        review.domains.join(", "),
+                        review.checked_at,
+                        review.plan_expires_at
+                    ]))],
+                ));
+            }
+            let live = current_at(observation.at, self.generated)
+                && observation
+                    .inventory_at
+                    .is_some_and(|at| current_at(at, self.generated))
+                && row.valid_until.is_none_or(|until| until >= self.generated);
             let rows = row
                 .controllers
                 .iter()
                 .map(|dc| {
+                    let status = if live {
+                        self.controller_status(dc, row)
+                    } else {
+                        "unknown"
+                    };
                     Row::new(json!([
                         dc.name,
                         dc.domain,
-                        dc.status,
+                        status,
                         dc.mapped,
                         dc.read_only,
                         dc.latest,
-                        dc.retention_met,
+                        (!is_unknown(status)).then_some(dc.retention_met).flatten(),
                         dc.boot_check,
-                        controller_next(dc)
+                        controller_next(dc, status),
+                        live.then_some(dc.enrollment.as_deref()).flatten()
                     ]))
                 })
                 .collect();
@@ -1082,11 +1336,133 @@ impl Report {
                     ("Retention met", Format::Bool),
                     ("Boot check", Format::Status),
                     ("Next step", Format::Text),
+                    ("Automatic enrollment", Format::Status),
                 ],
                 rows,
             ));
             self.tables
                 .push(self.posture_changes(ledger, "forest", &row.id));
+        }
+    }
+
+    fn directory_review<'a>(&self, forest: &'a Forest, observed: &Observation) -> &'a str {
+        if self.forest_status(forest, observed) == "inventory_unknown" {
+            return "unverified";
+        }
+        forest
+            .recovery
+            .as_ref()
+            .filter(|review| {
+                review
+                    .checked_at
+                    .is_some_and(|at| current_at(at, self.generated))
+                    && review
+                        .plan_expires_at
+                        .is_some_and(|until| until > self.generated)
+            })
+            .map_or("unverified", |review| review.state.as_str())
+    }
+
+    fn replica_status(&self, row: &Replica, observed: &Observation) -> &'static str {
+        if !current_at(observed.at, self.generated) || !observed.replica_evidence {
+            return "inventory_unknown";
+        }
+        if row.interrupted {
+            return "replica_interrupted";
+        }
+        if row.operation.is_some() {
+            return "replica_pending";
+        }
+        if row
+            .source_valid_until
+            .is_none_or(|until| until < self.generated)
+            || row
+                .recovery_valid_until
+                .is_none_or(|until| until < self.generated)
+        {
+            return "inventory_unknown";
+        }
+        if row.serving == "origin" {
+            if row.point.is_none() || row.point_at.is_none() || row.prepared_at.is_none() {
+                return "replica_missing";
+            }
+            if row
+                .point_at
+                .zip(row.max_age_hours)
+                .is_some_and(|(at, hours)| {
+                    self.generated.saturating_sub(at)
+                        > i64::try_from(hours)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(3_600)
+                })
+            {
+                return "overdue";
+            }
+        }
+        "replica_unverified"
+    }
+
+    fn replicas(&mut self, ledger: &Ledger) {
+        let observed = &ledger.latest;
+        if !observed.replica_evidence {
+            self.notes
+                .push("The replica catalog is unavailable or incomplete.".into());
+        }
+        let matches: Vec<_> = observed
+            .replicas
+            .iter()
+            .filter(|row| {
+                (self.filter.detail.is_empty() || self.filter.detail == row.id)
+                    && self
+                        .filter
+                        .matches_text(&[&row.name, &row.origin, &row.recovery])
+                    && self
+                        .filter
+                        .matches_status(self.replica_status(row, observed))
+            })
+            .collect();
+        let rows = matches
+            .iter()
+            .map(|row| {
+                let status = self.replica_status(row, observed);
+                Row::new(json!([
+                    row.name,
+                    row.origin,
+                    row.recovery,
+                    row.serving,
+                    status,
+                    row.point_at,
+                    row.prepared_at,
+                    row.max_age_hours,
+                    row.operation,
+                ]))
+                .with_link(Link::new(Kind::Replicas, &row.id, "Replica detail"))
+            })
+            .collect();
+        self.tables.push(Table::new(
+            "replicas", "Replica plans and recorded preparation",
+            "Saved placement and catalog observations. Confirm live placement and isolation at the recovery provider.",
+            &[("Replica plan", Format::Text), ("Origin", Format::Text), ("Recovery site", Format::Text),
+                ("Serving side in plan", Format::Status), ("Evidence", Format::Status), ("Point captured", Format::Time),
+                ("Copy recorded", Format::Time), ("Backup age objective hours", Format::Number), ("Pending operation", Format::Status)],
+            rows,
+        ));
+        if let Some(row) = matches.first().filter(|_| !self.filter.detail.is_empty()) {
+            self.title = format!("{} replica detail", row.name);
+            if let Some(id) = row.workload.as_deref() {
+                self.card(
+                    "Backup workload",
+                    json!(row.name),
+                    Format::Text,
+                    "Review backup evidence and assigned jobs.",
+                    Some(Link::new(Kind::Coverage, id, "Workload detail")),
+                );
+            }
+            self.tables.push(Table::new("replica_point", "Recorded recovery point",
+                "Use the replica plan in Inventory to reconcile an interrupted operation or check placement.",
+                &[("Point", Format::Text), ("Captured", Format::Time), ("Copy recorded", Format::Time)],
+                vec![Row::new(json!([row.point, row.point_at, row.prepared_at]))],
+            ));
         }
     }
 
@@ -1221,6 +1597,8 @@ struct Metrics<'a> {
     failed: u64,
     partial: u64,
     unknown: u64,
+    skipped: u64,
+    missed: Option<u64>,
     durations: Vec<f64>,
     bytes: Option<u64>,
     read: u64,
@@ -1233,11 +1611,15 @@ impl<'a> Metrics<'a> {
         if self.latest.is_none_or(|v| v.began < r.began) {
             self.latest = Some(r);
         }
-        match r.outcome {
+        match r.reported_outcome() {
             Outcome::Succeeded => self.good += 1,
             Outcome::Failed => self.failed += 1,
             Outcome::Partial => self.partial += 1,
+            Outcome::Skipped => self.skipped += 1,
             Outcome::Unknown => self.unknown += 1,
+        }
+        if let Some(missed) = r.missed {
+            self.missed = Some(self.missed.unwrap_or_default().saturating_add(missed));
         }
         if let Some(t) = r.duration {
             self.durations.push(t);
@@ -1285,7 +1667,7 @@ fn percent(n: u64, total: u64) -> f64 {
 fn age_objective(sample: &CoverageSample) -> Option<f64> {
     let c = &sample.count;
     let assessed = c.current + c.missing + c.overdue;
-    (sample.evidence && assessed > 0).then(|| percent(c.current, assessed))
+    (sample.evidence && c.unknown == 0 && assessed > 0).then(|| percent(c.current, assessed))
 }
 
 fn monday(at: i64) -> i64 {
@@ -1309,8 +1691,12 @@ fn is_unknown(status: &str) -> bool {
     matches!(status, "unknown" | "not_observed")
 }
 
-fn recommendation(row: &Workload) -> &'static str {
-    match workload_display_status(row) {
+fn current_at(at: i64, now: i64) -> bool {
+    at > 0 && (0..=crate::serve::api::INVENTORY_STALE_S).contains(&now.saturating_sub(at))
+}
+
+fn recommendation(row: &Workload, status: &str) -> &'static str {
+    match status {
         "missing" if !row.automatic => {
             "Assign an automatic protection job and verify its first point."
         }
@@ -1322,11 +1708,11 @@ fn recommendation(row: &Workload) -> &'static str {
     }
 }
 
-fn controller_next(dc: &Controller) -> &'static str {
+fn controller_next(dc: &Controller, status: &str) -> &'static str {
     if !dc.mapped {
         return "Resolve controller-to-workload identity mapping.";
     }
-    match dc.status.as_str() {
+    match status {
         "overdue" | "missing" => "Verify a fresh controller recovery point.",
         "current" if dc.retention_met == Some(false) => {
             "Check the controller retention policy and retained points."

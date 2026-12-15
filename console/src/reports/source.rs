@@ -107,6 +107,9 @@ fn workload(row: &Value, t: i64, identities: &BTreeMap<(&str, &str), String>) ->
         jobs: values_on(&row["jobs"], 12)
             .filter_map(|job| text(&job["name"]).map(label))
             .collect(),
+        job_ids: values_on(&row["jobs"], 12)
+            .filter_map(|job| text(&job["id"]).map(|id| key(&["job", id])))
+            .collect(),
         automatic: values(&row["jobs"]).any(|job| job["automatic_active"] == true),
         max_age_hours: row["policy"]["max_age_hours"].as_u64(),
         retention_days: row["policy"]["retention_days"].as_u64(),
@@ -116,6 +119,12 @@ fn workload(row: &Value, t: i64, identities: &BTreeMap<(&str, &str), String>) ->
         point: point_id(&point["id"]),
         boot_check: boot_check(&point["boot_check"]),
         controller: row["domain_controller"] == true,
+        source_valid_until: row["source_valid_until"]
+            .as_i64()
+            .filter(|until| *until >= t),
+        provider_checked_at: (point["provider_check"]["passed"] == true)
+            .then(|| at(&point["provider_check"]["at"], t))
+            .flatten(),
     })
 }
 
@@ -136,11 +145,14 @@ fn forest(row: &Value, t: i64, controller_budget: &mut usize) -> Option<Forest> 
                 read_only: dc["read_only"] == true,
                 retention_met: dc["retention_met"].as_bool(),
                 boot_check: boot_check(&dc["latest"]["boot_check"]),
+                enrollment: text(&dc["automatic_enrollment"]).map(label),
+                source_valid_until: dc["source_valid_until"].as_i64(),
             })
         })
         .take(*controller_budget)
         .collect();
     *controller_budget -= controllers.len();
+    let recovery = &row["ad_recovery"];
     Some(Forest {
         id,
         name: name(&row["dns_name"], "Unnamed forest"),
@@ -154,13 +166,31 @@ fn forest(row: &Value, t: i64, controller_budget: &mut usize) -> Option<Forest> 
         max_age_hours: row["policy"]["max_age_hours"].as_u64(),
         retention_days: row["policy"]["retention_days"].as_u64(),
         controllers,
+        valid_until: row["discovery_valid_until"]
+            .as_i64()
+            .filter(|until| *until >= t),
+        job_id: text(&row["job"]).map(|id| key(&["job", id])),
+        recovery: text(&recovery["plan"]).map(|plan| DirectoryReview {
+            state: match recovery["state"].as_str() {
+                Some(state @ ("forest_reviewed" | "selected_scope_reviewed")) => state.into(),
+                _ => "unverified".into(),
+            },
+            plan: label(plan),
+            domains: values_on(&recovery["domains"], 128)
+                .filter_map(text)
+                .map(label)
+                .collect(),
+            checked_at: at(&recovery["checked_at"], t),
+            plan_expires_at: recovery["plan_expires_at"].as_i64(),
+        }),
     })
 }
 
 fn unit_outcome(outcome: &str) -> Option<Outcome> {
     match outcome {
         "" | "unknown" => Some(Outcome::Unknown),
-        "running" | "skipped" | "condition" => None,
+        "running" => None,
+        "skipped" | "condition" => Some(Outcome::Skipped),
         "success" | "done" | "ok" => Some(Outcome::Succeeded),
         "failure" | "failed" | "exit-code" | "timeout" | "signal" | "core-dump" | "watchdog"
         | "start-limit-hit" | "resources" | "oom-kill" | "protocol" | "assert" | "dependency" => {
@@ -226,6 +256,9 @@ fn unit_sessions(g: &Gathered) -> Vec<Session> {
                     scheduled: None,
                     members: vec![],
                     members_omitted: 0,
+                    missed: None,
+                    unconfirmed: None,
+                    pending: None,
                 },
             );
         }
@@ -256,6 +289,9 @@ fn unit_sessions(g: &Gathered) -> Vec<Session> {
                     scheduled: None,
                     members: vec![],
                     members_omitted: 0,
+                    missed: None,
+                    unconfirmed: None,
+                    pending: None,
                 };
                 rows.entry(id)
                     .and_modify(|old| {
@@ -305,6 +341,17 @@ fn engine_sessions(ev: &EngineView) -> Vec<Session> {
                 })
             })
             .flatten();
+        let done = run.vms.iter().filter(|vm| vm.ok == Some(true)).count();
+        let failed = run.vms.iter().filter(|vm| vm.ok == Some(false)).count();
+        let status = if done > 0 && (done < run.vms.len() || run.ok == Some(false)) {
+            Outcome::Partial
+        } else if failed > 0 || run.ok == Some(false) {
+            Outcome::Failed
+        } else if run.ok == Some(true) && done > 0 {
+            Outcome::Succeeded
+        } else {
+            Outcome::Unknown
+        };
         Some(Session {
             id: key(&["engine", &run.run]),
             job_id: key(&["job", "engine-backup-observed"]),
@@ -312,7 +359,7 @@ fn engine_sessions(ev: &EngineView) -> Vec<Session> {
             source: "engine".into(),
             began,
             duration: measured_duration(run.seconds),
-            outcome: outcome(run.ok),
+            outcome: status,
             read,
             stored: run.stored_bytes,
             scheduled: None,
@@ -326,6 +373,9 @@ fn engine_sessions(ev: &EngineView) -> Vec<Session> {
                 })
                 .collect(),
             members_omitted: run.vms.len().saturating_sub(MAX_MEMBERS) as u64,
+            missed: None,
+            unconfirmed: Some((run.vms.len() - done - failed) as u64),
+            pending: None,
         })
     });
     let offsite = ev.offsite_runs.iter().filter_map(|run| {
@@ -333,6 +383,21 @@ fn engine_sessions(ev: &EngineView) -> Vec<Session> {
         if run.run.is_empty() || run.scope != "production" {
             return None;
         }
+        let copy_progress =
+            run.uploaded.unwrap_or_default() > 0 || run.verified.unwrap_or_default() > 0;
+        let status = match (run.ok, run.pending, run.errors) {
+            (Some(true), Some(0), 0) => Outcome::Succeeded,
+            (ok, pending, errors)
+                if errors > 0 || pending.is_some_and(|n| n > 0) || ok == Some(false) =>
+            {
+                if copy_progress || ok == Some(true) {
+                    Outcome::Partial
+                } else {
+                    Outcome::Failed
+                }
+            }
+            _ => Outcome::Unknown,
+        };
         Some(Session {
             id: key(&["engine-offsite", &run.run]),
             job_id: key(&["job", "engine-offsite-observed"]),
@@ -340,12 +405,15 @@ fn engine_sessions(ev: &EngineView) -> Vec<Session> {
             source: "engine_offsite".into(),
             began,
             duration: measured_duration(run.seconds),
-            outcome: outcome(run.ok),
+            outcome: status,
             read: None,
             stored: run.uploaded_bytes,
             scheduled: None,
             members: vec![],
             members_omitted: 0,
+            missed: None,
+            unconfirmed: None,
+            pending: run.pending,
         })
     });
     backups.chain(offsite).collect()
@@ -358,31 +426,51 @@ fn managed_session(row: &Value, t: i64) -> Option<Session> {
         return None;
     }
     let began = at(&last["started"], t)?;
-    let finished = at(&last["time"], t).filter(|v| *v >= began);
-    let status = if last["ok"] == true {
+    let finished = at(&last["time"], t).filter(|v| *v >= began)?;
+    let results = last["results"].as_array()?;
+    let missed = |entry: &Value| entry["missed"] == true || entry["state"] == "missing";
+    let member_outcome = |entry: &Value| {
+        if missed(entry) {
+            "missed"
+        } else {
+            match entry["state"].as_str() {
+                Some("done") => "succeeded",
+                Some("failed") => "failed",
+                Some("queued") => "awaiting_confirmation",
+                _ => "unknown",
+            }
+        }
+    };
+    let done = results
+        .iter()
+        .filter(|entry| member_outcome(entry) == "succeeded")
+        .count();
+    let missed = results.iter().filter(|entry| missed(entry)).count();
+    let failed = results
+        .iter()
+        .filter(|entry| member_outcome(entry) == "failed")
+        .count();
+    let unconfirmed = results.len() - done - missed - failed;
+    let settled = last["partial"] != true
+        && last["submitted"] != true
+        && last["pending_membership"].is_null()
+        && last["issue"].is_null()
+        && last["completed"].as_u64().is_none_or(|n| n == done as u64);
+    let status = if last["ok"] == true && settled && done > 0 && done == results.len() {
         Outcome::Succeeded
-    } else if last["partial"] == true
-        || (last["submitted"] == true && last["completed"].as_u64().unwrap_or(0) > 0)
-    {
+    } else if done > 0 {
         Outcome::Partial
-    } else if values(&last["results"])
-        .any(|row| row["state"] == "failed" || row["state"] == "missing")
-    {
+    } else if missed > 0 || failed > 0 || !last["issue"].is_null() {
         Outcome::Failed
     } else {
         Outcome::Unknown
     };
-    let members: Vec<_> = values_on(&last["results"], MAX_MEMBERS)
+    let members: Vec<_> = results
+        .iter()
+        .take(MAX_MEMBERS)
         .map(|entry| Member {
             name: name(&entry["member"]["name"], "Unnamed member"),
-            outcome: match entry["state"].as_str() {
-                Some("done") => "succeeded",
-                Some("failed") => "failed",
-                Some("missing") => "missing",
-                Some("queued") => "awaiting_confirmation",
-                _ => "unknown",
-            }
-            .into(),
+            outcome: member_outcome(entry).into(),
         })
         .collect();
     Some(Session {
@@ -396,13 +484,16 @@ fn managed_session(row: &Value, t: i64) -> Option<Session> {
         job: name(&row["name"], id),
         source: "protection_job".into(),
         began,
-        duration: measured_duration(finished.map(|v| (v - began) as f64)),
+        duration: measured_duration(Some((finished - began) as f64)),
         outcome: status,
         read: None,
         stored: None,
         scheduled: last["scheduled"].as_bool(),
-        members_omitted: (values(&last["results"]).count() - members.len()) as u64,
+        members_omitted: (results.len() - members.len()) as u64,
         members,
+        missed: Some(missed as u64),
+        unconfirmed: Some(unconfirmed as u64),
+        pending: None,
     })
 }
 
@@ -600,6 +691,106 @@ fn job(row: &Value) -> Option<Job> {
                     .map(|rows| rows.len() as u64)
             })
             .flatten(),
+    })
+}
+
+fn replica(
+    row: &Value,
+    sources: &Value,
+    identities: &BTreeMap<(&str, &str), String>,
+    policies: &BTreeMap<&str, Option<u64>>,
+    t: i64,
+) -> Option<Replica> {
+    let id = key(&["replica", text(&row["id"])?]);
+    let origin = &row["origin"];
+    let recovery = &row["recovery"];
+    let active = &row["active"];
+    let serving = match active["side"].as_str() {
+        Some("origin") => "origin",
+        Some("recovery") => "recovery",
+        _ => "unknown",
+    };
+    let site_current = |site: &Value| {
+        let mut found = values(sources).filter(|source| {
+            source["id"] == site["source"] && source["instance"] == site["instance"]
+        });
+        let matching = found.next()?;
+        (found.next().is_none() && matching["current"] == true)
+            .then(|| matching["valid_until"].as_i64())
+            .flatten()
+            .filter(|until| *until >= t)
+    };
+    let active_guest = &active["guest"];
+    let platform = origin["platform"].as_str().unwrap_or("proxmox");
+    let object = if platform == "proxmox" {
+        text(&active_guest["vmid"]).map(|id| format!("qemu:{id}"))
+    } else {
+        text(&active_guest["vmware"]["object"]).map(str::to_owned)
+    };
+    let exact_live = object.as_deref().is_some_and(|id| {
+        values(sources).any(|source| {
+            source["id"] == origin["source"]
+                && source["instance"] == origin["instance"]
+                && source["current"] == true
+                && values(&source["objects"])
+                    .any(|row| row["id"] == id && row["identity"] == active_guest["uid"])
+        })
+    });
+    let workload = if serving == "origin" && exact_live {
+        text(&origin["source"])
+            .zip(object.as_deref())
+            .and_then(|pair| identities.get(&pair))
+            .cloned()
+    } else {
+        None
+    };
+    let latest = row["copies"].as_array().and_then(|copies| copies.last());
+    let copy = latest.filter(|copy| {
+        let lineage = &copy["point"]["workload"]["lineage"];
+        serving == "origin"
+            && exact_live
+            && copy["location"]["side"] == "recovery"
+            && lineage["platform"] == platform
+            && lineage["source"] == origin["source"]
+            && lineage["instance"] == origin["instance"]
+            && lineage["identity"] == active_guest["uid"]
+            && object.as_deref().is_some_and(|id| lineage["object"] == id)
+    });
+    let recorded = copy.and_then(|copy| {
+        serde_json::from_value::<crate::native_point::Point>(copy["point"].clone()).ok()
+    });
+    let point = recorded
+        .as_ref()
+        .map(|p| p.snapshot.clone())
+        .filter(|id| crate::validate::snapshot_ok(id));
+    let point_at = recorded.as_ref().and_then(|p| {
+        valid_time(
+            p.workload
+                .origin
+                .as_ref()
+                .map(|o| o.captured)
+                .or_else(|| crate::timefmt::parse_iso(&p.time)),
+            t,
+        )
+    });
+    let pending = &row["pending"];
+    Some(Replica {
+        id,
+        name: name(&row["label"], "Replica plan"),
+        origin: name(&origin["label"], "Origin"),
+        recovery: name(&recovery["label"], "Recovery site"),
+        serving: serving.into(),
+        source_valid_until: site_current(origin),
+        recovery_valid_until: site_current(recovery),
+        point_at,
+        point,
+        prepared_at: copy.and_then(|copy| at(&copy["created"], t)),
+        max_age_hours: workload
+            .as_deref()
+            .and_then(|id| policies.get(id).copied().flatten()),
+        workload,
+        operation: text(&pending["step"]["op"]).map(label),
+        interrupted: !pending["error"].is_null(),
     })
 }
 
@@ -804,7 +995,7 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         .collect();
     let forest_evidence =
         coverage["forest_error"].is_null() && coverage["forests"].is_array() && forest_count <= 64;
-    let observation = Observation {
+    let mut observation = Observation {
         at: t,
         inventory_at: valid_time(Some(inv.generated), t),
         job_evidence,
@@ -815,7 +1006,11 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         workload_evidence: coverage["source_error"].is_null()
             && coverage["repository_available"] == true
             && coverage["rows"].is_array()
-            && scope_count <= MAX_SCOPE_ROWS,
+            && scope_count <= MAX_SCOPE_ROWS
+            && g.infrastructure["sources"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .all(|source| source["current"] == true && source["objects"].is_array())
+            }),
         incomplete: scope_count > MAX_SCOPE_ROWS
             || forest_count > 64
             || controller_count > MAX_SCOPE_ROWS
@@ -830,7 +1025,40 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
             .filter_map(|row| forest(row, t, &mut controller_budget))
             .collect(),
         repos: repositories(g),
+        replicas: vec![],
+        replica_evidence: false,
     };
+    observation.workload_evidence &= observation.workloads.len() == scope_count
+        && observation
+            .workloads
+            .iter()
+            .map(|row| &row.id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == scope_count;
+    let newest_policies = observation
+        .workloads
+        .iter()
+        .map(|row| (row.id.as_str(), row.max_age_hours))
+        .collect();
+    let replication = &g.infrastructure["replication"];
+    let total_replicas = values(&replication["plans"]).count();
+    observation.replicas = values_on(&replication["plans"], MAX_SCOPE_ROWS)
+        .filter_map(|row| {
+            replica(
+                row,
+                &g.infrastructure["sources"],
+                &identities,
+                &newest_policies,
+                t,
+            )
+        })
+        .collect();
+    observation.replica_evidence = g.infrastructure["error"].is_null()
+        && replication["error"].is_null()
+        && replication["plans"].is_array()
+        && observation.replicas.len() == total_replicas;
+    observation.incomplete |= total_replicas > MAX_SCOPE_ROWS;
     let mut sessions = unit_sessions(g);
     sessions.extend(engine_sessions(&g.ev));
     sessions.extend(

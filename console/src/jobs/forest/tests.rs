@@ -18,6 +18,7 @@ fn fixture() -> (Policy, Report) {
         discovery_age_minutes: 90,
         automatic: true,
         job: Some(ENGINE.into()),
+        recovery_plan: None,
     };
     let report = Report {
         schema: 1,

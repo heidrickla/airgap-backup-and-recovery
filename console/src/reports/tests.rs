@@ -305,6 +305,134 @@ fn jobs_filter_known_metrics_and_capacity_history_keep_separate_observations() {
 }
 
 #[test]
+fn incomplete_and_missed_work_never_raise_a_success_rate() {
+    let mut source = gathered(NOW);
+    source.job_view["jobs"][0]["last"]["results"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"member":{"name":"Missed target"},"state":"unconfirmed","missed":true}));
+    source.ev.runs[0].vms.push(engine::RunVm {
+        vm: "Failed target".into(),
+        ok: Some(false),
+        ..Default::default()
+    });
+    source.ev.offsite_runs.push(engine::OffsiteRunView {
+        run: "partial-offsite".into(),
+        started: Some(NOW - 20),
+        ok: Some(true),
+        scope: "production",
+        pending: Some(2),
+        verified: Some(5),
+        ..Default::default()
+    });
+    source.inv.runs[0].runs.push(model::Run {
+        started: NOW - 45,
+        result: "condition".into(),
+        ..Default::default()
+    });
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &source, vec![]);
+    let overview = report(&ledger, json!({"kind":"overview"}), NOW);
+    let rows = table(&overview, "failures")["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["cells"][3] == "partial")
+            .count(),
+        3
+    );
+    assert!(rows.iter().any(|row| row["cells"][3] == "skipped"));
+    assert!(rows.iter().any(|row| row["cells"][4] == 1));
+    assert!(rows.iter().any(|row| row["cells"][5] == 2));
+    let jobs = report(
+        &ledger,
+        json!({"kind":"jobs","basis":"protection_job"}),
+        NOW,
+    );
+    assert_eq!(table(&jobs, "job_metrics")["rows"][0]["cells"][6], 0.0);
+}
+
+#[test]
+fn partial_and_stale_coverage_suppress_current_percentages_and_point_claims() {
+    let mut source = gathered(NOW);
+    source.workload_protection["rows"][0]["source_valid_until"] = json!(NOW + 5);
+    source.workload_protection["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Unassessed","source":"vmware","object":"other","status":"unknown"}));
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &source, vec![]);
+    let current = report(&ledger, json!({"kind":"coverage"}), NOW);
+    assert!(table(&current, "coverage_trend")["rows"][0]["cells"][7].is_null());
+    assert_eq!(table(&current, "coverage_trend")["rows"][0]["cells"][4], 1);
+    let stale = report(
+        &ledger,
+        json!({"kind":"coverage","state":"succeeded"}),
+        NOW + 6,
+    );
+    assert_eq!(table(&stale, "workloads")["total"], 0);
+    let historical = report(
+        &ledger,
+        json!({"kind":"forests"}),
+        NOW + crate::serve::api::INVENTORY_STALE_S + 1,
+    );
+    assert_eq!(
+        table(&historical, "forest_posture")["rows"][0]["cells"][1],
+        "inventory_unknown"
+    );
+}
+
+fn replica_fixture(source: &mut Gathered) {
+    let t = source.t;
+    source.infrastructure["sources"][0]["valid_until"] = json!(t + 100);
+    source.infrastructure["sources"].as_array_mut().unwrap().push(json!({
+        "id":"destination","instance":"separate-provider","label":"West","current":true,"valid_until":t+100,"objects":[]
+    }));
+    source.infrastructure["replication"] = json!({"plans":[{
+        "id":"replica","label":"West recovery", "origin":{"platform":"vcenter","source":"vmware","instance":PRIVATE,"label":"East"},
+        "recovery":{"platform":"esxi","source":"destination","instance":"separate-provider","label":"West"},
+        "active":{"side":"origin","guest":{"uid":PRIVATE,"vmware":{"object":"vm"}}},
+        "copies":[{"created":t-30,"location":{"side":"recovery"},"point":{
+            "snapshot":"20261215-010000_native-point","time":crate::timefmt::iso(t-50),"bytes":2048,"workload":{
+                "name":"VM","label":"backup","origin":{"captured":t-2*DAY,"format":"export","kind":"vm"},
+                "lineage":{"platform":"vcenter","source":"vmware","instance":PRIVATE,"object":"vm","identity":PRIVATE}
+            }
+        }}]
+    }]});
+}
+
+#[test]
+fn replica_checks_keep_old_captures_stale_and_never_infer_live_provider_readiness() {
+    let mut source = gathered(NOW);
+    replica_fixture(&mut source);
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &source, vec![]);
+    let old = report(&ledger, json!({"kind":"replicas"}), NOW);
+    assert_eq!(table(&old, "replicas")["rows"][0]["cells"][4], "overdue");
+    source.infrastructure["replication"]["plans"][0]["copies"][0]["point"]["workload"]["origin"] =
+        Value::Null;
+    observe(&mut ledger, &source, vec![]);
+    let prepared = report(&ledger, json!({"kind":"replicas"}), NOW);
+    assert_eq!(
+        table(&prepared, "replicas")["rows"][0]["cells"][4],
+        "replica_unverified"
+    );
+    let stale = report(&ledger, json!({"kind":"replicas"}), NOW + 101);
+    assert_eq!(
+        table(&stale, "replicas")["rows"][0]["cells"][4],
+        "inventory_unknown"
+    );
+    source.infrastructure["replication"]["plans"][0]["pending"] =
+        json!({"step":{"op":"replicate"},"error":PRIVATE});
+    observe(&mut ledger, &source, vec![]);
+    let interrupted = report(&ledger, json!({"kind":"replicas","state":"attention"}), NOW);
+    assert_eq!(
+        table(&interrupted, "replicas")["rows"][0]["cells"][4],
+        "replica_interrupted"
+    );
+    assert!(!interrupted.to_string().contains(PRIVATE));
+}
+
+#[test]
 fn archive_and_history_respect_file_ownership_permissions_and_paths() {
     let tmp = crate::testdir::TempDir::new("report-store");
     let root = tmp.join("reports");
@@ -343,6 +471,7 @@ fn ui_fixture() {
         source.ev.points[0].run = source.ev.runs[0].run.clone();
         source.workload_protection["rows"][0]["name"] = json!("Web-host <img src=x>");
         source.workload_protection["rows"][0]["status"] = json!("overdue");
+        replica_fixture(&mut source);
         for n in 0..6 {
             source.inv.runs[0].runs.push(model::Run {
                 started: t - (n + 1) * 50,
@@ -356,6 +485,7 @@ fn ui_fixture() {
     let workload_id = &ledger.latest.workloads[0].id;
     let repository_id = &ledger.latest.repos[0].id;
     let forest_id = &ledger.latest.forests[0].id;
+    let replica_id = &ledger.latest.replicas[0].id;
     let session_id = ledger
         .sessions
         .values()
@@ -375,6 +505,8 @@ fn ui_fixture() {
         "repositories_detail": report(&ledger, json!({"kind":"repositories","detail":repository_id}), NOW),
         "forests": report(&ledger, json!({"kind":"forests"}), NOW),
         "forests_detail": report(&ledger, json!({"kind":"forests","detail":forest_id}), NOW),
+        "replicas": report(&ledger, json!({"kind":"replicas"}), NOW),
+        "replicas_detail": report(&ledger, json!({"kind":"replicas","detail":replica_id}), NOW),
         "changes": report(&ledger, json!({"kind":"changes"}), NOW),
     });
     std::fs::write(path, serde_json::to_vec(&docs).unwrap()).unwrap();

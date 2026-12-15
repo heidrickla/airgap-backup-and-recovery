@@ -526,24 +526,54 @@ pub(super) fn declared_controllers(infra: &Value) -> Res<BTreeSet<(String, Strin
 
 pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64) -> Value {
     let evidence = Evidence::read(inv, t);
-    let mut doc = document(infra, jobs, &evidence, role_settings(), t);
-    match forest::read() {
+    let roles = role_settings();
+    let roles_known = roles.is_ok();
+    let mut doc = document(infra, jobs, &evidence, roles, t);
+    let scope = match forest::read() {
         Ok(forests) => {
             let scope = forest::Scope::new(forests, infra, t);
-            doc["forests"] = json!(forest_coverage(&scope, infra, &evidence, t));
-            if let Some(rows) = doc["rows"].as_array_mut() {
-                for row in rows {
-                    row["domain_controller"] = json!(
-                        row["domain_controller"] == true
-                            || scope.is_controller(
-                                row["source"].as_str().unwrap_or_default(),
-                                row["object"].as_str().unwrap_or_default()
-                            )
-                    );
+            doc["forests"] = json!(forest_coverage(
+                &scope,
+                infra,
+                jobs,
+                &evidence,
+                roles_known,
+                t
+            ));
+            Some(scope)
+        }
+        Err(e) => {
+            doc["forest_error"] = json!(e);
+            None
+        }
+    };
+    if let Some(rows) = doc["rows"].as_array_mut() {
+        for row in rows {
+            let member = Member {
+                source: row["source"].as_str().unwrap_or_default().into(),
+                object: row["object"].as_str().unwrap_or_default().into(),
+                name: row["name"].as_str().unwrap_or_default().into(),
+                selection: row["selection"].as_str().unwrap_or_default().into(),
+            };
+            row["domain_controller"] = json!(
+                row["domain_controller"] == true
+                    || scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.is_controller(&member.source, &member.object))
+            );
+            if let Some(assigned) = row["jobs"].as_array_mut() {
+                for job in assigned {
+                    if job["automatic_active"] == true
+                        && (!roles_known
+                            || scope.as_ref().is_none_or(|scope| {
+                                !scope.permits(&member, job["id"].as_str().unwrap_or_default(), t)
+                            }))
+                    {
+                        job["automatic_active"] = json!(false);
+                    }
                 }
             }
         }
-        Err(e) => doc["forest_error"] = json!(e),
     }
     doc
 }
@@ -551,9 +581,12 @@ pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64)
 fn forest_coverage(
     scope: &forest::Scope,
     infra: &Value,
+    jobs: &Value,
     evidence: &Evidence,
+    roles_known: bool,
     t: i64,
 ) -> Vec<Value> {
+    let review_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let objects: BTreeMap<_, _> = targets(infra)
         .filter_map(|target| {
             Some((
@@ -574,10 +607,11 @@ fn forest_coverage(
             let controllers: Vec<_> = domain.controllers.iter().map(|dc| {
                 let mapped = forest::mapping(infra, forest, dc)
                     .filter(|mapping| scope.unique(mapping, &dc.guid));
-                let assessed = mapped.as_ref().and_then(|mapping| {
-                    let object = objects.get(&(mapping.member.source.as_str(), mapping.member.object.as_str()))?;
-                    fresh.then(|| object.assess_after(evidence, policy, t, dc.created_at))
+                let object = mapped.as_ref().and_then(|mapping| {
+                    objects.get(&(mapping.member.source.as_str(), mapping.member.object.as_str()))
                 });
+                let assessed = object.filter(|_| fresh)
+                    .map(|object| object.assess_after(evidence, policy, t, dc.created_at));
                 let mut row = assessed.as_ref().map_or_else(|| json!({
                     "status":Status::Unknown,
                     "reason": if fresh { "A unique, authorized VMware identity is unavailable." }
@@ -588,31 +622,113 @@ fn forest_coverage(
                 row["read_only"] = json!(dc.read_only);
                 row["mapped"] = json!(mapped.is_some());
                 row["powered_on"] = json!(mapped.as_ref().map(|mapping| mapping.powered_on));
+                row["source_valid_until"] = object.map_or(Value::Null, |target| target.source["valid_until"].clone());
+                let enrollment = forest_enrollment(
+                    forest, scope, jobs, mapped.as_ref(), object, evidence, t,
+                );
+                row["automatic_enrollment"] = json!(if !roles_known && enrollment == "enrolled" {
+                    "evidence_unknown"
+                } else {
+                    enrollment
+                });
                 row
             }).collect();
+            let writable = controllers.iter().filter(|dc| dc["read_only"] == false).count();
             json!({"dns_name":domain.dns_name,"complete":domain.complete,
-                "unresolved":domain.unresolved,"controllers":controllers})
+                "unresolved":domain.unresolved,"controllers":controllers,"writable":writable})
         }).collect();
         let controllers: Vec<_> = domains.iter().flat_map(|domain| values(&domain["controllers"])).collect();
         let compliant = controllers.iter().filter(|dc| dc["status"] == "current" && dc["retention_met"] == true).count();
         let mapped = controllers.iter().filter(|dc| dc["mapped"] == true).count();
         let gap = controllers.iter().any(|dc| matches!(dc["status"].as_str(), Some("missing" | "overdue"))
-            || dc["retention_met"] == false);
+            || dc["retention_met"] == false) || domains.iter().any(|domain| domain["writable"] == 0);
         let state = if !complete || controllers.is_empty() {
             "inventory_unknown"
         } else if gap {
             "backup_gap"
-        } else if compliant == controllers.len() {
+        } else if evidence.available && compliant == controllers.len() {
             "compliant"
         } else {
             "evidence_unknown"
         };
+        let recovery = forest::recovery_evidence(forest, t, review_deadline);
+        let recovered = recovery.as_ref()
+            .filter(|proof| proof["state"] == "forest_reviewed").map(|_| true);
         json!({"id":forest.policy.id,"dns_name":forest.policy.dns_name,"policy":policy,
             "job":forest.policy.job,"observed_at":forest.report.as_ref().map(|report| report.observed_at),
-            "inventory_complete":complete,"backup_compliance":state,"ad_recovery_verified":null,
+            "discovery_valid_until":forest.discovery_valid_until(),
+            "inventory_complete":complete,"backup_compliance":state,"ad_recovery_verified":recovered,
+            "ad_recovery":recovery,
             "total":controllers.len(),"mapped":mapped,"compliant":compliant,"domains":domains,
             "error":forest.error})
     }).collect()
+}
+
+fn known_members(job: &Value) -> Option<&Vec<Value>> {
+    if !job["membership_error"].is_null() {
+        return None;
+    }
+    job["effective_members"].as_array().or_else(|| {
+        let static_job =
+            job["rules"].is_null() || job["rules"].as_array().is_some_and(Vec::is_empty);
+        static_job.then(|| job["members"].as_array()).flatten()
+    })
+}
+
+fn forest_enrollment(
+    forest: &forest::Forest,
+    scope: &forest::Scope,
+    jobs: &Value,
+    mapping: Option<&forest::Mapping>,
+    target: Option<&Target<'_>>,
+    evidence: &Evidence,
+    t: i64,
+) -> &'static str {
+    if !forest.policy.automatic {
+        return "audit";
+    }
+    if !forest.complete(t) {
+        return "discovery_required";
+    }
+    let Some((mapping, target)) = mapping.zip(target) else {
+        return "mapping_required";
+    };
+    let Some(job_id) = forest.policy.job.as_deref() else {
+        return "job_unavailable";
+    };
+    let mut matches = values(&jobs["jobs"]).filter(|job| job["id"] == job_id);
+    let Some(job) = matches.next().filter(|job| {
+        matches.next().is_none() && matches!(job["kind"].as_str(), Some("engine" | "managed"))
+    }) else {
+        return "job_unavailable";
+    };
+    if job["timer"]["enabled"] != true
+        || job["timer"]["active"] != true
+        || job["coverage"]["automatic"] != true
+    {
+        return "job_inactive";
+    }
+    let Some(members) = known_members(job) else {
+        return "membership_unknown";
+    };
+    if !members.iter().any(|row| {
+        serde_json::from_value::<Member>(row.clone()).is_ok_and(|member| target.matches(&member))
+    }) {
+        return "outside_job";
+    }
+    if !scope.permits(&mapping.member, job_id, t)
+        || target.object["job_available"] != true
+        || !matches!(
+            target.object["job_type"].as_str(),
+            Some("engine" | "native")
+        )
+    {
+        return "workload_unavailable";
+    }
+    if !evidence.available || (target.object["job_type"] == "engine" && !evidence.vmware_dispatch) {
+        return "evidence_unknown";
+    }
+    "enrolled"
 }
 
 pub(crate) fn forest_alerts(workloads: &Value) -> Vec<crate::model::Alert> {
@@ -647,6 +763,44 @@ pub(crate) fn forest_alerts(workloads: &Value) -> Vec<crate::model::Alert> {
                 "Import a current report listing domain controllers in every domain.".into(),
                 observed_at,
                 "warn",
+            ));
+        }
+        if forest["backup_compliance"] == "evidence_unknown" {
+            alerts.push(problem(
+                format!("forest:{key}:backup-evidence"),
+                format!("{name} backup compliance is unverified"),
+                "Refresh the working repository index and confirm the mapped controller history."
+                    .into(),
+                observed_at,
+                "warn",
+            ));
+        }
+        if forest["policy"]["automatic"] == true {
+            let unenrolled = values(&forest["domains"])
+                .flat_map(|domain| values(&domain["controllers"]))
+                .filter(|controller| controller["automatic_enrollment"] != "enrolled")
+                .count();
+            if unenrolled > 0 {
+                alerts.push(problem(
+                    format!("forest:{key}:enrollment"),
+                    format!("{name} automatic enrollment needs review"),
+                    format!("{unenrolled} discovered controllers are outside the current automatic job scope or have unavailable evidence."),
+                    observed_at, "warn",
+                ));
+            }
+        }
+        for domain in values(&forest["domains"])
+            .filter(|d| forest["inventory_complete"] == true && d["writable"] == 0)
+        {
+            let domain_name = domain["dns_name"].as_str().unwrap_or(name);
+            let domain_key = crate::repository::checksum(domain_name.as_bytes());
+            alerts.push(problem(
+                format!("forest:{key}:{domain_key}:writable"),
+                format!("{domain_name} has no writable controller in the recovery inventory"),
+                "Verify the authoritative directory topology and the controller backup scope."
+                    .into(),
+                observed_at,
+                "bad",
             ));
         }
         for controller in
@@ -699,12 +853,7 @@ fn document(
     let mut assignments = BTreeMap::<(&str, &str, &str), Vec<(&Value, Policy)>>::new();
     for job in values(&jobs["jobs"]) {
         let policy = serde_json::from_value(job["coverage"].clone()).unwrap_or_default();
-        if job["membership_error"].is_string() {
-            continue;
-        }
-        let scope = job["effective_members"]
-            .as_array()
-            .or_else(|| job["members"].as_array());
+        let scope = known_members(job);
         for member in scope.into_iter().flatten() {
             if let (Some(source), Some(object), Some(selection)) = (
                 nonempty(&member["source"]),
@@ -740,13 +889,17 @@ fn document(
         let assessed = target.assessment(evidence, policy, t);
         let row_jobs: Vec<_> = assigned.iter().map(|(job, policy)| json!({
             "id":job["id"],"name":job["name"],"policy":policy,
-            "automatic_active":policy.automatic && job["timer"]["enabled"]==true && job["timer"]["active"]==true,
+            "automatic_active":policy.automatic && job["timer"]["enabled"]==true && job["timer"]["active"]==true
+                && evidence.available && source["current"] == true && object["job_available"] == true
+                && match object["job_type"].as_str() { Some("native") => true, Some("engine") => evidence.vmware_dispatch, _ => false },
         })).collect();
         let mut row = json!(assessed);
         row["source"] = source["id"].clone();
         row["source_label"] = source["label"].clone();
+        row["source_valid_until"] = source["valid_until"].clone();
         row["platform"] = source["platform"].clone();
         row["object"] = object["id"].clone();
+        row["selection"] = object["selection"].clone();
         row["scope"] = source["instance"].clone();
         row["kind"] = object["kind"].clone();
         row["name"] = object["name"].clone();
@@ -1004,7 +1157,11 @@ mod tests {
             identities
                 .iter()
                 .enumerate()
-                .map(|(index, (object, id))| vm(object, id, "selected", &format!("DC {index}")))
+                .map(|(index, (object, id))| {
+                    let mut vm = vm(object, id, "selected", &format!("DC {index}"));
+                    vm["state"] = json!("poweredOn");
+                    vm
+                })
                 .collect(),
         );
         let windows = [
@@ -1036,6 +1193,7 @@ mod tests {
                 discovery_age_minutes: 90,
                 automatic: false,
                 job: None,
+                recovery_plan: None,
             },
             report: Some(forest::Report {
                 schema: 1,
@@ -1083,7 +1241,7 @@ mod tests {
             error: None,
         };
         let scope = forest::Scope::new(vec![forest], &infra, t);
-        let report = forest_coverage(&scope, &infra, &evidence, t);
+        let report = forest_coverage(&scope, &infra, &Value::Null, &evidence, true, t);
         assert_eq!(report[0]["backup_compliance"], "backup_gap");
         assert_eq!(report[0]["total"], 2);
         assert_eq!(report[0]["compliant"], 1);
@@ -1096,5 +1254,45 @@ mod tests {
         let alerts = forest_alerts(&json!({"forests":report}));
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].title, "rodc2.ad.example.test backup coverage");
+
+        let mut automatic = scope.forests()[0].clone();
+        automatic.policy.automatic = true;
+        automatic.policy.job = Some("assigned-job".into());
+        let scope = forest::Scope::new(vec![automatic.clone()], &infra, t);
+        let mut jobs = json!({"jobs":[{
+            "id":"assigned-job","kind":"engine","timer":{"enabled":true,"active":true},
+            "coverage":{"automatic":true},
+            "rules":[{"type":"provider"}],
+            "effective_members":[{"source":SOURCE,"object":"vm-2","name":"DC 0","selection":"selected"}]
+        }]});
+        let check = |jobs: &Value| forest_coverage(&scope, &infra, jobs, &evidence, true, t);
+        let enrolled = check(&jobs);
+        let controllers = &enrolled[0]["domains"][0]["controllers"];
+        assert_eq!(controllers[0]["automatic_enrollment"], "enrolled");
+        assert_eq!(controllers[1]["automatic_enrollment"], "outside_job");
+        let unavailable = forest_coverage(&scope, &infra, &jobs, &evidence, false, t);
+        assert_eq!(
+            unavailable[0]["domains"][0]["controllers"][0]["automatic_enrollment"],
+            "evidence_unknown"
+        );
+        jobs["jobs"][0]["effective_members"] = Value::Null;
+        assert_eq!(
+            check(&jobs)[0]["domains"][0]["controllers"][0]["automatic_enrollment"],
+            "membership_unknown"
+        );
+        jobs["jobs"][0]["timer"]["active"] = json!(false);
+        assert_eq!(
+            check(&jobs)[0]["domains"][0]["controllers"][0]["automatic_enrollment"],
+            "job_inactive"
+        );
+
+        let domain = &mut automatic.report.as_mut().unwrap().domains[0];
+        domain.controllers.truncate(1);
+        domain.controllers[0].read_only = true;
+        let scope = forest::Scope::new(vec![automatic], &infra, t);
+        let report = forest_coverage(&scope, &infra, &jobs, &evidence, true, t);
+        assert_eq!(report[0]["compliant"], 1);
+        assert_eq!(report[0]["domains"][0]["writable"], 0);
+        assert_eq!(report[0]["backup_compliance"], "backup_gap");
     }
 }

@@ -21,6 +21,13 @@
   const stateLabels = {
     protection_job:"Protection job", service:"Systemd service", engine:"Engine backup",
     engine_offsite:"Engine offsite copy", succeeded:"Succeeded", failed:"Failed", partial:"Partial",
+    skipped:"Skipped", missed:"Missed",
+    replica_missing:"Preparation missing", replica_pending:"Operation pending", replica_interrupted:"Operation interrupted",
+    replica_unverified:"Provider state unverified", forest_reviewed:"Forest scope verified",
+    selected_scope_reviewed:"Selected scope verified", unverified:"Unverified",
+    enrolled:"Enrolled", audit:"Audit and alert", discovery_required:"Discovery required",
+    mapping_required:"Mapping required", job_unavailable:"Job unavailable", job_inactive:"Job inactive",
+    membership_unknown:"Membership unknown", outside_job:"Outside job", workload_unavailable:"Workload unavailable",
     unknown:"Unknown", not_observed:"Not observed", current:"Current", overdue:"Overdue", missing:"Missing",
     retention_gap:"Retention gap", backup_gap:"Backup gap", evidence_unknown:"Evidence unknown",
     inventory_unknown:"Inventory unknown", compliant:"Compliant", available:"Measured", low_space:"Low writable headroom",
@@ -60,9 +67,9 @@
     const text = esc(reportValue(value, format));
     if (format !== "status") return text;
     let tone = "quiet";
-    if (["succeeded","current","compliant","available","ok","pass","passed"].includes(value)) tone = "good";
-    if (["overdue","retention_gap","partial","awaiting_confirmation","unknown","evidence_unknown","inventory_unknown"].includes(value)) tone = "attention";
-    if (["fail","failed","missing","backup_gap","low_space","refused"].includes(value)) tone = "problem";
+    if (["succeeded","current","compliant","available","ok","pass","passed","forest_reviewed","enrolled"].includes(value)) tone = "good";
+    if (["overdue","retention_gap","partial","skipped","awaiting_confirmation","unknown","evidence_unknown","inventory_unknown","replica_pending","replica_unverified","unverified","selected_scope_reviewed"].includes(value)) tone = "attention";
+    if (["fail","failed","missing","missed","backup_gap","low_space","refused","replica_missing","replica_interrupted"].includes(value)) tone = "problem";
     return `<span class="report-badge ${tone}">${text}</span>`;
   }
 

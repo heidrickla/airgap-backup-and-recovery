@@ -28,6 +28,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 type Res<T> = Result<T, String>;
 pub(crate) const CATALOG: &str = "/var/lib/airgap-console/sources.json";
 const RESCAN: i64 = 900;
+const SOURCE_FRESH_SECONDS: i64 = 3_600;
 const MAX_SOURCES: usize = 128;
 const MAX_OBJECTS: usize = 25_000;
 
@@ -535,7 +536,9 @@ fn counts(s: &Source) -> BTreeMap<&str, usize> {
 }
 
 fn current(s: &Source, t: i64) -> bool {
-    s.scanned > 0 && s.error.is_none() && (0..=3600).contains(&t.saturating_sub(s.scanned))
+    s.scanned > 0
+        && s.error.is_none()
+        && (0..=SOURCE_FRESH_SECONDS).contains(&t.saturating_sub(s.scanned))
 }
 
 #[derive(Debug, Default, Serialize, PartialEq)]
@@ -578,6 +581,7 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     }
     let active = p.is_ok() && current(s, t);
     doc["current"] = json!(active);
+    doc["valid_until"] = json!(active.then(|| s.scanned.saturating_add(SOURCE_FRESH_SECONDS)));
     doc["available"] = json!(p.is_ok());
     if s.platform == Platform::Vcenter {
         doc["rule_targets"] = json!(membership::targets(s));

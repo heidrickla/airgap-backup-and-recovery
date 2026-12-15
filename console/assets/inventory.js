@@ -1155,6 +1155,13 @@ function renderForestCoverage(doc) {
     compliant:["Backup policy met","good"], backup_gap:["Backup gap","bad"],
     inventory_unknown:["Directory inventory incomplete","warn"], evidence_unknown:["Backup evidence unavailable","warn"],
   };
+  const enrollment = {
+    audit: "Audit and alert", enrolled: "Enrolled in automatic job", discovery_required: "Refresh forest discovery",
+    mapping_required: "Resolve controller mapping", job_unavailable: "Assigned job unavailable",
+    job_inactive: "Enable the assigned automatic job", membership_unknown: "Review job membership",
+    outside_job: "Controller outside the assigned job", workload_unavailable: "Check workload and backup access",
+    evidence_unknown: "Refresh recovery evidence",
+  };
   const body = forests.map(forest => {
     const policy = forest.policy;
     const state = compliance[forest.backup_compliance] || compliance.evidence_unknown;
@@ -1167,16 +1174,20 @@ function renderForestCoverage(doc) {
           <div><strong>${esc(dc.name)}</strong><small>${dc.read_only ? "Read-only controller" : "Writable controller"}</small></div>
           <div>${jobStatus(...current)}<small>${esc(dc.reason)}</small></div>
           ${ivCoveragePoint(dc.latest)}
-          <div><small>${esc(history)}</small><small>${dc.mapped ? dc.powered_on ? "Running VM" : "VM stopped or unavailable" : "Unmapped"}</small></div>
+          <div><small>${esc(history)}</small><small>${dc.mapped ? dc.powered_on ? "Running VM" : "VM stopped or unavailable" : "Unmapped"}</small>
+            ${dc.automatic_enrollment ? "<small>" + esc(enrollment[dc.automatic_enrollment] || "Automatic enrollment unavailable") + "</small>" : ""}</div>
         </li>`;
       }).join("");
       const unresolved = domain.unresolved.map(name => `<li>${esc(name)} · Directory identity unavailable</li>`).join("");
       return `<section><h4>${esc(domain.dns_name)} ${domain.complete ? "" : jobStatus("Incomplete","warn")}</h4>
+        ${domain.writable === 0 && domain.complete ? "<p>No writable controller in the discovery report.</p>" : ""}
         ${rows || unresolved ? `<ul class="iv-coverage-list">${rows}${unresolved}</ul>` : "<p>No controllers listed.</p>"}</section>`;
     }).join("");
     const mode = policy.automatic ? "Automatic" : "Audit and alert";
     const job = forest.job ? `<button type="button" class="g" data-coverage-job="${esc(forest.job)}">Open protection job</button>` : "";
-    const recovery = forest.ad_recovery_verified === true ? "AD recovery verified" : "AD recovery unverified";
+    const review = forest.ad_recovery;
+    const recovery = forest.ad_recovery_verified === true ? `Forest recovery scope verified on ${jobDate(review?.checked_at)}` :
+      review?.state === "selected_scope_reviewed" ? `Selected recovery scope verified on ${jobDate(review.checked_at)}` : "AD recovery unverified";
     const error = forest.error ? `<p>${esc(forest.error)}</p>` : "";
     return `<details class="iv-forest" data-forest="${esc(forest.id)}"${expanded.has(forest.id) ? " open" : ""}>
       <summary><strong>${esc(forest.dns_name)}</strong> ${jobStatus(...state)}</summary>

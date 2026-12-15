@@ -77,7 +77,7 @@ export async function testReports({check, expect, evaluate, sleep, s, posted}, f
       if (await evaluate(condition)) return;
       await sleep(50);
     }
-    throw new Error("Reports did not reach the expected state.");
+    throw new Error("Reports did not reach the expected state: " + condition + " / " + await evaluate('$("report-status").textContent'));
   };
 
   await check("Reports run filtered views and open safe, pageable detail with CSV and print", async ()=>{
@@ -135,5 +135,15 @@ export async function testReports({check, expect, evaluate, sleep, s, posted}, f
       await s("Emulation.clearDeviceMetricsOverride");
       await evaluate('go("home")');
     }
+  });
+
+  await check("Replica evidence distinguishes an aging point from live placement and links to exact backup evidence", async ()=>{
+    await evaluate('go("reports"); $("reports-explore").click(); $("report-kind").value="replicas"; $("report-kind").dispatchEvent(new Event("change")); $("report-filter").requestSubmit()');
+    await until('document.querySelector("#report-document [data-report-section=replicas]")?.textContent.includes("West recovery")');
+    expect(await evaluate('document.querySelector("#report-document [data-report-section=replicas]").textContent.includes("Overdue")'), "An aging source point was not flagged");
+    await evaluate('document.querySelector("#report-document [data-report-section=replicas] [data-report-link]").click()');
+    await until('document.activeElement.id==="report-result-title" && $("report-result-title").textContent.includes("replica detail")');
+    expect(await evaluate('document.querySelector("#report-document [data-report-section=replica_point] th[scope=col]") && document.querySelector("#report-document [data-report-link]")?.textContent.includes("Workload detail")'), "Replica drilldown does not expose a labelled backup-evidence link");
+    await evaluate('go("home")');
   });
 }
