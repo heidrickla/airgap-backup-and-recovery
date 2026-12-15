@@ -41,7 +41,12 @@ export function withInfrastructure(overview) {
     {id:"data",label:"Shared data",kind:"rbd",ops:["image-backup"],previous:[raw]},
     {id:"online",label:"Thin volume",kind:"lvm-online",ops:["image-online"],previous:[]},
     {id:"offline",label:"Staged disk",kind:"offline-image",ops:["ls-image","cp-image"],previous:[]}],
-    restore:snapshots,restore_kvm:snapshots.filter(s=>s!==raw),error:null};
+    restore:snapshots,restore_kvm:snapshots.filter(s=>s!==raw),error:null,
+    openstack:[
+      {id:"rhoso",label:"RHOSO volume",provider:"Red Hat OpenStack",managed:false,
+        points:["20261117-013008_openstack-0123456789abcdef0123456789abcdef01234567"]},
+      {id:"vhi",label:"Virtuozzo volume",provider:"Virtuozzo Infrastructure",managed:true,points:[]}
+    ]};
   d.maintenance=[
     {task:{op:"run-job",job:"airgap-engine-backup"},group:"Jobs",label:"Back up configured VMs",detail:"Start the backup service. Follow completion in its job history."},
     {task:{op:"run-job",job:"airgap-engine-offsite"},group:"Jobs",label:"Copy the VM store offsite",detail:"Start the offsite service. Follow completion in its job history."},

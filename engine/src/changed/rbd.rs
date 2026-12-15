@@ -277,13 +277,22 @@ fn compare(
 }
 
 pub(super) fn delta(file: &File, previous: &Value, current: &Value) -> Res<Vec<(u64, u64)>> {
+    delta_with(file, previous, current, command)
+}
+
+pub(super) fn delta_with(
+    file: &File,
+    previous: &Value,
+    current: &Value,
+    run: impl FnMut(&str, &[&str]) -> Res<Value>,
+) -> Res<Vec<(u64, u64)>> {
     let left: Snapshot = serde_json::from_value(previous.clone())
         .map_err(|_| "invalid prior RBD snapshot identity")?;
     let right = inspect(file)?;
     if serde_json::to_value(&right).map_err(|e| e.to_string())? != *current {
         return Err("RBD mapping changed before diff".into());
     }
-    let changes = compare(&left, &right, command)?;
+    let changes = compare(&left, &right, run)?;
     if inspect(file)? != right {
         return Err("RBD mapping changed during diff".into());
     }

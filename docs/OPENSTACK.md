@@ -1,0 +1,74 @@
+# OpenStack volume backup and recovery
+
+Airgap protects individual Cinder block volumes from Red Hat OpenStack Services on OpenShift 18 and Virtuozzo Infrastructure. Each registration pins a project and a volume UUID. Restores create a new detached volume in that project. This workflow covers disk data. VM hardware, boot checks, network recovery and application quiescing are separate operations.
+
+## Register a volume
+
+An administrator adds `openstack_volumes` to the root-owned Airgap site JSON. Use the exact public HTTPS origins of the cloud's Keystone, Cinder and, for RHOSO, Glance services. Include a nondefault port when the catalog publishes one. Enter origins without trailing slashes or API paths. Airgap verifies the Keystone token's project and the advertised service origins before sending that token to a service. The project needs direct access to the selected volume and permission to create the backup and restore objects in its own project.
+
+```json
+{
+  "openstack_volumes": {
+    "rhoso-data": {
+      "label": "RHOSO data volume",
+      "driver": "rhoso-rbd",
+      "project": "0123456789abcdef0123456789abcdef",
+      "volume": "aaaaaaaa-1111-2222-3333-aaaaaaaaaaaa",
+      "keystone": "https://keystone.rhoso.example",
+      "cinder": "https://cinder.rhoso.example",
+      "glance": "https://glance.rhoso.example",
+      "credential": "OS_RHOSO_DATA",
+      "restore_type": "ceph",
+      "rbd": {
+        "cluster": "cccccccc-1111-2222-3333-cccccccccccc",
+        "pool": "volumes",
+        "pool_id": 4,
+        "image_id": "a0b1c2d3"
+      }
+    },
+    "vhi-data": {
+      "label": "Virtuozzo data volume",
+      "driver": "virtuozzo",
+      "project": "fedcba9876543210fedcba9876543210",
+      "volume": "bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb",
+      "keystone": "https://compute.vhi.example:5000",
+      "cinder": "https://compute.vhi.example:8776",
+      "credential": "OS_VHI_DATA",
+      "restore_type": "default",
+      "incremental": false
+    }
+  }
+}
+```
+
+Give the root Airgap process a Keystone application credential with minimum project access. A registration's `credential` is a prefix. For `OS_RHOSO_DATA` the root process reads `OS_RHOSO_DATA_APPLICATION_CREDENTIAL_ID` and `OS_RHOSO_DATA_APPLICATION_CREDENTIAL_SECRET` from the existing credential delivery. Use a different prefix when the cloud or project needs a different credential. The Console exposes the volume's registration ID and display label. Operations accept a registration and an exact point, and their credential values remain in the root process and its selected engine child. TLS uses trusted host certificates. Provider requests use Cinder API v3 microversion 3.18.
+
+## Red Hat OpenStack on OpenShift 18
+
+Use an unencrypted Cinder RBD backend with the default RBD namespace and backend object names `volume-<volume UUID>` and `snapshot-<snapshot UUID>`. Configure the existing local Ceph client `client.airgap` with access to this cluster and pool, and permit read-only kernel RBD mapping on the engine host. Obtain the cluster FSID, pool ID and image ID from the storage administrator and bind them to the Cinder volume UUID. Configure `restore_type` to create an unencrypted RBD volume in the same registered pool. The Glance service must accept a private raw upload of the volume's size and report its content hash. [RHOSO 18 persistent storage](https://docs.redhat.com/en/documentation/red_hat_openstack_services_on_openshift/18.0/html-single/configuring_persistent_storage/configuring_persistent_storage) · [Cinder backend naming options](https://docs.openstack.org/cinder/latest/configuration/block-storage/config-options.html) · [Ceph RBD commands](https://docs.ceph.com/en/squid/man/8/rbd/)
+
+Backup takes a Cinder snapshot and verifies its project scope, volume UUID and size. Airgap opens the corresponding RBD snapshot read-only. It can reuse unchanged blocks from the newest sealed point if Ceph proves an exact ordered snapshot pair with matching geometry and emits a valid diff. Discarded extents are read from the new snapshot. If either snapshot or the diff cannot be proved, Airgap reads the full new snapshot. Each point has a complete recovery manifest in the Airgap repository and verifies all stored blocks on capture. Provider snapshots remain under Cinder lifecycle management. Keep the most recent successful Cinder snapshot to enable the next incremental capture. Removing a provider baseline causes a full read on the next run.
+
+Restore uploads authenticated bytes from the chosen Airgap point into a private Glance raw image. Airgap checks the uploaded size, owner, privacy and hash before asking Cinder to allocate a new volume from it. Airgap checks Cinder's image provenance, takes a Cinder readback snapshot of the new detached volume, and compares the digest of the mapped bytes with the point. The receipt records the new volume, staging image, readback snapshot and verified byte count. The separately allocated objects remain available for investigation after failures or use after success. Manage their lifecycle in Cinder and Glance. [Cinder block storage API](https://docs.openstack.org/api-ref/block-storage/v3/) · [Glance image API](https://docs.openstack.org/api-ref/image/v2/)
+
+## Virtuozzo Infrastructure 7.3 and later
+
+Enable Virtuozzo's managed volume backup service. Airgap requests and checks a Cinder backup for the registered volume, then restores an available backup into a new detached volume using the registered storage policy. The provider keeps the data and manages the storage backend. The action receipt reports the backup UUID or the new volume UUID and the provider-reported state. An `available` backup receipt carries provider evidence only. [Virtuozzo 7.3 managed backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_self_service_guide/managing-backups.html) · [Virtuozzo backup restore API](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_4_compute_api_reference/restoring-backups.html)
+
+The Veeam integration advertises Virtuozzo changed block tracking. The reviewed vendor documents describe managed backup chains and do not publish a third-party changed-extent endpoint. This adapter uses the public Cinder workflow. Set `incremental` to `true` only when the Virtuozzo cluster has licensed and enabled incremental backup. Airgap requests incremental capture when it sees an available backup for the exact volume in the same project; it requests a full backup when it cannot find such a base. The provider reports the actual mode when exposed by its API. Provider backup chain health, storage availability and retention determine recoverability. Manually created Virtuozzo backups require provider retention management. [Veeam Virtuozzo feature overview](https://helpcenter.veeam.com/docs/vdp/features/vbr-support-for-virtuozzo-infrastructure-system.html) · [Virtuozzo 7.3 manual backups](https://docs.virtuozzo.com/virtuozzo_infrastructure_7_3_admins_guide/creating-and-deleting-backups-manually.html)
+
+## Run and verify
+
+In the Console, open Operations, choose OpenStack and select the registered volume. For Red Hat OpenStack, choose a recovery point listed for that volume. For Virtuozzo, enter the provider backup UUID from the backup action log or provider UI. Restore requires typing the registration ID. Check the action log for the outcome and resource IDs.
+
+```sh
+airgap-engine openstack-volume backup rhoso-data
+airgap-engine openstack-volume status rhoso-data <airgap-snapshot>
+airgap-engine openstack-volume restore rhoso-data <airgap-snapshot>
+
+airgap-engine openstack-volume backup vhi-data
+airgap-engine openstack-volume status vhi-data <cinder-backup-uuid>
+airgap-engine openstack-volume restore vhi-data <cinder-backup-uuid>
+```
+
+If an operation loses its acknowledgment after a provider write or times out, first check the logged resource UUID or look up the timestamped Airgap operation name in the registered project. Provider writes are submitted once per action. Airgap retains the reported IDs in the action log for inspection.

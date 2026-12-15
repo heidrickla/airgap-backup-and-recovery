@@ -78,7 +78,7 @@ pub(super) fn capture(name: &str, target: &str, expected: &str, attempt: &str) -
             rmdir(&snapdir, attempt)
         },
     );
-    cleanup_result(result, cleanup, &hint)
+    cleanup_result(result, cleanup, &hint, "Backup committed and verified")
 }
 
 fn clean(

@@ -34,6 +34,8 @@ mod model;
 mod native_point;
 #[path = "../../shared/oci_restore.rs"]
 mod oci_restore;
+#[path = "../../shared/openstack_volume.rs"]
+mod openstack_volume;
 mod parse;
 mod paths;
 mod portable;

@@ -16,6 +16,71 @@ pub fn probe(kind: &str, target: &str) -> Res<String> {
     }
 }
 
+pub(crate) fn capture_openstack(
+    source: &crate::openstack_volume::Source,
+    registration: &str,
+    snapshot: &str,
+    size: u64,
+) -> Res<Value> {
+    with_openstack_mapping(source, &source.volume, snapshot, |file, identity| {
+        super::backup_openstack_rbd(source, registration, snapshot, size, file, identity)
+    })
+}
+
+fn with_openstack_mapping<T>(
+    source: &crate::openstack_volume::Source,
+    volume: &str,
+    snapshot: &str,
+    use_mapping: impl FnOnce(File, Value) -> Res<T>,
+) -> Res<T> {
+    if !crate::openstack_volume::uuid(volume) || !crate::openstack_volume::uuid(snapshot) {
+        return Err("Invalid Cinder volume or snapshot identity.".into());
+    }
+    let binding = source.rbd.as_ref().ok_or("No RBD image is registered.")?;
+    let image = format!("{}/volume-{volume}", binding.pool);
+    let name = format!("snapshot-{snapshot}");
+    let rbd = Rbd::parse(&image)?;
+    let id = rbd.identity(&mut run)?;
+    if id.fsid != binding.cluster
+        || id.pool_id != binding.pool_id
+        || ((volume == source.volume) != (id.image_id == binding.image_id))
+    {
+        return Err("Cinder's RBD image does not match the enrolled physical identity.".into());
+    }
+    let snap_id = rbd
+        .snap_id(&name, &mut run)?
+        .ok_or("The Cinder snapshot is absent from the registered RBD image.")?;
+    rbd.with_mapping(
+        &MappedSnapshot {
+            name: &name,
+            id: &id,
+            snap_id,
+            owned: false,
+        },
+        &mut run,
+        |device, id, snap_id| rbd.open_mapping(device, id, &name, snap_id).map(|_| ()),
+        |device, id, snap_id| {
+            let (file, identity) = rbd.open_mapping(device, id, &name, snap_id)?;
+            use_mapping(file, identity)
+        },
+    )
+}
+
+pub(crate) fn openstack_readback(
+    source: &crate::openstack_volume::Source,
+    volume: &str,
+    snapshot: &str,
+    read: impl FnOnce(&mut File) -> Res<String>,
+) -> Res<String> {
+    with_openstack_mapping(source, volume, snapshot, |mut file, identity| {
+        let digest = read(&mut file)?;
+        if super::rbd::identity(&file)? != identity {
+            return Err("The restored RBD mapping changed during readback.".into());
+        }
+        Ok(digest)
+    })
+}
+
 pub fn capture(kind: &str, name: &str, target: &str, expected: &str) -> Res<()> {
     if !valid_vm_name(name) || !valid_vm_name(&format!("{kind}-{name}")) {
         return Err("invalid native backup name".into());
@@ -79,6 +144,10 @@ fn json(run: &mut Runner<'_>, tool: &str, args: &[&str]) -> Res<Value> {
     serde_json::from_slice(&run(tool, &args)?).map_err(|_| format!("invalid {tool} JSON result"))
 }
 
+pub(super) fn rbd_json(tool: &str, args: &[&str]) -> Res<Value> {
+    json(&mut run, tool, args)
+}
+
 fn component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -110,6 +179,13 @@ struct RbdIdentity {
     fsid: String,
     pool_id: u64,
     image_id: String,
+}
+
+struct MappedSnapshot<'a> {
+    name: &'a str,
+    id: &'a RbdIdentity,
+    snap_id: u64,
+    owned: bool,
 }
 
 impl RbdIdentity {
@@ -252,10 +328,51 @@ impl<'a> Rbd<'a> {
             .snap_id(name, run)
             .and_then(|id| id.ok_or_else(|| "temporary snapshot did not become visible".into()))
             .map_err(|e| format!("{e}. {hint}"))?;
+        self.with_mapping(
+            &MappedSnapshot {
+                name,
+                id: &id,
+                snap_id,
+                owned: true,
+            },
+            run,
+            verify_mapping,
+            backup,
+        )
+    }
+
+    fn with_mapping<T>(
+        &self,
+        snapshot: &MappedSnapshot<'_>,
+        run: &mut Runner<'_>,
+        verify_mapping: impl Fn(&Path, &RbdIdentity, u64) -> Res<()>,
+        backup: impl FnOnce(&Path, &RbdIdentity, u64) -> Res<T>,
+    ) -> Res<T> {
+        let MappedSnapshot {
+            name,
+            id,
+            snap_id,
+            owned,
+        } = *snapshot;
+        let temporary = format!("{}@{name}", self.spec);
+        let hint = if owned {
+            format!(
+                "Inspect {temporary} on {}. Unmap this attempt's exact mapping before removing the snapshot.",
+                id.token()
+            )
+        } else {
+            format!(
+                "Inspect the Airgap mapping of {temporary} on {}. Keep the Cinder snapshot under Cinder control.",
+                id.token()
+            )
+        };
+        if !owned && self.mapped(name, run)?.is_some() {
+            return Err(format!("The snapshot already has a kernel mapping. {hint}"));
+        }
         let mut attempted_mapping = false;
         let mut mapped_path = None;
         let result = (|| {
-            self.check(&id, name, snap_id, run)?;
+            self.check(id, name, snap_id, run)?;
             attempted_mapping = true;
             let created = run(
                 "rbd",
@@ -280,11 +397,19 @@ impl<'a> Rbd<'a> {
                 return Err("temporary krbd mapping could not be matched".into());
             }
             eprintln!("Temporary RBD mapping: {temporary} (snapshot {snap_id}) at {device}");
-            backup(Path::new(device), &id, snap_id)
+            backup(Path::new(device), id, snap_id)
         })();
         let cleanup = (|| {
-            self.check(&id, name, snap_id, run)?;
+            if !owned && !attempted_mapping {
+                return Ok(());
+            }
+            self.check(id, name, snap_id, run)?;
             let listed = self.mapped(name, run)?;
+            if !owned && (mapped_path.is_none() || listed != mapped_path) {
+                return Err(
+                    "The request did not confirm an exact Airgap mapping for cleanup".into(),
+                );
+            }
             if listed.as_ref().is_some_and(|listed| {
                 mapped_path
                     .as_ref()
@@ -293,7 +418,7 @@ impl<'a> Rbd<'a> {
                 return Err("temporary krbd mapping changed before cleanup".into());
             }
             if let Some(device) = listed.or(mapped_path) {
-                verify_mapping(Path::new(&device), &id, snap_id)?;
+                verify_mapping(Path::new(&device), id, snap_id)?;
                 run(
                     "rbd",
                     &["device", "unmap", "--device-type", "krbd", &device],
@@ -304,14 +429,21 @@ impl<'a> Rbd<'a> {
             if self.mapped(name, run)?.is_some() {
                 return Err("temporary krbd mapping is still present".into());
             }
-            self.check(&id, name, snap_id, run)?;
-            run("rbd", &["snap", "rm", &temporary])?;
-            if self.snap_id(name, run)?.is_some() {
-                return Err("temporary RBD snapshot is still present".into());
+            if owned {
+                self.check(id, name, snap_id, run)?;
+                run("rbd", &["snap", "rm", &temporary])?;
+                if self.snap_id(name, run)?.is_some() {
+                    return Err("temporary RBD snapshot is still present".into());
+                }
             }
             Ok(())
         })();
-        cleanup_result(result, cleanup, &hint)
+        let completed = if owned {
+            "Backup committed and verified"
+        } else {
+            "RBD snapshot read verified"
+        };
+        cleanup_result(result, cleanup, &hint, completed)
     }
 }
 
@@ -333,11 +465,11 @@ fn krbd_path(path: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn cleanup_result(backup: Res<()>, cleanup: Res<()>, hint: &str) -> Res<()> {
+fn cleanup_result<T>(backup: Res<T>, cleanup: Res<()>, hint: &str, completed: &str) -> Res<T> {
     match (backup, cleanup) {
         (result, Ok(())) => result,
-        (Ok(()), Err(cleanup)) => Err(format!(
-            "Backup committed and verified. Temporary resource cleanup failed: {cleanup}. {hint}"
+        (Ok(_), Err(cleanup)) => Err(format!(
+            "{completed}. Temporary resource cleanup failed: {cleanup}. {hint}"
         )),
         (Err(backup), Err(cleanup)) => Err(format!(
             "{backup}. Temporary resource cleanup also failed: {cleanup}. {hint}"

@@ -192,6 +192,35 @@ export async function testOperationsUx({evaluate,check,expect,s,sleep,posted}) {
         tasks.page===1 && tasks.focus==="op-task-next" && Math.abs(initial.taskTop-tasks.top)<1 &&
         next.page===1 && next.focus==="op-history-next",JSON.stringify({initial,tasks,history,next}));
     });
+    await reset();
+    await check("OpenStack restore submits only a registered volume and an exact point",async()=>{
+      const n=posted.length;
+      const result=await js(()=>{
+        $("op-search").value="restore an openstack volume";
+        $("op-search").dispatchEvent(new Event("input",{bubbles:true}));
+        document.querySelector('[data-operation="openstack-restore"]').click();
+        const native=$("op-openstack-point").selectedOptions.length===1;
+        $("op-openstack-source").value="vhi";
+        $("op-openstack-source").dispatchEvent(new Event("change",{bubbles:true}));
+        $("op-openstack-point").value="wrong id";
+        $("ir-ok").click();
+        const rejected=$("ir-error").textContent.includes("complete backup UUID");
+        $("op-openstack-point").value="bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb";
+        $("ir-ok").click();
+        const guarded=$("dlg-ok").disabled && $("dlg-w").textContent==="vhi";
+        $("dlg-in").value="vhi";
+        $("dlg-in").dispatchEvent(new Event("input"));
+        $("dlg-ok").click();
+        return {native,rejected,guarded};
+      });
+      await sleep(150);
+      expect(Object.values(result).every(Boolean) && posted[n]?.kind==="media" && posted[n].confirm==="vhi" &&
+        posted[n].task.source==="vhi" && posted[n].task.op==="openstack-restore" &&
+        posted[n].task.point==="bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb" &&
+        Object.keys(posted[n].task).length===3,JSON.stringify({result,action:posted[n]}));
+      await reset();
+    });
+
   } finally {
     await s("Emulation.setTouchEmulationEnabled",{enabled:false});
     await s("Emulation.clearDeviceMetricsOverride");

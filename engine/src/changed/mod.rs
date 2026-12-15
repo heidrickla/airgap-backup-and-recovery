@@ -202,14 +202,92 @@ pub(super) fn backup_native_rbd(name: &str, mut file: File, expected: Value) -> 
     )
 }
 
+pub(super) fn backup_openstack_rbd(
+    source: &crate::openstack_volume::Source,
+    registration: &str,
+    provider_snapshot: &str,
+    expected_size: u64,
+    mut file: File,
+    expected: Value,
+) -> Res<Value> {
+    let _engine = util::engine_lock()?;
+    let _gc = util::gc_lock(true)?;
+    let mut repo = store::open_default()?;
+    let mut s = disk_manifest(&repo, source.slot(registration), "openstack-rbd")?;
+    let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if rbd::identity(&file)? != expected || size != expected_size {
+        return Err("The mapped RBD snapshot differs from Cinder's attested volume.".into());
+    }
+    s.meta["consistency"] = json!("crash-consistent");
+    s.meta["identity"] = expected.clone();
+    s.meta["openstack"] = source.lineage(registration);
+    s.meta["cinder_snapshot"] = json!(provider_snapshot);
+    let delta = openstack_delta(&repo, &s, |prior| {
+        rbd::delta_with(&file, prior, &expected, native::rbd_json)
+    })?;
+    let mut report = ingest_point(
+        &mut repo,
+        s,
+        Device {
+            file,
+            identity: expected,
+            inspect: rbd::identity,
+        },
+        size,
+        delta,
+    )?;
+    crate::backup::write_state(&repo, None).map_err(|e| {
+        format!(
+            "Recovery point {} was verified. The Console index update failed: {e}",
+            report["snapshot"]
+        )
+    })?;
+    report["cinder_snapshot"] = json!(provider_snapshot);
+    Ok(report)
+}
+
 type Delta = (Snapshot, Vec<(u64, u64)>);
+
+fn openstack_delta(
+    repo: &Repo,
+    target: &Snapshot,
+    prove_diff: impl FnOnce(&Value) -> Res<Vec<(u64, u64)>>,
+) -> Res<Option<Delta>> {
+    let mut names = repo.list_snapshots()?;
+    names.sort_unstable();
+    let prior_point = names.iter().rev().find_map(|name| {
+        let (_, slot) = snapshot::split_name(name)?;
+        if slot != target.vm {
+            return None;
+        }
+        let point = optional(prior(repo, name, slot, "openstack-rbd"))?;
+        (point.meta["openstack"] == target.meta["openstack"]).then_some(point)
+    });
+    Ok(prior_point.and_then(|point| {
+        let ranges = optional(prove_diff(&point.meta["identity"]))?;
+        Some((point, ranges))
+    }))
+}
+
 fn ingest(
+    repo: &mut Repo,
+    s: Snapshot,
+    src: impl Source,
+    size: u64,
+    delta: Option<Delta>,
+) -> Res<()> {
+    let report = ingest_point(repo, s, src, size, delta)?;
+    println!("{report}");
+    Ok(())
+}
+
+fn ingest_point(
     repo: &mut Repo,
     mut s: Snapshot,
     mut src: impl Source,
     size: u64,
     delta: Option<Delta>,
-) -> Res<()> {
+) -> Res<Value> {
     let count = size.div_ceil(BLOCK);
     // The sealed manifest decoder has a 1 GiB limit, with 36 bytes per block.
     if size == 0 || count > 28_000_000 {
@@ -288,8 +366,7 @@ fn ingest(
     if s.meta["source_kind"] == "qemu" {
         report["next_bitmap"] = json!(bitmap(&s)?)
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -372,6 +449,68 @@ mod tests {
             .is_err()
         );
         assert!(repo.load_snapshot(&manifest(4).name()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn openstack_requires_proven_ceph_baseline_and_retains_complete_recovery_bytes() -> Res<()> {
+        let dir = TempDir::new("rhoso-delta");
+        Repo::init(&dir.0, &[38; 32], 1 << 20, 8 << 20)?;
+        let mut repo = Repo::open(&dir.0, &[38; 32])?;
+        let point = |time, volume: &str| Snapshot {
+            vm: "openstack-fixture".into(),
+            meta: json!({"source_kind":"openstack-rbd","identity":{"snap_id":time},
+                "openstack":{"volume":volume},"consistency":"crash-consistent"}),
+            ..manifest(time)
+        };
+        let base = point(1, "a");
+        assert!(openstack_delta(&repo, &base, |_| panic!("No backup exists"))?.is_none());
+        let size = BLOCK * 2;
+        let mut bytes = vec![3; size as usize];
+        ingest_point(
+            &mut repo,
+            base.clone(),
+            Memory(bytes.clone(), true),
+            size,
+            None,
+        )?;
+        assert!(
+            openstack_delta(&repo, &point(2, "b"), |_| panic!(
+                "Wrong volume is not a base"
+            ))?
+            .is_none()
+        );
+
+        let next = point(2, "a");
+        let delta = openstack_delta(&repo, &next, |id| {
+            assert_eq!(id["snap_id"], 1);
+            Ok(vec![(BLOCK, BLOCK)])
+        })?;
+        bytes[BLOCK as usize..].fill(0);
+        let receipt = ingest_point(
+            &mut repo,
+            next.clone(),
+            Memory(bytes.clone(), true),
+            size,
+            delta,
+        )?;
+        assert_eq!(receipt["read_bytes"], BLOCK);
+        assert_eq!(receipt["reused_bytes"], BLOCK);
+        repo.delete_snapshot(&base.name())?;
+        let saved = repo.load_snapshot(&next.name())?;
+        let mut restored = Vec::new();
+        repo.restore_file(saved.file("disk.raw").unwrap(), &mut restored)?;
+        assert_eq!(restored, bytes);
+
+        let newest = point(3, "a");
+        let delta = openstack_delta(&repo, &newest, |_| {
+            Err("Ceph no longer has the prior snapshot".into())
+        })?;
+        assert!(delta.is_none());
+        bytes[0] = 17;
+        let receipt = ingest_point(&mut repo, newest, Memory(bytes, true), size, delta)?;
+        assert_eq!(receipt["read_bytes"], size);
+        assert_eq!(receipt["reused_bytes"], 0);
         Ok(())
     }
 }

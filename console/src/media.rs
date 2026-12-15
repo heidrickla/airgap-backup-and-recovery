@@ -5,6 +5,7 @@ use crate::{
     browse::guest_path_ok,
     engine::split_snapshot,
     model::Inventory,
+    openstack_volume::{self, Driver},
     paths::{BACKUP_DISK, DOWNLOADS, GROUP, RESTORE, adapter_engine},
     site, sys, validate,
 };
@@ -40,6 +41,17 @@ pub enum Task {
     },
     CephfsBackup {
         source: String,
+    },
+    OpenstackBackup {
+        source: String,
+    },
+    OpenstackStatus {
+        source: String,
+        point: String,
+    },
+    OpenstackRestore {
+        source: String,
+        point: String,
     },
     Restore {
         snapshot: String,
@@ -179,7 +191,19 @@ fn sources() -> Result<BTreeMap<String, Source>, String> {
     Ok(sources)
 }
 
+fn openstack_sources() -> Result<BTreeMap<String, openstack_volume::Source>, String> {
+    let key = openstack_volume::SITE_KEY;
+    match site::value(key) {
+        Ok(value) => openstack_volume::registrations(value),
+        Err(error) if error.ends_with(&format!(" has no {key}")) => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn slot_reserved(slot: &str) -> Result<bool, String> {
+    if slot.starts_with("openstack-") {
+        return Ok(true);
+    }
     if sources()?
         .iter()
         .any(|(k, v)| v.slot(k).as_deref() == Some(slot))
@@ -214,7 +238,7 @@ fn source(key: &str, operation: &str) -> Result<Source, String> {
 /// These name prefixes are assigned by the native media snapshot writers.
 pub fn non_vm_snapshot(snapshot: &str) -> bool {
     split_snapshot(snapshot).is_some_and(|(_, slot)| {
-        ["qemu-", "lvm-", "rbd-", "cephfs-", "zfs-"]
+        ["qemu-", "lvm-", "rbd-", "cephfs-", "zfs-", "openstack-"]
             .iter()
             .any(|prefix| slot.starts_with(prefix))
     })
@@ -272,11 +296,34 @@ pub fn menu(inv: &Inventory) -> Value {
         .iter()
         .filter(|name| !non_vm_snapshot(name))
         .collect();
-    json!({"sources": sources, "restore": restore, "restore_kvm": restore_kvm, "error": error})
+    let (openstack, openstack_error) = match openstack_sources() {
+        Ok(sources) => {
+            let rows: Vec<_> = sources.iter().map(|(id, source)| {
+                let slot = source.slot(id);
+                let points: Vec<_> = restore.iter().filter(|point| {
+                    split_snapshot(point).is_some_and(|(_, name)| name == slot)
+                }).collect();
+                let provider = match source.driver {
+                    Driver::RhosoRbd => "Red Hat OpenStack",
+                    Driver::Virtuozzo => "Virtuozzo Infrastructure",
+                };
+                json!({"id":id,"label":source.label.as_ref().unwrap_or(id),
+                    "provider":provider,"managed":source.driver == Driver::Virtuozzo,"points":points})
+            }).collect();
+            (rows, None)
+        }
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    json!({"sources": sources, "restore": restore, "restore_kvm": restore_kvm, "error": error,
+        "openstack":openstack,"openstack_error":openstack_error})
 }
 
 enum Plan<'a> {
     Backup(Vec<String>),
+    Openstack {
+        registration: Box<openstack_volume::Source>,
+        args: Vec<String>,
+    },
     RestoreFile {
         snapshot: &'a str,
         file: &'a str,
@@ -297,6 +344,13 @@ impl Task {
             Self::ImageBackup { source, .. } => format!("back up image {source:?}"),
             Self::ImageOnline { source } => format!("back up live LVM volume {source:?}"),
             Self::CephfsBackup { source } => format!("back up CephFS source {source:?}"),
+            Self::OpenstackBackup { source } => format!("back up OpenStack source {source:?}"),
+            Self::OpenstackStatus { source, point } => {
+                format!("check OpenStack point {point:?} for {source:?}")
+            }
+            Self::OpenstackRestore { source, point } => {
+                format!("restore OpenStack point {point:?} for {source:?}")
+            }
             Self::Restore { snapshot, file } => format!("stage {file:?} from {snapshot:?}"),
             Self::RestoreKvm { snapshot } => format!("stage {snapshot:?} for KVM"),
             Self::LsImage { source, path } => format!("list {path:?} in image {source:?}"),
@@ -307,6 +361,7 @@ impl Task {
     pub fn confirmation(&self) -> Option<String> {
         match self {
             Self::ImageOnline { source } => Some(source.clone()),
+            Self::OpenstackRestore { source, .. } => Some(source.clone()),
             _ => None,
         }
     }
@@ -363,6 +418,13 @@ impl Task {
                     registered.path()?.into(),
                 ]))
             }
+            Self::OpenstackBackup { source } => Self::openstack_plan(source, "backup", None, inv),
+            Self::OpenstackStatus { source, point } => {
+                Self::openstack_plan(source, "status", Some(point), inv)
+            }
+            Self::OpenstackRestore { source, point } => {
+                Self::openstack_plan(source, "restore", Some(point), inv)
+            }
             Self::Restore { snapshot, file } => {
                 snapshot_ok(snapshot, inv)?;
                 if file.is_empty() || file.starts_with("--") || !guest_path_ok(&format!("/{file}"))
@@ -396,6 +458,39 @@ impl Task {
         }
     }
 
+    fn openstack_plan<'a>(
+        source: &str,
+        operation: &str,
+        point: Option<&str>,
+        inv: Option<&Inventory>,
+    ) -> Result<Plan<'a>, String> {
+        let registered = openstack_sources()?
+            .remove(source)
+            .ok_or("No matching OpenStack registration.")?;
+        let mut args = vec!["openstack-volume".into(), operation.into(), source.into()];
+        if let Some(point) = point {
+            match registered.driver {
+                Driver::RhosoRbd => {
+                    snapshot_ok(point, inv)?;
+                    if !split_snapshot(point)
+                        .is_some_and(|(_, slot)| slot == registered.slot(source))
+                    {
+                        return Err("Recovery point belongs to a different registration.".into());
+                    }
+                }
+                Driver::Virtuozzo if !openstack_volume::uuid(point) => {
+                    return Err("Enter the exact provider backup UUID.".into());
+                }
+                Driver::Virtuozzo => {}
+            }
+            args.push(point.into());
+        }
+        Ok(Plan::Openstack {
+            registration: Box::new(registered),
+            args,
+        })
+    }
+
     pub fn execute(&self, id: &str, log: &mut Log, res: &mut ActResult) -> Result<String, String> {
         let plan = self.plan(None)?;
         let secrets = sys::cred_values()?;
@@ -404,6 +499,20 @@ impl Task {
             Plan::Backup(args) => {
                 run(sys::cmd(adapter_engine())?.args(args))?;
                 Ok(format!("{} finished", self.summary()))
+            }
+            Plan::Openstack { registration, args } => {
+                let mut command = sys::cmd(adapter_engine())?;
+                for key in registration.credential_keys() {
+                    let value = std::env::var_os(&key)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("OpenStack application credentials are unavailable.")?;
+                    command.env(key, value);
+                }
+                run(command.args(args))?;
+                Ok(
+                    "OpenStack operation finished. See the action log for the provider receipt."
+                        .into(),
+                )
             }
             Plan::RestoreFile { snapshot, file } => {
                 let name = basename(file)?;
@@ -778,6 +887,76 @@ mod tests {
 
     fn request(value: Value) -> Task {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn openstack_operations_rebuild_fixed_dispatch_and_bind_existing_points() {
+        let site = json!({"openstack_volumes":{
+            "rhoso":{"label":"RHOSO demo","driver":"rhoso-rbd","project":"0123456789abcdef0123456789abcdef",
+                "volume":"aaaaaaaa-1111-2222-3333-aaaaaaaaaaaa","keystone":"https://identity.example.test",
+                "cinder":"https://volume.example.test","glance":"https://image.example.test","credential":"OS_RHOSO",
+                "restore_type":"default","rbd":{"pool":"volumes","cluster":"cccccccc-1111-2222-3333-cccccccccccc",
+                    "pool_id":4,"image_id":"a0b1c2"}},
+            "vhi":{"label":"Virtuozzo demo","driver":"virtuozzo","project":"0123456789abcdef0123456789abcdef",
+                "volume":"bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb","keystone":"https://identity.example.test",
+                "cinder":"https://volume.example.test","credential":"OS_VHI","restore_type":"default"}
+        }});
+        let _site = site::TestSite::new(Some(&site.to_string()));
+        let mut inv = inventory();
+        let slot = openstack_sources().unwrap()["rhoso"].slot("rhoso");
+        let point = format!("20261212-010100_{slot}");
+        inv.engine.snapshots.push(point.clone());
+        let menu = menu(&inv);
+        assert_eq!(menu["openstack"][0]["points"], json!([point]));
+        assert_eq!(menu["openstack"][1]["managed"], true);
+        assert!(!menu.to_string().contains("OS_VHI"));
+        assert!(!menu.to_string().contains("example.test"));
+        assert!(non_vm_snapshot(&point));
+        assert!(
+            !menu["restore_kvm"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(point))
+        );
+        for (task, expected) in [
+            (
+                request(json!({"op":"openstack-backup","source":"rhoso"})),
+                vec!["openstack-volume", "backup", "rhoso"],
+            ),
+            (
+                request(json!({"op":"openstack-restore","source":"rhoso","point":point})),
+                vec!["openstack-volume", "restore", "rhoso", point.as_str()],
+            ),
+            (
+                request(
+                    json!({"op":"openstack-status","source":"vhi","point":"cccccccc-1111-2222-3333-cccccccccccc"}),
+                ),
+                vec![
+                    "openstack-volume",
+                    "status",
+                    "vhi",
+                    "cccccccc-1111-2222-3333-cccccccccccc",
+                ],
+            ),
+        ] {
+            let Plan::Openstack { args, .. } = task.plan(Some(&inv)).unwrap() else {
+                panic!("Unexpected dispatcher");
+            };
+            assert_eq!(args, expected);
+        }
+        for bad in [
+            json!({"op":"openstack-backup","source":"https://attacker.example.test"}),
+            json!({"op":"openstack-restore","source":"rhoso","point":VM}),
+            json!({"op":"openstack-restore","source":"rhoso","point":format!("20261213-010100_{slot}")}),
+            json!({"op":"openstack-restore","source":"vhi","point":point}),
+        ] {
+            assert!(request(bad).validate(&inv).is_err());
+        }
+        assert!(
+            serde_json::from_value::<Task>(json!({"op":"openstack-restore","source":"vhi",
+            "point":"cccccccc-1111-2222-3333-cccccccccccc","target_volume":"overwrite"}))
+            .is_err()
+        );
     }
 
     #[test]

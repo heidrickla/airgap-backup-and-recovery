@@ -14,6 +14,43 @@ const MEDIA_ACTIONS = {
   "unmount":["Unmount a snapshot","Close guest files and release a read-only snapshot mount."],
   "verify":["Verify a snapshot","Check all stored files against their recorded hashes without writing a restored copy."]
 };
+const OPENSTACK_ACTIONS = {
+  backup:["Back up an OpenStack volume","Capture the registered volume. Active workloads are captured crash-consistently."],
+  status:["Check an OpenStack recovery point","Look up the selected recovery point and its reported backup status."],
+  restore:["Restore an OpenStack volume","Restore the selected point to a new detached Cinder volume. The operation reports its verification in the action log."]
+};
+
+function openstackDialog(op, choices) {
+  const [label,detail]=OPENSTACK_ACTIONS[op];
+  const sources=choices.map(s=>[s.id,s.label+" · "+s.provider]);
+  const needPoint=op!=="backup";
+  irDialog(label,`<p>${esc(detail)}</p>`+irField("op-openstack-source","Registered volume",sources)
+    +(needPoint?'<div id="op-openstack-points"></div>':""),"Review",()=>{
+    const source=$("op-openstack-source").value;
+    const selected=choices.find(s=>s.id===source);
+    const task={op:"openstack-"+op, source};
+    if(needPoint) {
+      task.point=$("op-openstack-point").value.trim();
+      if(selected.managed && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(task.point))
+        throw new Error("Enter the complete backup UUID from the provider receipt.");
+      if(!selected.managed && !selected.points.includes(task.point))
+        throw new Error("Choose a recovery point for this volume.");
+    }
+    return ()=>act({kind:"media",task},label,
+      `${selected.label} · ${selected.provider}${task.point?" · "+task.point:""}. ${detail}`,
+      op==="restore"?source:null,{ok:op==="restore"?"Restore":"Run"});
+  });
+  if(needPoint) {
+    const update=()=>{
+      const selected=choices.find(s=>s.id===$("op-openstack-source").value);
+      $("op-openstack-points").innerHTML=selected.managed
+        ? '<label>Provider backup UUID<input id="op-openstack-point" type="text" required maxlength="36" autocomplete="off" spellcheck="false"></label><p>Use the backup UUID from the action log or the provider backup list.</p>'
+        : irField("op-openstack-point","Airgap recovery point",selected.points.map(p=>[p,p]));
+    };
+    $("op-openstack-source").onchange=update;
+    update();
+  }
+}
 function runMaintenance(entry) {
   if(entry.disabled) return toast(entry.disabled,true);
   const {task,label,confirm,detail}=entry;
@@ -111,6 +148,15 @@ function operationEntries(d) {
     entries.push({key:op,group:recovery?"Recovery":"Images and files",label,detail,disabled,
       action:recovery?"Choose snapshot":"Choose source",run:()=>mediaDialog(op),
       search:[op,...choices.map(c=>typeof c==="string"?c:[c.label,c.id,c.kind].join(" "))].join(" ")});
+  }
+  if(d.media?.openstack?.length || d.media?.openstack_error) {
+    for(const [op,[label,detail]] of Object.entries(OPENSTACK_ACTIONS)) {
+      const choices=(d.media.openstack || []).filter(s=>op==="backup" || s.managed || s.points.length);
+      entries.push({key:"openstack-"+op,group:"OpenStack",label,detail,
+        disabled:choices.length?null:d.media.openstack_error || "No OpenStack recovery points are available.",
+        action:"Choose volume",run:()=>openstackDialog(op,choices),
+        search:choices.map(s=>[s.label,s.id,s.provider].join(" ")).join(" ")});
+    }
   }
   for(const s of d.infrastructure?.sources || []) {
     if(!s.report) continue;

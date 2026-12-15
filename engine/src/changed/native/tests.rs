@@ -128,6 +128,52 @@ fn successful_capture_checks_read_only_mapping_and_removes_only_its_snapshot() {
 }
 
 #[test]
+fn borrowed_cinder_snapshot_retains_provider_snapshot_and_unmaps_only_its_own_device() {
+    let image = Rbd::parse(IMAGE).unwrap();
+    for (existing, lost) in [(false, false), (true, false), (false, true)] {
+        let mut cluster = Cluster {
+            temporary: true,
+            mapped: existing,
+            map_failed_after_effect: lost,
+            ..Cluster::default()
+        };
+        let mut run = |tool: &str, args: &[&str]| cluster.run(tool, args);
+        let id = image.identity(&mut run).unwrap();
+        let result = image.with_mapping(
+            &MappedSnapshot {
+                name: ATTEMPT,
+                id: &id,
+                snap_id: 9,
+                owned: false,
+            },
+            &mut run,
+            verify_mapping,
+            |path, id, snap_id| {
+                assert!(!lost && !existing);
+                verify_mapping(path, id, snap_id)
+            },
+        );
+        assert_eq!(result.is_ok(), !existing && !lost);
+        assert!(cluster.temporary);
+        assert_eq!(cluster.mapped, existing || lost);
+        assert!(
+            cluster
+                .calls
+                .iter()
+                .all(|call| !call.starts_with("rbd snap rm"))
+        );
+        assert_eq!(
+            cluster
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("rbd device unmap"))
+                .count(),
+            usize::from(!existing && !lost)
+        );
+    }
+}
+
+#[test]
 fn failed_backup_and_lost_map_reply_both_remove_owned_temporary_resources() {
     for lost in [false, true] {
         let mut cluster = Cluster {

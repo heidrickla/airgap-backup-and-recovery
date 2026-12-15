@@ -36,6 +36,9 @@ mod oci;
 #[path = "../../shared/oci_restore.rs"]
 mod oci_restore;
 mod offsite;
+mod openstack;
+#[path = "../../shared/openstack_volume.rs"]
+mod openstack_volume;
 mod paths;
 mod primary;
 mod proxy;
@@ -90,6 +93,7 @@ airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected
 airgap-engine cephfs-backup <name> <snapshot-subtree>
 airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
+airgap-engine openstack-volume <backup|restore|status> <registration> [point]
 airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
 airgap-engine gc                          apply retention and collect garbage
@@ -429,6 +433,9 @@ fn dispatch(args: &[String]) -> Res<bool> {
         ("image-online", [name, lv]) => changed::online(name, lv).map(|_| true),
         ("image-backup", [kind, name, path, rest @ ..]) if rest.len() <= 1 => {
             changed::backup(kind, name, Path::new(path), rest.first().copied()).map(|_| true)
+        }
+        ("openstack-volume", [op, registration, points @ ..]) if points.len() <= 1 => {
+            openstack::run(op, registration, points.first().copied()).map(|_| true)
         }
         ("backup", []) => {
             let transport = match a.opt("--transport").unwrap_or("auto") {

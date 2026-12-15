@@ -103,7 +103,15 @@ fn delivered() -> Result<&'static BTreeSet<String>, String> {
 /// Whether an environment name carries a credential, given the names `creds.env` sets: the one
 /// test the child strip and the redaction both use.
 fn is_cred(delivered: &BTreeSet<String>, name: &str) -> bool {
-    delivered.contains(name) || CRED_PREFIXES.iter().any(|p| name.starts_with(p))
+    delivered.contains(name)
+        || CRED_PREFIXES.iter().any(|p| name.starts_with(p))
+        || (name.starts_with("OS_")
+            && [
+                "_APPLICATION_CREDENTIAL_ID",
+                "_APPLICATION_CREDENTIAL_SECRET",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix)))
 }
 
 /// The credential names in this process's environment, read at each spawn.
