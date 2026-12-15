@@ -1,6 +1,7 @@
 //! Inventory of connected infrastructure. Recovery points keep their separate inventory.
 //! Only the root action and timer may change this catalog or contact a connection.
 pub(crate) mod access;
+mod cloud;
 mod collect;
 pub(crate) mod membership;
 pub(crate) mod native;

@@ -1,0 +1,521 @@
+mod vm;
+
+use super::*;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const POSTGRES: &str = "Microsoft.DBforPostgreSQL/flexibleServers";
+const VM: &str = "Microsoft.Compute/virtualMachines";
+const PSQL_API: &str = "2025-08-01";
+const VM_API: &str = "2025-04-01";
+const RESTORE_TAG: &str = "airgap-restore";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Azure {
+    auth_home: String,
+    tenant: String,
+    subscription: String,
+    region: String,
+    targets: Vec<Target>,
+    postgres_restore: Option<PostgresRestore>,
+    vm_restore: Option<VmRestore>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    kind: Kind,
+    resource_group: String,
+    name: String,
+    identity: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Postgres,
+    Vm,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostgresRestore {
+    resource_group: String,
+    subnet_id: String,
+    private_dns_zone_id: String,
+    prefix: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmRestore {
+    resource_group: String,
+    subnet_id: String,
+    security_group_id: String,
+    prefix: String,
+}
+
+impl Kind {
+    fn api(self) -> &'static str {
+        match self {
+            Self::Postgres => PSQL_API,
+            Self::Vm => VM_API,
+        }
+    }
+
+    fn resource(self) -> &'static str {
+        match self {
+            Self::Postgres => POSTGRES,
+            Self::Vm => VM,
+        }
+    }
+}
+
+impl Cloud for Azure {
+    fn check(&self) -> Res<()> {
+        if !home(&self.auth_home)
+            || !uuid(&self.tenant)
+            || !uuid(&self.subscription)
+            || !label(&self.region, 32)
+            || self.targets.is_empty()
+            || self.targets.len() > 256
+        {
+            return Err("Invalid Azure connection scope or profile".into());
+        }
+        let mut ids = BTreeSet::new();
+        for target in &self.targets {
+            let valid = match target.kind {
+                Kind::Postgres => {
+                    label(&target.name, 63)
+                        && target.name.len() >= 3
+                        && !target.name.contains("--")
+                        && timestamp(&target.identity).is_ok()
+                }
+                Kind::Vm => token(&target.name, 64, b"_.-") && uuid(&target.identity),
+            };
+            if !valid
+                || !resource_group(&target.resource_group)
+                || !ids.insert(self.target_id(target).to_ascii_lowercase())
+            {
+                return Err("Invalid or duplicate Azure target".into());
+            }
+        }
+        if self.postgres_restore.as_ref().is_some_and(|r| {
+            !resource_group(&r.resource_group)
+                || !label(&r.prefix, 28)
+                || !self.subnet(&r.subnet_id)
+                || !self.arm(
+                    &r.private_dns_zone_id,
+                    "Microsoft.Network/privateDnsZones",
+                    "",
+                )
+        }) || self.vm_restore.as_ref().is_some_and(|r| {
+            !resource_group(&r.resource_group)
+                || !label(&r.prefix, 28)
+                || !self.subnet(&r.subnet_id)
+                || !self.arm(
+                    &r.security_group_id,
+                    "Microsoft.Network/networkSecurityGroups",
+                    "",
+                )
+        }) {
+            return Err("Invalid Azure private restore network binding".into());
+        }
+        Ok(())
+    }
+
+    fn scope(&self) -> String {
+        format!(
+            "azure:{}:{}:{}",
+            self.tenant.to_ascii_lowercase(),
+            self.subscription.to_ascii_lowercase(),
+            self.region
+        )
+    }
+
+    fn restore_label(&self, object: &Object) -> Option<String> {
+        let target = self.target(object).ok()?;
+        let group = match target.kind {
+            Kind::Postgres => &self.postgres_restore.as_ref()?.resource_group,
+            Kind::Vm => &self.vm_restore.as_ref()?.resource_group,
+        };
+        Some(format!(
+            "Azure {}, {group}, private virtual network",
+            self.region
+        ))
+    }
+
+    fn authenticate(&self, cli: &dyn Runner) -> Res<()> {
+        let row = self.run(cli, &["account", "show"])?;
+        if !equals(&row["tenantId"], &self.tenant)
+            || !equals(&row["id"], &self.subscription)
+            || row["state"] != "Enabled"
+            || row["environmentName"] != "AzureCloud"
+        {
+            return Err("Azure CLI tenant or subscription differs from the connection".into());
+        }
+        Ok(())
+    }
+
+    fn objects(&self, cli: &dyn Runner) -> Res<Vec<Object>> {
+        self.targets
+            .iter()
+            .map(|target| {
+                let row = self.live(cli, target)?;
+                let mut object = self.object(target);
+                object.state = Some(
+                    required(
+                        &row["properties"],
+                        match target.kind {
+                            Kind::Postgres => "state",
+                            Kind::Vm => "provisioningState",
+                        },
+                    )?
+                    .into(),
+                );
+                Ok(object)
+            })
+            .collect()
+    }
+
+    fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {
+        let target = self.target(object)?;
+        let live = self.live(cli, target)?;
+        match target.kind {
+            Kind::Postgres if live["properties"]["state"] == "Ready" => Ok(()),
+            Kind::Postgres => Err("Azure Flexible Server is not ready for backup".into()),
+            Kind::Vm => self.vm_disks(cli, target, &live).map(|_| ()),
+        }
+    }
+
+    fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
+        let target = self.target(object)?;
+        if target.kind == Kind::Vm {
+            return self.capture_vm(cli, target, name);
+        }
+        let id = self.backup_id(target, name);
+        ensure(
+            cli,
+            || self.pg_backups(cli, target, name),
+            || self.arm_call(cli, "put", &id, PSQL_API, None),
+            |row| self.pg_ready(row, &id, name),
+        )?;
+        self.points(cli, object, name)
+    }
+
+    fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
+        let target = self.target(object)?;
+        if target.kind == Kind::Vm {
+            return self.vm_snapshots(cli, target, name).map(|snapshots| {
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| snapshot.point)
+                    .collect()
+            });
+        }
+        self.live(cli, target)?;
+        let id = self.backup_id(target, name);
+        let row = self
+            .pg_backups(cli, target, name)?
+            .ok_or("Azure Flexible Server backup is missing")?;
+        if !self.pg_ready(&row, &id, name)? {
+            return Err("Azure Flexible Server backup has not completed".into());
+        }
+        let at = timestamp(required(&row["properties"], "completedTime")?)?;
+        Ok(vec![Point {
+            locator: id,
+            identity: at.into(),
+            captured_at: at.into(),
+        }])
+    }
+
+    fn recover(
+        &self,
+        cli: &dyn Runner,
+        object: &Object,
+        receipt: &Receipt,
+        destination_name: &str,
+        marker: &str,
+    ) -> Res<String> {
+        let target = self.target(object)?;
+        if target.kind == Kind::Vm {
+            return self.recover_vm(cli, target, receipt, destination_name, marker);
+        }
+        let recovery = self
+            .postgres_restore
+            .as_ref()
+            .ok_or("Azure Flexible Server restore network is not configured")?;
+        destination(destination_name, &target.name, &recovery.prefix)?;
+        if destination_name.contains("--") {
+            return Err("Invalid Azure Flexible Server restore name".into());
+        }
+        let source = self.live(cli, target)?;
+        let network = &source["properties"]["network"];
+        let source_subnet = required(network, "delegatedSubnetResourceId")
+            .map_err(|_| "Azure Flexible Server restore requires a private source server")?;
+        if network["publicNetworkAccess"] != "Disabled"
+            || !self.subnet(source_subnet)
+            || vnet(source_subnet).eq_ignore_ascii_case(vnet(&recovery.subnet_id))
+        {
+            return Err(
+                "Azure Flexible Server restore requires a distinct private virtual network".into(),
+            );
+        }
+        let source_id = self.target_id(target);
+        let id = self.id(&recovery.resource_group, POSTGRES, destination_name);
+        let at = &receipt.points[0].captured_at;
+        let body = json!({
+            "location": self.region,
+            "tags": { RESTORE_TAG: marker },
+            "properties": {
+                "createMode": "PointInTimeRestore",
+                "pointInTimeUTC": at,
+                "sourceServerResourceId": source_id,
+                "network": {
+                    "publicNetworkAccess": "Disabled",
+                    "delegatedSubnetResourceId": recovery.subnet_id,
+                    "privateDnsZoneArmResourceId": recovery.private_dns_zone_id
+                }
+            }
+        });
+        ensure(
+            cli,
+            || {
+                self.exact(
+                    cli,
+                    &recovery.resource_group,
+                    POSTGRES,
+                    destination_name,
+                    PSQL_API,
+                )
+            },
+            || self.arm_call(cli, "put", &id, PSQL_API, Some(&body)),
+            |row| {
+                self.restore_owner(row, &id, marker)?;
+                let properties = &row["properties"];
+                let done = state(
+                    required(properties, "state")?,
+                    "Ready",
+                    &["Creating", "Updating", "Starting"],
+                )?;
+                if done
+                    && (properties["network"]["publicNetworkAccess"] != "Disabled"
+                        || !equals(
+                            &properties["network"]["delegatedSubnetResourceId"],
+                            &recovery.subnet_id,
+                        )
+                        || !equals(
+                            &properties["network"]["privateDnsZoneArmResourceId"],
+                            &recovery.private_dns_zone_id,
+                        ))
+                {
+                    return Err(
+                        "Restored Azure database differs from the configured private network"
+                            .into(),
+                    );
+                }
+                Ok(done)
+            },
+        )?;
+        Ok(id)
+    }
+}
+
+impl Azure {
+    fn run(&self, cli: &dyn Runner, command: &[&str]) -> Res<Value> {
+        let mut args = command.to_vec();
+        args.extend([
+            "--subscription",
+            &self.subscription,
+            "--only-show-errors",
+            "--output",
+            "json",
+        ]);
+        cli.run("az", &self.auth_home, &args)
+    }
+
+    fn target(&self, object: &Object) -> Res<&Target> {
+        self.targets
+            .iter()
+            .find(|t| matches_object(&self.object(t), object))
+            .ok_or_else(|| "Azure object is outside the configured target list".into())
+    }
+
+    fn object(&self, t: &Target) -> Object {
+        let kind = if t.kind == Kind::Vm { "vm" } else { "database" };
+        object(
+            &self.scope(),
+            &self.target_id(t).to_ascii_lowercase(),
+            kind,
+            &t.name,
+            &t.identity,
+        )
+    }
+
+    fn id(&self, rg: &str, resource: &str, name: &str) -> String {
+        format!(
+            "/subscriptions/{}/resourceGroups/{rg}/providers/{resource}/{name}",
+            self.subscription
+        )
+    }
+
+    fn target_id(&self, t: &Target) -> String {
+        self.id(&t.resource_group, t.kind.resource(), &t.name)
+    }
+
+    fn backup_id(&self, t: &Target, name: &str) -> String {
+        format!("{}/backups/{name}", self.target_id(t))
+    }
+
+    fn arm(&self, id: &str, resource: &str, child: &str) -> bool {
+        let Some(parts) = id
+            .strip_prefix('/')
+            .map(|s| s.split('/').collect::<Vec<_>>())
+        else {
+            return false;
+        };
+        let Some((namespace, kind)) = resource.split_once('/') else {
+            return false;
+        };
+        (parts.len() == if child.is_empty() { 8 } else { 10 })
+            && parts[0].eq_ignore_ascii_case("subscriptions")
+            && parts[1].eq_ignore_ascii_case(&self.subscription)
+            && parts[2].eq_ignore_ascii_case("resourceGroups")
+            && resource_group(parts[3])
+            && parts[4].eq_ignore_ascii_case("providers")
+            && parts[5].eq_ignore_ascii_case(namespace)
+            && parts[6].eq_ignore_ascii_case(kind)
+            && token(parts[7], 128, b"_.-")
+            && (child.is_empty()
+                || (parts[8].eq_ignore_ascii_case(child) && token(parts[9], 128, b"_.-")))
+    }
+
+    fn subnet(&self, id: &str) -> bool {
+        self.arm(id, "Microsoft.Network/virtualNetworks", "subnets")
+    }
+
+    fn arm_call(
+        &self,
+        cli: &dyn Runner,
+        method: &str,
+        id: &str,
+        api: &str,
+        body: Option<&Value>,
+    ) -> Res<Value> {
+        let url = format!("https://management.azure.com{id}?api-version={api}");
+        let mut command = vec!["rest", "--method", method, "--url", &url];
+        if method == "put" {
+            command.extend(["--headers", "If-None-Match=*"]);
+        }
+        let data = body.map(Value::to_string);
+        if let Some(data) = &data {
+            command.extend(["--body", data]);
+        }
+        self.run(cli, &command)
+    }
+
+    fn exact(
+        &self,
+        cli: &dyn Runner,
+        rg: &str,
+        kind: &str,
+        name: &str,
+        api: &str,
+    ) -> Res<Option<Value>> {
+        let listed = self.run(
+            cli,
+            &[
+                "resource",
+                "list",
+                "--resource-group",
+                rg,
+                "--resource-type",
+                kind,
+                "--name",
+                name,
+            ],
+        )?;
+        let Some(row) = one(&listed)? else {
+            return Ok(None);
+        };
+        let id = self.id(rg, kind, name);
+        if !equals(&row["id"], &id) {
+            return Err("Azure resource lookup escaped the configured scope".into());
+        }
+        self.arm_call(cli, "get", &id, api, None).map(Some)
+    }
+
+    fn live(&self, cli: &dyn Runner, t: &Target) -> Res<Value> {
+        let id = self.target_id(t);
+        let row = self.arm_call(cli, "get", &id, t.kind.api(), None)?;
+        let identity = match t.kind {
+            Kind::Postgres => &row["systemData"]["createdAt"],
+            Kind::Vm => &row["properties"]["vmId"],
+        };
+        if !equals(&row["id"], &id)
+            || !equals(&row["location"], &self.region)
+            || !equals(identity, &t.identity)
+        {
+            return Err("Azure resource identity or region differs from the connection".into());
+        }
+        Ok(row)
+    }
+
+    fn restore_owner(&self, row: &Value, id: &str, marker: &str) -> Res<()> {
+        if !equals(&row["id"], id)
+            || !equals(&row["location"], &self.region)
+            || row["tags"][RESTORE_TAG] != marker
+        {
+            return Err("Azure restore name belongs to an unrelated resource".into());
+        }
+        Ok(())
+    }
+
+    fn pg_backups(&self, cli: &dyn Runner, t: &Target, name: &str) -> Res<Option<Value>> {
+        let list = format!("{}/backups", self.target_id(t));
+        let row = self.arm_call(cli, "get", &list, PSQL_API, None)?;
+        let mut found = None;
+        for row in row["value"].as_array().ok_or("Invalid Azure backup list")? {
+            if row["name"] == name {
+                if found.is_some() {
+                    return Err("Azure returned duplicate on-demand backups".into());
+                }
+                found = Some(row.clone());
+            }
+        }
+        if found.is_none() && !row["nextLink"].is_null() {
+            return Err("Azure backup list is incomplete for an exact name lookup".into());
+        }
+        Ok(found)
+    }
+
+    fn pg_ready(&self, row: &Value, id: &str, name: &str) -> Res<bool> {
+        if !equals(&row["id"], id) || row["name"] != name {
+            return Err("Azure Flexible Server backup identity differs".into());
+        }
+        let p = &row["properties"];
+        if p["completedTime"].is_null() {
+            return Ok(false);
+        }
+        if p["backupType"] != "Customer On-Demand" || p["source"] != "Customer Initiated" {
+            return Err("Azure backup was not an on-demand full backup".into());
+        }
+        timestamp(required(p, "completedTime")?)?;
+        Ok(true)
+    }
+}
+
+fn equals(value: &Value, expected: &str) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+}
+
+fn resource_group(value: &str) -> bool {
+    token(value, 90, b"_.-") && !value.ends_with('.')
+}
+
+fn vnet(subnet: &str) -> &str {
+    subnet.rsplitn(3, '/').nth(2).unwrap_or("")
+}
