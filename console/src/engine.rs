@@ -670,6 +670,7 @@ pub struct EngineView {
     pub instant: Vec<InstantView>,
     /// KVM restores (`kvm-restores.json`), oldest first.
     pub kvm_restores: Vec<KvmRestoreView>,
+    pub oci_restore_targets: Vec<crate::oci_restore::Choice>,
     /// One read-only line from `offsite.json`: the B2 copy, its lock state and the last run.
     pub offsite: String,
     /// The offsite runs (`runs.jsonl` kind offsite), newest first: what the engine uploaded to
@@ -762,6 +763,10 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
         points,
         instant: instant(files.get("instant.json")),
         kvm_restores: kvm_restores(files.get("kvm-restores.json")),
+        oci_restore_targets: crate::site::value(crate::oci_restore::KEY)
+            .and_then(crate::oci_restore::Site::from_value)
+            .map(|site| site.choices())
+            .unwrap_or_default(),
         offsite: offsite(files.json.get("offsite.json")),
         offsite_runs: offsite_runs(files.rows("runs.jsonl")),
         offsite_production: offsite_production(files.rows("runs.jsonl")),

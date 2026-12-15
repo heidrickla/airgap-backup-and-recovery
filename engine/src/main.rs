@@ -32,6 +32,9 @@ mod native;
 #[path = "../../shared/native_point.rs"]
 mod native_point;
 mod nfc;
+mod oci;
+#[path = "../../shared/oci_restore.rs"]
+mod oci_restore;
 mod offsite;
 mod paths;
 mod primary;
@@ -78,6 +81,8 @@ airgap-engine recovery list <stage-id> <offset>
 airgap-engine recovery files <stage-id> <snapshot> <offset>
 airgap-engine recovery verify <stage-id> <snapshot>
 airgap-engine recovery restore <stage-id> <snapshot> <index> <new-file>
+airgap-engine oci targets | oci status TARGET NAME
+airgap-engine oci restore SNAPSHOT TARGET NAME REVISION --confirm 'RESTORE NAME TO TARGET'
 airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
 airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
   airgap-engine native-backup <descriptor> <bundle>
@@ -312,6 +317,9 @@ fn dispatch(args: &[String]) -> Res<bool> {
             return Err("tree-rollup requires an exact run ID and 30, 90 or 365 days".into());
         };
         return workstation::rollup(run, days).map(|_| true);
+    }
+    if cmd == "oci" {
+        return oci::command(&args[1..]);
     }
     if cmd == "recovery" {
         let args: Vec<_> = args[1..].iter().map(String::as_str).collect();

@@ -258,6 +258,13 @@ pub enum Action {
     EngineRestore {
         snapshot: String,
     },
+    EngineRestoreOci {
+        snapshot: String,
+        target: String,
+        name: String,
+        revision: String,
+        confirm: String,
+    },
     /// `airgap-engine instant <vm> <run>`: run the VM from the snapshot over NFS, isolated.
     EngineInstant {
         snapshot: String,
@@ -372,6 +379,7 @@ impl Action {
             | Self::EngineMount { snapshot }
             | Self::EngineUnmount { snapshot }
             | Self::EngineRestore { snapshot }
+            | Self::EngineRestoreOci { snapshot, .. }
             | Self::EngineInstant { snapshot, .. }
             | Self::Media {
                 task:
@@ -443,6 +451,7 @@ impl Action {
             Action::EngineReadyFix { .. } => "engine-ready-fix",
             Action::EngineReadyMark { .. } => "engine-ready-mark",
             Action::EngineRestore { .. } => "engine-restore",
+            Action::EngineRestoreOci { .. } => "engine-restore-oci",
             Action::EngineInstant { .. } => "engine-instant",
             Action::EngineInstantKeep { .. } => "engine-instant-keep",
             Action::EngineInstantStop { .. } => "engine-instant-stop",
@@ -581,6 +590,14 @@ impl Action {
             }
             Action::EngineReadyMark { vm, .. } => format!("clear {vm}'s conversion mark"),
             Action::EngineRestore { snapshot } => format!("restore {snapshot} as a new VM"),
+            Action::EngineRestoreOci {
+                snapshot,
+                target,
+                name,
+                ..
+            } => {
+                format!("restore {snapshot} to OCI target {target} as {name}")
+            }
             Action::EngineInstant { snapshot, .. } => format!("instant recovery of {snapshot}"),
             Action::EngineInstantKeep { vm } => format!("keep the instant VM of {vm}"),
             Action::EngineInstantStop { vm } => format!("stop the instant VM of {vm}"),
@@ -920,6 +937,20 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
             host: Some(host), ..
         } if !crate::maintenance::known_host(inv, host) => {
             Err("Choose a host from the primary vCenter inventory".into())
+        }
+        Action::EngineRestoreOci {
+            snapshot,
+            target,
+            name,
+            revision,
+            confirm,
+        } => {
+            vm_snapshot(inv, snapshot)?;
+            let (_, vm) =
+                crate::engine::split_snapshot(snapshot).ok_or("Invalid VM recovery-point name")?;
+            let site =
+                crate::oci_restore::Site::from_value(crate::site::value(crate::oci_restore::KEY)?)?;
+            site.select(target, vm, name, revision, confirm).map(|_| ())
         }
         Action::EngineBootcheckPoint { snapshot }
         | Action::EngineRestore { snapshot }
@@ -1612,6 +1643,56 @@ mod tests {
         assert!(check(snapshot, 90, "", captured).is_err());
         assert!(check(snapshot, 14, snapshot, captured).is_err());
         assert!(check(snapshot, 90, snapshot, captured - 1).is_err());
+    }
+
+    #[test]
+    fn oci_restore_binds_a_local_point_to_the_current_confirmed_site_target() {
+        let config = serde_json::json!({"version":1,"targets":{"lab":{
+            "label":"OCI recovery lab","auth_home":"/var/lib/airgap/oci",
+            "profile":"AIRGAP","tenancy":"ocid1.tenancy.oc1..aaaaaaaaaaaaaaaaaa",
+            "compartment":"ocid1.compartment.oc1..aaaaaaaaaaaaaaaaaa","region":"us-ashburn-1",
+            "availability_domain":"Abcd:IAD-AD-1","namespace":"labnamespace","bucket":"airgap-staging",
+            "vcn":"ocid1.vcn.oc1.iad.aaaaaaaaaaaaaaaaaa","subnet":"ocid1.subnet.oc1.iad.aaaaaaaaaaaaaaaaaa",
+            "shape":"VM.Standard.E5.Flex","ocpus":2,"memory_gib":8,"name_prefix":"recovery",
+            "max_image_bytes":40000000000u64,"approved_vms":["CertManager"]
+        }}});
+        let revision = crate::oci_restore::Site::from_value(config.clone())
+            .unwrap()
+            .choices()[0]
+            .revision
+            .clone();
+        let site_file = serde_json::json!({"engine":{"oci_restore":config}}).to_string();
+        let _site = crate::site::TestSite::new(Some(&site_file));
+        let snapshot = "20261116-005413_CertManager";
+        let action = |point: &str, rev: &str, confirm: &str| Action::EngineRestoreOci {
+            snapshot: point.into(),
+            target: "lab".into(),
+            name: "recovery-demo".into(),
+            revision: rev.into(),
+            confirm: confirm.into(),
+        };
+        let i = inv();
+        let confirm = "RESTORE recovery-demo TO lab";
+        let valid = req(action(snapshot, &revision, confirm));
+        assert!(matches!(
+            valid.validated_recovery_point(&i).unwrap(),
+            Some(RecoveryPoint::Engine(point)) if point == snapshot
+        ));
+        assert!(
+            validate(
+                &req(action(snapshot, &revision, "RESTORE different TO lab")),
+                &i
+            )
+            .is_err()
+        );
+        assert!(validate(&req(action(snapshot, "stale", confirm)), &i).is_err());
+        assert!(
+            validate(
+                &req(action("20261116-005414_CertManager", &revision, confirm)),
+                &i
+            )
+            .is_err()
+        );
     }
 
     #[test]

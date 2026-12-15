@@ -468,6 +468,24 @@ function actx(title, text, button, why) {
   return `<div class="actx"><b>${esc(title)}</b><p>${esc(text)}</p>${button}${why ? `<div class="why">${esc(why)}</div>` : ""}</div>`;
 }
 
+function ociTargets(d, point) {
+  if (!point.in_store) return [];
+  return (d.engine?.oci_restore_targets || []).filter(target => target.approved_vms.includes(point.vm));
+}
+
+function ociRestoreCard(d, point) {
+  const targets = ociTargets(d, point);
+  if (!targets.length) return "";
+  const existing = $("oci-restore-fields");
+  const samePoint = existing?.dataset.snapshot === point.snapshot;
+  const priorTarget = samePoint ? $("oci-restore-target")?.value : "";
+  const chosen = targets.find(target => target.id === priorTarget) || targets[0];
+  const priorName = samePoint ? $("oci-restore-name")?.value || "" : "";
+  const choices = targets.map(target => option(target.id, target.label + ", " + target.region, target.id === chosen.id)).join("");
+  const fields = `<div id="oci-restore-fields" data-snapshot="${esc(point.snapshot)}"><label>OCI recovery target <select id="oci-restore-target">${choices}</select></label><label>New instance name <input id="oci-restore-name" maxlength="63" value="${esc(priorName)}" placeholder="${esc(chosen.name_prefix)}-vm" autocomplete="off"></label><button class="d" data-ra="oci-restore">Review OCI restore</button></div>`;
+  return actx("Restore to Oracle Cloud", "A verified single-disk BIOS Linux image is transferred to OCI and launched on the private recovery subnet. Transfer, storage, and compute can incur charges.", fields);
+}
+
 function actionsFor(d, kind, p) {
   const note = p.consistency ? `<span class="point-note">${esc(p.consistency.note)}</span>` : "";
   const head = `<div class="selbox"><b>${esc(p.title)}</b><span>${esc(p.sub)}${p.size ? ", " + esc(p.size) : ""}</span>${note}</div>`;
@@ -503,7 +521,7 @@ function actionsFor(d, kind, p) {
       actx("Verify", "Restore every file of the snapshot to a hash and compare it with the hash recorded when it was read. About a minute per 40 GB. Changes nothing.", btn("everify", "Verify snapshot", "g")) +
       actx("Boot check", `Test ${r.snapshot} on the isolated network. Check for a VMware Tools heartbeat, then remove the temporary VM.`, btn("boot", "Boot check", "")) +
       actx("Single files", "Mount this snapshot read-only and browse its guest file system.", `<button data-ra="files">Browse files</button>`) +
-      rollupBody + instBody + snapshotTools(r) +
+      rollupBody + instBody + snapshotTools(r) + ociRestoreCard(d, r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
   } else if (kind === "files") {
     const note=r.stage
@@ -577,6 +595,20 @@ function restoreAction(a) {
   if (a === "rollup" && W.kind==="engine") return engineRollupDialog(r.snapshot);
   if(a==="tree")return workstationAction(r.source,"restore",r.point);
   if(a==="tree-rollup" && W.kind==="tree") return workstationRollup(r.source,r.point.run);
+  if (a === "oci-restore" && W.kind === "engine") {
+    const selection = $("oci-restore-target")?.value;
+    const target = ociTargets(D, r).find(choice => choice.id === selection);
+    const name = $("oci-restore-name")?.value.trim() || "";
+    if (!target || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name) ||
+        !name.startsWith(target.name_prefix + "-") || name === r.vm.toLowerCase()) {
+      toast("Choose an enabled target and a distinct instance name with its recovery prefix.", true);
+      return;
+    }
+    return act({kind: "engine-restore-oci", snapshot: r.snapshot, target: target.id, name, revision: target.revision},
+      "Restore to Oracle Cloud",
+      `Transfer ${r.snapshot} to ${target.label} in ${target.region} and start ${name} on its private recovery subnet. Transfer, storage, and compute can incur charges.`,
+      `RESTORE ${name} TO ${target.id}`, {ok: "Restore to OCI", no: "Cancel"});
+  }
   if (a === "erestore") return act({ kind: "engine-restore", snapshot: r.snapshot }, "Restore to ESXi", `Restore ${r.snapshot} as a new VM ${r.vm}-restored-<time>: powered off, its network card on airgap-isolated, beside the original, which is not touched. Every disk is read back against the snapshot.`, null, { ok: "Restore", no: "Cancel" });
   if (a === "boot") return engineClick({ dataset: { eng: "boot", vm: r.vm, snap:r.snapshot } });
   if (a === "files") {

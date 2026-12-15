@@ -32,6 +32,8 @@ mod media;
 mod model;
 #[path = "../../shared/native_point.rs"]
 mod native_point;
+#[path = "../../shared/oci_restore.rs"]
+mod oci_restore;
 mod parse;
 mod paths;
 mod portable;

@@ -112,6 +112,29 @@ pub fn execute(id: &str, a: &Action, log: &mut Log, res: &mut ActResult) -> Resu
             stream(engine_cmd()?.args(["restore-vm", snapshot]), log)?;
             Ok(last_line(id, "restored ").unwrap_or_else(|| format!("{snapshot} restored")))
         }
+        Action::EngineRestoreOci {
+            snapshot,
+            target,
+            name,
+            revision,
+            confirm,
+        } => {
+            stream(
+                engine_cmd()?.args([
+                    "oci",
+                    "restore",
+                    snapshot,
+                    target,
+                    name,
+                    revision,
+                    "--confirm",
+                    confirm,
+                ]),
+                log,
+            )?;
+            Ok(last_line(id, "OCI instance ")
+                .unwrap_or_else(|| format!("OCI restore of {snapshot} finished")))
+        }
         Action::EngineInstant { snapshot, host } => {
             let (run, vm) = crate::engine::split_snapshot(snapshot)
                 .ok_or_else(|| format!("bad snapshot name {snapshot}"))?;

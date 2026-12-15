@@ -982,6 +982,7 @@ fn execute(
         | Action::EngineReadyFix { .. }
         | Action::EngineReadyMark { .. }
         | Action::EngineRestore { .. }
+        | Action::EngineRestoreOci { .. }
         | Action::EngineInstant { .. }
         | Action::EngineInstantKeep { .. }
         | Action::EngineInstantStop { .. }
