@@ -54,9 +54,9 @@ paths = ["tests/systemd-hardening*.sh", "etc/systemd/system/airgap-engine-*.serv
 [[gate]]
 name = "debian-package"
 command = ["make", "-f", "packaging/debian.mk", "check"]
-paths = ["packaging/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
+paths = ["packaging/**", "tools/*.ps1", "docs/UPDATES.md", "docs/WORKLOAD-PROTECTION.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "arch-package"
 command = ["make", "-f", "packaging/arch.mk", "check-arch"]
-paths = ["packaging/**", "docs/ARCH.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
+paths = ["packaging/**", "tools/*.ps1", "docs/UPDATES.md", "docs/WORKLOAD-PROTECTION.md", "docs/ARCH.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]

@@ -48,7 +48,7 @@ deb:
 		install -m644 "$$unit" "$$dest/"
 	done
 	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
-	install -m644 tools/hyperv-native.ps1 "$$share/"
+	install -m644 tools/hyperv-native.ps1 tools/airgap-forest-inventory.ps1 "$$share/"
 	install -m644 $(filter-out docs/ARCH.md,$(wildcard docs/*.md)) engine/NOTICE "$$doc/"
 	install -m644 packaging/README.Debian "$$doc/"
 	# Carry the license terms of the locked crates used by both static builds.
@@ -91,6 +91,7 @@ check: deb
 	test -f "$$dir/usr/share/doc/$(package)/UPDATES.md"
 	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
 	cmp tools/hyperv-native.ps1 "$$dir/usr/share/airgap/hyperv-native.ps1"
+	cmp tools/airgap-forest-inventory.ps1 "$$dir/usr/share/airgap/airgap-forest-inventory.ps1"
 	if grep -rl '/usr/local/bin/airgap-' "$$dir/usr/lib" "$$dir/usr/share/airgap"; then exit 1; fi
 	for unit in etc/systemd/system/airgap-*.{service,timer}; do
 		file=$$(basename "$$unit")
