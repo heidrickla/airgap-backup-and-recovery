@@ -22,3 +22,11 @@ TimeoutStartSec=3h30min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+
+# Keep the host mount namespace for storage helpers and reconciliation.
+NoNewPrivileges=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=~CAP_SYS_BOOT CAP_SYS_PTRACE CAP_SYS_TIME CAP_WAKE_ALARM
+SystemCallFilter=~@debug @reboot @swap setdomainname sethostname
+SystemCallErrorNumber=EPERM
