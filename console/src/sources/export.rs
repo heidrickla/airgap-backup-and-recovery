@@ -1,6 +1,7 @@
 //! A vendor export is a data-bearing recovery point. Keep the account, workload,
 //! export format and original capture time bound to the encrypted bundle.
 //! The importing operator is trusted to produce a complete, consistent export.
+mod kubernetes;
 mod postgres;
 mod publish;
 #[cfg(test)]
@@ -48,10 +49,15 @@ struct Asset {
     mount: Option<Mount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     postgresql: Option<postgres::Database>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kubernetes: Option<kubernetes::Enrollment>,
 }
 
 impl Asset {
     fn lineage_identity(&self) -> String {
+        if let Some(kube) = &self.kubernetes {
+            return kube.identity(&self.identity);
+        }
         self.postgresql
             .as_ref()
             .map_or_else(|| self.identity.clone(), |p| p.identity(&self.identity))
@@ -246,6 +252,11 @@ impl Config {
                 }
                 pg.check(&a.identity)?;
             }
+            if let Some(kube) = &a.kubernetes {
+                kube.check(self, a)?;
+            } else if a.format == kubernetes::FORMAT {
+                return Err("The Kubernetes projection format requires a pinned enrollment".into());
+            }
         }
         Ok(())
     }
@@ -290,7 +301,7 @@ impl Config {
         if m.schema != 1
             || m.scope != self.scope()
             || m.id != a.id
-            || m.identity != a.identity
+            || m.identity != a.lineage_identity()
             || m.format != a.format
             || m.captured <= 0
             || m.captured > t
@@ -320,8 +331,8 @@ impl Config {
             .map(|a| {
                 let result = if a.postgresql.is_some() {
                     Ok(None)
-                } else if !root_ok {
-                    Err("Spool unavailable".to_owned())
+                } else if !root_ok || self.requires_kubernetes_pin(a) {
+                    Err("Projection or spool unavailable".to_owned())
                 } else if let Some(m) = &a.mount {
                     m.check(&self.provider).map(|_| None)
                 } else {
@@ -332,7 +343,11 @@ impl Config {
                     name: a.name.clone(),
                     identity: Some(a.lineage_identity()),
                     kind: kind.clone(),
-                    os: Some(format!("{} / {}", self.provider, a.format)),
+                    os: Some(if a.kubernetes.is_some() {
+                        kubernetes::POINT_FORMAT.into()
+                    } else {
+                        format!("{} / {}", self.provider, a.format)
+                    }),
                     state: Some(
                         if result.is_ok() {
                             "available"
@@ -375,8 +390,19 @@ impl Config {
         self.asset(o).is_ok_and(|asset| asset.postgresql.is_some())
     }
 
+    pub(super) fn kubernetes_projection(&self, o: &Object) -> bool {
+        self.asset(o).is_ok_and(|a| a.kubernetes.is_some())
+    }
+
+    fn requires_kubernetes_pin(&self, a: &Asset) -> bool {
+        kubernetes::family(&self.provider) && a.kubernetes.is_none()
+    }
+
     pub(super) fn preflight(&self, o: &Object) -> Res<()> {
         let asset = self.asset(o)?;
+        if self.requires_kubernetes_pin(asset) {
+            return Err("Enroll a Kubernetes projection before backing up this workload".into());
+        }
         if let Some(pg) = &asset.postgresql {
             return pg.probe(&asset.identity, std::time::Duration::from_secs(15));
         }
@@ -395,6 +421,9 @@ impl Config {
         capacity: u64,
     ) -> Res<(Origin, Option<Consistency>)> {
         let a = self.asset(o)?;
+        if self.requires_kubernetes_pin(a) {
+            return Err("Enroll a Kubernetes projection before backing up this workload".into());
+        }
         let captured = if let Some(pg) = &a.postgresql {
             pg.capture(&a.identity, path, capacity)?
         } else if let Some(m) = &a.mount {
@@ -406,6 +435,9 @@ impl Config {
             private(self.spool()?)?;
             let (m, f) = self.manifest(a, now())?;
             m.copy(f, path, capacity)?;
+            if a.kubernetes.is_some() {
+                kubernetes::verify(self, a, path, Some(m.captured))?;
+            }
             m.captured
         };
         Ok((
@@ -413,6 +445,8 @@ impl Config {
                 kind: o.kind.clone(),
                 format: if a.postgresql.is_some() {
                     POSTGRES_FORMAT.into()
+                } else if a.kubernetes.is_some() {
+                    kubernetes::POINT_FORMAT.into()
                 } else {
                     a.format.clone()
                 },
@@ -427,6 +461,8 @@ impl Config {
         self.recovery.as_ref()?;
         let method = if asset.postgresql.is_some() {
             "PostgreSQL archive staging"
+        } else if asset.kubernetes.is_some() {
+            "Kubernetes configuration and CSI reference staging"
         } else {
             "export recovery"
         };
@@ -438,7 +474,7 @@ impl Config {
         o: &Object,
         bundle: &Path,
         destination: &str,
-        format: Option<&str>,
+        origin: Option<&Origin>,
     ) -> Res<String> {
         let a = self.asset(o)?;
         let dir = self
@@ -446,6 +482,7 @@ impl Config {
             .as_deref()
             .ok_or("No private recovery directory configured")?;
         private(dir)?;
+        let format = origin.map(|o| o.format.as_str());
         let pg = format == Some(POSTGRES_FORMAT);
         if pg != a.postgresql.is_some() {
             return Err(
@@ -455,7 +492,22 @@ impl Config {
         if pg {
             postgres::verify(bundle)?;
         }
-        recover_file(dir, bundle, destination, if pg { "dump" } else { "bundle" })
+        if (format == Some(kubernetes::POINT_FORMAT)) != a.kubernetes.is_some() {
+            return Err(
+                "The Kubernetes recovery point format does not match its enrollment".into(),
+            );
+        }
+        if a.kubernetes.is_some() {
+            kubernetes::verify(self, a, bundle, origin.map(|o| o.captured))?;
+            let staged = recover_file(dir, bundle, destination, "json")?;
+            return Ok(format!(
+                "{staged} Recheck original cluster, namespace and live CSI snapshot identities before recovery. Volume data remains with the CSI provider."
+            ));
+        }
+        let staged = recover_file(dir, bundle, destination, if pg { "dump" } else { "bundle" })?;
+        Ok(format!(
+            "{staged} Use the vendor restore tool for application recovery."
+        ))
     }
 }
 
@@ -494,7 +546,7 @@ fn recover_file(dir: &Path, bundle: &Path, destination: &str, extension: &str) -
         .map_err(|_| "Cannot publish export. Choose an unused name.")?;
     publish::sync(dir)?;
     Ok(format!(
-        "Recovered {name} ({} bytes). SHA-256 {}. Use the vendor restore tool for application recovery.",
+        "Recovered {name} ({} bytes). SHA-256 {}.",
         expected.0, expected.1
     ))
 }

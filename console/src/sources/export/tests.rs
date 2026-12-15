@@ -19,6 +19,7 @@ pub(super) fn config(root: &Path) -> Config {
             format: "ova".into(),
             mount: None,
             postgresql: None,
+            kubernetes: None,
         }],
     }
 }

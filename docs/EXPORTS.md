@@ -41,6 +41,8 @@ The command publishes a verified file and then updates its pointer. A registrati
 
 If you omit `recovery`, capture remains available. With a recovery directory, choose a fresh destination name when restoring. Airgap creates a new `.bundle` file there. Review it and use your vendor's restore procedure to recover to a separate target.
 
+For Kubernetes and OpenShift, use the [workload configuration and CSI projection](KUBERNETES.md).
+
 ## Capture a read-only mount
 
 For `nfs` or `smb`, configure the correct read-only mount on the backup server. Give the workload the exact remote source shown in the backup process's mount table. A local directory left after an unmount cannot substitute for the share.

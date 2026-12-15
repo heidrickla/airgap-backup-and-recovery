@@ -14,6 +14,7 @@ Start in Inventory. Select the connection, check its identity and import the wor
 | Amazon EC2, RDS SQL Server backup copy, RDS Oracle 19c, RDS PostgreSQL 12–18, Azure VMs, Azure PostgreSQL Flexible Server and Google Compute Engine | [Cloud resources](CLOUD.md) | The provider keeps the data. Airgap keeps a receipt. Recovery requires the provider point, account, keys and available service versions. |
 | PostgreSQL 12–18, including RDS PostgreSQL and Azure PostgreSQL Flexible Server | [PostgreSQL logical backup](POSTGRESQL.md) | Airgap keeps an encrypted copy of one database's schema and data. Recover a verified archive and apply it to an isolated database using pg_restore. |
 | Native SQL Server full backup file | [SQL Server export import](SQL-SERVER-EXPORT.md) | Airgap keeps the complete operator-produced backup file. Use SQL Server's media checks and rehearse a restore on an isolated instance. |
+| Kubernetes and OpenShift Deployments and StatefulSets | [Configuration and CSI snapshot evidence](KUBERNETES.md) | Stage a workload draft and checked CSI references. Recovery of volume data depends on the original provider snapshots. |
 | Read-only SMB and NFS mounts | [File tree capture](EXPORTS.md) | Restore a POSIX archive to staging. Use a server-side snapshot to capture a fixed point in time. |
 | Legacy systems, business applications, SaaS, unsupported VM types and other databases | [Import an export](EXPORTS.md) from a trusted producer | Protect complete export files and recover a verified copy for the platform's own importer. The producer owns consistency, application log handling and export completeness. |
 | SQLite in supported recovery points | [Select records](APPLICATION-RECOVERY.md) | Produce a separate SQLite database for review. |
@@ -33,4 +34,4 @@ Choose the closest source label below for inventory and lineage. Complete-file i
 | Servers and containers | `aix`, `linux`, `macos`, `windows`, `solaris`, `bsd`, `docker` |
 | Files and objects | `smb`, `nfs`, `nas`, `s3`, `azure-blob`, `file-server`, `object-storage` |
 | Databases | `oracle-rman`, `sap-hana`, `sap-oracle`, `sap-maxdb`, `sql-server`, `db2`, `mongodb`, `postgresql`, `mysql`, `rds`, `azure-postgresql`, `azure-sql`, `cloud-sql` |
-| Applications and identity | `epic`, `exchange`, `sharepoint`, `active-directory`, `entra-id`, `microsoft-365`, `dynamics-365`, `salesforce`, `kubernetes`, `openshift` |
+| Applications and identity | `epic`, `exchange`, `sharepoint`, `active-directory`, `entra-id`, `microsoft-365`, `dynamics-365`, `salesforce` |

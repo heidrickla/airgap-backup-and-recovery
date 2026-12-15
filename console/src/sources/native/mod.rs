@@ -224,6 +224,7 @@ impl Target {
             Platform::Cloud => "Cloud provider snapshot",
             Platform::Tenant => "Tenant-scoped vSphere backup",
             Platform::Export if self.logical_postgresql() => "Encrypted PostgreSQL logical backup",
+            Platform::Export if self.kubernetes_projection() => "Kubernetes configuration backup",
             Platform::Export => "Encrypted export backup",
             Platform::Proxmox if self.coordinated_storage() => {
                 "Proxmox VE coordinated storage backup"
@@ -239,6 +240,11 @@ impl Target {
     pub(super) fn logical_postgresql(&self) -> bool {
         self.export()
             .is_ok_and(|cfg| cfg.logical_postgresql(&self.subject()))
+    }
+
+    pub(super) fn kubernetes_projection(&self) -> bool {
+        self.export()
+            .is_ok_and(|cfg| cfg.kubernetes_projection(&self.subject()))
     }
 
     fn coordinated_storage(&self) -> bool {
@@ -644,11 +650,7 @@ impl Task {
                 &target.subject(),
                 bundle,
                 &destination,
-                point
-                    .workload
-                    .origin
-                    .as_ref()
-                    .map(|origin| origin.format.as_str()),
+                point.workload.origin.as_ref(),
             ),
             Platform::Proxmox => proxmox::restore(&target, bundle, &destination),
             Platform::Docker => docker::restore(&target, bundle, &destination),

@@ -6,6 +6,7 @@ const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacent
 const WORKLOADS = new Set(["vm", "server", "container", "template", "volume", "database", "application", "share"]);
 const managedPlatform = platform => ["cloud","export","tenant"].includes(platform);
 const PAGE_SIZE = 8;
+const KUBERNETES_POINT_FORMAT = "Kubernetes configuration and CSI snapshot references";
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
 const irIcon = (kind) => {
@@ -782,17 +783,22 @@ function ivNativeRecovery(points, selected) {
     const p=point();
     const storage=p.coordinated_storage;
     const postgres=p.platform==="export" && p.origin?.format==="PostgreSQL custom archive";
+    const kubernetes=p.platform==="export" && p.origin?.format===KUBERNETES_POINT_FORMAT;
     const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
     const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
     const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
       "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot"}[p.consistency];
+    const stored=p.platform==="cloud" ? "Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys."
+      : postgres ? "Encrypted PostgreSQL schema and data. Recover a .dump file for pg_restore."
+      : kubernetes ? "Encrypted configuration and CSI references. Volume recovery depends on the original provider snapshots."
+      : p.platform==="export" ? "Encrypted data. Recovery writes a new file for the original application or archive tool." : null;
     $("iv-native-details").innerHTML=ivFacts([
       ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
       ["Object ID",p.object],["Account or tenant",managedPlatform(p.platform) ? p.instance : null],
       ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
       ["Format",p.origin?.format],
       ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+when(p.provider_check.at) : "No recent evidence"):null],
-      ["Stored in Airgap",p.platform==="cloud"?"Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys.":postgres?"Encrypted PostgreSQL schema and data. Recover a .dump file for pg_restore.":p.platform==="export"?"Encrypted data. Recovery writes a new file for the original application or archive tool.":null],
+      ["Stored in Airgap",stored],
       ["Consistency",consistency],
       ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
@@ -800,8 +806,8 @@ function ivNativeRecovery(points, selected) {
       ["Restore destination",p.restore?.label]
     ]);
     $("iv-native-restore").hidden=!p.restore;
-    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":p.platform==="export"?"Recover file":"Restore as copy";
-    $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":postgres?"Verify PostgreSQL archive":"Verify point";
+    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":kubernetes?"Stage recovery files":p.platform==="export"?"Recover file":"Restore as copy";
+    $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":postgres?"Verify PostgreSQL archive":kubernetes?"Verify stored configuration":"Verify point";
   };
   if (selector) selector.onchange=repaint;
   $("iv-native-verify").onclick=()=>{
@@ -825,9 +831,14 @@ function ivNativeRestore(p) {
   const hyperv=p.platform==="hyperv";
   const cloud=p.platform==="cloud", file=p.platform==="export";
   const postgres=file && p.origin?.format==="PostgreSQL custom archive";
+  const kubernetes=file && p.origin?.format===KUBERNETES_POINT_FORMAT;
   const field=cloud?"New resource name":file?"New export name":pve?"New VMID":p.platform==="docker"?"New container name":"New VM name";
   const limit=pve?9:cloud?63:(hyperv || file)?64:p.platform==="docker"?128:80;
-  const notice=cloud?"The provider will create a private recovery resource. It may start immediately and incur charges.":postgres?"Airgap will verify the archive and save a new .dump file in private staging. Use pg_restore with an isolated PostgreSQL database.":file?"Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application.":"Airgap verifies the point before creating a stopped, isolated copy.";
+  const notice=cloud ? "The provider will create a private recovery resource. It may start immediately and incur charges."
+    : postgres ? "Airgap will verify the archive and save a new .dump file in private staging. Use pg_restore with an isolated PostgreSQL database."
+    : kubernetes ? "Airgap will stage a private .json file with workload drafts and CSI references. Recheck the original cluster, namespace and snapshots before recovering any volume."
+    : file ? "Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application."
+    : "Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
      <p>${notice}</p>
@@ -840,8 +851,8 @@ function ivNativeRestore(p) {
           (!(hyperv || cloud || file) || destination.toLowerCase()!==p.name.toLowerCase());
       if (!valid) throw new Error(hyperv ? "Enter a new VM name up to 64 characters that differs from the original." : `Enter a valid ${field.toLowerCase()} for the copy.`);
       const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
-      return ()=>act({kind:"native-recovery",task},cloud?"Create cloud resource":file?"Recover export":"Restore stopped copy",
-        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.${cloud?" Provider charges may apply.":""}`,destination,{ok:cloud?"Create resource":file?"Recover file":"Restore copy"});
+      return ()=>act({kind:"native-recovery",task},cloud?"Create cloud resource":kubernetes?"Stage Kubernetes recovery":file?"Recover export":"Restore stopped copy",
+        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.${cloud?" Provider charges may apply.":""}`,destination,{ok:cloud?"Create resource":kubernetes?"Stage files":file?"Recover file":"Restore copy"});
     });
 }
 

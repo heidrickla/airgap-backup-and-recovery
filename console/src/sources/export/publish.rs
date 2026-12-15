@@ -30,7 +30,7 @@ pub(super) fn sync(dir: &Path) -> Res<()> {
 
 /// Publish payload before pointer. A concurrent backup reads either complete
 /// generation. Producers keep old payloads until all active imports finish.
-fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String> {
+pub(super) fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String> {
     config.check()?;
     let a = config
         .workloads
@@ -42,6 +42,15 @@ fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String
     if captured <= 0 || captured > t || t - captured > config.max_age_seconds {
         return Err("Export capture time is outside policy".into());
     }
+    if config.requires_kubernetes_pin(a) {
+        return Err("Enroll a Kubernetes projection before registering this workload".into());
+    }
+    let projected = if a.kubernetes.is_some() {
+        Some(kubernetes::prepare(config, a, captured, input, spool)?)
+    } else {
+        None
+    };
+    let input = projected.as_ref().map_or(input, |file| file.0.as_path());
     let (mut data, bytes) = source(input)?;
     let before = data.metadata().map_err(|_| "Cannot inspect source")?;
     let (tmp, mut file) = temp(spool)?;
@@ -60,7 +69,7 @@ fn publish(config: &Config, id: &str, captured: i64, input: &Path) -> Res<String
         schema: 1,
         scope: config.scope(),
         id: a.id.clone(),
-        identity: a.identity.clone(),
+        identity: a.lineage_identity(),
         format: a.format.clone(),
         captured,
         bytes,

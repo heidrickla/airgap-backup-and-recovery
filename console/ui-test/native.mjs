@@ -49,7 +49,7 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
       await evaluate('load().then(()=>go("inventory"))');
       const results=await evaluate(`(()=>{
         const result=[];
-        for(const [platform,format] of [["cloud","application archive"],["export","application archive"],["export","PostgreSQL custom archive"]]){
+        for(const [platform,format] of [["cloud","application archive"],["export","application archive"],["export","PostgreSQL custom archive"],["export","Kubernetes configuration and CSI snapshot references"]]){
           const p={...ivNativePoints(D)[0],platform,instance:"org/site/department",origin:{format}};
           ivNativeRecovery([p]);
           const facts=$("iv-native-details").innerText;
@@ -68,7 +68,7 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         }
         return result;
       })()`);
-      const [cloud,file,postgres]=results;
+      const [cloud,file,postgres,kubernetes]=results;
       expect(cloud.facts.includes("org/site/department") && cloud.facts.includes("Encrypted receipt only") &&
         cloud.button==="Restore in cloud" && cloud.instructions.includes("incur charges") &&
         cloud.error.includes("lowercase"),JSON.stringify(cloud));
@@ -78,6 +78,10 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         postgres.button==="Recover PostgreSQL archive" && postgres.verification==="Verify PostgreSQL archive" &&
         postgres.instructions.includes(".dump") && postgres.instructions.includes("isolated PostgreSQL"),
         JSON.stringify(postgres));
+      expect(kubernetes.facts.includes("Volume recovery depends on the original provider snapshots") &&
+        kubernetes.button==="Stage recovery files" && kubernetes.verification==="Verify stored configuration" &&
+        kubernetes.instructions.includes(".json") && kubernetes.instructions.includes("original cluster, namespace and snapshots"),
+        JSON.stringify(kubernetes));
     });
     await check("native workload recovery opens the exact verified point from Inventory and the job receipt",async()=>{
       await evaluate('load().then(()=>go("inventory"))');

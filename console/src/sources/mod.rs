@@ -989,6 +989,7 @@ fn documented_site_profiles_pass_the_enrollment_checks() {
     for doc in [
         include_str!("../../../docs/EXPORTS.md"),
         include_str!("../../../docs/POSTGRESQL.md"),
+        include_str!("../../../docs/KUBERNETES.md"),
         include_str!("../../../docs/TENANT-BACKUPS.md"),
     ] {
         let sample = doc
