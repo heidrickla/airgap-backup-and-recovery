@@ -162,18 +162,25 @@ fn backup_locked(
 }
 
 fn disk_manifest(repo: &Repo, vm: String, kind: &str) -> Res<Snapshot> {
-    let now = util::unix_now();
-    let s = Snapshot {
-        vm,
-        run: util::stamp(now),
-        time: util::rfc3339(now),
-        meta: json!({"source_kind":kind,"read_via":kind,"transport":kind}),
-        files: vec![],
-    };
-    if repo.list_snapshots()?.contains(&s.name()) {
-        return Err("snapshot already exists".into());
+    let occupied = repo.list_snapshots()?;
+    for retry in [false, true] {
+        if retry {
+            // Snapshot names have second precision and the engine lock serializes captures.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let now = util::unix_now();
+        let s = Snapshot {
+            vm: vm.clone(),
+            run: util::stamp(now),
+            time: util::rfc3339(now),
+            meta: json!({"source_kind":kind,"read_via":kind,"transport":kind}),
+            files: vec![],
+        };
+        if !occupied.contains(&s.name()) {
+            return Ok(s);
+        }
     }
-    Ok(s)
+    Err("snapshot already exists".into())
 }
 
 /// The provisioner pins a specific device. Never resolve /dev/rbdN a second time.
@@ -361,15 +368,14 @@ fn ingest_point(
     s.meta["read_bytes"] = json!(bytes);
     s.meta["reused_bytes"] = json!(size - bytes);
     s.files.push(disk);
-    writer.commit(&s)?;
-    if repo.load_snapshot(&s.name())? != s {
-        return Err("manifest readback mismatch".into());
-    }
-    if s.meta["consistency"] == "crash-consistent" {
+    writer.commit_checked(&s, |repo, s| {
+        if s.meta["consistency"] != "crash-consistent" {
+            return Ok(());
+        }
         for file in &s.files {
             let mut sink = std::io::sink();
             let checked = if has_whole_hash {
-                crate::backup::restore_checked(repo, &s, file, &mut sink).and_then(|proof| {
+                crate::backup::restore_checked(repo, s, file, &mut sink).and_then(|proof| {
                     proof
                         .compared
                         .then_some(())
@@ -380,11 +386,15 @@ fn ingest_point(
             };
             checked.map_err(|e| {
                 format!(
-                    "Snapshot {} committed but verification failed: {e}",
+                    "Snapshot {} was not published because readback failed: {e}",
                     s.name()
                 )
             })?;
         }
+        Ok(())
+    })?;
+    if repo.load_snapshot(&s.name())? != s {
+        return Err("manifest readback mismatch".into());
     }
     let mut report = json!({"snapshot":s.name(),"read_bytes":bytes,"reused_bytes":size-bytes});
     if s.meta["source_kind"] == "qemu" {
@@ -547,6 +557,58 @@ mod tests {
         let receipt = ingest_point(&mut repo, newest, Memory(bytes, true), size, delta)?;
         assert_eq!(receipt["read_bytes"], size);
         assert_eq!(receipt["reused_bytes"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_crash_consistent_delta_is_invisible_and_can_retry_the_same_point() -> Res<()> {
+        let dir = TempDir::new("changed-readback");
+        Repo::init(&dir.0, &[39; 32], 1 << 20, 8 << 20)?;
+        let mut repo = Repo::open(&dir.0, &[39; 32])?;
+        let point = |time| Snapshot {
+            meta: json!({"source_kind":"rbd","consistency":"crash-consistent"}),
+            ..manifest(time)
+        };
+        let size = 2 * BLOCK;
+        let mut bytes = vec![3; size as usize];
+        ingest_point(&mut repo, point(1), Memory(bytes.clone(), true), size, None)?;
+        let base = repo.load_snapshot(&point(1).name())?;
+        let loc = &repo.index[&base.files[0].chunks[0].0];
+        let pack = repo.packs[loc.pack].path.clone();
+        let original = std::fs::read(&pack).map_err(|e| e.to_string())?;
+        let mut damaged = original.clone();
+        damaged[loc.offset as usize + 40] ^= 1;
+        std::fs::write(&pack, damaged).map_err(|e| e.to_string())?;
+
+        bytes[BLOCK as usize..].fill(0);
+        let delta = || Some((base.clone(), vec![(BLOCK, BLOCK)]));
+        let next = point(2);
+        let e = ingest_point(
+            &mut repo,
+            next.clone(),
+            Memory(bytes.clone(), true),
+            size,
+            delta(),
+        )
+        .unwrap_err();
+        assert!(e.contains("authentication failed"), "{e}");
+        assert!(
+            !repo.list_snapshots()?.contains(&next.name()),
+            "A damaged point became visible before readback passed"
+        );
+
+        std::fs::write(pack, original).map_err(|e| e.to_string())?;
+        let receipt = ingest_point(
+            &mut repo,
+            next.clone(),
+            Memory(bytes.clone(), true),
+            size,
+            delta(),
+        )?;
+        assert_eq!(receipt["read_bytes"], BLOCK);
+        let mut recovered = Vec::new();
+        repo.restore_file(&repo.load_snapshot(&next.name())?.files[0], &mut recovered)?;
+        assert_eq!(recovered, bytes);
         Ok(())
     }
 }

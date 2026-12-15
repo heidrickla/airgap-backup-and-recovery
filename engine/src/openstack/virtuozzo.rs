@@ -247,19 +247,66 @@ impl<A: Nova> Lease<'_, A> {
         Ok((ep, current.contains(&self.name.as_str())))
     }
 
-    fn finish(&self, success: bool) -> Res<()> {
-        self.api.nova(Some(
-            &json!({"finishBackupExporting":{"name":self.name,"success":success}}),
-        ))?;
-        Ok(())
+    fn confirm_closed(&self, keep: bool, wait: &Wait) -> Res<()> {
+        let retained = [self.name.as_str()];
+        let expected = if keep {
+            retained.as_slice()
+        } else {
+            self.prior.as_slice()
+        };
+        wait.until(
+            &self.name,
+            || inspect(self.api),
+            |info| {
+                if idle(info) {
+                    let current = checkpoints(info, self.source)?;
+                    if current.len() != expected.len()
+                        || !expected.iter().all(|id| current.contains(id))
+                    {
+                        return Err("Nova did not retain the expected backup checkpoints.".into());
+                    }
+                    return Ok(true);
+                }
+                if info["task"]["name"] != self.name
+                    || !matches!(
+                        info["task"]["status"].as_str(),
+                        Some("starting" | "exporting" | "finishing")
+                    )
+                {
+                    return Err(
+                        "Nova did not confirm that the requested export was closing.".into(),
+                    );
+                }
+                Ok(false)
+            },
+        )
+        .map(drop)
     }
 
-    fn abort(&self) -> Res<()> {
+    fn finish(&self, keep: bool, wait: &Wait) -> Res<()> {
+        let submitted = self.api.nova(Some(
+            &json!({"finishBackupExporting":{"name":self.name,"success":keep}}),
+        ));
+        // A lost acknowledgement leaves the result uncertain. The follow-up
+        // is a read of the exact checkpoint state, never another provider write.
+        self.confirm_closed(keep, wait)
+            .map_err(|error| match submitted {
+                Ok(_) => error,
+                Err(submit) => format!("{submit} Checkpoint readback: {error}"),
+            })
+    }
+
+    fn abort(&self, wait: &Wait) -> Res<()> {
         let info = inspect(self.api)?;
-        if info["task"]["name"] == self.name && info["task"]["status"] != "none" {
-            self.finish(false)?;
+        if idle(&info)
+            || (info["task"]["name"] == self.name && info["task"]["status"] == "finishing")
+        {
+            return self.confirm_closed(false, wait);
         }
-        Ok(())
+        if info["task"]["name"] == self.name && info["task"]["status"] != "none" {
+            return self.finish(false, wait);
+        }
+        Err("Nova reports a different or unowned export. No cancellation was sent.".into())
     }
 }
 
@@ -331,10 +378,14 @@ fn backup(api: &impl Nova, source: &Source, registration: &str) -> Res<Value> {
         })?;
         Ok((receipt, retains_checkpoint))
     })();
+    let settle = Wait {
+        deadline: Instant::now() + Duration::from_secs(120),
+        interval: Duration::from_secs(2),
+    };
     let (receipt, retains_checkpoint) = match result {
         Ok(receipt) => receipt,
         Err(error) => {
-            if let Err(cleanup) = lease.abort() {
+            if let Err(cleanup) = lease.abort(&settle) {
                 return Err(format!(
                     "{error} Could not close Virtuozzo export {}: {cleanup}",
                     lease.name
@@ -343,21 +394,7 @@ fn backup(api: &impl Nova, source: &Source, registration: &str) -> Res<Value> {
             return Err(error);
         }
     };
-    let finalized: Res<()> = (|| {
-        lease.finish(retains_checkpoint)?;
-        let latest = inspect(api)?;
-        let retained = [lease.name.as_str()];
-        let expected = if retains_checkpoint {
-            retained.as_slice()
-        } else {
-            lease.prior.as_slice()
-        };
-        if !idle(&latest) || checkpoints(&latest, source)? != expected {
-            return Err("Nova did not confirm retention of the expected checkpoint.".into());
-        }
-        Ok(())
-    })();
-    if let Err(error) = finalized {
+    if let Err(error) = lease.finish(retains_checkpoint, &settle) {
         return Err(format!(
             "Recovery point {} verified. Checkpoint {} could not be confirmed: {error}",
             receipt["snapshot"], lease.name
@@ -495,7 +532,7 @@ mod tests {
 
     struct Compute {
         cinder: Cinder,
-        calls: RefCell<VecDeque<(Option<Value>, Value)>>,
+        calls: RefCell<VecDeque<(Option<Value>, Res<Value>)>>,
     }
 
     impl Api for Compute {
@@ -512,7 +549,19 @@ mod tests {
                 .pop_front()
                 .expect("Unexpected Nova request");
             assert_eq!(body, expected.as_ref());
-            Ok(result)
+            result
+        }
+    }
+
+    fn settled(saved: &[&str]) -> Value {
+        json!({"task":null,"snapshots":[],"endpoints":[],
+            "disks":[{"serial":ORIGINAL,"device_type":"disk","checkpoints":saved}]})
+    }
+
+    fn no_sleep() -> Wait {
+        Wait {
+            deadline: Instant::now() + Duration::from_secs(1),
+            interval: Duration::ZERO,
         }
     }
 
@@ -537,11 +586,15 @@ mod tests {
                     Some(
                         json!({"startBackupExporting":{"name":CHECKPOINT,"quiesce":false,"checkpoint":BACKUP}}),
                     ),
-                    json!({"name":CHECKPOINT,"checkpoint":BACKUP,"instance":{"id":NEW}}),
+                    Ok(json!({"name":CHECKPOINT,"checkpoint":BACKUP,"instance":{"id":NEW}})),
                 ),
                 (
                     Some(json!({"finishBackupExporting":{"name":CHECKPOINT,"success":true}})),
-                    Value::Null,
+                    Ok(Value::Null),
+                ),
+                (
+                    Some(json!({"getExportingInfo":{}})),
+                    Ok(settled(&[CHECKPOINT])),
                 ),
             ])),
         };
@@ -575,7 +628,73 @@ mod tests {
             *invalid.pointer_mut(path).unwrap() = value;
             assert!(lease.active(&invalid).is_err(), "{path}");
         }
-        lease.finish(true).unwrap();
+        lease.finish(true, &no_sleep()).unwrap();
+        assert!(api.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn native_close_handles_delayed_cleanup_and_lost_acknowledgement_without_a_second_write() {
+        let source = source(Driver::VirtuozzoNative);
+        let binding = source.native.as_ref().unwrap();
+        let inspect = || Some(json!({"getExportingInfo":{}}));
+        let finish =
+            |keep| Some(json!({"finishBackupExporting":{"name":CHECKPOINT,"success":keep}}));
+        let mut clearing = active();
+        clearing["task"]["status"] = json!("finishing");
+        for keep in [false, true] {
+            let mut calls = VecDeque::new();
+            let expected = if keep {
+                [CHECKPOINT]
+            } else {
+                let mut starting = clearing.clone();
+                starting["task"]["status"] = json!("starting");
+                calls.push_back((inspect(), Ok(starting)));
+                [BACKUP]
+            };
+            calls.extend([
+                (finish(keep), Err("acknowledgement lost".into())),
+                (inspect(), Ok(clearing.clone())),
+                (inspect(), Ok(settled(&expected))),
+            ]);
+            let api = Compute {
+                cinder: Cinder::new([]),
+                calls: RefCell::new(calls),
+            };
+            let lease = Lease {
+                api: &api,
+                source: &source,
+                binding,
+                name: CHECKPOINT.into(),
+                baseline: Some(BACKUP),
+                prior: vec![BACKUP],
+            };
+            if keep {
+                lease.finish(keep, &no_sleep()).unwrap();
+            } else {
+                lease.abort(&no_sleep()).unwrap();
+            }
+            assert!(api.calls.borrow().is_empty());
+        }
+        let mut foreign = clearing;
+        foreign["task"]["name"] = json!(NEW);
+        let api = Compute {
+            cinder: Cinder::new([]),
+            calls: RefCell::new(VecDeque::from([(inspect(), Ok(foreign))])),
+        };
+        let lease = Lease {
+            api: &api,
+            source: &source,
+            binding,
+            name: CHECKPOINT.into(),
+            baseline: Some(BACKUP),
+            prior: vec![BACKUP],
+        };
+        assert!(
+            lease
+                .abort(&no_sleep())
+                .unwrap_err()
+                .contains("unowned export")
+        );
         assert!(api.calls.borrow().is_empty());
     }
 
@@ -599,7 +718,7 @@ mod tests {
             *wrong.pointer_mut(path).unwrap() = value;
             let api = Compute {
                 cinder: Cinder::new([]),
-                calls: RefCell::new(VecDeque::from([(None, wrong)])),
+                calls: RefCell::new(VecDeque::from([(None, Ok(wrong))])),
             };
             assert!(source_size(&api, &source, binding).is_err());
         }
@@ -609,7 +728,7 @@ mod tests {
                 json!({"volume":{"id":ORIGINAL,"project_id":PROJECT,"status":"in-use",
                 "size":2,"attachments":[{"server_id":NEW}]}}),
             )]),
-            calls: RefCell::new(VecDeque::from([(None, server)])),
+            calls: RefCell::new(VecDeque::from([(None, Ok(server))])),
         };
         assert_eq!(source_size(&api, &source, binding).unwrap(), 2 << 30);
         api.cinder.done();
