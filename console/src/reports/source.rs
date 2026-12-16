@@ -90,7 +90,12 @@ fn workload_status(value: &Value) -> String {
     }
 }
 
-fn workload(row: &Value, t: i64, identities: &BTreeMap<(&str, &str), String>) -> Option<Workload> {
+fn workload(
+    row: &Value,
+    t: i64,
+    identities: &BTreeMap<(&str, &str), String>,
+    policy_evidence: bool,
+) -> Option<Workload> {
     let source = text(&row["source"])?;
     let object = text(&row["object"])?;
     let id = identities
@@ -98,12 +103,17 @@ fn workload(row: &Value, t: i64, identities: &BTreeMap<(&str, &str), String>) ->
         .cloned()
         .unwrap_or_else(|| key(&["workload", source, object]));
     let point = &row["latest"];
+    let status = match row["status"].as_str() {
+        Some("current" | "overdue") if !policy_evidence => "unknown".into(),
+        _ => workload_status(&row["status"]),
+    };
+    let policy = policy_evidence.then_some(&row["policy"]);
     Some(Workload {
         id,
         name: name(&row["name"], "Unnamed workload"),
         source: name(&row["source_label"], "Source"),
         platform: name(&row["platform"], "Unknown platform"),
-        status: workload_status(&row["status"]),
+        status,
         jobs: values_on(&row["jobs"], 12)
             .filter_map(|job| text(&job["name"]).map(label))
             .collect(),
@@ -111,9 +121,9 @@ fn workload(row: &Value, t: i64, identities: &BTreeMap<(&str, &str), String>) ->
             .filter_map(|job| text(&job["id"]).map(|id| key(&["job", id])))
             .collect(),
         automatic: values(&row["jobs"]).any(|job| job["automatic_active"] == true),
-        max_age_hours: row["policy"]["max_age_hours"].as_u64(),
-        retention_days: row["policy"]["retention_days"].as_u64(),
-        retention_met: row["retention_met"].as_bool(),
+        max_age_hours: policy.and_then(|p| p["max_age_hours"].as_u64()),
+        retention_days: policy.and_then(|p| p["retention_days"].as_u64()),
+        retention_met: policy.and_then(|_| row["retention_met"].as_bool()),
         retained: row["retained_points"].as_u64(),
         latest: at(&point["time"], t),
         point: point_id(&point["id"]),
@@ -971,6 +981,12 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
     let coverage = &g.workload_protection;
     let t = g.t;
     let job_evidence = g.job_view["error"].is_null() && g.job_view["jobs"].is_array();
+    // An unresolved assignment can hide a stricter age or retention objective.
+    let policy_evidence = job_evidence
+        && !values(&g.job_view["jobs"]).any(|job| {
+            matches!(job["kind"].as_str(), Some("engine" | "managed"))
+                && !job["membership_error"].is_null()
+        });
     let scope_count = values(&coverage["rows"]).count();
     let forest_count = values(&coverage["forests"]).count();
     let controller_count = values(&coverage["forests"])
@@ -1003,7 +1019,9 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         storage_evidence: g.destinations["error"].is_null()
             && g.destinations["network"]["error"].is_null()
             && g.destinations["network"]["targets"].is_array(),
-        workload_evidence: coverage["source_error"].is_null()
+        workload_evidence: policy_evidence
+            && coverage["source_error"].is_null()
+            && coverage["roles_error"].is_null()
             && coverage["repository_available"] == true
             && coverage["rows"].is_array()
             && scope_count <= MAX_SCOPE_ROWS
@@ -1019,7 +1037,7 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
             .filter_map(job)
             .collect(),
         workloads: values_on(&coverage["rows"], MAX_SCOPE_ROWS)
-            .filter_map(|row| workload(row, t, &identities))
+            .filter_map(|row| workload(row, t, &identities, policy_evidence))
             .collect(),
         forests: values_on(&coverage["forests"], 64)
             .filter_map(|row| forest(row, t, &mut controller_budget))
@@ -1074,5 +1092,90 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         observation,
         sessions,
         actions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn coverage_input(job_view: Value, t: i64) -> Gathered {
+        let jobs_error = job_view["error"].clone();
+        Gathered {
+            t,
+            inv: Inventory {
+                generated: t,
+                ..Default::default()
+            },
+            units: vec![],
+            engine_units: vec![],
+            extra_backup_units: vec![],
+            ev: EngineView::default(),
+            infrastructure: json!({"sources":[{"id":"site","current":true,
+                "objects":[{"id":"disk","identity":"disk-pinned"}]}]}),
+            job_view,
+            destinations: Value::Null,
+            workload_protection: json!({"repository_available":true,"jobs_error":jobs_error,
+                "rows":[{"source":"site","object":"disk","status":"current","retained_points":1,
+                    "policy":{"max_age_hours":24,"retention_days":0},
+                    "latest":{"id":"point","time":t-20*3600}}]}),
+            assets: vec![],
+            actions: vec![],
+            archive_actions: vec![],
+            alerts: vec![],
+            resolved: vec![],
+            b2: Default::default(),
+            retention: crate::recovery::retention(&crate::recovery::Scripts {
+                vm: "",
+                vcenter: "",
+                ca: "",
+            }),
+        }
+    }
+
+    #[test]
+    fn unresolved_job_policy_cannot_record_default_age_as_compliance() {
+        for jobs in [
+            json!({"jobs":[],"error":"Cannot read job settings"}),
+            json!({"jobs":[{"kind":"managed","membership_error":"Dynamic selection cache unavailable"}]}),
+        ] {
+            let g = coverage_input(jobs, NOW);
+            let input = project(&g, vec![]);
+            let row = &input.observation.workloads[0];
+            assert_eq!(row.status, "unknown");
+            assert_eq!(row.max_age_hours, None);
+            assert_eq!(row.retention_days, None);
+            assert_eq!(row.latest, Some(g.t - 20 * 3600));
+            assert_eq!(row.retained, Some(1));
+            let mut ledger = Ledger::default();
+            let previous = coverage_input(json!({"jobs":[]}), NOW - DAY);
+            let observed = project(&previous, vec![]);
+            assert!(observed.observation.workload_evidence);
+            assert_eq!(observed.observation.workloads[0].max_age_hours, Some(24));
+            let mut limits = BTreeSet::new();
+            ledger.record(observed, &mut limits);
+            ledger.record(input, &mut limits);
+            let sample = &ledger.coverage[&NOW.div_euclid(DAY)];
+            assert!(!sample.evidence);
+            assert_eq!(sample.count.current, 0);
+            assert_eq!(sample.count.unknown, 1);
+            let filter = serde_json::from_value(json!({"kind":"coverage"})).unwrap();
+            let report = serde_json::to_value(Report::build(&ledger, filter, NOW)).unwrap();
+            assert_eq!(
+                report["chart"]["points"],
+                json!([[NOW - DAY, 100.0], [NOW, null]])
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_controller_declarations_make_the_coverage_scope_incomplete() {
+        let mut g = coverage_input(json!({"jobs":[]}), NOW);
+        g.workload_protection["roles_error"] = json!("Cannot read domain controller declarations");
+        let input = project(&g, vec![]);
+        assert_eq!(input.observation.workloads[0].status, "current");
+        assert!(!input.observation.workload_evidence);
     }
 }
