@@ -248,7 +248,23 @@ async function main() {
   const cdp = new Cdp(ws);
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-  const s = (m, p) => cdp.send(m, p, sessionId);
+  // DevTools can acknowledge a metrics change before the page switches layouts.
+  // Wait for the same viewport the console uses for its media queries.
+  let desktopWidth;
+  const s = async (m, p) => {
+    const result = await cdp.send(m, p, sessionId);
+    if (m === "Emulation.setDeviceMetricsOverride" || m === "Emulation.clearDeviceMetricsOverride") {
+      const width = p?.width ?? desktopWidth;
+      const started = Date.now();
+      while (!await evaluate(`matchMedia("(width: ${width}px)").matches`)) {
+        if (Date.now() - started > 3000) {
+          throw new Error(`Expected ${width}px viewport after ${m}, got ${await evaluate("innerWidth")}px`);
+        }
+        await sleep(10);
+      }
+    }
+    return result;
+  };
   await s("Runtime.enable");
   await s("Page.enable");
 
@@ -301,6 +317,7 @@ async function main() {
     await sleep(100);
   }
   await sleep(300);
+  desktopWidth = await evaluate("innerWidth");
 
   await check("A queued close event cannot cancel the next confirmation", async () => {
     const state = await evaluate(`(async () => {

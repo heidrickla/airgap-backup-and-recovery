@@ -19,8 +19,22 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
       await evaluate('go("home","summary")');
     }
   });
-  await check("Overview opens points for exactly one VM. A refresh cannot retarget a selection or its log",async()=>{
-    const state=await js(()=>{
+  for (const width of [390,1100,1101,1400]) {
+    await check(`Restore preserves the chosen VM point, focus and exact log after a refresh at ${width}px`,async()=>{
+      await s("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:width===390});
+      try {
+        const state=await selectionAfterRefresh();
+        const target=width<=1100 ? "rs-how" : state.expected;
+        expect(state.width===width && state.focus===target && state.kept && state.focused &&
+          state.entered && state.exact && state.gone && state.filter && state.ambiguous,JSON.stringify(state));
+      } finally {
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
+    });
+  }
+
+  function selectionAfterRefresh() {
+    return js(()=>{
       const original=D, saved={...W,sel:{...W.sel}};
       const entry=(stamp,time)=>({stamp,time,bytes:12000,complete:true});
       try {
@@ -46,7 +60,8 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
         rows()[1].click();
         points.unshift(entry("20261205-030000",D.now+1));
         renderRestore(D);
-        const kept=W.sel.vm==="all|"+older && document.activeElement.dataset.rp===W.sel.vm;
+        const expected=host+"|"+older, kept=W.sel.vm===expected;
+        const focus=document.activeElement.dataset.rp || document.activeElement.id;
         const log=$("rs-act").textContent;
         const exact=log.includes("exact match") && !/legacy all|wrong run|other VM/.test(log);
         points.splice(points.findIndex(p=>p.stamp===older),1);
@@ -60,7 +75,7 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
         D.inventory.b2.vms[1].points.push(entry(older,D.now));
         renderRestore(D);
         const ambiguous=!$("rs-act").querySelector("button") && $("rs-act").textContent.includes("Multiple records");
-        return {focused,entered,kept,exact,gone,filter,ambiguous};
+        return {width:innerWidth,expected,focus,focused,entered,kept,exact,gone,filter,ambiguous};
       } finally {
         D=original;
         Object.assign(W,saved);
@@ -69,8 +84,7 @@ export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
         go("home","summary");
       }
     });
-    expect(Object.values(state).every(Boolean),JSON.stringify(state));
-  });
+  }
 
   await check("The historical boot dialog names the selected snapshot, while kept and active recoveries stay distinct",async()=>{
     const state=await js(()=>{
