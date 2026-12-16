@@ -66,6 +66,8 @@ struct Workload {
     source: String,
     platform: String,
     status: String,
+    #[serde(default)]
+    configuration_only: bool,
     jobs: Vec<String>,
     #[serde(default)]
     job_ids: Vec<String>,

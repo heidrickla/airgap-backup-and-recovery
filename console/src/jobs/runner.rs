@@ -392,7 +392,13 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
     alerts
 }
 
-fn perform(row: &mut Entry, route: &Route, log: &mut Log, run_id: &str) {
+fn perform(
+    row: &mut Entry,
+    route: &Route,
+    log: &mut Log,
+    run_id: &str,
+    earliest_capture: Option<i64>,
+) {
     match route {
         Route::Service(unit) => receipts::service(unit, row),
         Route::Workstation(alias, _) => receipts::dispatch(alias, row),
@@ -404,10 +410,12 @@ fn perform(row: &mut Entry, route: &Route, log: &mut Log, run_id: &str) {
             row.complete(result);
         }
         Route::Native(target) => {
-            let result = target.capture_point(log, run_id).map(|point| {
-                row.point = Some(Point::Native { id: point.snapshot });
-                format!("Verified native backup of {}", row.member.name)
-            });
+            let result = target
+                .capture_point(log, run_id, earliest_capture)
+                .map(|point| {
+                    row.point = Some(Point::Native { id: point.snapshot });
+                    format!("Verified native backup of {}", row.member.name)
+                });
             row.complete(result);
         }
         Route::Engine => unreachable!("Engine members use the grouped backup"),
@@ -670,7 +678,9 @@ fn process(
                     }
                     row.complete(result);
                 } else {
-                    perform(row, &route, log, &b.run_id);
+                    let earliest_capture = (b.coverage && !matches!(mode, Run::Manual { .. }))
+                        .then(|| job.coverage.earliest_capture(now()));
+                    perform(row, &route, log, &b.run_id, earliest_capture);
                 }
             }
             Err(error) => row.update(State::Missing, error),

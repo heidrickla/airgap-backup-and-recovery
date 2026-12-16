@@ -22,6 +22,7 @@ use std::{
 
 pub(super) const POSTGRES_FORMAT: &str = "PostgreSQL custom archive";
 pub(super) const OVIRT_FORMAT: &str = "oVirt VM appliance";
+pub(crate) use kubernetes::POINT_FORMAT as KUBERNETES_POINT_FORMAT;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -397,7 +398,18 @@ impl Config {
     }
 
     fn registered(&self, asset: &Asset) -> Res<(Manifest, File)> {
+        self.registered_for_capture(asset, None)
+    }
+
+    fn registered_for_capture(
+        &self,
+        asset: &Asset,
+        earliest_capture: Option<i64>,
+    ) -> Res<(Manifest, File)> {
         let (manifest, mut input) = self.manifest(asset, now())?;
+        if earliest_capture.is_some_and(|earliest| manifest.captured < earliest) {
+            return Err("The registered export is older than the coverage objective".into());
+        }
         if let Some(ova) = &asset.ovirt_ova {
             ova.verify(&asset.identity, &mut input)?;
         }
@@ -416,14 +428,17 @@ impl Config {
             .iter()
             .map(|a| {
                 let result = if a.postgresql.is_some() {
-                    Ok(None)
+                    Ok((None, None))
                 } else if !root_ok || self.requires_kubernetes_pin(a) {
                     Err("Projection or spool unavailable".to_owned())
                 } else if let Some(m) = &a.mount {
-                    m.check(&self.provider).map(|_| None)
+                    m.check(&self.provider).map(|_| (None, None))
                 } else {
-                    self.manifest(a, t).map(|(m, _)| Some(m.bytes))
+                    self.manifest(a, t)
+                        .map(|(m, _)| (Some(m.bytes), Some(m.captured)))
                 };
+                let (disk_bytes, registered_export_captured_at) =
+                    result.as_ref().map_or((None, None), |&capture| capture);
                 Object {
                     id: a.id.clone(),
                     name: a.name.clone(),
@@ -442,7 +457,8 @@ impl Config {
                         }
                         .into(),
                     ),
-                    disk_bytes: result.ok().flatten(),
+                    disk_bytes,
+                    registered_export_captured_at,
                     ..Object::default()
                 }
             })
@@ -509,6 +525,7 @@ impl Config {
         o: &Object,
         path: &Path,
         capacity: u64,
+        earliest_capture: Option<i64>,
     ) -> Res<(Origin, Option<Consistency>)> {
         let a = self.asset(o)?;
         if self.requires_kubernetes_pin(a) {
@@ -523,7 +540,7 @@ impl Config {
             t
         } else {
             private(self.spool()?)?;
-            let (m, f) = self.registered(a)?;
+            let (m, f) = self.registered_for_capture(a, earliest_capture)?;
             m.copy(f, path, capacity)?;
             if a.kubernetes.is_some() {
                 kubernetes::verify(self, a, path, Some(m.captured))?;

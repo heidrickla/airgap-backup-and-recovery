@@ -1,5 +1,8 @@
 use super::*;
-use crate::{model::Inventory, native_point, vmware_identity::VmwareIdentity};
+use crate::{
+    model::Inventory, native_point, sources::KUBERNETES_POINT_FORMAT,
+    vmware_identity::VmwareIdentity,
+};
 use std::cmp::Reverse;
 
 const HOUR: i64 = 3600;
@@ -25,6 +28,10 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub(super) fn earliest_capture(self, t: i64) -> i64 {
+        t.saturating_sub(i64::from(self.max_age_hours) * HOUR)
+    }
+
     pub fn validate(self) -> Res<()> {
         if !(1..=8760).contains(&self.max_age_hours) || self.retention_days > 3650 {
             return Err(
@@ -32,6 +39,22 @@ impl Policy {
             );
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RecoveryScope {
+    Workload,
+    KubernetesProjection,
+}
+
+impl RecoveryScope {
+    fn from_format(platform: &str, format: Option<&str>) -> Self {
+        if platform == "export" && format == Some(KUBERNETES_POINT_FORMAT) {
+            Self::KubernetesProjection
+        } else {
+            Self::Workload
+        }
     }
 }
 
@@ -100,8 +123,10 @@ struct Point {
 pub(super) struct Evidence {
     available: bool,
     vmware_dispatch: bool,
-    points: BTreeMap<Identity, Vec<Point>>,
+    points: BTreeMap<EvidenceKey, Vec<Point>>,
 }
+
+type EvidenceKey = (Identity, RecoveryScope);
 
 fn values(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
@@ -179,7 +204,7 @@ impl Evidence {
             .collect();
         let live: BTreeSet<_> = inv.engine.snapshots.iter().map(String::as_str).collect();
         let mut indexed = rejected.clone();
-        let mut candidates = BTreeMap::<String, Option<(Identity, Point)>>::new();
+        let mut candidates = BTreeMap::<String, Option<(EvidenceKey, Point)>>::new();
         let mut append = |key, id: &str, kind, time: i64, provider_check| {
             let Some((stamp, _)) = crate::engine::split_snapshot(id) else {
                 return;
@@ -209,7 +234,7 @@ impl Evidence {
                 provider_check,
             };
             candidates
-                .entry(id.into())
+                .entry(id.to_owned())
                 .and_modify(|prior| {
                     if prior
                         .as_ref()
@@ -231,7 +256,13 @@ impl Evidence {
                 && let Some(identity) = canonical_vmware(&record["vmware_identity"])
                 && let Some(time) = record["captured_at"].as_i64()
             {
-                append(Identity::VMware(identity), id, "engine", time, None);
+                append(
+                    (Identity::VMware(identity), RecoveryScope::Workload),
+                    id,
+                    "engine",
+                    time,
+                    None,
+                );
             }
         }
         for record in native {
@@ -244,9 +275,14 @@ impl Evidence {
             {
                 // A new import is not a new capture. Never reset the recovery age
                 // of an old provider snapshot or export by sealing it again.
-                let captured = point.workload.origin.as_ref().map_or(time, |o| o.captured);
+                let origin = point.workload.origin.as_ref();
+                let captured = origin.map_or(time, |o| o.captured);
+                let scope = RecoveryScope::from_format(
+                    &point.workload.lineage.platform,
+                    origin.map(|o| o.format.as_str()),
+                );
                 append(
-                    identity,
+                    (identity, scope),
                     &point.snapshot,
                     "native",
                     captured,
@@ -280,6 +316,7 @@ enum Status {
 struct Assessment<'a> {
     status: Status,
     reason: &'static str,
+    configuration_only: bool,
     latest: Option<&'a Point>,
     oldest: Option<i64>,
     retained_points: usize,
@@ -292,6 +329,13 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
+    fn recovery_scope(&self) -> RecoveryScope {
+        RecoveryScope::from_format(
+            self.source["platform"].as_str().unwrap_or_default(),
+            self.object["os"].as_str(),
+        )
+    }
+
     fn identity(&self) -> Option<Identity> {
         let source = self.source;
         let object = self.object;
@@ -333,10 +377,12 @@ impl Target<'_> {
         t: i64,
         from: i64,
     ) -> Assessment<'a> {
-        let identity = self.identity();
-        let points = identity
+        let scope = self.recovery_scope();
+        let configuration_only = scope == RecoveryScope::KubernetesProjection;
+        let key = self.identity().map(|identity| (identity, scope));
+        let points = key
             .as_ref()
-            .and_then(|identity| evidence.points.get(identity))
+            .and_then(|key| evidence.points.get(key))
             .map_or(&[][..], Vec::as_slice);
         let points = &points[..points.partition_point(|point| point.time >= from)];
         let latest = points.first();
@@ -346,7 +392,7 @@ impl Target<'_> {
                 Status::Unknown,
                 "Refresh this source to check the workload identity.",
             )
-        } else if identity.is_none()
+        } else if key.is_none()
             || !(matches!(self.object["kind"].as_str(), Some("vm" | "container"))
                 || matches!(self.source["platform"].as_str(), Some("export" | "cloud")))
         {
@@ -361,13 +407,18 @@ impl Target<'_> {
                 Status::Unknown,
                 "The provider snapshot needs a fresh check. Verify the point in Recovery.",
             )
-        } else if let Some(point) = latest
-            && t - point.time <= i64::from(policy.max_age_hours) * HOUR
-        {
-            (
-                Status::Current,
-                "A committed point meets the recovery age objective.",
-            )
+        } else if latest.is_some_and(|point| point.time >= policy.earliest_capture(t)) {
+            if configuration_only {
+                (
+                    Status::Unknown,
+                    "A current configuration bundle is stored. Verify volume availability with the CSI provider.",
+                )
+            } else {
+                (
+                    Status::Current,
+                    "A committed point meets the recovery age objective.",
+                )
+            }
         } else if !evidence.available {
             (
                 Status::Unknown,
@@ -376,15 +427,24 @@ impl Target<'_> {
         } else if latest.is_some() {
             (
                 Status::Overdue,
-                "The latest qualifying point exceeds the recovery age objective.",
+                if configuration_only {
+                    "The latest configuration bundle exceeds the age objective."
+                } else {
+                    "The latest qualifying point exceeds the recovery age objective."
+                },
             )
         } else {
             (
                 Status::Missing,
-                "No qualifying point matches this workload identity.",
+                if configuration_only {
+                    "No configuration bundle matches this workload identity."
+                } else {
+                    "No qualifying point matches this workload identity."
+                },
             )
         };
         let retention_met = if policy.retention_days == 0
+            || configuration_only
             || status == Status::Unknown
             || (self.source["platform"] == "cloud" && points.iter().any(|p| !p.provider_current(t)))
         {
@@ -397,6 +457,7 @@ impl Target<'_> {
         Assessment {
             status,
             reason,
+            configuration_only,
             latest,
             oldest,
             retained_points: points.len(),
@@ -448,14 +509,19 @@ pub(super) fn auto_members(
             let member = members.iter().find(|member| target.matches(member))?;
             let (policy, created_at) = policy(member).filter(|(policy, _)| policy.automatic)?;
             let assessment = target.assess_after(evidence, policy, t, created_at);
+            let registered = target.object["registered_export_captured_at"].as_i64();
+            let useful_capture = registered.map_or(!assessment.configuration_only, |captured| {
+                (policy.earliest_capture(t).max(created_at)..=t).contains(&captured)
+            });
             (target.object["job_available"] == true
                 && match target.object["job_type"].as_str() {
                     Some("native") => true,
                     Some("engine") => evidence.vmware_dispatch,
                     _ => false,
                 }
-                && matches!(assessment.status, Status::Missing | Status::Overdue))
-            .then(|| member.clone())
+                && matches!(assessment.status, Status::Missing | Status::Overdue)
+                && useful_capture)
+                .then(|| member.clone())
         })
         .collect()
 }
@@ -1001,12 +1067,19 @@ mod tests {
                 "workload":{"name":"A","label":"production","lineage":lineage,"origin":{"captured":captured,"format":"export","kind":"database"}}}],
                 "health":{"damaged_snapshots":[],"unreadable_snapshots":[]}});
             let mut index = Evidence::from_index(&inv, &doc, &BTreeMap::new(), true, clock());
-            let assessment = target.assessment(&index, Policy::default(), clock());
+            let policy = Policy {
+                retention_days: 2,
+                ..Policy::default()
+            };
+            let assessment = target.assessment(&index, policy, clock());
             assert_eq!(assessment.latest.unwrap().time, captured);
+            assert!(!assessment.configuration_only);
             if platform == "export" {
                 assert_eq!(assessment.status, Status::Overdue);
+                assert_eq!(assessment.retention_met, Some(true));
             } else {
                 assert_eq!(assessment.status, Status::Unknown);
+                assert_eq!(assessment.retention_met, None);
                 for (passed, at, expected) in [
                     (true, clock(), Status::Overdue),
                     (false, clock(), Status::Unknown),
@@ -1020,6 +1093,128 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn kubernetes_projection_tracks_bundle_age_without_claiming_volume_recovery() {
+        let t = clock();
+        let format = "Kubernetes configuration and CSI snapshot references";
+        let scope = "kubernetes/west/finance/ledger/payments";
+        let identity = format!("{INSTANCE}/{BIOS}/{REUSED}");
+        let selected = member("ledger", "ledger-selection", "Ledger");
+        let mut infra = json!({"sources":[{"id":SOURCE,"instance":scope,"platform":"export",
+            "current":true,"objects":[{"id":selected.object,"identity":identity,
+                "selection":selected.selection,"name":selected.name,
+                "kind":"application","os":format,"job_type":"native","job_available":true}]}]});
+        let policy = Policy {
+            max_age_hours: 24,
+            retention_days: 7,
+            automatic: true,
+        };
+        let jobs = json!({"jobs":[{"id":"nightly","kind":"managed","members":[selected],
+            "coverage":policy}]});
+        let record = |format: &str, identity: &str, captured, sealed| {
+            let lineage = native_point::Lineage {
+                source: SOURCE.into(),
+                object: selected.object.clone(),
+                platform: "export".into(),
+                instance: Some(scope.into()),
+                identity: identity.into(),
+            };
+            let id = format!(
+                "{}_{}",
+                crate::timefmt::stamp(sealed),
+                lineage.slot().unwrap()
+            );
+            json!({"snapshot":id,"time":crate::timefmt::iso(sealed),"bytes":100,
+                "workload":{"name":selected.name,"label":"Test","lineage":lineage,
+                    "origin":{"captured":captured,"format":format,"kind":"application"}}})
+        };
+        let fresh = record(format, &identity, t - HOUR, t - 10);
+        let stale = record(format, &identity, t - 8 * DAY, t - 20);
+        let legacy = record("opaque-archive", &identity, t - 1, t - 1);
+        let other = record(
+            format,
+            &format!("{INSTANCE}/{BIOS}/dddddddd-0000-4000-8000-dddddddddddd"),
+            t - 2,
+            t - 2,
+        );
+        for (rows, status, age, oldest, count, registered, catch_up) in [
+            (
+                vec![&fresh, &stale, &legacy],
+                "unknown",
+                Some(HOUR),
+                Some(8 * DAY),
+                2,
+                Some(t - 5),
+                false,
+            ),
+            (
+                vec![&stale, &legacy],
+                "overdue",
+                Some(8 * DAY),
+                Some(8 * DAY),
+                1,
+                Some(t - 2 * DAY),
+                false,
+            ),
+            (
+                vec![&stale, &legacy],
+                "overdue",
+                Some(8 * DAY),
+                Some(8 * DAY),
+                1,
+                Some(t - HOUR),
+                true,
+            ),
+            (vec![&other, &legacy], "missing", None, None, 0, None, false),
+            (
+                vec![&other, &legacy],
+                "missing",
+                None,
+                None,
+                0,
+                Some(t - DAY),
+                true,
+            ),
+        ] {
+            infra["sources"][0]["objects"][0]["registered_export_captured_at"] = json!(registered);
+            let mut inv = Inventory {
+                generated: t - 1,
+                ..Inventory::default()
+            };
+            inv.engine.listed = true;
+            inv.engine.snapshots = rows
+                .iter()
+                .map(|row| row["snapshot"].as_str().unwrap().into())
+                .collect();
+            let index = json!({"vms":{},"native":rows,
+                "health":{"damaged_snapshots":[],"unreadable_snapshots":[]}});
+            let evidence = Evidence::from_index(&inv, &index, &BTreeMap::new(), true, t);
+            let assessment = document(&infra, &jobs, &evidence, Ok(vec![]), t);
+            let row = &assessment["rows"][0];
+            assert_eq!(row["status"], status);
+            assert_eq!(row["configuration_only"], true);
+            assert_eq!(assessment["counts"][status], 1);
+            assert!(row["retention_met"].is_null());
+            assert_eq!(row["latest"]["time"], json!(age.map(|age| t - age)));
+            assert_eq!(row["oldest"], json!(oldest.map(|age| t - age)));
+            assert_eq!(row["retained_points"], count);
+            assert_eq!(
+                auto_members(
+                    &infra,
+                    &evidence,
+                    std::slice::from_ref(&selected),
+                    t,
+                    |_| Some((policy, 1))
+                ),
+                if catch_up {
+                    vec![selected.clone()]
+                } else {
+                    vec![]
+                }
+            );
         }
     }
 

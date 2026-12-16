@@ -35,7 +35,12 @@ impl Target {
             .ok_or_else(|| "Export scope no longer matches the original point".into())
     }
 
-    pub(super) fn capture_managed(&self, log: &mut Log, request: &str) -> Res<Point> {
+    pub(super) fn capture_managed(
+        &self,
+        log: &mut Log,
+        request: &str,
+        earliest_capture: Option<i64>,
+    ) -> Res<Point> {
         let _lock = local_lock()?;
         let stage = wire::Stage::new(Path::new(RESTORE))?;
         let path = stage.path().join(BUNDLE);
@@ -64,7 +69,8 @@ impl Target {
             }
             Platform::Export => {
                 log.line("Check the workload identity and read the export into private staging");
-                self.export()?.capture(&object, &path, stage.capacity()?)?
+                self.export()?
+                    .capture(&object, &path, stage.capacity()?, earliest_capture)?
             }
             _ => return Err("Unknown managed backup type".into()),
         };

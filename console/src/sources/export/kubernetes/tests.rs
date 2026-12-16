@@ -88,6 +88,12 @@ fn publishes_and_recovers_an_exact_credential_free_bundle() -> Res<()> {
     assert_eq!(m.captured, captured);
     assert_eq!(m.identity, format!("{}/{}/{}", id(1), id(2), id(3)));
     assert!(c.manifest(a, captured + 3601).is_err());
+    assert!(c.registered_for_capture(a, Some(captured + 1)).is_err());
+    assert_eq!(
+        c.registered_for_capture(a, Some(captured))?.0.captured,
+        captured
+    );
+    assert_eq!(c.registered(a)?.0.captured, captured);
 
     let staged = root.join("workload.bundle");
     let private_root = super::super::private(&spool).is_ok();
@@ -95,8 +101,14 @@ fn publishes_and_recovers_an_exact_credential_free_bundle() -> Res<()> {
     assert_eq!(o.identity.as_deref(), Some(m.identity.as_str()));
     if private_root {
         assert_eq!(o.state.as_deref(), Some("available"));
+        assert_eq!(o.registered_export_captured_at, Some(captured));
         c.preflight(&o)?;
-        let (origin, consistency) = c.capture(&o, &staged, 1_000_000)?;
+        assert!(
+            c.capture(&o, &staged, 1_000_000, Some(captured + 1))
+                .is_err()
+        );
+        assert!(!staged.exists());
+        let (origin, consistency) = c.capture(&o, &staged, 1_000_000, Some(captured))?;
         assert_eq!(origin.captured, captured);
         assert_eq!(origin.format, POINT_FORMAT);
         assert!(consistency.is_none());
@@ -114,6 +126,7 @@ fn publishes_and_recovers_an_exact_credential_free_bundle() -> Res<()> {
                 .is_err()
         );
     } else {
+        assert!(o.registered_export_captured_at.is_none());
         m.copy(f, &staged, 1_000_000)?;
         verify(&c, a, &staged, Some(captured))?;
         assert_eq!(o.state.as_deref(), Some("missing"));
@@ -295,6 +308,9 @@ fn legacy_opaque_imports_and_wrong_family_cannot_bypass_the_projection() {
     assert!(publish::publish(&c, "ledger", captured, &input).is_err());
     let object = c.scan().unwrap().objects.remove(0);
     assert!(c.preflight(&object).unwrap_err().contains("projection"));
-    assert!(c.capture(&object, &root.join("out"), 1_000_000).is_err());
+    assert!(
+        c.capture(&object, &root.join("out"), 1_000_000, None)
+            .is_err()
+    );
     assert!(config(&root, "aix", Kind::Deployment).check().is_err());
 }

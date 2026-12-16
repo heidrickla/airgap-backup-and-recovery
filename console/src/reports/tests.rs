@@ -381,6 +381,48 @@ fn partial_and_stale_coverage_suppress_current_percentages_and_point_claims() {
     );
 }
 
+#[test]
+fn coverage_report_keeps_configuration_age_and_volume_retention_distinct() {
+    let mut source = gathered(NOW);
+    source.workload_protection["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name":"Ledger","source":"kubernetes","object":"ledger","platform":"export",
+            "source_label":"Payments","status":"unknown","configuration_only":true,
+            "retained_points":2,"retention_met":null,
+            "policy":{"max_age_hours":24,"retention_days":7},
+            "latest":{"id":"configuration-bundle","time":NOW-100}
+        }));
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &source, vec![]);
+    let report_view = report(&ledger, json!({"kind":"coverage"}), NOW);
+    let trend = &table(&report_view, "coverage_trend")["rows"][0]["cells"];
+    assert_eq!(trend[4], 1);
+    assert!(trend[7].is_null());
+    let workloads = table(&report_view, "workloads")["rows"].as_array().unwrap();
+    let ledger_row = workloads
+        .iter()
+        .find(|row| row["cells"][0] == "Ledger")
+        .unwrap();
+    assert_eq!(ledger_row["cells"][2], "Kubernetes projection");
+    assert_eq!(ledger_row["cells"][3], "unknown");
+    assert_eq!(ledger_row["cells"][4], NOW - 100);
+    assert!(ledger_row["cells"][5].is_null());
+    let row = ledger
+        .latest
+        .workloads
+        .iter()
+        .find(|row| row.name == "Ledger")
+        .unwrap();
+    assert_eq!(row.retained, Some(2));
+    let detail = report(&ledger, json!({"kind":"coverage","detail":row.id}), NOW);
+    let evidence = table(&detail, "point_evidence");
+    assert_eq!(evidence["title"], "Configuration bundle evidence");
+    assert_eq!(evidence["rows"][0]["cells"][1], "configuration-bundle");
+    assert!(evidence["rows"][0]["cells"][3].is_null());
+}
+
 fn replica_fixture(source: &mut Gathered) {
     let t = source.t;
     source.infrastructure["sources"][0]["valid_until"] = json!(t + 100);

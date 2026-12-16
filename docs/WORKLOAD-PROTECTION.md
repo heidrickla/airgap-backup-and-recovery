@@ -7,12 +7,14 @@ Open Inventory, then expand Workload protection. Filter by status or source, or 
 | Within objective | Airgap found a committed point whose capture time falls inside the age objective. |
 | Overdue | The newest qualifying point exceeds the age objective. |
 | Missing point | The working repository and its index were available and contained no qualifying point for this identity. |
-| Evidence unavailable | The inventory or index needs a refresh, or this workload has no supported point identity. |
+| Evidence unavailable | The inventory or index needs a refresh, the workload has no supported point identity, or its current point depends on external recovery evidence. |
 | Identity absent | Inventory did not report an explicitly mapped domain controller identity. |
 
 VMware points carry the vCenter instance identifier, VM managed object reference, and BIOS UUID obtained at capture. Native points carry their provider lineage. A VM rename leaves the point linked to its identity. Historical VMware points and name-only exports stay available in Restore. A point omitted from the current repository, marked damaged or unreadable, or failed by an isolated boot check does not qualify. A committed point can qualify before an isolated boot check runs. A boot check tests its selected snapshot.
 
 Coverage measures the working repository. Storage reports archive copies, remote primary commits and their verification. Workstations, storage volumes, and mapped services use their own recovery and receipt views until their evidence includes a workload identity supported by this report.
+
+For [Kubernetes and OpenShift projections](KUBERNETES.md), missing and overdue refer to configuration bundles with CSI snapshot references. Inventory and Reports preserve the original capture time. Reports count the retained bundles. A current bundle leaves full workload coverage and volume retention unknown because the CSI provider holds the persistent volume data. Check availability and retention with that provider.
 
 ## Set a job's objectives
 
@@ -21,6 +23,8 @@ Open a saved managed or engine job and choose Edit coverage policy. Audit is the
 Choose Automatic to authorize additional backups through this enabled job. Its pinned systems, current rule matches and exclusions define the scope. Use Automatic membership to preview the rules and see what new VMware workloads can join. After editing the job’s members, rules or capture options, review the new scope and enable Automatic again. For automatic VMware runs, first run a regular engine backup or refresh the engine catalog on the updated engine so it can publish identity-bound evidence.
 
 The catch-up timer checks existing job results first. When the job is idle and outside its prior backup window, it can start matching eligible VMware or native workloads with missing or overdue points. It waits at least one hour between starts of the same job. A result awaiting confirmation stays held. If two automatic jobs could select the same workload, use Audit on one of them or narrow their scope. A short history and an unavailable assessment are visible for review. Return to Audit to stop coverage-triggered runs or pause the job to stop its future scheduled and coverage-triggered starts. A run already started can finish.
+
+An export that uses a registered producer file qualifies for a corrective run when its original capture time falls within the job's age objective. Airgap checks the registration again when it opens the file. The producer publishes new bundles on its own schedule.
 
 ## Discover an Active Directory forest
 

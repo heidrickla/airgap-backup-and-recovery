@@ -114,6 +114,7 @@ fn workload(
         source: name(&row["source_label"], "Source"),
         platform: name(&row["platform"], "Unknown platform"),
         status,
+        configuration_only: row["configuration_only"] == true,
         jobs: values_on(&row["jobs"], 12)
             .filter_map(|job| text(&job["name"]).map(label))
             .collect(),

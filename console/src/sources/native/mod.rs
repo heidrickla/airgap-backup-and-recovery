@@ -297,9 +297,14 @@ impl Target {
         }
     }
 
-    pub(crate) fn capture_point(&self, log: &mut Log, request: &str) -> Res<Point> {
+    pub(crate) fn capture_point(
+        &self,
+        log: &mut Log,
+        request: &str,
+        earliest_capture: Option<i64>,
+    ) -> Res<Point> {
         if matches!(self.profile.platform, Platform::Cloud | Platform::Export) {
-            return self.capture_managed(log, request);
+            return self.capture_managed(log, request, earliest_capture);
         }
         self.capture(log, None)
     }

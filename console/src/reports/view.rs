@@ -892,8 +892,27 @@ impl Report {
         });
         if let Some((workload, _)) = workloads.first().filter(|_| !self.filter.detail.is_empty()) {
             self.title = format!("{} protection detail", workload.name);
+            let (age_label, retained_label, point_title, point_detail, latest_label) = if workload
+                .configuration_only
+            {
+                (
+                    "Configuration bundle age objective",
+                    "Retained configuration bundles",
+                    "Configuration bundle evidence",
+                    "The bundle contains workload configuration and CSI snapshot references. Check the CSI provider for volume availability and retention.",
+                    "Latest bundle",
+                )
+            } else {
+                (
+                    "Recovery point age objective",
+                    "Retained qualifying points",
+                    "Recovery evidence",
+                    "Boot results describe the available point check. Application recovery requires its own exercise evidence.",
+                    "Latest point",
+                )
+            };
             self.card(
-                "Recovery point age objective",
+                age_label,
                 json!(workload.max_age_hours),
                 Format::Number,
                 "Hours permitted by the applicable workload policy.",
@@ -903,21 +922,46 @@ impl Report {
                 "Retention objective",
                 json!(workload.retention_days),
                 Format::Days,
-                "Age of the oldest qualifying point, evaluated against the policy.",
+                if workload.configuration_only {
+                    "Volume history objective. The CSI provider retains the volume data."
+                } else {
+                    "Age of the oldest qualifying point, evaluated against the policy."
+                },
                 None,
             );
             self.card(
-                "Retained qualifying points",
+                retained_label,
                 json!(workload.retained),
                 Format::Number,
                 "Count from the last collected recovery index.",
                 None,
             );
-            self.tables.push(Table::new("point_evidence", "Recovery evidence",
-                "Boot results describe the available point check. Application recovery requires its own exercise evidence.",
-                &[("Latest point", Format::Time), ("Recovery point", Format::Text), ("Boot check", Format::Status),
-                    ("Retention met", Format::Bool), ("Domain controller", Format::Bool)],
-                vec![Row::new(json!([workload.latest, workload.point, workload.boot_check, workload.retention_met, workload.controller.then_some(true)]))]));
+            self.tables.push(Table::new(
+                "point_evidence",
+                point_title,
+                point_detail,
+                &[
+                    (latest_label, Format::Time),
+                    (
+                        if workload.configuration_only {
+                            "Bundle ID"
+                        } else {
+                            "Recovery point"
+                        },
+                        Format::Text,
+                    ),
+                    ("Boot check", Format::Status),
+                    ("Retention met", Format::Bool),
+                    ("Domain controller", Format::Bool),
+                ],
+                vec![Row::new(json!([
+                    workload.latest,
+                    workload.point,
+                    workload.boot_check,
+                    workload.retention_met,
+                    workload.controller.then_some(true)
+                ]))],
+            ));
             self.tables
                 .push(self.posture_changes(ledger, "workload_protection", &workload.id));
             if !workload.job_ids.is_empty() {
@@ -948,7 +992,11 @@ impl Report {
                 Row::new(json!([
                     row.name,
                     row.source,
-                    row.platform,
+                    if row.configuration_only {
+                        "Kubernetes projection"
+                    } else {
+                        &row.platform
+                    },
                     status,
                     row.latest,
                     (!is_unknown(status)).then_some(row.retention_met).flatten(),
@@ -1734,6 +1782,13 @@ fn current_at(at: i64, now: i64) -> bool {
 }
 
 fn recommendation(row: &Workload, status: &str) -> &'static str {
+    if row.configuration_only {
+        return if has_gap(status) {
+            "Register a fresh configuration bundle and check the original CSI snapshots."
+        } else {
+            "Check the configuration bundle and verify volume availability with the CSI provider."
+        };
+    }
     match status {
         "missing" if !row.automatic => {
             "Assign an automatic protection job and verify its first point."
@@ -1909,6 +1964,7 @@ mod tests {
             source: "Lab".into(),
             platform: "vmware".into(),
             status: status.into(),
+            configuration_only: false,
             jobs: vec![],
             job_ids: vec![],
             automatic: false,

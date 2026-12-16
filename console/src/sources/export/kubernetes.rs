@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(super) const FORMAT: &str = "k8s-config-csi-v1";
-pub(super) const POINT_FORMAT: &str = "Kubernetes configuration and CSI snapshot references";
+pub(crate) const POINT_FORMAT: &str = "Kubernetes configuration and CSI snapshot references";
 const MAX_EVIDENCE_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = MAX_EVIDENCE_BYTES * 2;
 const MAX_CLAIMS: usize = 128;

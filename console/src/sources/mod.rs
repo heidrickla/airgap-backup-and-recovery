@@ -4,7 +4,7 @@ pub(crate) mod access;
 mod cloud;
 mod collect;
 mod export;
-pub(crate) use export::command as register_export;
+pub(crate) use export::{KUBERNETES_POINT_FORMAT, command as register_export};
 pub(crate) mod membership;
 pub(crate) mod native;
 mod platforms;
@@ -60,6 +60,8 @@ pub struct Object {
     pub memory_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
     pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_export_captured_at: Option<i64>,
 }
 
 // A site administrator binds each credential and backup job to a specific endpoint.

@@ -79,6 +79,8 @@ airgap-console register-export kube-payments ledger 2026-12-15T12:00:00Z /srv/pr
 
 Use a fresh export before each job. With a valid registration, import the connection in Inventory and run Backup now or enroll the member in a job. The job writes and reads back the configuration and CSI evidence in the encrypted engine repository. Generic opaque registrations under the Kubernetes and OpenShift labels need migration before taking new points. Existing opaque points remain eligible for their original staging procedure under the matching legacy enrollment.
 
+[Workload protection](WORKLOAD-PROTECTION.md) reports missing and overdue bundles and shows the original capture time of stored bundles. A current bundle leaves full workload coverage and volume retention unknown. Verify those objectives with the CSI provider. An automatic catch-up requires a registered bundle within the job's age objective. Keep the producer on its own schedule so a job can find a fresh bundle.
+
 ## Stage a recovery
 
 Select a verified point for the original enrollment and choose a fresh staging name in Restore. Airgap stages one private `.json` file with the original evidence, a zero-replica controller draft, and PVC drafts that reference the source snapshots. Each draft preserves names from the enrolled namespace. The point also preserves the original replica count for review.

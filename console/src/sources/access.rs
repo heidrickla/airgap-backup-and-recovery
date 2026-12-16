@@ -73,7 +73,7 @@ impl Route {
             Self::Service(unit) => crate::maintenance::submit(unit, name),
             Self::Volume(target, identity) => target.capture(identity, log),
             Self::Native(target) => {
-                let point = target.capture_point(log, id)?;
+                let point = target.capture_point(log, id, None)?;
                 Ok(format!(
                     "Verified native backup of {name} ({})",
                     point.snapshot
