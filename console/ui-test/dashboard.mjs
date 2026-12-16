@@ -223,7 +223,7 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
 
   await check("all eleven destinations remain reachable by mouse or keyboard from 320 to 1400 pixels",async()=>{
     try {
-      for(const width of [320,360,390,610,900,992,993,1088,1089,1130,1375,1376,1400]){
+      for(const width of [320,360,390,610,900,992,993,1088,1089,1130,1247,1248,1280,1375,1376,1400]){
         await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
         await settle();
         await evaluate('go("inventory")');
@@ -234,7 +234,8 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
           const links=[...nav.querySelectorAll("a[href]")];
           const clipped=links.filter(a=>{
             const r=a.getBoundingClientRect();
-            return r.left<0 || r.right>innerWidth+1 || r.height<40 || a.scrollWidth>a.clientWidth+1;
+            const icon=a.querySelector("svg[aria-hidden=true]");
+            return !icon || r.left<0 || r.right>innerWidth+1 || r.height<40 || a.scrollWidth>a.clientWidth+1;
           }).map(a=>a.id);
           return {clipped,current:nav.querySelector('[aria-current="page"]')?.dataset.view,
             count:links.length,overflow:nav.scrollWidth>nav.clientWidth+1,focus:document.activeElement.id};
