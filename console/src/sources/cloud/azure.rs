@@ -1,3 +1,4 @@
+mod files;
 mod vm;
 
 use super::*;
@@ -32,6 +33,8 @@ struct Target {
     resource_group: String,
     name: String,
     identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_account: Option<files::StorageAccount>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,7 @@ struct Target {
 enum Kind {
     Postgres,
     Vm,
+    FileShare,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,13 +68,7 @@ impl Kind {
         match self {
             Self::Postgres => PSQL_API,
             Self::Vm => VM_API,
-        }
-    }
-
-    fn resource(self) -> &'static str {
-        match self {
-            Self::Postgres => POSTGRES,
-            Self::Vm => VM,
+            Self::FileShare => files::API,
         }
     }
 }
@@ -90,12 +88,18 @@ impl Cloud for Azure {
         for target in &self.targets {
             let valid = match target.kind {
                 Kind::Postgres => {
-                    label(&target.name, 63)
+                    target.storage_account.is_none()
+                        && label(&target.name, 63)
                         && target.name.len() >= 3
                         && !target.name.contains("--")
                         && timestamp(&target.identity).is_ok()
                 }
-                Kind::Vm => token(&target.name, 64, b"_.-") && uuid(&target.identity),
+                Kind::Vm => {
+                    target.storage_account.is_none()
+                        && token(&target.name, 64, b"_.-")
+                        && uuid(&target.identity)
+                }
+                Kind::FileShare => files::valid_target(target),
             };
             if !valid
                 || !resource_group(&target.resource_group)
@@ -142,6 +146,7 @@ impl Cloud for Azure {
         let group = match target.kind {
             Kind::Postgres => &self.postgres_restore.as_ref()?.resource_group,
             Kind::Vm => &self.vm_restore.as_ref()?.resource_group,
+            Kind::FileShare => return None,
         };
         Some(format!(
             "Azure {}, {group}, private virtual network",
@@ -168,16 +173,12 @@ impl Cloud for Azure {
             |target| {
                 let row = self.live(cli, target)?;
                 let mut object = self.object(target);
-                object.state = Some(
-                    required(
-                        &row["properties"],
-                        match target.kind {
-                            Kind::Postgres => "state",
-                            Kind::Vm => "provisioningState",
-                        },
-                    )?
-                    .into(),
-                );
+                let properties = &row["properties"];
+                object.state = Some(match target.kind {
+                    Kind::Postgres => required(properties, "state")?.into(),
+                    Kind::Vm => required(properties, "provisioningState")?.into(),
+                    Kind::FileShare => "available".into(),
+                });
                 Ok(object)
             },
         )
@@ -190,13 +191,16 @@ impl Cloud for Azure {
             Kind::Postgres if live["properties"]["state"] == "Ready" => Ok(()),
             Kind::Postgres => Err("Azure Flexible Server is not ready for backup".into()),
             Kind::Vm => self.vm_disks(cli, target, &live).map(|_| ()),
+            Kind::FileShare => Ok(()),
         }
     }
 
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
-        if target.kind == Kind::Vm {
-            return self.capture_vm(cli, target, name);
+        match target.kind {
+            Kind::Vm => return self.capture_vm(cli, target, name),
+            Kind::FileShare => return self.capture_file_share(cli, target, name),
+            Kind::Postgres => {}
         }
         let id = self.backup_id(target, name);
         ensure(
@@ -210,13 +214,17 @@ impl Cloud for Azure {
 
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
-        if target.kind == Kind::Vm {
-            return self.vm_snapshots(cli, target, name).map(|snapshots| {
-                snapshots
-                    .into_iter()
-                    .map(|snapshot| snapshot.point)
-                    .collect()
-            });
+        match target.kind {
+            Kind::Vm => {
+                return self.vm_snapshots(cli, target, name).map(|snapshots| {
+                    snapshots
+                        .into_iter()
+                        .map(|snapshot| snapshot.point)
+                        .collect()
+                });
+            }
+            Kind::FileShare => return self.file_share_points(cli, target, name),
+            Kind::Postgres => {}
         }
         self.live(cli, target)?;
         let id = self.backup_id(target, name);
@@ -243,8 +251,12 @@ impl Cloud for Azure {
         marker: &str,
     ) -> Res<String> {
         let target = self.target(object)?;
-        if target.kind == Kind::Vm {
-            return self.recover_vm(cli, target, receipt, destination_name, marker);
+        match target.kind {
+            Kind::Vm => return self.recover_vm(cli, target, receipt, destination_name, marker),
+            Kind::FileShare => {
+                return Err("Recover Azure Files snapshots from a private client".into());
+            }
+            Kind::Postgres => {}
         }
         let recovery = self
             .postgres_restore
@@ -348,13 +360,21 @@ impl Azure {
     }
 
     fn object(&self, t: &Target) -> Object {
-        let kind = if t.kind == Kind::Vm { "vm" } else { "database" };
+        let kind = match t.kind {
+            Kind::Postgres => "database",
+            Kind::Vm => "vm",
+            Kind::FileShare => "share",
+        };
+        let identity = match &t.storage_account {
+            Some(account) => format!("{}/{}", account.identity, t.identity),
+            None => t.identity.clone(),
+        };
         object(
             &self.scope(),
             &self.target_id(t).to_ascii_lowercase(),
             kind,
             &t.name,
-            &t.identity,
+            &identity,
         )
     }
 
@@ -366,7 +386,11 @@ impl Azure {
     }
 
     fn target_id(&self, t: &Target) -> String {
-        self.id(&t.resource_group, t.kind.resource(), &t.name)
+        match t.kind {
+            Kind::Postgres => self.id(&t.resource_group, POSTGRES, &t.name),
+            Kind::Vm => self.id(&t.resource_group, VM, &t.name),
+            Kind::FileShare => format!("{}/{}", self.file_share_list(t), t.name),
+        }
     }
 
     fn backup_id(&self, t: &Target, name: &str) -> String {
@@ -462,10 +486,16 @@ impl Azure {
     }
 
     fn live(&self, cli: &dyn Runner, t: &Target) -> Res<Value> {
+        if t.kind == Kind::FileShare {
+            self.confirm_storage_account(cli, t)?;
+        }
         let id = self.target_id(t);
         let row = self.arm_call(cli, "get", &id, t.kind.api(), None)?;
+        if t.kind == Kind::FileShare {
+            return self.confirm_file_share(t, &id, row);
+        }
         let identity = match t.kind {
-            Kind::Postgres => &row["systemData"]["createdAt"],
+            Kind::Postgres | Kind::FileShare => &row["systemData"]["createdAt"],
             Kind::Vm => &row["properties"]["vmId"],
         };
         if !equals(&row["id"], &id)
@@ -526,7 +556,7 @@ impl Azure {
             if response["nextLink"].is_null() {
                 return Ok(found);
             }
-            let next = required_backup_page(&response["nextLink"], &list)?;
+            let next = arm_list_page(&response["nextLink"], &list, PSQL_API)?;
             url = next.into();
         }
         Err("Azure backup list exceeds the exact lookup page limit".into())
@@ -548,23 +578,21 @@ impl Azure {
     }
 }
 
-fn required_backup_page<'a>(value: &'a Value, list: &str) -> Res<&'a str> {
+fn arm_list_page<'a>(value: &'a Value, list: &str, api: &str) -> Res<&'a str> {
     let next = value
         .as_str()
         .filter(|s| s.len() <= 8_192 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'#'))
-        .ok_or("Invalid Azure backup list continuation")?;
+        .ok_or("Invalid Azure resource list continuation")?;
     let (path, query) = next
         .strip_prefix(ARM_ORIGIN)
         .and_then(|suffix| suffix.split_once('?'))
-        .ok_or("Azure backup list continuation is outside the configured scope")?;
+        .ok_or("Azure resource list continuation is outside the configured scope")?;
     let mut versions = query
         .split('&')
         .filter_map(|pair| pair.strip_prefix("api-version="));
-    if !path.eq_ignore_ascii_case(list)
-        || versions.next() != Some(PSQL_API)
-        || versions.next().is_some()
+    if !path.eq_ignore_ascii_case(list) || versions.next() != Some(api) || versions.next().is_some()
     {
-        return Err("Azure backup list continuation is outside the configured scope".into());
+        return Err("Azure resource list continuation is outside the configured scope".into());
     }
     Ok(next)
 }
