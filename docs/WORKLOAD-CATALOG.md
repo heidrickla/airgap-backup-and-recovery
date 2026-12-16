@@ -6,23 +6,36 @@ Start in Inventory. Select the connection, check its identity and import the wor
 
 | Data source | Capture | Recovery and limits |
 |---|---|---|
-| vCenter and standalone ESXi | [VMware image capture](NATIVE.md) or the configured engine job | VM placement and boot checks depend on the selected path. [OCI recovery](OCI.md) accepts eligible single-disk Linux images. |
-| VMware Cloud Director, HPE Morpheus Enterprise on vSphere and VMware Cloud Foundation Automation | [Tenant-checked vSphere](TENANT-BACKUPS.md) | Keep ownership in the point. Recover to an isolated vSphere location and review registration with the control plane separately. |
-| Proxmox VE, Hyper-V and Docker | [Native workload capture](NATIVE.md) | Provider-specific recovery to a new VM, container or volume. |
-| oVirt, Red Hat Virtualization and Oracle Linux Virtualization Manager | [Native OVA export](OVIRT.md) | Confirm VM and disk UUIDs, store the closed appliance in Airgap, and stage a byte-verified OVA for isolated native import. |
+| vCenter and standalone ESXi | The primary [VMware engine](ENGINE.md#the-daily-backup-vadp) can use CBT. Additional vCenter and standalone ESXi use [native snapshot exports](NATIVE.md). | Recover to a separate VM using the selected path. [OCI recovery](OCI.md) accepts eligible single-disk Linux engine points. |
+| VMware Cloud Director, HPE Morpheus Enterprise on vSphere and VMware Cloud Foundation Automation | [Tenant-checked vSphere capture](TENANT-BACKUPS.md) binds the tenant's workload to an exact vSphere guest. | Recover to a configured isolated vSphere location. Review registration with the control plane separately. |
+| Proxmox VE | [QEMU and LXC bundles](NATIVE.md#proxmox-ve) or [coordinated VM and disk capture](PROXMOX-STORAGE.md) on supported storage. | Restore to a new VMID on a configured node. |
+| Hyper-V | [Host-side VM export](HYPERV.md) through the Windows receiver. | Verify the export and import a new stopped VM with disconnected network adapters. |
+| Docker | [Native capture](NATIVE.md) of a stopped container, its image, configuration and supported local volumes. | Restore to a new container name and volumes. |
+| oVirt, Red Hat Virtualization and Oracle Linux Virtualization Manager | Import a powered-off VM's [native OVA](OVIRT.md) after the Manager completes the export. Airgap checks VM and disk UUIDs. | Stage a byte-verified OVA for isolated import through the target Manager. |
 | Ceph RBD, CephFS, LVM and ZFS | [Storage sources](INVENTORY.md) | Select a configured storage source. Check snapshot and data-read support for the backend. |
-| Red Hat OpenStack Services on OpenShift and Virtuozzo Infrastructure | [Cinder volume protection](OPENSTACK.md) | Recover a detached volume. Change tracking depends on the driver and an intact baseline. |
-| Amazon EC2, RDS SQL Server backup copy, RDS Oracle 19c, RDS PostgreSQL 12–18, Azure VMs, Azure PostgreSQL Flexible Server and Google Compute Engine | [Cloud resources](CLOUD.md) | The provider keeps the data. Airgap keeps a receipt. Recovery requires the provider point, account, keys and available service versions. |
-| PostgreSQL 12–18, including RDS PostgreSQL and Azure PostgreSQL Flexible Server | [PostgreSQL logical backup](POSTGRESQL.md) | Airgap keeps an encrypted copy of one database's schema and data. Recover a verified archive and apply it to an isolated database using pg_restore. |
+| Red Hat OpenStack Services on OpenShift 18 | [Cinder snapshots with Ceph RBD differences](OPENSTACK.md#red-hat-openstack-on-openshift-18). Read the full snapshot when the exact baseline or diff is unavailable. | Restore a new detached volume through Glance and Cinder and verify its bytes by readback. |
+| Virtuozzo Infrastructure 7.3 and later | [Managed Cinder backup](OPENSTACK.md#virtuozzo-infrastructure-73-and-later) or [native Nova export CBT](OPENSTACK.md#native-virtuozzo-changed-block-tracking) for an active VM with one Cinder volume and the export extension. | Restore a new detached volume. Managed backups keep their data at the provider. Native points keep encrypted disk data in Airgap and verify restored bytes. |
+| Amazon EC2, Azure VMs and Google Compute Engine | [Provider-managed images or disk snapshots](CLOUD.md). | Recover into a configured private network. Airgap retains the receipt. The provider retains the data. |
+| RDS SQL Server | [Manual snapshot copied to another AWS Region](CLOUD.md#aws) in the same account with an enabled destination customer-managed key. | Restore a new private instance in the copy Region. Retain the destination key and copy and keep the source snapshot when it is required to establish lineage. |
+| RDS Oracle 19c and RDS PostgreSQL 12–18 | [Manual DB instance snapshots](CLOUD.md#aws). | Restore a new private instance in the source Region, subject to the provider's supported engine versions. |
+| Azure Database for PostgreSQL Flexible Server | [Named full backup in Azure](CLOUD.md#azure). Verify its exact completion timestamp. | Restore a new Flexible Server at the recorded time into a distinct private virtual network in the same Region and subscription. |
+| PostgreSQL 12–18, including RDS PostgreSQL and Azure PostgreSQL Flexible Server | [Logical backup](POSTGRESQL.md) of one database's schema and data in an encrypted Airgap archive. | Apply the staged archive to an isolated database using `pg_restore`. Retain separate evidence for roles, tablespaces and point-in-time recovery. |
 | Native SQL Server full backup file | [SQL Server export import](SQL-SERVER-EXPORT.md) | Airgap keeps the complete operator-produced backup file. Use SQL Server's media checks and rehearse a restore on an isolated instance. |
-| Kubernetes and OpenShift Deployments and StatefulSets | [Configuration and CSI snapshot evidence](KUBERNETES.md) | Stage a workload draft and checked CSI references. Recovery of volume data depends on the original provider snapshots. |
+| Kubernetes and OpenShift Deployments and StatefulSets | [Configuration and CSI snapshot evidence](KUBERNETES.md) scoped to a pinned namespace and workload. | Stage configuration and checked snapshot references. Recover persistent volume data through the CSI provider while the snapshots remain available. |
+| Microsoft Active Directory | [Forest discovery and point-age and retention assessment](WORKLOAD-PROTECTION.md#discover-an-active-directory-forest). Exact VMware mappings support eligible controller backups and scoped automatic enrollment. | [Signed directory recovery](DIRECTORY-RECOVERY.md) checks a scoped clean promotion or first-controller recovery plan in isolation. The review verifies directory evidence separately from backup coverage. |
 | Read-only SMB and NFS mounts | [File tree capture](EXPORTS.md) | Restore a POSIX archive to staging. Use a server-side snapshot to capture a fixed point in time. |
 | Legacy systems, business applications, SaaS, unsupported VM types and other databases | [Import an export](EXPORTS.md) from a trusted producer | Protect complete export files and recover a verified copy for the platform's own importer. The producer owns consistency, application log handling and export completeness. |
 | SQLite in supported recovery points | [Select records](APPLICATION-RECOVERY.md) | Produce a separate SQLite database for review. |
 
 ## Assess coverage
 
-Use [Workload protection](WORKLOAD-PROTECTION.md) to check age, history, missed jobs and verification evidence. For a provider receipt, verify the remote point still exists. An old, signed export remains old when it is imported today. A passing hash check proves that the captured bytes survived. Run an isolated application exercise before relying on the backup for service recovery.
+Use [Workload protection](WORKLOAD-PROTECTION.md) to check age, history, missed jobs and verification evidence. For a provider receipt, verify the remote point still exists. An old, signed export remains old when it is imported today. A passing hash check proves that the captured bytes survived. [Reports](REPORTS.md) tracks observed protection outcomes, history and unknowns. Use an isolated application exercise to assess service recovery.
+
+## Recovery evidence
+
+The isolated Windows Server 2025 exercise verified one signed clean promotion from an existing writable controller. Both controllers checked all five partitions, including both DNS application partitions. Two test organizational units replicated across the pair. Console accepted the signed scope independently of backup coverage. First-controller restore from a backup, physical WinRE restore, multi-domain recovery and production cutover need separate exercises. [Directory recovery](DIRECTORY-RECOVERY.md)
+
+The local [PostgreSQL release matrix](POSTGRESQL.md#run-the-local-release-matrix) exercised stock servers from 12 through 18 and verified data after logical restore. The [oVirt appliance workflow](OVIRT.md#verify-and-restore) was exercised in isolated recovery. The [comparison](COMPARISON.md#recovery-exercises) lists the boundaries of those exercises and of local cloud and tenant adapter fixtures.
 
 ## Export source labels
 
