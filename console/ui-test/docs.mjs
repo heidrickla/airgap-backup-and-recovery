@@ -335,7 +335,21 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       ["cloud-sql","Google Cloud · Shop","orders-db","gcp:example-shop:123456789012",
         {kind:"cloud-sql",backup_id:String(Date.parse(captured)),description:"airgap-2509f671a94c4f83a77e010851395d50"},"Cloud SQL backup ID"],
       ["azure-files","Azure · Operations","department-files","azure:00000000-0000-0000-0000-000000000013:00000000-0000-0000-0000-000000000012:eastus",
-        {kind:"azure-files",account:"examplefiles",snapshot:captured.replace(".000Z",".1234567Z")},"Share snapshot (UTC)"]
+        {kind:"azure-files",account:"examplefiles",snapshot:captured.replace(".000Z",".1234567Z")},"Share snapshot (UTC)"],
+      ["aws-files","AWS · Finance","fs-0ca1f1089abc23456","aws:111122223333:us-east-1",
+        {kind:"aws-backup",account:"111122223333",region:"us-east-1",vault:"finance-daily",
+          recovery_point_arn:"arn:aws:backup:us-east-1:111122223333:recovery-point:43a11f23-0000-4000-8000-000000000003"},"Recovery point ARN"],
+      ["redshift","AWS · Analytics","sales-west","aws:111122223333:us-east-1",
+        {kind:"redshift",serverless:false,snapshot:"airgap-2209f671a94c4f83a77e010851395d50",region:"us-east-1"},"Cluster snapshot"],
+      ["redshift-serverless","AWS · Analytics","sales-daily","aws:111122223333:us-east-1",
+        {kind:"redshift",serverless:true,snapshot:"airgap-2309f671a94c4f83a77e010851395d50",region:"us-east-1"},"Restoring overwrites"],
+      ["azure-sql","Azure · Operations","prod-sql/orders","azure:00000000-0000-0000-0000-000000000013:00000000-0000-0000-0000-000000000012:eastus",
+        {kind:"azure-sql",server:"prod-sql",region:"eastus",database:"orders",
+          backup_name:"55555555-6666-7777-8888-999999999999;"+((BigInt(Date.parse(captured))+11644473600000n)*10000n)+";Hot"},"Long-term backup"],
+      ["cosmos","Azure · Operations","orders-docs/Inventory/Orders","azure:00000000-0000-0000-0000-000000000013:00000000-0000-0000-0000-000000000012:eastus",
+        {kind:"cosmos",region:"eastus",instance_id:"00000000-0000-4000-8000-000000000004",restore_time:captured},"Restore time (UTC)"],
+      ["spanner","Google Cloud · Shop","ledger-prod/payments","gcp:example-shop:123456789012",
+        {kind:"spanner",project:"example-shop",instance:"ledger-prod",backup:"airgap-2409f671a94c4f83a77e010851395d50"},"Spanner instance"]
     ]) {
       const example={key:name,platform:"cloud",name:workload,source_label:source,instance,
         object:"cloud:01db247cd6f5836082bb3b810751846d",time:docs.now-7200,bytes:1452,

@@ -69,6 +69,40 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         files.includes("02:03:04.007Z") && files.includes("testfiles") && files.includes("recovery share") && !files.includes("1700000000123") &&
         failed.includes("Check the provider snapshot") && !failed.includes("airgap-ff"),JSON.stringify(results));
     });
+    await check("cloud recovery instructions stay bound to the verified point on a phone",async()=>{
+      await s("Emulation.setDeviceMetricsOverride",{width:360,height:740,deviceScaleFactor:1,mobile:true});
+      try {
+        const results=await evaluate(`(()=>{
+          const base={...ivNativePoints(D)[0],platform:"cloud",restore:null};
+          const aws="aws:111122223333:us-east-1",azure="azure:"+"a".repeat(36)+":"+"b".repeat(36)+":eastus";
+          const cases=[
+            [aws,{kind:"aws-backup",vault:"lab-vault",recovery_point_arn:"arn:aws:backup:us-east-1:111122223333:recovery-point:"+"d".repeat(36)},"lab-vault"],
+            [aws,{kind:"redshift",snapshot:"airgap-"+"a".repeat(32),serverless:true},"overwrites"],
+            [aws,{kind:"redshift",snapshot:"airgap-"+"b".repeat(32),serverless:false},"new private cluster"],
+            [azure,{kind:"azure-sql",server:"test-sql",database:"orders",backup_name:"a".repeat(36)+";123456789123456789;Hot"},";Hot"],
+            [azure,{kind:"cosmos",instance_id:"c".repeat(36),restore_time:"2026-12-15T01:02:03.456Z"},"01:02:03.456Z"],
+            ["gcp:example-shop:123456789012",{kind:"spanner",instance:"ledger-prod",backup:"airgap-"+"c".repeat(32)},"ledger-prod"]
+          ];
+          return cases.map(([instance,recovery,expected])=>{
+            const p={...base,instance,time:Date.parse("2026-12-15T01:02:03.456Z")/1000,
+              provider_check:{at:D.now,passed:true,recovery}};
+            ivNativeRecovery([p]);
+            const d=$("iv-native-details"),dialog=$("ir-dialog");
+            const fits=dialog.scrollWidth<=dialog.clientWidth && d.scrollWidth<=d.clientWidth &&
+              [...d.querySelectorAll("dd")].every(dd=>dd.scrollWidth<=dd.clientWidth);
+            const shows=d.innerText.includes(expected) && d.innerText.includes("2026-12-15 01:02:03 UTC") &&
+              $("iv-native-restore").hidden;
+            dialog.close();
+            const failed=ivManualRecovery({...p,provider_check:{...p.provider_check,passed:false}});
+            return [recovery.kind,fits,shows,!JSON.stringify(failed).includes(expected),ivManualRecovery({...p,restore:{label:"auto"}}).length===0];
+          });
+        })()`);
+        expect(results.every(([, ...checks])=>checks.every(Boolean)),JSON.stringify(results));
+      } finally {
+        await evaluate('if ($("ir-dialog").open) $("ir-dialog").close()');
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
+    });
     await check("a verified Azure Files account and UTC timestamp fit a phone without horizontal scrolling",async()=>{
       await s("Emulation.setDeviceMetricsOverride",{width:360,height:740,deviceScaleFactor:1,mobile:true});
       try {

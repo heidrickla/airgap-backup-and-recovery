@@ -221,6 +221,7 @@ impl Target {
 
     pub(super) fn platform_label(&self) -> &'static str {
         match self.profile.platform {
+            Platform::Cloud if self.records_existing() => "Record provider recovery point",
             Platform::Cloud => "Cloud provider snapshot",
             Platform::Tenant => "Tenant-scoped vSphere backup",
             Platform::Export if self.logical_postgresql() => "Encrypted PostgreSQL logical backup",
@@ -236,6 +237,13 @@ impl Target {
             Platform::Hyperv => "Hyper-V native backup",
             _ => "Native workload backup",
         }
+    }
+
+    pub(super) fn records_existing(&self) -> bool {
+        self.profile.platform == Platform::Cloud
+            && self
+                .cloud()
+                .is_ok_and(|cfg| cfg.records_existing(&self.subject()))
     }
 
     pub(super) fn logical_postgresql(&self) -> bool {

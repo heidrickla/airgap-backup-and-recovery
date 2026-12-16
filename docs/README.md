@@ -22,7 +22,9 @@ Start with [installation and sign-in](SETUP.md). Open [Inventory](INVENTORY.md),
 | Source | Guide |
 |---|---|
 | Virtual machines and containers | [Native capture](NATIVE.md), [VMware tenant context](TENANT-BACKUPS.md), [Hyper-V](HYPERV.md), [Proxmox storage](PROXMOX-STORAGE.md) and [oVirt appliances](OVIRT.md) |
-| Managed databases and shares | [DynamoDB](DYNAMODB.md), [Cloud SQL](CLOUD-SQL.md), [Azure Files](AZURE-FILES.md), [RDS](CLOUD.md#aws) and [Azure PostgreSQL](CLOUD.md#azure) |
+| Amazon Web Services | [RDS and EC2](CLOUD.md#aws), [DynamoDB](DYNAMODB.md), [Redshift and Redshift Serverless](REDSHIFT.md), [EFS and FSx](AWS-FILES.md) |
+| Microsoft Azure | [VMs and PostgreSQL Flexible Server](CLOUD.md#azure), [SQL Database and Cosmos DB](AZURE-MANAGED.md), [Azure Files](AZURE-FILES.md) |
+| Google Cloud | [Compute Engine](CLOUD.md), [Cloud SQL](CLOUD-SQL.md), [Spanner](SPANNER.md) |
 | Provider volumes and cloud services | [OpenStack and Virtuozzo](OPENSTACK.md) and [AWS, Azure and Google Cloud](CLOUD.md) |
 | Files and applications | [SMB and NFS shares](FILE-SHARES.md), [export setup](EXPORTS.md), [legacy recovery formats](LEGACY-EXPORTS.md), [PostgreSQL](POSTGRESQL.md), [SQL Server](SQL-SERVER-EXPORT.md) and [Kubernetes and OpenShift configuration](KUBERNETES.md) |
 

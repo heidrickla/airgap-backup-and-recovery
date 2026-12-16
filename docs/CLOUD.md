@@ -1,10 +1,15 @@
 # Cloud protection
 
-Enroll cloud resources in the site configuration and scan them from Inventory. A backup creates a provider-hosted recovery point. Airgap keeps its verified receipt in the encrypted repository. The provider controls data retention, encryption keys, quotas, and charges. Keep the recovery point and any keys it requires for as long as you need to restore it.
+Enroll cloud resources in the site configuration and scan them from Inventory. Most jobs create a provider-hosted recovery point. Azure SQL Database and Cosmos DB jobs record an existing point. Their capture time stays tied to the provider's data. Airgap keeps its verified receipt in the encrypted repository. The provider controls data retention, encryption keys, quotas, and charges. Keep the recovery point and any keys it requires for as long as you need to restore it.
 
 | Connection | Recovery point | Recovery target |
 |---|---|---|
 | [Amazon DynamoDB](DYNAMODB.md) | Full on-demand table backup | New table in the same account and Region |
+| [Amazon Redshift](REDSHIFT.md) | Manual cluster snapshot or Serverless namespace snapshot | Use AWS to restore to a new private cluster or empty namespace |
+| [Amazon EFS and FSx](AWS-FILES.md) | AWS Backup point for EFS, FSx for Windows, OpenZFS or eligible persistent Lustre | Use AWS Backup to restore to a new file system |
+| [Azure SQL Database](AZURE-MANAGED.md) | Newest eligible Hot-tier long-term backup among approved names | Use Azure to restore a new database on a private logical server |
+| [Azure Cosmos DB for NoSQL](AZURE-MANAGED.md) | Exact container restore time inside the regional continuous backup window | Use Azure to recover the selected container to a separate private account |
+| [Google Cloud Spanner](SPANNER.md) | On-demand database backup with explicit retention | Use Spanner to restore as a new database |
 | [Azure Files](AZURE-FILES.md) | Snapshot of one share | Copy the selected files manually from the checked snapshot |
 | [Google Cloud SQL](CLOUD-SQL.md) | Standard on-demand backup of a primary | Restore manually to a new private instance with Cloud SQL |
 | Amazon RDS for SQL Server | Manual DB snapshot copied to a separate AWS Region using a customer-managed KMS key | New private RDS instance in the copy Region |
@@ -130,11 +135,13 @@ Google Cloud backups require one VM NIC and persistent boot and data disks. Stor
 
 ## Verification and retries
 
-Each encrypted receipt identifies the account, source, provider recovery point and capture time. In Inventory, open the point and choose Check provider snapshot to compare the receipt with current provider state. After a successful check, reopen the point. For Google Cloud SQL, match the backup ID and description. For Azure Files, match the full UTC timestamp including fractional seconds. Follow the linked service guide for manual recovery. For services with Restore in cloud, choose a separate, unused target and check the restored data, application and access controls before reconnecting clients.
+For Azure SQL Database and Cosmos DB, choose Record point in Inventory. The check leaves Azure's backup schedule and retention unchanged. For sources that create a backup, use Back up now. Add either kind of source to a job for repeated checks.
+
+Each encrypted receipt identifies the account, source, provider recovery point and original capture time. In Inventory, open the point and choose Check provider snapshot. After a successful check, reopen the point and match the displayed provider identifiers. Cloud point details show UTC, including the date. Keep fractional seconds in exact restore timestamps. Follow the linked service guide for manual recovery. If Restore in cloud is available, choose a separate, unused target. Check the restored data, application and access controls before reconnecting clients.
 
 If a scheduled backup times out, open the job and choose `Retry unsuccessful systems` for the same run. This preserves the request's provider snapshot name. For an aborted restore, open the same recovery point and use the same destination name. Airgap checks the existing provider resource before issuing a write. Check provider status, quotas, and access when the CLI reports a failure. Review any partially provisioned restore resources using the cloud console before deciding which resources to retain or remove. Cloud snapshots, images, transfer, IP networking, disks, and restored workloads can incur charges.
 
-DynamoDB, Cloud SQL and Azure Files persist a small request record under `/var/lib/airgap-console` before sending a create request. Keep this directory across upgrades and restarts. Use one submitting console per job. If the reply is lost, retry the original run. Airgap looks for the same resource without submitting the request again. A missing resource may still be appearing in provider inventory. Review the provider's operation history before starting another run. A damaged or conflicting record stops that request. Preserve it for review.
+DynamoDB, Redshift, Spanner, Cloud SQL and Azure Files persist a small request record under `/var/lib/airgap-console` before sending a create request. Keep this directory across upgrades and restarts. Use one submitting console per job. If the reply is lost, retry the original run. Airgap looks for the same resource without submitting the request again. A missing resource may still be appearing in provider inventory. Review the provider's operation history before starting another run. A damaged or conflicting record stops that request. Preserve it for review.
 
 ## Local provider fixtures
 

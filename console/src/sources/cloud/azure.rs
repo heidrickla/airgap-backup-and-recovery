@@ -381,6 +381,11 @@ impl Cloud for Azure {
 }
 
 impl Azure {
+    pub(super) fn records_existing(&self, object: &Object) -> bool {
+        self.target(object)
+            .is_ok_and(|target| target.kind.managed())
+    }
+
     fn run(&self, cli: &dyn Runner, command: &[&str]) -> Res<Value> {
         let mut args = command.to_vec();
         args.extend([

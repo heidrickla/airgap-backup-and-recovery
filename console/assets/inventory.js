@@ -347,8 +347,13 @@ function ivSearchRows() {
   });
 }
 
-function ivPointTime(point) {
-  return point.time===null ? "Capture time unknown" : when(point.time);
+function ivPointTime(point, seconds=point.time) {
+  if (seconds===null || !Number.isFinite(seconds)) return "Capture time unknown";
+  if (point.platform!=="cloud") return when(seconds);
+  // Show the same date as the provider, even across local midnight.
+  const date=new Date(seconds*1000);
+  return Number.isFinite(date.getTime())
+    ? date.toISOString().slice(0,19).replace("T"," ")+" UTC" : "Capture time unknown";
 }
 
 function ivTableRow(r) {
@@ -389,7 +394,7 @@ function ivActions(r) {
     else if (!s.status?.full_requests) note="Upgrade the workstation receiver to start an independent backup.";
     else if (!s.status.full_after) note="An independent backup needs a reported committed recovery point.";
   } else if (o.backup_token) {
-    buttons+=btn("backup",busy?"Requested":"Back up now",busy,"ir-primary");
+    buttons+=btn("backup",busy?"Requested":o.records_existing?"Record point":"Back up now",busy,"ir-primary");
   } else if (!s.current) note="Rescan this source before starting a backup.";
   else if (o.job_type && o.job_available === false) note="This workload or its host is offline. Its backup route remains assigned.";
   else if (r.workload) note=r.kind==="template"?"This template is listed for reference.":o.access?.message || (s.primary
@@ -785,9 +790,47 @@ function ivRecoveryScope(p) {
   return fallback;
 }
 
+function ivManualRecovery(p) {
+  if(p.platform!=="cloud" || p.restore) return [];
+  const r=p.provider_check?.passed ? p.provider_check.recovery : null;
+  switch(r?.kind) {
+    case "cloud-sql": return [
+      ["Cloud SQL backup ID",r.backup_id],["Backup description",r.description],
+      ["Manual recovery","In Cloud SQL, match this backup ID and description. Restore to a new private instance. Check the database before reconnecting clients."]
+    ];
+    case "azure-files": return [
+      ["Storage account",r.account],["Share snapshot (UTC)",r.snapshot],
+      ["Manual recovery","In Azure Files, open this share snapshot and copy the selected files to a separate recovery share. Check their contents and permissions."]
+    ];
+    case "aws-backup": return [
+      ["Backup vault",r.vault],["Recovery point ARN",r.recovery_point_arn],
+      ["Manual recovery","In AWS Backup, match the vault and recovery point ARN. Restore to a new isolated file system. Check access and file contents before mounting it for clients."]
+    ];
+    case "redshift": return [
+      [r.serverless?"Serverless snapshot":"Cluster snapshot",r.snapshot],
+      ["Manual recovery",r.serverless
+        ? "In Redshift Serverless, use a new empty namespace. Restoring overwrites the target namespace. Check the data before reconnecting clients."
+        : "In Amazon Redshift, restore this manual snapshot to a new private cluster. Verify the databases and access before reconnecting clients."]
+    ];
+    case "azure-sql": return [
+      ["Logical server",r.server],["SQL database",r.database],["Long-term backup",r.backup_name],
+      ["Manual recovery","In Azure SQL, match this long-term retention backup. Restore as a new database on a private logical server and check the data."]
+    ];
+    case "cosmos": return [
+      ["Restorable account ID",r.instance_id],["Restore time (UTC)",r.restore_time],
+      ["Manual recovery","In Azure Cosmos DB, select the recorded region, account and time. Restore this NoSQL container to a new private account before the restore window closes."]
+    ];
+    case "spanner": return [
+      ["Spanner instance",r.instance],["Database backup",r.backup],
+      ["Manual recovery","In Spanner, match this backup and instance. Restore to a new database on a compatible instance. Check access and data before routing traffic."]
+    ];
+    default: return [["Manual recovery","Check the provider snapshot for this point before starting recovery in the provider console."]];
+  }
+}
+
 function ivNativeRecovery(points, selected) {
   if (!points.length) return;
-  const labels=points.map(p=>[p.key,`${p.name} · ${p.source_label} · ${when(p.time)}`]);
+  const labels=points.map(p=>[p.key,`${p.name} · ${p.source_label} · ${ivPointTime(p)}`]);
   irDialog("Native recovery points",
     (labels.length>1 ? irField("iv-native-point","Recovery point",labels) : "") +
     '<div id="iv-native-details"></div><div class="infra-tools"><button type="button" class="g" id="iv-native-verify">Verify point</button><button type="button" id="iv-native-restore" hidden>Restore as copy</button></div>');
@@ -799,8 +842,6 @@ function ivNativeRecovery(points, selected) {
     const storage=p.coordinated_storage;
     const postgres=p.platform==="export" && p.origin?.format==="PostgreSQL custom archive";
     const kubernetes=p.platform==="export" && p.origin?.format===KUBERNETES_POINT_FORMAT;
-    const recovery=p.platform==="cloud" && p.provider_check?.passed && !p.restore ? p.provider_check.recovery : null;
-    const sql=recovery?.kind==="cloud-sql", files=recovery?.kind==="azure-files";
     const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
     const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
     const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
@@ -812,18 +853,12 @@ function ivNativeRecovery(points, selected) {
     $("iv-native-details").innerHTML=ivFacts([
       ["Workload",p.name],["Source",p.source_label],...ivRecoveryScope(p),
       ["Object ID",p.object],
-      ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
+      ["Captured",ivPointTime(p)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
       ["Format",p.origin?.format],
-      ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+when(p.provider_check.at) : "No recent evidence"):null],
+      ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+ivPointTime(p,p.provider_check.at) : "No recent evidence"):null],
       ["Consistency",consistency],
       ["Stored in Airgap",stored],
-      ["Cloud SQL backup ID",sql ? recovery.backup_id : null],
-      ["Backup description",sql ? recovery.description : null],
-      ["Storage account",files ? recovery.account : null],
-      ["Share snapshot (UTC)",files ? recovery.snapshot : null],
-      ["Manual recovery",sql ? "In Cloud SQL, match this backup ID and description. Restore to a new private instance. Check the database before reconnecting clients."
-        : files ? "In Azure Files, open this share snapshot and copy the selected files to a separate recovery share. Check their contents and permissions."
-        : p.platform==="cloud" && !p.restore ? "Check the provider snapshot for this point before starting recovery in the provider console." : null],
+      ...ivManualRecovery(p),
       ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
       ["Disk storage",media],
@@ -839,7 +874,7 @@ function ivNativeRecovery(points, selected) {
     const p=point();
     $("ir-dialog").close();
     act({kind:"native-recovery",task:{op:"verify",snapshot:p.key}},
-      "Verify native recovery point",p.platform==="cloud" ? `Verify the encrypted receipt and check that the provider still has the recorded snapshot for ${p.name}.` : `Read and verify the complete bundle for ${p.name}, captured ${when(p.time)}.`,null,{ok:"Verify"});
+      "Verify native recovery point",p.platform==="cloud" ? `Verify the encrypted receipt and check that the provider still has the recorded snapshot for ${p.name}.` : `Read and verify the complete bundle for ${p.name}, captured ${ivPointTime(p)}.`,null,{ok:"Verify"});
   };
   $("iv-native-restore").onclick=()=>{
     const p=point();
@@ -865,7 +900,7 @@ function ivNativeRestore(p) {
     : file ? "Airgap will verify the file and save a new copy in private staging. Check the copy with the producer's recovery tool."
     : "Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
-    `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>
+    `<p>${esc(p.restore.label)} · ${esc(ivPointTime(p))}</p>
      <p>${notice}</p>
      <label>${field}<input id="iv-native-destination" required autofocus maxlength="${limit}" inputmode="${pve?"numeric":"text"}"></label>`,
     "Review restore",()=>{
@@ -877,7 +912,7 @@ function ivNativeRestore(p) {
       if (!valid) throw new Error(hyperv ? "Enter a new VM name up to 64 characters that differs from the original." : `Enter a valid ${field.toLowerCase()} for the copy.`);
       const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
       return ()=>act({kind:"native-recovery",task},cloud?"Create cloud resource":kubernetes?"Stage Kubernetes recovery":file?"Recover export":"Restore stopped copy",
-        `Restore ${p.name} from ${when(p.time)} as ${destination} at ${p.restore.label}.${cloud?" Provider charges may apply.":""}`,destination,{ok:cloud?"Create resource":kubernetes?"Stage files":file?"Recover file":"Restore copy"});
+        `Restore ${p.name} from ${ivPointTime(p)} as ${destination} at ${p.restore.label}.${cloud?" Provider charges may apply.":""}`,destination,{ok:cloud?"Create resource":kubernetes?"Stage files":file?"Recover file":"Restore copy"});
     });
 }
 
@@ -1321,6 +1356,7 @@ $("v-inventory").addEventListener("click",ev=>{
   if(iv==="backup" && o.backup_token) {
     const action={kind:"inventory-backup",source:s.id,object:o.id,selection:o.backup_token};
     if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to the primary repository, verify the point and clean up the temporary snapshot.`);
+    if (s.platform==="cloud" && o.records_existing) return act(action,"Record provider recovery point",`Check the latest eligible point for ${o.name} in ${s.instance}. Airgap records its original capture time. Azure controls backup creation and expiry.`,null,{ok:"Record point"});
     if (s.platform==="cloud") return act(action,"Create provider snapshot",`Protect ${o.name} in ${s.instance}. The provider stores the data and may charge for storage or copies. Airgap saves an encrypted receipt.`,null,{ok:"Create snapshot"});
     if (s.platform==="export") return act(action,"Back up workload data",`Read ${o.name} from ${s.instance}, encrypt it in the Airgap repository and verify the saved bytes.`,null,{ok:"Start backup"});
     if(o.backup_type==="native") return act(action,"Back up native workload",`Capture the configuration and data of ${o.name} on ${s.label}, then verify the recovery point.`,null,{ok:"Start backup"});

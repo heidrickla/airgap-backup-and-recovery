@@ -36,7 +36,7 @@ Keep the original connection and table ID binding while its receipts are needed.
 
 ## Back up and recover in the console
 
-1. Scan the connection in Inventory, select the table and start `Back up native workload`, or add it to a backup job. Airgap checks the immutable table ID and waits for AWS to mark the named backup `AVAILABLE`.
+1. Scan the connection in Inventory, select the table and choose `Back up now` and confirm `Create provider snapshot`, or add it to a backup job. Airgap checks the immutable table ID and waits for AWS to mark the named backup `AVAILABLE`.
 2. Open the exact point in Restore or Inventory and choose `Check provider snapshot`. Airgap rereads the AWS backup metadata and compares it with the sealed receipt.
 3. Choose `Restore in cloud`, review the displayed AWS account and Region, and enter an unused name beginning with `ddb-recovery-`. The console accepts up to 63 characters using lowercase letters, digits and internal hyphens. Confirm `Create resource`.
 4. When AWS reports the new table `ACTIVE` with restore complete, Airgap checks its exact ARN, table ID and originating backup. Use a permitted recovery identity to verify expected records, keys and indexes. Set the required scaling, access policies, monitoring, tags, streams, TTL, deletion protection and point-in-time recovery separately before any application cutover. [AWS restore behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/pointintimerecovery_restores.html)

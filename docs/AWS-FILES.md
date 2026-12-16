@@ -63,6 +63,8 @@ Use `Check provider snapshot` on the exact point. Airgap rereads the point in it
 
 ## Recover in AWS Backup
 
+![EFS recovery point with the AWS account, Region, vault and ARN](images/aws-files.png)
+
 In the AWS Backup console, switch to the account and Region shown on the verified point. Open the displayed vault, find the exact recovery point ARN and choose Restore. Select the operator's restore role and a new isolated file system with the intended keys and network access.
 
 - For EFS, choose full or item-level recovery into the new file system. Configure private mount targets and verify data, ownership and modes from the recovery directory before copying files. [Restore EFS](https://docs.aws.amazon.com/aws-backup/latest/devguide/restoring-efs.html)

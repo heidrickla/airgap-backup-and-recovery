@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod dynamodb;
 mod files;
+mod redshift;
 
 pub(super) use files::recovery_hint;
+pub(super) use redshift::redshift_hint;
 
 const POINT_TAG: &str = "AirgapPoint";
 const RESTORE_TAG: &str = "AirgapRestore";
@@ -34,6 +36,8 @@ struct Target {
     kind: Kind,
     name: String,
     identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retention_days: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,8 @@ enum Kind {
     Ec2,
     #[serde(rename = "dynamodb")]
     DynamoDb,
+    Redshift,
+    RedshiftServerless,
     Efs,
     FsxWindows,
     FsxLustre,
@@ -144,6 +150,15 @@ impl Kind {
 
 impl Target {
     fn object(&self, scope: &str) -> Object {
+        if self.kind.redshift() {
+            return object(
+                scope,
+                &self.identity,
+                "database",
+                &self.name,
+                &self.identity,
+            );
+        }
         if let Some(file_system) = self.kind.file_system() {
             let key = file_system.inventory_key(&self.name);
             return object(scope, &key, "share", &self.name, &self.identity);
@@ -170,7 +185,14 @@ impl Cloud for Aws {
         }
         let mut enrolled = BTreeSet::new();
         for target in &self.targets {
-            let (valid, key) = if let Some(file_system) = target.kind.file_system() {
+            if target.retention_days.is_some() && !target.kind.redshift() {
+                return Err(
+                    "AWS target retention_days is only valid for Redshift snapshots".into(),
+                );
+            }
+            let (valid, key) = if target.kind.redshift() {
+                (self.redshift_valid(target), &target.identity)
+            } else if let Some(file_system) = target.kind.file_system() {
                 (file_system.matches_target(self, target), &target.identity)
             } else {
                 let valid = match target.kind {
@@ -230,7 +252,7 @@ impl Cloud for Aws {
 
     fn restore_label(&self, object: &Object) -> Option<String> {
         let target = self.target(object).ok()?;
-        if target.kind.file_system().is_some() {
+        if target.kind.redshift() || target.kind.file_system().is_some() {
             return None;
         }
         if target.kind == Kind::DynamoDb {
@@ -269,6 +291,9 @@ impl Cloud for Aws {
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {
         let target = self.target(object)?;
+        if target.kind.redshift() {
+            return self.redshift_source(cli, target).map(|_| ());
+        }
         if let Some(file_system) = target.kind.file_system() {
             return file_system.confirm(self, cli, target);
         }
@@ -303,6 +328,9 @@ impl Cloud for Aws {
 
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if target.kind.redshift() {
+            return self.redshift_capture(cli, target, name);
+        }
         if let Some(file_system) = target.kind.file_system() {
             return file_system
                 .capture(self, cli, target, name)
@@ -394,6 +422,9 @@ impl Cloud for Aws {
 
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if target.kind.redshift() {
+            return self.redshift_points(cli, target, name);
+        }
         if target.kind.file_system().is_some() {
             return Err("An AWS file recovery point requires its saved receipt".into());
         }
@@ -485,6 +516,9 @@ impl Cloud for Aws {
         marker: &str,
     ) -> Res<String> {
         let source = self.target(object)?;
+        if source.kind.redshift() {
+            return Err("Restore the Redshift snapshot in AWS to an isolated new target".into());
+        }
         if source.kind.file_system().is_some() {
             return Err("Open the verified file recovery point in the AWS Backup console.".into());
         }
@@ -691,6 +725,11 @@ impl Aws {
 
     fn live(&self, cli: &dyn Runner, target: &Target) -> Res<(Object, Value)> {
         let mut object = target.object(&self.scope());
+        if target.kind.redshift() {
+            let row = self.redshift_source(cli, target)?;
+            object.state = Some("available".into());
+            return Ok((object, row));
+        }
         if let Some(file_system) = target.kind.file_system() {
             let row = file_system.source(self, cli, target)?;
             object.state = Some(file_system.lifecycle(&row)?.into());

@@ -50,7 +50,7 @@ Set `native.cloud` in the connection profile.
 
 ## Capture and verify
 
-- In Inventory, rescan the cloud connection, select the share and choose Back up. Confirm Create provider snapshot. Add the enrolled share to a job for scheduled runs.
+- In Inventory, rescan the cloud connection, select the share and choose Back up now. Confirm Create provider snapshot. Add the enrolled share to a job for scheduled runs.
 - Open the point's Recovery options in Inventory and choose Check provider snapshot. Airgap checks the encrypted receipt, the enrolled account and share generations, and the exact provider snapshot timestamp and ETag. [Azure share snapshot listing](https://learn.microsoft.com/en-us/rest/api/storagerp/file-shares/list?view=rest-storagerp-2025-06-01)
 - If the share is unavailable, check the configured tenant, subscription, region, generation timestamps and read permissions. If creation times out, check Azure availability and quotas, then use Retry unsuccessful systems on the same job run. Azure stores that request's marker as snapshot metadata. Airgap reuses a single matching snapshot and rejects duplicate markers. If the snapshot is still missing, the [saved request](CLOUD.md#verification-and-retries) prevents a second submission. Check the operation in Azure before starting another job.
 

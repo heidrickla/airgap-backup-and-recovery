@@ -1,6 +1,6 @@
 # Google Cloud Spanner backups
 
-Airgap creates an on-demand backup of an enrolled Spanner database. Spanner stores the backup in the source instance's project and regions. Airgap saves a provider-hosted receipt in its encrypted repository. Use a separate Spanner backup copy for a different region or project. [Spanner backup overview](https://docs.cloud.google.com/spanner/docs/backup)
+Airgap creates an on-demand backup of an enrolled Spanner database. Spanner stores the backup in the source instance's project and regions. Airgap saves the verified backup receipt in its encrypted repository. Use a separate Spanner backup copy for a different region or project. [Spanner backup overview](https://docs.cloud.google.com/spanner/docs/backup)
 
 ## Enrollment
 
@@ -39,6 +39,8 @@ Choose `retention_days` from 1 through 30. The backup uses the source database's
 Airgap records the submission before calling Spanner. Retry an interrupted job with the same request so Airgap can reconcile its backup name. If Airgap reports a reserved submission and the backup is absent, check Spanner operations and the backup inventory before starting a new job. Keep gcloud configuration separate from [Airgap request state](CLOUD.md#verification-and-retries).
 
 ## Recovery
+
+![Spanner recovery details with the instance and database backup name](images/spanner.png)
 
 Use the backup project, instance and ID from the recovery point in Airgap. Describe that backup with the recovery identity and check its full name, source database, `READY` state and expiration. Select an unused destination database name and a destination instance in the backup's project with the same instance configuration, compatible edition and adequate capacity. [Spanner restore requirements](https://docs.cloud.google.com/spanner/docs/backup/restore-backup-overview)
 

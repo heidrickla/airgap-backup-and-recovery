@@ -185,6 +185,7 @@ fn sql_receipt_pins_native_ltr_backup_across_replay_and_reads_exact_id() {
     let scanned = cfg.scan_with(&cli).unwrap().objects;
     let obj = &scanned[0];
     assert_eq!(obj.name, "prod-sql/orders");
+    assert!(cfg.records_existing(obj));
     assert!(cfg.restore_label(obj).is_none());
     let receipt = cfg.backup_with(&cli, obj, "same-run").unwrap();
     assert_eq!(receipt["points"][0]["captured_at"], ORIGINAL);
@@ -352,6 +353,7 @@ fn cosmos_rechecks_the_saved_time_window_and_exact_container_generation() {
     let scanned = cfg.scan_with(&cli).unwrap().objects;
     let object = &scanned[0];
     assert_eq!(object.name, "orders-docs/Inventory/Orders");
+    assert!(cfg.records_existing(object));
     assert!(cfg.restore_label(object).is_none());
     let receipt = cfg.backup_with(&cli, object, "daily").unwrap();
     assert_eq!(receipt["points"][0]["captured_at"], ORIGINAL);

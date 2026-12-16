@@ -46,6 +46,10 @@ impl Config {
         self.backend().scope()
     }
 
+    pub(super) fn records_existing(&self, object: &Object) -> bool {
+        matches!(&self.0, Provider::Azure(provider) if provider.records_existing(object))
+    }
+
     pub(super) fn restore_label(&self, object: &Object) -> Option<String> {
         self.check().ok()?;
         self.backend().restore_label(object)
@@ -236,6 +240,11 @@ pub(super) enum RecoveryHint {
         instance: String,
         backup: String,
     },
+    Redshift {
+        region: String,
+        snapshot: String,
+        serverless: bool,
+    },
 }
 
 pub(super) fn recovery_hint(receipt: &Value) -> Option<RecoveryHint> {
@@ -253,7 +262,15 @@ pub(super) fn recovery_hint(receipt: &Value) -> Option<RecoveryHint> {
                 description: description.into(),
             });
         }
+    } else if scope.starts_with("gcp:") {
+        return gcp::spanner_hint(scope, locator, receipt["name"].as_str()?);
+    } else if scope.starts_with("aws:") {
+        return aws::recovery_hint(scope, locator, row["identity"].as_str()?)
+            .or_else(|| aws::redshift_hint(scope, locator, receipt["name"].as_str()?));
     } else if scope.starts_with("azure:") {
+        if let Some(hint) = azure::recovery_hint(scope, locator, row["captured_at"].as_str()?) {
+            return Some(hint);
+        }
         let (resource, snapshot) = locator.rsplit_once("?sharesnapshot=")?;
         let (prefix, _) = resource.rsplit_once("/fileServices/default/shares/")?;
         let (_, account) = prefix.rsplit_once("/storageAccounts/")?;

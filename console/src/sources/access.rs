@@ -161,6 +161,7 @@ impl<'a> Access<'a> {
                 "native", label,
                 match s.platform {
                     Platform::Tenant => "Check that both the provider and vCenter agree on the enrolled tenant VM before and after capture. Restore an isolated, powered-off VM.",
+                    Platform::Cloud if target.records_existing() => "Record the original time of an existing provider recovery point. The provider manages backups and retention.",
                     Platform::Cloud => "Store an encrypted receipt and check the provider snapshot. The cloud account retains the data and controls its lifetime.",
                     Platform::Export if target.logical_postgresql() => "Read a database snapshot into an encrypted PostgreSQL archive. Recover the archive to private staging.",
                     Platform::Export if target.kubernetes_projection() => "Encrypt workload configuration and CSI snapshot references. Volume data stays with the CSI provider.",
@@ -300,6 +301,9 @@ pub(super) fn decorate(
     }
     if let Some(c) = access.selected() {
         row["job_type"] = json!(c.route.kind());
+        if matches!(&c.route, Route::Native(target) if target.records_existing()) {
+            row["records_existing"] = json!(true);
+        }
         row["job_available"] = json!(active && available(s, o));
         if active && available(s, o) && !matches!(c.route, Route::Workstation(..)) {
             row["backup_token"] = json!(token(s, o, &c.fingerprint));
