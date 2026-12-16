@@ -1368,18 +1368,22 @@ mod tests {
     #[test]
     fn push_forge_carries_the_token_only_out_of_band() {
         let t = crate::testdir::TempDir::new("push");
+        // Fixture repositories must not pick up the caller's worktree or Git configuration.
         let sh = |script: &str| {
-            let o = Command::new("sh").arg("-c").arg(script).output().unwrap();
+            let o = isolated_forge_cmd("sh")
+                .unwrap()
+                .current_dir(&t)
+                .args(["-c", script])
+                .output()
+                .unwrap();
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
             String::from_utf8_lossy(&o.stdout).to_string()
         };
         let d = t.display();
-        sh(&format!(
-            "set -e; git init -q --bare {d}/src.git; git init -q {d}/w; cd {d}/w; \
+        sh("set -e; git init -q w; cd w; \
              git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one; git tag v1; \
              git checkout -q -b side; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m two; \
-             git push -q {d}/src.git 'refs/heads/*' 'refs/tags/*'"
-        ));
+             git clone -q --bare . ../src.git");
         let target = format!("{d}/example/x-restored-20261117.git");
         let curl = t.join("curl");
         crate::testdir::stub(

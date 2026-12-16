@@ -36,7 +36,7 @@ demo=$(mktemp -d)
 AIRGAP_STATE_DIR="$demo" AIRGAP_WORKERS_CONF="$demo/workers.json" RAYON_NUM_THREADS=2 airgap-engine bench-hash
 ```
 
-[Configure the Console](docs/SETUP.md#connect-the-console) or [upgrade an existing server](docs/SETUP.md#move-an-existing-installation).
+[Check the installed commands](docs/SETUP.md#check-the-installed-commands), [configure the Console](docs/SETUP.md#connect-the-console) or [upgrade an existing server](docs/SETUP.md#move-an-existing-installation).
 
 ## From inventory to recovery
 

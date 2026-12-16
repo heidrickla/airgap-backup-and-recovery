@@ -21,7 +21,7 @@ For example, a workstation that already uses twelve workers, automatic upload pa
 [Service]
 Environment=AIRGAP_REUSE_INDEX=1
 ExecStart=
-ExecStart=/usr/bin/airgap-console workstation-full-run %i /opt/airgap/bin/airgap-engine --jobs 12 --upload-jobs auto --backend cpu
+ExecStart=/usr/bin/airgap-console workstation-full-run %i /usr/bin/airgap-engine --jobs 12 --upload-jobs auto --backend cpu
 ```
 
 The launcher supports the ordinary `--jobs`, `--upload-jobs`, `--backend` and `--adapter` options. It passes values directly as arguments. The service keeps the same encrypted credentials as the regular writer. Reservations under `/var/lib/airgap-engine/workstation-full-requests/` preserve the request and baseline pairing across reboots.

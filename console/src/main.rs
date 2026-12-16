@@ -1,12 +1,4 @@
-//! Airgap Console: the administrator dashboard for the backup and recovery jobs on the backups VM.
-//!
-//!   airgap-console serve        HTTPS, sign-in, the page and the API (user airgap)
-//!   airgap-console inventory    lists every recovery point into inventory.json, then mails
-//!                               new and cleared alerts (root); [--test-alert] [--alert-state <path>]
-//!   airgap-console act <id>     carries out one action request (root)
-//!   airgap-console overview     prints the page's data as JSON
-//!   airgap-console guest-serve|guest-stop <run>_<vm>_<disk>
-//!                               the read-only guest file system unit (root)
+//! Administrator dashboard, backup job dispatcher and restricted receivers.
 
 #[path = "../../shared/workstation_progress.rs"]
 mod workstation_progress;
@@ -18,6 +10,8 @@ mod approvals;
 mod b2meta;
 mod browse;
 mod cleanroom;
+#[path = "../../shared/cli.rs"]
+mod cli;
 #[path = "../../shared/cloud.rs"]
 mod cloud;
 mod destinations;
@@ -65,10 +59,50 @@ mod workstation_ops;
 
 use std::process::ExitCode;
 
+const USAGE: &str = "\
+Console and inventory
+airgap-console serve
+airgap-console overview                    Print the dashboard data as JSON
+airgap-console inventory [--test-alert] [--alert-state PATH]
+airgap-console inventory-probe CONNECTION
+airgap-console b2-metrics
+airgap-console cleanroom list
+airgap-console cleanroom show PLAN
+
+Jobs and recovery points
+airgap-console run-job JOB
+airgap-console retry-job JOB
+airgap-console retry-jobs
+airgap-console archive-job ID
+airgap-console import-forest ID
+airgap-console register-export CONNECTION OBJECT CAPTURED_AT FILE
+
+Portable configuration
+airgap-console portable keygen KEY
+airgap-console portable export ARCHIVE KEY [SOURCE_ROOT]
+airgap-console portable preview ARCHIVE KEY
+airgap-console portable prepare ARCHIVE KEY NEW_DIRECTORY
+
+Service units and restricted receivers
+airgap-console act REQUEST_ID
+airgap-console guest-serve INSTANCE
+airgap-console guest-stop INSTANCE
+airgap-console backup-progress observe UNIT...
+airgap-console backup-progress observe-rollup UNIT...
+airgap-console backup-progress receive FILE
+airgap-console workstation-request
+airgap-console workstation-full-run INSTANCE /absolute/ENGINE [WRITER OPTIONS]
+airgap-console native-request proxmox SPOOL [STORAGE [BRIDGE]] [--coordinated-storage]
+airgap-console native-request docker SPOOL IMAGE_DIGEST
+airgap-console native-thaw NODE VMID UID PID NAME    Local watchdog only";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(status) = cli::information(&args[1..], USAGE) {
+        return status;
+    }
     match args.get(1).map(String::as_str) {
-        Some("serve") => serve::main(),
+        Some("serve") if args.len() == 2 => serve::main(),
         Some("register-export") => sources::register_export(&args[2..]),
         Some("archive-job") if args.len() == 3 => destinations::run(&args[2]),
         Some("run-job") if args.len() == 3 => jobs::run(&args[2]),
@@ -89,11 +123,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("b2-metrics") => b2meta::main(),
+        Some("b2-metrics") if args.len() == 2 => b2meta::main(),
         Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
         Some("backup-progress") => progress::command(&args[2..]),
         Some("portable") => portable::command(&args[2..]),
-        Some("overview") => serve::print_overview(),
+        Some("overview") if args.len() == 2 => serve::print_overview(),
         Some("cleanroom") => match cleanroom::command(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -101,13 +135,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("act") => act::main(args.get(2)),
-        Some("guest-serve") => engine_act::guest_serve(args.get(2)),
-        Some("guest-stop") => engine_act::guest_stop(args.get(2)),
+        Some("act") if args.len() == 3 => act::main(args.get(2)),
+        Some("guest-serve") if args.len() == 3 => engine_act::guest_serve(args.get(2)),
+        Some("guest-stop") if args.len() == 3 => engine_act::guest_stop(args.get(2)),
         _ => {
-            eprintln!(
-                "usage: airgap-console serve | run-job JOB | retry-jobs | retry-job JOB | archive-job ID | import-forest ID | workstation-request | inventory-probe CONNECTION | b2-metrics | inventory [--test-alert] [--alert-state <path>] | act <request id> | overview | cleanroom list|show | backup-progress observe|observe-rollup|receive | portable keygen|export|preview|prepare | guest-serve <instance> | guest-stop <instance>"
-            );
+            eprintln!("Run airgap-console --help for command syntax");
             ExitCode::from(2)
         }
     }

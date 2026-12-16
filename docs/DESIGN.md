@@ -12,8 +12,12 @@ The Rust `airgap-console` binary embeds the browser assets. The interface uses n
 | `airgap-console inventory` | root | Refresh the 15-minute inventory, collect report observations and due scheduled reports, and deliver alert changes. |
 | `airgap-console b2-metrics` | root | Collect the hourly B2 settings, version listings and usage in `b2-metrics.json` on its own timer. |
 | `airgap-console act <id>` | root | Revalidate one request, apply the applicable approval policy, and record the result and log. |
+| `airgap-console run-job JOB`, `retry-job JOB`, `retry-jobs` | root | Run a configured job, retry the missing members of one job, or check for due retries across jobs. |
+| `airgap-console archive-job ID` | root | Copy eligible recovery points on the archive schedule. |
+| `airgap-console workstation-request` | Restricted workstation receiver | Check and dispatch the requested workstation operation. |
+| `airgap-console workstation-full-run` | root on the workstation | Start the [independent writer](WORKSTATION-INDEPENDENT-BACKUP.md) against the reviewed baseline. |
 | `airgap-console guest-serve <instance>` | root | Keep a read-only view of one engine snapshot disk available to the file browser in its own unit. |
-| `airgap-engine updates` | root | Apply the locally enrolled maintenance policy in `airgap-updates.service` and publish the last result. |
+| `airgap-engine updates run` | root | Apply the locally enrolled maintenance policy in `airgap-updates.service` and publish the last result. |
 
 Under `/var/lib/airgap-console/`, the web user writes `requests/<id>.json`. The worker writes `results/<id>.json` and `results/<id>.log` in a root-owned directory. A polkit rule lets the web user start `airgap-act@<id>.service` for a valid request ID and `airgap-inventory.service`. The worker validates the requested action and its target again before starting provider work or a job. Run `airgap-console overview` to inspect the read side from the shell.
 

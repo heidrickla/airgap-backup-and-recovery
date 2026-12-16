@@ -40,6 +40,23 @@ make -f packaging/debian.mk check
 
 The installer and SHA-256 file are in `target/debian/` or `$CARGO_TARGET_DIR/debian/` if you set a target directory. The check extracts the package, checks all three programs, compares the units and offline manual with the source, and runs the engine and console on temporary data.
 
+## Check the installed commands
+
+Check the package revision first with `dpkg-query -W airgap-backup-and-recovery` on Debian or `pacman -Q airgap-backup-and-recovery` on Arch. On older builds, appending `--help` can run the command.
+
+Use the examples below with package `0.2.0-15` or later. The absolute paths select the packaged programs even if you have other copies on your search path. If you just installed from this checkout with Cargo, replace `/usr/bin/` with the exact installation directory, normally `"$HOME/.cargo/bin/"`.
+
+Each program accepts `--help`, `COMMAND --help` and `--version` without loading site settings or starting a job. Use the first command word for a group such as `portable`. The programs print the application version without the package revision.
+
+```sh
+/usr/bin/airgap-console --help
+/usr/bin/airgap-console portable --help
+/usr/bin/airgap-engine tree-backup --help
+/usr/bin/airgap-directory --version
+```
+
+Review custom service arguments before upgrading. The engine rejects unrecognized or repeated options and missing option values. Only `reconcile` supports a dry run. For a workstation restore, put `--` after the run ID before any file names that begin with `--`. The console supplies this separator automatically.
+
 ## Requirements
 
 | Component | What to provide |

@@ -1,3 +1,5 @@
+#[path = "../../../shared/cli.rs"]
+mod cli;
 mod model;
 mod operations;
 mod replication;
@@ -19,8 +21,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const USAGE: &str = "\
+airgap-directory preview PLAN SIGNATURE PUBLIC_KEY
+airgap-directory stage PLAN SIGNATURE PUBLIC_KEY TARGET ARTIFACT
+airgap-directory verify-scope PLAN SIGNATURE PUBLIC_KEY REVIEW REVIEW_SIGNATURE";
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(windows)]
+    let usage = &format!(
+        "{USAGE}\n\
+        airgap-directory windows readiness PLAN SIGNATURE TARGET CONFIRM_TARGET [REVIEW REVIEW_SIGNATURE]\n\
+        airgap-directory windows source PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT\n\
+        airgap-directory windows <promote|bare-metal|verify> PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]"
+    );
+    #[cfg(not(windows))]
+    let usage = USAGE;
+    if let Some(status) = cli::information(&args, usage) {
+        return status;
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -32,24 +51,6 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<()> {
     match args {
-        [flag] if flag == "--version" => {
-            println!("airgap-directory {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        [flag] if flag == "--help" => {
-            println!(
-                "airgap-directory preview PLAN SIGNATURE PUBLIC_KEY\n\
-                      airgap-directory stage PLAN SIGNATURE PUBLIC_KEY TARGET ARTIFACT\n\
-                      airgap-directory verify-scope PLAN SIGNATURE PUBLIC_KEY REVIEW REVIEW_SIGNATURE"
-            );
-            #[cfg(windows)]
-            println!(
-                "airgap-directory windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]\n\
-                 Steps: promote, bare-metal, verify, source (read-only on the selected source controller)\n\
-                 airgap-directory windows readiness PLAN SIGNATURE TARGET CONFIRM_TARGET [REVIEW REVIEW_SIGNATURE] (read-only on the destination)"
-            );
-            Ok(())
-        }
         [command, plan, sig, public] if command == "preview" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
             print(

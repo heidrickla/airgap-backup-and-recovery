@@ -64,4 +64,4 @@ paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "tools/airg
 [[gate]]
 name = "directory"
 command = ["bash", "tools/gate.sh", "directory"]
-paths = ["tools/airgap-directory/**", "tools/gate.sh", "gates.toml"]
+paths = ["tools/airgap-directory/**", "shared/cli.rs", "tools/gate.sh", "gates.toml"]

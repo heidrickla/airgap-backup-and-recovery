@@ -70,9 +70,9 @@ fn finalize(local: Res<bool>, copy: impl FnOnce() -> Res<Value>) -> Res<bool> {
     Ok(completed)
 }
 
-pub fn run(args: &[String], dispatch: impl FnOnce(&[String]) -> Res<bool>) -> Res<bool> {
-    if !args.first().is_some_and(|cmd| requires_primary(cmd)) {
-        return dispatch(args);
+pub fn run(cmd: &str, dispatch: impl FnOnce() -> Res<bool>) -> Res<bool> {
+    if !requires_primary(cmd) {
+        return dispatch();
     }
     let _guard = match File::open(cloud::DIR) {
         Ok(dir) => {
@@ -84,9 +84,9 @@ pub fn run(args: &[String], dispatch: impl FnOnce(&[String]) -> Res<bool>) -> Re
     };
     let registry = Registry::load()?;
     let Some(id) = &registry.primary else {
-        return dispatch(args);
+        return dispatch();
     };
-    let result = finalize(dispatch(args), || {
+    let result = finalize(dispatch(), || {
         execute("copy", &registry.profiles[id], None, None)
     });
     let receipt = json!({"profile":id,"time":util::unix_now(),"job_request":job_request(),"committed":result.is_ok(),"ok":result.as_ref().is_ok_and(|v|*v),

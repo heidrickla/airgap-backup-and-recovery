@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 14
+revision := 15
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -119,14 +119,19 @@ check: deb
 	done
 	for exe in engine console directory; do
 		cmp "$(bin)/airgap-$$exe" "$$dir/usr/bin/airgap-$$exe"
+		"$$dir/usr/bin/airgap-$$exe" --version | grep -Fx "airgap-$$exe $(version)"
 	done
-	"$$dir/usr/bin/airgap-directory" --version | grep -Fx "airgap-directory $(version)"
+	"$$dir/usr/bin/airgap-directory" preview --help | grep -F 'airgap-directory preview PLAN'
+	"$$dir/usr/bin/airgap-console" portable --help | grep -F 'airgap-console portable preview'
+	export AIRGAP_STATE_DIR="$$dir" AIRGAP_WORKERS_CONF="$$dir/workers.json" RAYON_NUM_THREADS=2
+	"$$dir/usr/bin/airgap-engine" bench-hash --help | grep -F 'airgap-engine bench-hash'
+	test ! -e "$$dir/workers.json"
 	# Both workstation probes require successful help on stdout from the installed engine.
 	"$$dir/usr/bin/airgap-engine" --help > "$$dir/commands"
 	grep -qF 'airgap-engine tree-backup [--full-after LAST_RUN]' "$$dir/commands"
 	grep -qF 'airgap-engine tree-rollup <run> <days>' "$$dir/commands"
 	grep -qF 'airgap-engine tree-audit <run>' "$$dir/commands"
-	AIRGAP_STATE_DIR="$$dir" AIRGAP_WORKERS_CONF="$$dir/workers.json" RAYON_NUM_THREADS=2 "$$dir/usr/bin/airgap-engine" bench-hash
+	"$$dir/usr/bin/airgap-engine" bench-hash
 	now=$$(date +%s)
 	printf '{"observed_at":%s,"job":{"phase":"running","started":%s,"read_bytes":333}}\n' "$$now" "$$now" | "$$dir/usr/bin/airgap-console" backup-progress receive "$$dir/readback.json"
 	jq -e '.job.read_bytes == 333' "$$dir/readback.json"

@@ -735,7 +735,13 @@ fn restore_command(
     command
         .arg(format!("--unit={RESTORE_UNIT_PREFIX}{id}.service"))
         .arg(format!("--property=ReadWritePaths={}", stage.display()))
-        .args(["--", crate::paths::adapter_engine(), "tree-restore", run]);
+        .args([
+            "--",
+            crate::paths::adapter_engine(),
+            "tree-restore",
+            run,
+            "--",
+        ]);
     for (index, path) in paths.iter().enumerate() {
         let destination = stage.join(format!("selection-{}", index + 1));
         command.arg(path).arg(destination);
@@ -1002,10 +1008,7 @@ mod tests {
     #[test]
     fn restore_job_uses_literal_arguments_and_fixed_destinations() {
         let stage = Path::new(RESTORE_ROOT).join(ID);
-        let selections = [
-            "projects/file with ${dollars}.txt".into(),
-            "whole-root".into(),
-        ];
+        let selections = ["projects/file with ${dollars}.txt".into(), "--help".into()];
         let command = restore_command(ID, RUN, &selections, &stage).unwrap();
         let args: Vec<_> = command
             .get_args()
@@ -1020,6 +1023,7 @@ mod tests {
                 crate::paths::adapter_engine(),
                 "tree-restore",
                 RUN,
+                "--",
                 &selections[0],
                 stage.join("selection-1").to_str().unwrap(),
                 &selections[1],

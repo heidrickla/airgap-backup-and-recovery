@@ -3,6 +3,11 @@ Airgap Backup & Recovery
 The package installs airgap-engine, airgap-console and airgap-directory in /usr/bin.
 It does not enable timers, modify /etc, initialize storage or restart a service.
 
+Run /usr/bin/airgap-console --help to list commands in this package.
+Check the package revision with dpkg-query -W airgap-backup-and-recovery.
+Review options in local overrides before upgrading. The engine rejects
+unsupported or repeated options. See SETUP.md for examples.
+
 For a new server, read SETUP.md and review /usr/share/airgap/site.example.json.
 Use the polkit rule there only after preparing the dedicated airgap account.
 Server units are in /usr/lib/systemd/system. Workstation templates are in

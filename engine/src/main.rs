@@ -9,6 +9,8 @@ mod azure;
 mod backup;
 mod bootcheck;
 mod changed;
+#[path = "../../shared/cli.rs"]
+mod cli;
 #[path = "../../shared/cloud.rs"]
 mod cloud;
 mod cloud_b2;
@@ -79,7 +81,13 @@ airgap-engine tree-scrub                    read and check every pack of the lat
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
 airgap-engine primary <add|pause|resume|consolidate> <target-id> <capacity-revision> <reserve-GiB>
 airgap-engine repository-setup keygen KEY | inspect WORKSPACE KEY | prepare WORKSPACE KEY REVIEW | verify WORKSPACE KEY
-airgap-engine archive <test|audit|copy|list|recent|status|rehydrate|stage> <profile-id> [set-id [new-directory]]
+airgap-engine repository-setup inspect-target ID | prepare-target ID REVIEW    console-managed target
+airgap-engine archive <test|list|recent> <profile-id>
+airgap-engine archive audit <profile-id>               B2 only
+airgap-engine archive copy <profile-id> [set-id]      optional set ID on B2 only
+airgap-engine archive status <profile-id> <set-id>
+airgap-engine archive rehydrate <profile-id> <set-id> Azure only
+airgap-engine archive stage <profile-id> <set-id> <new-directory>
 airgap-engine recovery list <stage-id> <offset>
 airgap-engine recovery files <stage-id> <snapshot> <offset>
 airgap-engine recovery verify <stage-id> <snapshot>
@@ -88,13 +96,14 @@ airgap-engine oci targets | oci status TARGET NAME
 airgap-engine oci restore SNAPSHOT TARGET NAME REVISION --confirm 'RESTORE NAME TO TARGET'
 airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
 airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
-  airgap-engine native-backup <descriptor> <bundle>
-  airgap-engine native-read <snapshot> [<new-file>]
+airgap-engine native-backup <descriptor> <bundle>
+airgap-engine native-read <snapshot> [<new-file>]
 airgap-engine cephfs-backup <name> <snapshot-subtree>
 airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
-airgap-engine openstack-volume <backup|restore|status> <registration> [point]
-airgap-engine list [<vm>]                 snapshots in the store; also rewrites backups.json
+airgap-engine openstack-volume backup <registration>
+airgap-engine openstack-volume <restore|status> <registration> <point>
+airgap-engine list [<vm> ...]             snapshots in the store, also rewrites backups.json
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
 airgap-engine gc                          apply retention and collect garbage
 airgap-engine rollup <snapshot> <30|90|365>   extend a stored VMware point's retention from its UTC capture
@@ -103,6 +112,8 @@ airgap-engine restore <snapshot> <file> <dest>
 airgap-engine mount <vm> <run|latest>     mount a snapshot read-only under /run/airgap-engine/mnt
 airgap-engine unmount <vm> <run|latest>
 airgap-engine mounts                      what is mounted now
+airgap-engine mount-serve <name>          internal mount service
+airgap-engine mount-stop <name> [--post]  internal mount shutdown
 airgap-engine ls <vm> <run|latest> <guest-dir> [--disk diskN] [--keep]
 airgap-engine cp <vm> <run|latest> <guest-file> [<dest-dir>] [--disk diskN] [--keep]
 airgap-engine ls-image <image> <guest-dir> [--keep]
@@ -136,19 +147,32 @@ airgap-engine reconcile [--dry-run] [--no-wait] [--sweep]
 airgap-engine cbt-enable <vm>             turn CBT on for one VM (under the engine lock), then refresh vcenter.json
 airgap-engine restore-guard-check <vm>   read-only: whether the restore write guard would refuse each disk of a VM
 airgap-engine proxy-serve                 the proxy's side, on stdin and stdout (forced command)
-airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 8]
+airgap-engine offsite [--prefix airgap-store/] [--creds B2_VMIMAGES] [--test-subset] [--state-dir DIR] [--jobs 1-32]
                                           copy new packs and manifests to B2 (S3 API), verify each,
                                           lock them when the bucket has Object Lock; never deletes
 airgap-engine tree-backup [--full-after LAST_RUN] [--jobs 1-12] [--upload-jobs auto|1-4] [--backend cpu|gpu] [--adapter NAME]
                                          back up configured ZFS trees to the workstation B2 prefix
 airgap-engine tree-audit <run>           read-only pack identity, retention and shared reference checks
 airgap-engine tree-rollup <run> <days>   verify a stored point and keep it for 30, 90 or 365 days from capture
-airgap-engine tree-restore <run> <path> <new-dir> [<path> <new-dir> ...]
+airgap-engine tree-restore <run> [--] <path> <new-dir> [<path> <new-dir> ...]
                                          restore paths using one verified recovery point
 <snapshot> is <run>_<vm>, e.g. 20261116-070000_CertStore.";
 
+// Only tree-restore accepts arbitrary file names after a literal separator.
+fn option_args(raw: &[OsString]) -> &[OsString] {
+    if raw.first().is_some_and(|cmd| cmd == "tree-restore")
+        && let Some(i) = raw.iter().position(|arg| arg == "--")
+    {
+        return &raw[..i];
+    }
+    raw
+}
+
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(status) = cli::information(option_args(&raw), USAGE) {
+        return status;
+    }
     let result = if raw.first().is_some_and(|s| s == OsStr::new("tree-restore")) {
         parse_tree_restore(&raw[1..])
             .and_then(|(run, selections)| workstation::restore(&run, &selections).map(|_| true))
@@ -161,7 +185,7 @@ fn main() -> ExitCode {
             .collect::<Res<Vec<_>>>()
             .and_then(|args| match args.as_slice() {
                 [cmd, rest @ ..] if cmd == "updates" => updates::command(rest),
-                _ => destinations::run(&args, dispatch),
+                _ => dispatch(&args),
             })
     };
     match result {
@@ -175,9 +199,17 @@ fn main() -> ExitCode {
 }
 
 fn parse_tree_restore(raw: &[OsString]) -> Res<(String, Vec<(OsString, PathBuf)>)> {
-    let mut parts: Vec<_> = raw.iter().collect();
-    if let Some(index) = parts.iter().position(|s| **s == OsStr::new("--")) {
-        parts.remove(index);
+    let mut parts = Vec::with_capacity(raw.len());
+    let mut literal = false;
+    for arg in raw {
+        if !literal && arg == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && arg.as_encoded_bytes().starts_with(b"--") {
+            return Err("tree-restore takes no options. Put -- before literal file names.".into());
+        }
+        parts.push(arg);
     }
     if parts.len() < 3 || parts.len() % 2 == 0 {
         return Err("tree-restore needs a run and one or more source/destination pairs".into());
@@ -213,6 +245,27 @@ fn parse_tree_restore(raw: &[OsString]) -> Res<(String, Vec<(OsString, PathBuf)>
 
 #[cfg(test)]
 #[test]
+fn literal_help_file_does_not_change_a_restore_request() {
+    let raw = ["tree-restore", "run", "--", "--help", "new-dir"].map(OsString::from);
+    assert!(cli::information(option_args(&raw), USAGE).is_none());
+    assert_eq!(parse_tree_restore(&raw[1..]).unwrap().1[0].0, "--help");
+}
+
+#[cfg(test)]
+#[test]
+fn restore_requires_a_separator_for_option_like_paths() {
+    for parts in [
+        ["run", "--dry-run", "new-dir"],
+        ["run", "path", "--bad-option"],
+    ] {
+        assert!(parse_tree_restore(&parts.map(OsString::from)).is_err());
+    }
+    let parts = ["run", "--", "--dry-run", "new-dir"].map(OsString::from);
+    assert_eq!(parse_tree_restore(&parts).unwrap().1[0].0, "--dry-run");
+}
+
+#[cfg(test)]
+#[test]
 fn native_restore_paths_accept_a_bare_relative_destination_and_raw_source() {
     use std::os::unix::ffi::OsStringExt;
     let selected = OsString::from_vec(b"files/non-utf8-\xff".to_vec());
@@ -233,14 +286,58 @@ fn native_restore_paths_accept_a_bare_relative_destination_and_raw_source() {
         Some(std::env::current_dir().unwrap().as_path())
     );
 }
-/// Splits `--flag value` options and `--switch`es from positional arguments.
+
+/// Split options with values and switches from positional arguments.
 struct Args<'a> {
     pos: Vec<&'a str>,
     opts: Vec<(&'a str, &'a str)>,
     switches: Vec<&'a str>,
 }
 
-fn split<'a>(args: &'a [String], with_value: &[&str]) -> Args<'a> {
+fn options(command: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match command {
+        "backup" => (&["--vms", "--transport", "--read"], &["--verify-full"]),
+        "tree-backup" => (
+            &[
+                "--full-after",
+                "--jobs",
+                "--upload-jobs",
+                "--backend",
+                "--adapter",
+            ],
+            &[],
+        ),
+        "offsite" => (
+            &["--prefix", "--creds", "--state-dir", "--jobs"],
+            &["--test-subset"],
+        ),
+        "mount-stop" => (&[], &["--post"]),
+        "ls" | "cp" => (&["--disk"], &["--keep"]),
+        "ls-image" | "cp-image" => (&[], &["--keep"]),
+        "bootcheck" => (&["--vms"], &[]),
+        "instant" => (&["--host"], &[]),
+        "readiness" => (&["--vms"], &["--no-save"]),
+        "ready-fix" => (&["--confirm"], &[]),
+        "hash-worker" => (
+            &[
+                "--gate",
+                "--gate-command",
+                "--gate-host",
+                "--gpumonitor",
+                "--card",
+                "--voice",
+                "--backend",
+                "--adapter",
+            ],
+            &["--corrupt-one"],
+        ),
+        "reconcile" => (&[], &["--dry-run", "--no-wait", "--sweep"]),
+        _ => (&[], &[]),
+    }
+}
+
+fn split<'a>(cmd: &str, args: &'a [String]) -> Res<Args<'a>> {
+    let (with_value, switches) = options(cmd);
     let mut a = Args {
         pos: vec![],
         opts: vec![],
@@ -248,17 +345,28 @@ fn split<'a>(args: &'a [String], with_value: &[&str]) -> Args<'a> {
     };
     let mut it = args.iter();
     while let Some(x) = it.next() {
+        if a.has(x) || a.opt(x).is_some() {
+            return Err(format!("{cmd}: repeated option {x}"));
+        }
         if with_value.contains(&x.as_str()) {
-            if let Some(v) = it.next() {
-                a.opts.push((x, v));
-            }
-        } else if x.starts_with("--") && x != "--all" {
+            let v = it
+                .next()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| format!("{cmd}: {x} needs a value"))?;
+            a.opts.push((x, v));
+        } else if switches.contains(&x.as_str()) {
             a.switches.push(x);
+        } else if x.starts_with("--") {
+            return Err(if x == "--full-after" {
+                "--full-after is only valid with tree-backup".into()
+            } else {
+                format!("{cmd}: unsupported option {x}")
+            });
         } else {
             a.pos.push(x);
         }
     }
-    a
+    Ok(a)
 }
 
 impl Args<'_> {
@@ -282,40 +390,10 @@ fn vm_list(a: &Args) -> Result<Vec<String>, String> {
     }
 }
 
-/// Every `--flag` that takes a value; `a.opt` reads only these, and a flag missing here is
-/// taken as a switch and its value as a positional argument.
-const VALUE_FLAGS: &[&str] = &[
-    "--vms",
-    "--disk",
-    "--transport",
-    "--gate",
-    "--gate-command",
-    "--gate-host",
-    "--read",
-    "--prefix",
-    "--creds",
-    "--state-dir",
-    "--gpumonitor",
-    "--card",
-    "--voice",
-    "--backend",
-    "--adapter",
-    "--host",
-    "--confirm",
-    "--jobs",
-    "--upload-jobs",
-    "--full-after",
-];
-
 fn dispatch(args: &[String]) -> Res<bool> {
-    let Some(cmd) = args.first() else {
-        println!("{USAGE}");
-        return Ok(false);
-    };
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}");
-        return Ok(true);
-    }
+    let cmd = args
+        .first()
+        .ok_or("Run airgap-engine --help for command syntax")?;
     if cmd == "tree-rollup" {
         let [_, run, days] = args else {
             return Err("tree-rollup requires an exact run ID and 30, 90 or 365 days".into());
@@ -337,27 +415,17 @@ fn dispatch(args: &[String]) -> Res<bool> {
         println!("{}", backup::promote_rollup(snapshot, days)?);
         return Ok(true);
     }
-    let a = split(&args[1..], VALUE_FLAGS);
-    if cmd == "tree-backup" {
-        if !a.pos.is_empty()
-            || !a.switches.is_empty()
-            || args.len() != 1 + 2 * a.opts.len()
-            || a.opts.iter().enumerate().any(|(i, (k, v))| {
-                !matches!(
-                    *k,
-                    "--jobs" | "--upload-jobs" | "--backend" | "--adapter" | "--full-after"
-                ) || v.starts_with("--")
-                    || a.opts[..i].iter().any(|(prev, _)| prev == k)
-            })
-        {
-            return Err("tree-backup expects each supported option once with its value".into());
-        }
-    } else if args.iter().any(|arg| arg == "--full-after") {
-        return Err("--full-after is only valid with tree-backup".into());
+    let parsed = split(cmd, &args[1..])?;
+    if cmd == "tree-backup" && !parsed.pos.is_empty() {
+        return Err("tree-backup accepts only writer options".into());
     }
+    destinations::run(cmd, || execute(cmd, &parsed))
+}
+
+fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
-    match (cmd.as_str(), a.pos.as_slice()) {
+    match (cmd, a.pos.as_slice()) {
         ("archive", [op, id, rest @ ..]) if rest.len() <= 2 => {
             let result =
                 destinations::command(op, id, rest.first().copied(), rest.get(1).map(Path::new))?;
@@ -369,9 +437,6 @@ fn dispatch(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         ("primary", args) => {
-            if !a.opts.is_empty() || !a.switches.is_empty() {
-                return Err("primary takes no options".into());
-            }
             println!("{}", primary::run(args)?);
             Ok(true)
         }
@@ -445,7 +510,7 @@ fn dispatch(args: &[String]) -> Res<bool> {
                 t => return Err(format!("unknown transport {t}")),
             };
             backup::run(
-                &vm_list(&a)?,
+                &vm_list(a)?,
                 &backup::Options {
                     transport,
                     verify_full: a.has("--verify-full"),
@@ -586,14 +651,14 @@ fn dispatch(args: &[String]) -> Res<bool> {
             keep,
         )
         .map(|_| true),
-        ("bootcheck", []) => bootcheck::run(&vm_list(&a)?),
-        ("bootcheck-point", [snapshot]) if args.len() == 2 => bootcheck::run_point(snapshot),
+        ("bootcheck", []) => bootcheck::run(&vm_list(a)?),
+        ("bootcheck-point", [snapshot]) => bootcheck::run_point(snapshot),
         ("instant", [vm, run]) => instant::start(vm, run, a.opt("--host")).map(|_| true),
         ("instant-teardown", [vm]) => instant::teardown(vm).map(|_| true),
         ("instant-finish", [vm]) => instant::finish(vm).map(|_| true),
         ("restore-vm", [snapshot]) => bootcheck::restore_vm(snapshot),
         ("restore-kvm", [snapshot, dest]) => kvm::restore_kvm(snapshot, dest),
-        ("readiness", []) => readiness::run(&vm_list(&a)?, !a.has("--no-save")),
+        ("readiness", []) => readiness::run(&vm_list(a)?, !a.has("--no-save")),
         ("ready-fix", [vm]) => readyfix::live(vm, a.opt("--confirm")),
         ("ready-mark", [vm, mark]) => readyfix::mark(vm, mark),
         ("cleanup", []) => bootcheck::cleanup().map(|_| true),
@@ -879,19 +944,49 @@ mod tests {
     }
 
     #[test]
-    fn every_flag_read_as_an_option_takes_a_value() {
-        let src = include_str!("main.rs");
-        let mut read = Vec::new();
-        for (i, _) in src.match_indices(".opt(\"--") {
-            let rest = &src[i + 6..];
-            read.push(&rest[..rest.find('"').unwrap()]);
+    fn documented_options_are_valid_for_their_own_command() {
+        let mut cmd = "";
+        let mut checked = 0;
+        for line in USAGE.lines() {
+            if let Some(rest) = line.strip_prefix("airgap-engine ") {
+                cmd = rest.split_whitespace().next().unwrap();
+            }
+            if cmd == "oci" || cmd == "tree-restore" {
+                continue; // Dedicated argument parsers.
+            }
+            let (values, switches) = options(cmd);
+            for token in line.split_whitespace().map(|t| t.trim_matches(['[', ']'])) {
+                if token.starts_with("--") {
+                    assert!(
+                        values.contains(&token) || switches.contains(&token),
+                        "{cmd} {token}"
+                    );
+                    checked += 1;
+                }
+            }
         }
-        assert!(read.contains(&"--jobs"), "the scan found {read:?}");
-        for f in read {
-            assert!(
-                VALUE_FLAGS.contains(&f),
-                "{f} is read by a.opt but not in VALUE_FLAGS"
-            );
+        assert!(checked > 30);
+    }
+
+    #[test]
+    fn ignored_options_are_rejected_before_the_command_can_start() {
+        for command in [
+            "gc --dry-run",
+            "gc --jobs 1",
+            "init --keep",
+            "backup --vm app-a",
+            "backup --vms",
+            "backup --vms --verify-full",
+            "backup --transport vadp --transport clone",
+            "backup --read http --keep",
+            "reconcile --dry-run --dry-run",
+            "offsite --jobs",
+            "offsite --verify-full",
+            "cleanup --dry-run",
+            "tree-scrub --jobs 1",
+        ] {
+            let words: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+            assert!(split(&words[0], &words[1..]).is_err(), "{command}");
         }
     }
 
@@ -935,7 +1030,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let a = split(&v, &["--disk"]);
+        let a = split("ls", &v).unwrap();
         assert_eq!(a.pos, ["app-a", "latest", "/etc"]);
         assert_eq!(a.opt("--disk"), Some("disk1"));
         assert!(a.has("--keep"));
@@ -943,10 +1038,13 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(vm_list(&split(&w, &["--vms"])).unwrap(), ["app-b", "app-c"]);
+        assert_eq!(
+            vm_list(&split("backup", &w).unwrap()).unwrap(),
+            ["app-b", "app-c"]
+        );
         let site = r#"{"vms": ["app-a", "app-b", "app-c"]}"#;
         let all = crate::site::tests::with_site("vm-list", Some(site), || {
-            vm_list(&split(&[], &["--vms"]))
+            vm_list(&split("backup", &[]).unwrap())
         });
         assert_eq!(all.unwrap().len(), 3);
     }

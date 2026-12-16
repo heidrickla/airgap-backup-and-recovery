@@ -35,6 +35,12 @@ cmp "$recipe/../../docs/ARCH.md" "$root/usr/share/doc/$name/ARCH.md"
 diff -r --exclude=README.Debian --exclude=copyright "$work/debian/usr/share/doc/$name" "$root/usr/share/doc/$name"
 test ! -e "$root/etc"
 "$root/usr/bin/airgap-engine" --help > "$work/engine-help"
+"$root/usr/bin/airgap-console" --help > "$work/console-help"
+grep -Fq 'airgap-console workstation-full-run' "$work/console-help"
+version=$("${pac[@]}" -Q "$name" | cut -d' ' -f2)
+for tool in engine console directory; do
+    "$root/usr/bin/airgap-$tool" --version | grep -Fx "airgap-$tool ${version%-*}"
+done
 "$root/usr/bin/airgap-directory" --help | grep -qF 'airgap-directory verify-scope'
 test -f "$root/usr/share/airgap/windows-recovery.ps1"
 grep -Fq 'airgap-engine tree-backup' "$work/engine-help"
