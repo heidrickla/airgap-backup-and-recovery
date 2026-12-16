@@ -169,11 +169,20 @@ async fn curl(ca: &str, args: &[&str], stdin: &str) -> Result<String, String> {
     }
 }
 
+// Normalize only the path join. The discovery response and ID token must
+// still match the configured issuer exactly, including any trailing slash.
+fn discovery_url(issuer: &str) -> String {
+    format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    )
+}
+
 async fn endpoints(state: &Shared) -> Result<Endpoints, String> {
     if let Some(e) = state.discovery.lock().map_err(|e| e.to_string())?.clone() {
         return Ok(e);
     }
-    let url = format!("{}.well-known/openid-configuration", state.cfg.issuer);
+    let url = discovery_url(&state.cfg.issuer);
     let text = curl(&state.cfg.ca_bundle, &[&url], "").await?;
     let e: Endpoints = serde_json::from_str(&text).map_err(|e| format!("discovery: {e}"))?;
     if e.issuer != state.cfg.issuer {
@@ -569,6 +578,18 @@ mod tests {
     const ISS: &str = "https://sso.test/application/o/airgap-console/";
     const CLIENT: &str = "airgap-test-client";
     const VERIFIER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn discovery_joins_the_path_with_one_slash() {
+        for base in [
+            "https://sso.test",
+            "https://sso.test/application/o/airgap-console",
+        ] {
+            let expected = format!("{base}/.well-known/openid-configuration");
+            assert_eq!(discovery_url(base), expected);
+            assert_eq!(discovery_url(&format!("{base}/")), expected);
+        }
+    }
 
     fn sign_with(header: serde_json::Value, claims: serde_json::Value) -> String {
         let kp = ring::signature::RsaKeyPair::from_der(TEST_KEY).unwrap();
