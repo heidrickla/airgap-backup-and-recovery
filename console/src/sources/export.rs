@@ -232,12 +232,9 @@ impl Config {
                 || !names.insert(&a.id)
                 || !identities.insert(&a.identity)
                 || a.mount.as_ref().is_some_and(|m| {
-                    !matches!(self.provider.as_str(), "nfs" | "smb")
-                        || a.format != "posix-tar"
+                    a.format != "posix-tar"
                         || !location(&m.directory)
-                        || !bounded(&m.remote, 512)
-                        || m.remote.contains(['@', '\\'])
-                        || m.remote.chars().any(char::is_whitespace)
+                        || !m.valid_remote(&self.provider)
                         || self.spool.as_ref().is_some_and(|s| {
                             s.starts_with(&m.directory) || m.directory.starts_with(s)
                         })

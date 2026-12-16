@@ -1,7 +1,9 @@
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
+    ffi::OsStr,
     os::fd::AsRawFd,
+    os::unix::ffi::OsStrExt,
     process::{ExitCode, Stdio},
 };
 
@@ -140,28 +142,94 @@ pub(crate) fn command(args: &[String]) -> ExitCode {
     }
 }
 
-impl Mount {
-    // Match the open directory descriptor's mount id, not merely a directory
-    // that might have been left behind by a failed automount.
-    fn matches(&self, provider: &str, id: &str, mounts: &str) -> bool {
-        mounts.lines().any(|line| {
-            let Some((attrs, filesystem)) = line.split_once(" - ") else {
-                return false;
-            };
-            let mut a = attrs.split_whitespace();
-            let mut b = filesystem.split_whitespace();
-            a.next() == Some(id)
-                && a.nth(3) == self.directory.to_str()
-                && a.next()
-                    .is_some_and(|opts| opts.split(',').any(|f| f == "ro"))
-                && matches!(
-                    (provider, b.next()),
-                    ("nfs", Some("nfs4" | "nfs")) | ("smb", Some("cifs" | "smb3"))
-                )
-                && b.next() == Some(self.remote.as_str())
-        })
+// Mountinfo quotes these bytes in paths and sources. Decode once so a literal
+// backslash followed by digits stays literal.
+fn mount_field(field: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(field.len());
+    let mut field = field;
+    while let Some((&first, rest)) = field.split_first() {
+        if first != b'\\' {
+            decoded.push(first);
+            field = rest;
+            continue;
+        }
+        let (quoted, rest) = rest.split_at_checked(3)?;
+        decoded.push(match quoted {
+            b"040" => b' ',
+            b"011" => b'\t',
+            b"012" => b'\n',
+            b"134" => b'\\',
+            _ => return None,
+        });
+        field = rest;
     }
-    fn open(&self, provider: &str) -> Res<File> {
+    Some(decoded)
+}
+
+impl Mount {
+    pub(super) fn valid_remote(&self, provider: &str) -> bool {
+        let address = match provider {
+            "nfs" => self
+                .remote
+                .split_once(":/")
+                .filter(|(_, path)| !path.starts_with('/'))
+                .map(|(host, _)| host),
+            "smb" => self
+                .remote
+                .strip_prefix("//")
+                .and_then(|s| s.split_once('/'))
+                .filter(|(_, path)| !path.is_empty() && !path.starts_with('/'))
+                .map(|(host, _)| host),
+            _ => None,
+        };
+        bounded(&self.remote, 512)
+            && address.is_some_and(|host| {
+                !host.is_empty()
+                    && !host.contains(['@', '\\', '/'])
+                    && !host.chars().any(char::is_whitespace)
+            })
+    }
+
+    fn verify_mount(
+        &self,
+        provider: &str,
+        id: &str,
+        expected: Option<&str>,
+        mounts: &[u8],
+    ) -> Res<()> {
+        if expected.is_some_and(|expected| id != expected) {
+            return Err("Mounted share was replaced during capture".into());
+        }
+        let mut matched = false;
+        for line in mounts.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let mut fields = line.split(|&b| b == b' ');
+            let (Some(mount_id), Some(point), Some(options)) =
+                (fields.next(), fields.nth(3), fields.next())
+            else {
+                return Err("Cannot verify mounted share".into());
+            };
+            let point = mount_field(point).ok_or("Cannot decode mount location")?;
+            let point = Path::new(OsStr::from_bytes(&point));
+            if point != self.directory && point.starts_with(&self.directory) {
+                return Err("Enroll nested mounts as separate shares outside this mount".into());
+            }
+            if mount_id == id.as_bytes() && point == self.directory {
+                let mut fs = fields.skip_while(|f| *f != b"-").skip(1);
+                matched = options.split(|&b| b == b',').any(|opt| opt == b"ro")
+                    && matches!(
+                        (provider, fs.next()),
+                        ("nfs", Some(b"nfs4" | b"nfs")) | ("smb", Some(b"cifs" | b"smb3"))
+                    )
+                    && fs.next().and_then(mount_field).as_deref() == Some(self.remote.as_bytes());
+            }
+        }
+        if !matched {
+            return Err("Mount the enrolled read-only share at its configured location".into());
+        }
+        Ok(())
+    }
+
+    fn open(&self, provider: &str, expected: Option<&str>) -> Res<(File, String)> {
         let fd = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -174,21 +242,19 @@ impl Mount {
             .find_map(|l| l.strip_prefix("mnt_id:"))
             .ok_or("Missing mount id")?
             .trim();
-        let mounts = fs::read_to_string("/proc/self/mountinfo")
-            .map_err(|_| "Cannot verify mounted share")?;
-        if !self.matches(provider, id, &mounts) {
-            return Err("Mount the enrolled read-only share at its configured location".into());
-        }
-        Ok(fd)
+        let mounts = fs::read("/proc/self/mountinfo").map_err(|_| "Cannot verify mounted share")?;
+        self.verify_mount(provider, id, expected, &mounts)?;
+        Ok((fd, id.into()))
     }
     pub(super) fn check(&self, provider: &str) -> Res<()> {
-        self.open(provider).map(drop)
+        self.open(provider, None).map(drop)
     }
     pub(super) fn capture(&self, provider: &str, path: &Path, capacity: u64) -> Res<()> {
-        let root = self.open(provider)?;
+        let (root, id) = self.open(provider, None)?;
         let dir = format!("/proc/self/fd/{}", root.as_raw_fd());
         archive(Path::new(&dir), path, capacity)?;
-        self.check(provider)
+        // Keep the original mount alive while checking the configured path.
+        self.open(provider, Some(&id)).map(drop)
     }
 }
 
@@ -236,24 +302,75 @@ mod tests {
     use super::*;
     use crate::testdir::TempDir;
     #[test]
-    fn mount_requires_descriptor_id_read_only_share_and_exact_remote() {
+    fn share_requires_descriptor_id_read_only_share_and_exact_remote() {
         let disk = Mount {
             directory: "/mnt/finance".into(),
             remote: "files:/finance".into(),
         };
         let sample = "12 4 0:50 / /mnt/finance ro,nosuid,nodev - nfs4 files:/finance rw";
-        assert!(disk.matches("nfs", "12", sample));
-        assert!(!disk.matches("smb", "12", sample));
-        assert!(!disk.matches("nfs", "13", sample));
-        assert!(!disk.matches("nfs", "12", &sample.replace("ro,", "rw,")));
-        assert!(!disk.matches("nfs", "12", &sample.replace("files:", "other:")));
-        assert!(
-            Mount {
-                remote: "//files/finance".into(),
-                ..disk
-            }
-            .matches("smb", "12", &sample.replace("nfs4 files:", "cifs //files"))
+        let check = |provider, id, expected, table: &str| {
+            disk.verify_mount(provider, id, expected, table.as_bytes())
+        };
+        assert!(check("nfs", "12", None, sample).is_ok());
+        assert!(check("nfs", "12", Some("12"), sample).is_ok());
+        assert!(check("smb", "12", None, sample).is_err());
+        assert!(check("nfs", "13", None, sample).is_err());
+        assert!(check("nfs", "12", Some("12"), "").is_err());
+        assert!(check("nfs", "12", None, &sample.replace("ro,", "rw,")).is_err());
+        assert!(check("nfs", "12", None, &sample.replace("files:", "other:")).is_err());
+
+        let replaced = sample.replacen("12 ", "13 ", 1);
+        assert!(check("nfs", "13", None, &replaced).is_ok());
+        assert!(check("nfs", "13", Some("12"), &replaced).is_err());
+    }
+
+    #[test]
+    fn share_decodes_mapped_paths_and_refuses_submounts_even_on_the_same_device() -> Res<()> {
+        let root = TempDir::new("share-config");
+        let mut config = super::super::tests::config(&root);
+        config.provider = "smb".into();
+        config.workloads[0].format = "posix-tar".into();
+        let share = Mount {
+            directory: "/mnt/Team Files".into(),
+            remote: r"//files/Team Files/Archive\040@2026".into(),
+        };
+        config.workloads[0].mount = Some(share.clone());
+        config.check()?;
+        let sample = br"12 4 0:50 / /mnt/Team\040Files ro shared:1 - cifs //files/Team\040Files/Archive\134040@2026 rw";
+        share.verify_mount("smb", "12", None, sample)?;
+        let mut table = sample.to_vec();
+        table.extend_from_slice(
+            b"\n13 4 0:50 / /mnt/Team\\040Files-other ro - cifs //files/other rw",
         );
+        share.verify_mount("smb", "12", Some("12"), &table)?;
+        table.extend_from_slice(
+            b"\n14 12 0:50 /elsewhere /mnt/Team\\040Files/sep\\011arate\\012\xff ro - cifs //files/other rw",
+        );
+        assert!(share.verify_mount("smb", "12", Some("12"), &table).is_err());
+        for invalid in ["//user@files/share", "//files/", "//files /share"] {
+            let mount = config.workloads[0].mount.as_mut().unwrap();
+            mount.remote = invalid.into();
+            assert!(config.check().is_err());
+        }
+        let nfs = Mount {
+            remote: "files:/Team Files".into(),
+            ..share
+        };
+        assert!(nfs.valid_remote("nfs"));
+        assert!(
+            !Mount {
+                remote: "nfs://user@files/Team Files".into(),
+                ..nfs.clone()
+            }
+            .valid_remote("nfs")
+        );
+        nfs.verify_mount(
+            "nfs",
+            "12",
+            None,
+            br"12 4 0:50 / /mnt/Team\040Files ro - nfs4 files:/Team\040Files rw",
+        )?;
+        Ok(())
     }
     #[test]
     fn commit_pointer_preserves_old_readers_refuses_regression() -> Res<()> {
@@ -277,28 +394,54 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn share_stream_contains_bytes_skips_no_entries_or_errors() -> Res<()> {
+    fn share_stream_recovers_pinned_contents_and_refuses_errors() -> Res<()> {
         let root = TempDir::new("share");
-        let dir = root.join("data");
+        let dir = root.join("Source Files");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("账.txt"), b"hello").unwrap();
+        fs::hard_link(dir.join("账.txt"), dir.join("Same file.txt")).unwrap();
+        std::os::unix::fs::symlink("账.txt", dir.join("shortcut")).unwrap();
+        let captured = File::open(&dir).unwrap();
+        fs::rename(&dir, root.join("original")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("replacement"), b"wrong share").unwrap();
+        let share = Mount {
+            directory: dir.clone(),
+            remote: "files:/source".into(),
+        };
+        assert!(share.check("nfs").is_err());
+        let pinned = format!("/proc/self/fd/{}", captured.as_raw_fd());
+        let pinned = Path::new(&pinned);
         let target = root.join("backup");
-        archive(&dir, &target, 1 << 20)?;
-        let mut tar = tar::Archive::new(File::open(target).unwrap());
-        let mut found = false;
-        for item in tar.entries().unwrap() {
-            let mut item = item.unwrap();
-            if item.header().entry_type().is_file() {
-                let mut buf = Vec::new();
-                item.read_to_end(&mut buf).unwrap();
-                assert_eq!(buf, b"hello");
-                found = true;
-            }
-        }
-        assert!(found);
-        assert!(archive(&dir, &root.join("small"), 2).is_err());
-        let _socket = std::os::unix::net::UnixListener::bind(dir.join("worker")).unwrap();
-        assert!(archive(&dir, &root.join("socket"), 1 << 20).is_err());
+        archive(pinned, &target, 1 << 20)?;
+        let restored = root.join("recovery");
+        fs::create_dir(&restored).unwrap();
+        let result = crate::sys::isolated_cmd("/usr/bin/tar")
+            .current_dir(&restored)
+            .args([
+                "--extract",
+                "--acls",
+                "--xattrs",
+                "--no-same-owner",
+                "--file",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(fs::read(restored.join("账.txt")).unwrap(), b"hello");
+        assert_eq!(
+            fs::metadata(restored.join("账.txt")).unwrap().ino(),
+            fs::metadata(restored.join("Same file.txt")).unwrap().ino()
+        );
+        assert_eq!(
+            fs::read_link(restored.join("shortcut")).unwrap(),
+            Path::new("账.txt")
+        );
+        assert!(!restored.join("replacement").exists());
+        assert!(archive(pinned, &root.join("small"), 2).is_err());
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("original/worker")).unwrap();
+        assert!(archive(pinned, &root.join("socket"), 1 << 20).is_err());
         Ok(())
     }
 }
