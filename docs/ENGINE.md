@@ -41,14 +41,14 @@ Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for ide
 
 ## Decisions
 
-- The store is the engine's own, in Rust. Kopia was tried and removed; no Kopia code, package or repository remains.
-- VMs are read with VADP: CBT plus a snapshot, only changed 1 MiB blocks read. The full clone download is the fallback.
-- A restored VM never touches the real network. It powers on only when every NIC is on `airgap-isolated`, a port group on a standard vSwitch with no uplinks. A restored copy on the LAN would take its production twin's address and answer that VM's clients.
-- Every VM the engine creates starts with `zz-`, and only such VMs are powered on, written or destroyed. Every snapshot it takes is named `airgap-engine-*`, and only those are removed.
+- Airgap stores encrypted, deduplicated chunks and recovery maps. [Initialize an empty local store](SETUP.md#initialize-an-empty-local-store) on a dedicated mount. The engine checks the mount and store under the engine lock before it can create a key. Initializing an existing store checks it with the current key. A missing key or damaged configuration requires recovery.
+- The primary vSphere job reads a snapshot through VADP. With valid CBT, it can fetch only changed ranges. If the baseline cannot be used, the engine reads a new baseline. The full clone download remains a fallback.
+- A vSphere rehearsal copy powers on only after Airgap checks every NIC against `airgap-isolated`, a port group on a standard vSwitch with no uplinks. A copy on the wrong network could answer requests meant for production. [Replica return](REPLICATION.md) has separate cutover checks.
+- The vSphere boot check uses `zz-` VM names. The VADP backup job uses `airgap-engine-*` snapshots. Cleanup checks the resource type and name for each job.
 - Hashing sits behind one trait. The CPU is the default, and other backends must give bit-identical results.
-- Every backup method may handle every VM's data: per-host proxies, NBDSSL, HTTP and remote hash workers are all backup operations, so no VM is kept from any of them.
-- The store holds raw disk blocks only, and each manifest records the hardware in neutral terms, so a restore target other than vSphere can be added later.
-- The backup system is robust to failure. Every job journals what it makes before making it, and `reconcile` removes what a job that died left; every external call is bounded, and only reads are retried (see Job journal and reconcile, and External calls).
+- The vSphere reader can use per-host proxies, NBDSSL and HTTP. Only configure remote hash workers that are trusted to handle the source data.
+- VMware image points record raw disk blocks and guest hardware. [Native workload bundles](NATIVE.md), storage volumes and [workstation trees](#workstation-design-limits) carry different metadata. Restore through the workflow for that type of point.
+- The [job journal](#job-journal-and-reconcile) records resources for cleanup after an interruption. `reconcile` retries eligible cleanup and reports anything it cannot safely remove. The [external calls](#external-calls) section describes timeouts and retries.
 
 ## Shape
 
@@ -349,7 +349,7 @@ The guard test `any_nic_off_the_isolated_group_refuses` was shown failing agains
 
 ### Restore targets
 
-`RestoreTarget` (in `bootcheck.rs`) builds a new powered-off VM from a snapshot's raw images and its neutral hardware record, and never writes over an existing VM. `VSphere` is the only implementation.
+`RestoreTarget` in `bootcheck.rs` builds a separate powered-off vSphere VM from the point’s disk images and hardware record. It refuses to overwrite an existing VM. Use [Restore for KVM](#restore-for-kvm) for a portable disk export or [Direct restore to OCI](OCI.md) for an eligible cloud import.
 
 The manifest's hardware record:
 
@@ -365,7 +365,7 @@ A Proxmox target would need:
 - virtio drivers in the guest in place of pvscsi and vmxnet3 (see Proxmox preparation), or SATA and e1000 for a first boot;
 - an OVMF VM with an EFI disk for `efi` guests.
 
-The Proxmox target is not built. What is built is the preparation of the guests for it (readiness and Make ready, see Proxmox preparation) and `restore-kvm`, which restores a snapshot as images a KVM host imports, converted first when the VM is marked (see Restore for KVM).
+For a vSphere point, [prepare the guest](#proxmox-preparation), export it with `restore-kvm`, then import the disks and configure the target in Proxmox. The vSphere restore action does not create the Proxmox guest. Points captured with [native Proxmox VE backup](NATIVE.md#proxmox-ve) have a separate return path.
 
 ## Instant recovery
 
@@ -483,7 +483,7 @@ Route a, the live fix: `airgap-engine ready-fix <vm> [--confirm <vm>]` (`readyfi
 - After the fix, the card reads "fixed, waiting for the next backup" until a snapshot taken after the fix is inspected (its Inspect again button reads the newest); that snapshot's verdict then decides.
 - What the tests run: every Linux step through `sh -n`; the fstab step for real against a copy with a stand-in `blkid` and a `findmnt` that judges the file it is given; the net step against a stand-in `/sys/class/net`, with readiness then read from the result; the grub step against a stand-in `/boot` per layout; the initramfs step against a `modules.builtin`; every PowerShell step through the PowerShell parser (an ignored test writes them out), and the whole fix against a stand-in govc. No step has run in a real guest.
 
-Route b, convert at restore: `airgap-engine ready-mark <vm> convert|none` marks the VM in `readyfix.json`, and the card reads "ready by conversion". Nothing changes in the VM. A Proxmox restore will read the mark and run `virt-v2v-in-place` on the restored disk before the VM's first boot: on Linux it adds the virtio modules to the initramfs and rewrites fstab and the boot entry, on Windows it installs the virtio drivers (from the virtio-win ISO it is given) and binds the boot driver. `restore-kvm` reads the mark (see Restore for KVM).
+Route b, convert at restore. `airgap-engine ready-mark <vm> convert|none` records the choice in `readyfix.json` without changing the live VM. For a guest marked `convert`, `restore-kvm` runs `virt-v2v-in-place` on the restored disks. Linux conversion prepares the initramfs and boot configuration. Windows conversion needs a matching virtio-win ISO. [Check the export](#restore-for-kvm) before importing it.
 
 ### Restore for KVM
 
@@ -547,14 +547,16 @@ What the engine and its setup change outside the backups VM's own files, and how
 
 ## Installed on the backups VM
 
+This example describes a vSphere backup server. New package installs leave services and timers disabled. Install the tools your workloads require, review the unit files and select the schedules for your site.
+
 - `libguestfs-tools` and `qemu-utils` (Ubuntu archive, no recommends), `fuse3`, `nfs-kernel-server` (no exports unless instant recovery runs; then the snapshot mount read-only and `/srv/airgap-scratch/<vm>` read-write, to that one host), `genisoimage` (proxy seeds).
-- Timers: `airgap-engine-backup.timer` (daily 01:00 Central; the unit's 3 h 30 min limit ends it before a weekly OVF job), `airgap-engine-bootcheck.timer` (Saturday 03:30 Central) and `airgap-engine-worker-test.timer` (daily 12:30 Central), all in the units' `America/Chicago`.
+- The packaged timers use `America/Chicago`. `airgap-engine-backup.timer` starts daily at 01:00 with a service timeout of 3 hours 30 minutes. `airgap-engine-bootcheck.timer` starts Saturday at 03:30 and `airgap-engine-worker-test.timer` runs daily at 12:30. Check local overrides with `systemctl cat` and the next runs with `systemctl list-timers --all 'airgap-*'`.
 - Proxy keys in `/etc/airgap-engine/proxies/<vm>/` (client key, pinned host key, `known_hosts`, `seeded` marker).
-- An earlier Kopia install was purged with its apt source and key; its repository, cache, logs and config were deleted.
+- Use the [setup guide](SETUP.md#move-an-existing-installation) to preserve keys, points, jobs and schedules during an upgrade.
 
 ## Build and gates
 
-The gates (`tools/gate.sh`, `gates.toml`) run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` with and without `--features gpu`, and `cargo test` with and without it. On Ubuntu, install `musl-tools` and run `CC_x86_64_unknown_linux_musl=musl-gcc cargo build --locked --release --target x86_64-unknown-linux-musl` from `engine/`. The musl compiler builds the AWS-LC and zstd C code against the same libc Rust targets. An ordinary glibc compiler can produce unresolved `__isoc23_*` references at link time.
+The [standard gates](SETUP.md#contributing) check formatting, Clippy, CPU tests, console and browser behavior, recovery tools and packaging. Clippy also compiles the GPU feature. The `engine-test-gpu` suite is separate and needs a Vulkan implementation. On Ubuntu, install `musl-tools` and run `CC_x86_64_unknown_linux_musl=musl-gcc cargo build --locked --release --target x86_64-unknown-linux-musl` from `engine/`. The musl compiler builds the AWS-LC and zstd C code against the same libc Rust targets. An ordinary glibc compiler can produce unresolved `__isoc23_*` references at link time.
 
 The worker build for a GPU host (Ubuntu 24.04) is glibc, so wgpu can load `libvulkan`: `cargo zigbuild --release --features gpu --target x86_64-unknown-linux-gnu.2.39`. The GPU tests take `AIRGAP_GPU_ADAPTER=<part of the name>`; with no adapter they print `SKIPPED` and pass, unless `AIRGAP_REQUIRE_GPU=1`. Without a GPU they run on lavapipe (`llvmpipe`, the CPU) where Mesa is installed. On a real card: build the tests with the same zigbuild line and `--tests`, then run the test binary on the host with `AIRGAP_REQUIRE_GPU=1 AIRGAP_GPU_ADAPTER="RTX 2000 Ada" <bin> gpu::`; `--ignored gpu_rate` adds the rate, and `AIRGAP_GPU_PROFILE=1` times each dispatch group's phases. `AIRGAP_WORKERS_CONF` and `AIRGAP_STATE_DIR` point a trial binary at another worker list and state directory, so it leaves the dashboard's files alone.
 
