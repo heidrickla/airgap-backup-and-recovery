@@ -2,6 +2,9 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod dynamodb;
+mod files;
+
+pub(super) use files::recovery_hint;
 
 const POINT_TAG: &str = "AirgapPoint";
 const RESTORE_TAG: &str = "AirgapRestore";
@@ -21,6 +24,8 @@ pub(super) struct Aws {
     ec2_restore: Option<Ec2Restore>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamodb_restore: Option<dynamodb::RestoreBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_backup: Option<files::BackupBinding>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +46,11 @@ enum Kind {
     Ec2,
     #[serde(rename = "dynamodb")]
     DynamoDb,
+    Efs,
+    FsxWindows,
+    FsxLustre,
+    #[serde(rename = "fsx_openzfs")]
+    FsxOpenZfs,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,13 +126,28 @@ impl Kind {
             Self::RdsPostgres => {
                 engine == "postgres" && major.parse::<u8>().is_ok_and(|n| (12..=18).contains(&n))
             }
-            Self::Ec2 | Self::DynamoDb => false,
+            _ => false,
+        }
+    }
+
+    fn file_system(self) -> Option<files::FileSystem> {
+        use files::FileSystem;
+        match self {
+            Self::Efs => Some(FileSystem::Efs),
+            Self::FsxWindows => Some(FileSystem::Windows),
+            Self::FsxLustre => Some(FileSystem::Lustre),
+            Self::FsxOpenZfs => Some(FileSystem::OpenZfs),
+            _ => None,
         }
     }
 }
 
 impl Target {
     fn object(&self, scope: &str) -> Object {
+        if let Some(file_system) = self.kind.file_system() {
+            let key = file_system.inventory_key(&self.name);
+            return object(scope, &key, "share", &self.name, &self.identity);
+        }
         let kind = if self.kind == Kind::Ec2 {
             "vm"
         } else {
@@ -143,14 +168,19 @@ impl Cloud for Aws {
         {
             return Err("Invalid AWS connection scope or profile".into());
         }
-        let mut names = BTreeSet::new();
+        let mut enrolled = BTreeSet::new();
         for target in &self.targets {
-            let valid = match target.kind {
-                Kind::Ec2 => target.name == target.identity && ec2_id(&target.name, "i-"),
-                Kind::DynamoDb => dynamodb::table_name(&target.name) && uuid(&target.identity),
-                _ => rds_id(&target.name) && db_identity(&target.identity),
+            let (valid, key) = if let Some(file_system) = target.kind.file_system() {
+                (file_system.matches_target(self, target), &target.identity)
+            } else {
+                let valid = match target.kind {
+                    Kind::Ec2 => target.name == target.identity && ec2_id(&target.name, "i-"),
+                    Kind::DynamoDb => dynamodb::table_name(&target.name) && uuid(&target.identity),
+                    _ => rds_id(&target.name) && db_identity(&target.identity),
+                };
+                (valid, &target.name)
             };
-            if !valid || !names.insert(&target.name) {
+            if !valid || !enrolled.insert(key) {
                 return Err("Invalid or duplicate AWS target".into());
             }
         }
@@ -190,7 +220,8 @@ impl Cloud for Aws {
         }) {
             return Err("Invalid AWS restore network binding".into());
         }
-        self.dynamodb_check_restore()
+        self.dynamodb_check_restore()?;
+        self.check_files_binding()
     }
 
     fn scope(&self) -> String {
@@ -199,6 +230,9 @@ impl Cloud for Aws {
 
     fn restore_label(&self, object: &Object) -> Option<String> {
         let target = self.target(object).ok()?;
+        if target.kind.file_system().is_some() {
+            return None;
+        }
         if target.kind == Kind::DynamoDb {
             return self.dynamodb_restore_label();
         }
@@ -235,6 +269,9 @@ impl Cloud for Aws {
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {
         let target = self.target(object)?;
+        if let Some(file_system) = target.kind.file_system() {
+            return file_system.confirm(self, cli, target);
+        }
         if target.kind == Kind::DynamoDb {
             return self.dynamodb_confirm(cli, target);
         }
@@ -266,6 +303,11 @@ impl Cloud for Aws {
 
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if let Some(file_system) = target.kind.file_system() {
+            return file_system
+                .capture(self, cli, target, name)
+                .map(|point| vec![point]);
+        }
         if target.kind == Kind::DynamoDb {
             return self
                 .dynamodb_capture(cli, target, name)
@@ -352,6 +394,9 @@ impl Cloud for Aws {
 
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if target.kind.file_system().is_some() {
+            return Err("An AWS file recovery point requires its saved receipt".into());
+        }
         if target.kind == Kind::DynamoDb {
             return self
                 .dynamodb_point(cli, target, name)
@@ -421,6 +466,16 @@ impl Cloud for Aws {
         Ok(vec![self.rds_point(cli, target, &row, region, name, copy)?])
     }
 
+    fn readback(&self, cli: &dyn Runner, object: &Object, receipt: &Receipt) -> Res<Vec<Point>> {
+        let target = self.target(object)?;
+        if let Some(file_system) = target.kind.file_system() {
+            return file_system
+                .readback(self, cli, target, receipt)
+                .map(|point| vec![point]);
+        }
+        self.points(cli, object, &receipt.name)
+    }
+
     fn recover(
         &self,
         cli: &dyn Runner,
@@ -430,6 +485,9 @@ impl Cloud for Aws {
         marker: &str,
     ) -> Res<String> {
         let source = self.target(object)?;
+        if source.kind.file_system().is_some() {
+            return Err("Open the verified file recovery point in the AWS Backup console.".into());
+        }
         if source.kind == Kind::DynamoDb {
             return self.dynamodb_recover(cli, source, receipt, dest, marker);
         }
@@ -633,6 +691,11 @@ impl Aws {
 
     fn live(&self, cli: &dyn Runner, target: &Target) -> Res<(Object, Value)> {
         let mut object = target.object(&self.scope());
+        if let Some(file_system) = target.kind.file_system() {
+            let row = file_system.source(self, cli, target)?;
+            object.state = Some(file_system.lifecycle(&row)?.into());
+            return Ok((object, row));
+        }
         if target.kind == Kind::DynamoDb {
             let row = self.dynamodb_source(cli, target)?;
             object.state = Some(required(&row, "TableStatus")?.into());
