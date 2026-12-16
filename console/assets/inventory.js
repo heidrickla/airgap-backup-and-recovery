@@ -803,7 +803,8 @@ function ivNativeRecovery(points, selected) {
       ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
       ["Disk storage",media],
-      ["Restore destination",p.restore?.label]
+      ["Restore destination",p.restore?.label],
+      ["Restore unavailable",p.restore_error]
     ]);
     $("iv-native-restore").hidden=!p.restore;
     $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":kubernetes?"Stage recovery files":p.platform==="export"?"Recover file":"Restore as copy";
@@ -837,7 +838,7 @@ function ivNativeRestore(p) {
   const notice=cloud ? "The provider will create a private recovery resource. It may start immediately and incur charges."
     : postgres ? "Airgap will verify the archive and save a new .dump file in private staging. Use pg_restore with an isolated PostgreSQL database."
     : kubernetes ? "Airgap will stage a private .json file with workload drafts and CSI references. Recheck the original cluster, namespace and snapshots before recovering any volume."
-    : file ? "Airgap will verify the file and save a new .bundle in private staging. You can then import it with the original application."
+    : file ? "Airgap will verify the file and save a new copy in private staging. Check the copy with the producer's recovery tool."
     : "Airgap verifies the point before creating a stopped, isolated copy.";
   irDialog("Restore " + p.name,
     `<p>${esc(p.restore.label)} · ${esc(when(p.time))}</p>

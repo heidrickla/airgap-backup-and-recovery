@@ -249,32 +249,72 @@ fn registered_appliance_stages_the_same_bytes_for_each_manager_family() -> Res<(
         let asset = config.asset(&object)?;
         assert_eq!(object.kind, "vm");
         assert!(config.ovirt_appliance(&object));
-        assert!(
-            config
-                .restore_label(&object)
-                .unwrap()
-                .contains("oVirt appliance")
-        );
         publish::publish(&config, &asset.id, captured, &input)?;
         let (m, file) = config.registered(asset)?;
         assert_eq!(m.captured, captured);
         let staged = spool.join("stage");
         m.copy(file, &staged, 1 << 20)?;
-        let result = restore_registered(asset, &restore, &staged, provider, Some(OVIRT_FORMAT))?;
+        let origin = Origin {
+            kind: "vm".into(),
+            format: OVIRT_FORMAT.into(),
+            captured: m.captured,
+        };
+        assert!(
+            config
+                .restore_label(&object, Some(&origin))?
+                .contains("oVirt appliance")
+        );
+        let result = config.restore_into(&restore, &object, &staged, provider, Some(&origin))?;
         assert!(result.contains(&m.sha256) && result.contains(".ova"));
         assert_eq!(
             fs::read(restore.join(format!("{provider}.ova"))).unwrap(),
             ova
         );
         assert!(
-            restore_registered(asset, &restore, &staged, provider, Some(OVIRT_FORMAT)).is_err()
+            config
+                .restore_into(&restore, &object, &staged, provider, Some(&origin))
+                .is_err()
+        );
+        let legacy_origin = Origin {
+            format: "ova".into(),
+            ..origin.clone()
+        };
+        assert!(
+            config
+                .restore_into(&restore, &object, &staged, "legacy", Some(&legacy_origin))
+                .is_err()
+        );
+        assert!(!restore.join("legacy.bundle").exists());
+        let mut legacy = config.clone();
+        legacy.workloads[0].format = legacy_origin.format.clone();
+        legacy.workloads[0].ovirt_ova = None;
+        assert!(
+            legacy
+                .restore_into(&restore, &object, &staged, "legacy", Some(&origin))
+                .is_err()
+        );
+        let legacy_name = format!("{provider}-legacy");
+        legacy.restore_into(
+            &restore,
+            &object,
+            &staged,
+            &legacy_name,
+            Some(&legacy_origin),
+        )?;
+        assert_eq!(
+            fs::read(restore.join(format!("{legacy_name}.bundle"))).unwrap(),
+            ova
         );
         let wrong = spool.join("snapshot.ova");
         let wrong_bytes = package(&xml.replace(VM, DISK_B), &[(VOL_A, &disk), (VOL_B, &disk)]);
         new_file(&wrong)?.write_all(&wrong_bytes).unwrap();
         assert!(publish::publish(&config, &asset.id, captured + 1, &wrong).is_err());
         assert_eq!(config.registered(asset)?.0.sha256, m.sha256);
-        assert!(restore_registered(asset, &restore, &wrong, "wrong", Some(OVIRT_FORMAT)).is_err());
+        assert!(
+            config
+                .restore_into(&restore, &object, &wrong, "wrong", Some(&origin))
+                .is_err()
+        );
         assert!(!restore.join("wrong.ova").exists());
         let mut changed = ova.clone();
         let header = changed.windows(4).position(|w| w == b"QFI\xfb").unwrap();
@@ -353,7 +393,13 @@ fn recovered_appliance_disks_are_readable_and_the_boot_disk_starts() -> Res<()> 
     let (m, file) = config.registered(asset)?;
     let staged = root.join("verified");
     m.copy(file, &staged, 16 << 20)?;
-    restore_registered(asset, &restore, &staged, "rehearsal", Some(OVIRT_FORMAT))?;
+    let object = config.scan()?.objects.remove(0);
+    let origin = Origin {
+        kind: "vm".into(),
+        format: OVIRT_FORMAT.into(),
+        captured: m.captured,
+    };
+    config.restore_into(&restore, &object, &staged, "rehearsal", Some(&origin))?;
     let restored = restore.join("rehearsal.ova");
     assert_eq!(fs::read(&restored).unwrap(), bytes);
     let mut archive = tar::Archive::new(File::open(restored).unwrap());

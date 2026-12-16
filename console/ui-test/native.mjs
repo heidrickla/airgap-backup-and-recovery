@@ -49,7 +49,7 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
       await evaluate('load().then(()=>go("inventory"))');
       const results=await evaluate(`(()=>{
         const result=[];
-        for(const [platform,format] of [["cloud","application archive"],["export","application archive"],["export","PostgreSQL custom archive"],["export","Kubernetes configuration and CSI snapshot references"]]){
+        for(const [platform,format] of [["cloud","application archive"],["export","mssql-bak"],["export","PostgreSQL custom archive"],["export","Kubernetes configuration and CSI snapshot references"]]){
           const p={...ivNativePoints(D)[0],platform,instance:"org/site/department",origin:{format}};
           ivNativeRecovery([p]);
           const facts=$("iv-native-details").innerText;
@@ -66,14 +66,21 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
           $("ir-dialog").close();
           result.push({facts,button,instructions,error,verification});
         }
+        const stale={...ivNativePoints(D)[0],platform:"export",origin:{format:"legacy-export"},restore:null,
+          restore_error:"The recovery point kind or format does not match its enrolled export. Check the original enrollment."};
+        ivNativeRecovery([stale]);
+        result.push({facts:$("iv-native-details").innerText,verify:!$("iv-native-verify").hidden,
+          restore:!$("iv-native-restore").hidden});
+        $("ir-dialog").close();
         return result;
       })()`);
-      const [cloud,file,postgres,kubernetes]=results;
+      const [cloud,file,postgres,kubernetes,stale]=results;
       expect(cloud.facts.includes("org/site/department") && cloud.facts.includes("Encrypted receipt only") &&
         cloud.button==="Restore in cloud" && cloud.instructions.includes("incur charges") &&
         cloud.error.includes("lowercase"),JSON.stringify(cloud));
-      expect(file.facts.includes("Encrypted data") && file.instructions.includes(".bundle") &&
-        !file.instructions.includes("stopped") && file.button==="Recover file",JSON.stringify(file));
+      expect(file.facts.includes("Encrypted data") && file.facts.includes("mssql-bak") &&
+        file.instructions.includes("private staging") && !file.instructions.includes(".bundle") &&
+        file.button==="Recover file",JSON.stringify(file));
       expect(postgres.facts.includes("Encrypted PostgreSQL schema and data") &&
         postgres.button==="Recover PostgreSQL archive" && postgres.verification==="Verify PostgreSQL archive" &&
         postgres.instructions.includes(".dump") && postgres.instructions.includes("isolated PostgreSQL"),
@@ -82,6 +89,8 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
         kubernetes.button==="Stage recovery files" && kubernetes.verification==="Verify stored configuration" &&
         kubernetes.instructions.includes(".json") && kubernetes.instructions.includes("original cluster, namespace and snapshots"),
         JSON.stringify(kubernetes));
+      expect(stale.verify && !stale.restore && stale.facts.includes("Restore unavailable") &&
+        stale.facts.includes("Check the original enrollment."),JSON.stringify(stale));
     });
     await check("native workload recovery opens the exact verified point from Inventory and the job receipt",async()=>{
       await evaluate('load().then(()=>go("inventory"))');

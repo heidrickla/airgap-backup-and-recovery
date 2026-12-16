@@ -66,6 +66,71 @@ impl Asset {
             .as_ref()
             .map_or_else(|| self.identity.clone(), |p| p.identity(&self.identity))
     }
+
+    fn point_format(&self) -> PointFormat<'_> {
+        if self.postgresql.is_some() {
+            PointFormat::Postgres
+        } else if self.kubernetes.is_some() {
+            PointFormat::Kubernetes
+        } else if self.ovirt_ova.is_some() {
+            PointFormat::Ovirt
+        } else {
+            PointFormat::Registered(&self.format)
+        }
+    }
+}
+
+enum PointFormat<'a> {
+    Postgres,
+    Kubernetes,
+    Ovirt,
+    Registered(&'a str),
+}
+
+impl PointFormat<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Postgres => POSTGRES_FORMAT,
+            Self::Kubernetes => kubernetes::POINT_FORMAT,
+            Self::Ovirt => OVIRT_FORMAT,
+            Self::Registered(format) => format,
+        }
+    }
+
+    fn restore_label(&self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL archive staging",
+            Self::Kubernetes => "Kubernetes configuration and CSI reference staging",
+            Self::Ovirt => "oVirt appliance staging",
+            Self::Registered(_) => "export recovery",
+        }
+    }
+
+    fn check_origin<'a>(&self, kind: &str, origin: Option<&'a Origin>) -> Res<&'a Origin> {
+        origin
+            .filter(|origin| {
+                origin.kind == kind && origin.format == self.name() && origin.captured > 0
+            })
+            .ok_or_else(|| {
+                "The recovery point kind or format does not match its enrolled export. Check the original enrollment."
+                    .into()
+            })
+    }
+}
+
+fn registered_extension(provider: &str, format: &str) -> &'static str {
+    match (provider, format) {
+        ("sql-server", "mssql-bak") => "bak",
+        ("smb" | "nfs" | "nas" | "file-server", "posix-tar") => "tar",
+        ("postgresql" | "rds" | "azure-postgresql", "pg-custom") => "dump",
+        ("xcp-ng" | "xenserver", "xva") => "xva",
+        ("aix", "mksysb") => "mksysb",
+        ("aix", "savevg") => "savevg",
+        ("solaris", "flash-archive") => "flar",
+        ("solaris", "unified-archive") => "uar",
+        ("solaris", "zfs-send") => "zfs",
+        _ => "bundle",
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -468,34 +533,22 @@ impl Config {
         Ok((
             Origin {
                 kind: o.kind.clone(),
-                format: if a.postgresql.is_some() {
-                    POSTGRES_FORMAT.into()
-                } else if a.kubernetes.is_some() {
-                    kubernetes::POINT_FORMAT.into()
-                } else if a.ovirt_ova.is_some() {
-                    OVIRT_FORMAT.into()
-                } else {
-                    a.format.clone()
-                },
+                format: a.point_format().name().into(),
                 captured,
             },
             None,
         ))
     }
 
-    pub(super) fn restore_label(&self, o: &Object) -> Option<String> {
-        let asset = self.asset(o).ok()?;
-        self.recovery.as_ref()?;
-        let method = if asset.postgresql.is_some() {
-            "PostgreSQL archive staging"
-        } else if asset.kubernetes.is_some() {
-            "Kubernetes configuration and CSI reference staging"
-        } else if asset.ovirt_ova.is_some() {
-            "oVirt appliance staging"
-        } else {
-            "export recovery"
-        };
-        Some(format!("Private {method} for {}", self.scope()))
+    pub(super) fn restore_label(&self, o: &Object, origin: Option<&Origin>) -> Res<String> {
+        let asset = self.asset(o)?;
+        let format = asset.point_format();
+        format.check_origin(&o.kind, origin)?;
+        self.recovery
+            .as_ref()
+            .ok_or("No private recovery directory configured")?;
+        let method = format.restore_label();
+        Ok(format!("Private {method} for {}", self.scope()))
     }
 
     pub(super) fn restore(
@@ -505,58 +558,51 @@ impl Config {
         destination: &str,
         origin: Option<&Origin>,
     ) -> Res<String> {
-        let a = self.asset(o)?;
         let dir = self
             .recovery
             .as_deref()
             .ok_or("No private recovery directory configured")?;
         private(dir)?;
-        let format = origin.map(|o| o.format.as_str());
-        let pg = format == Some(POSTGRES_FORMAT);
-        if pg != a.postgresql.is_some() {
-            return Err(
-                "The PostgreSQL recovery point format does not match its enrolled source".into(),
-            );
-        }
-        if pg {
-            let guidance = postgres::recovery_hint(bundle)?;
-            let staged = recover_file(dir, bundle, destination, "dump")?;
-            return Ok(format!("{staged} {guidance}"));
-        }
-        if (format == Some(kubernetes::POINT_FORMAT)) != a.kubernetes.is_some() {
-            return Err(
-                "The Kubernetes recovery point format does not match its enrollment".into(),
-            );
-        }
-        if a.kubernetes.is_some() {
-            kubernetes::verify(self, a, bundle, origin.map(|o| o.captured))?;
-            let staged = recover_file(dir, bundle, destination, "json")?;
-            return Ok(format!(
-                "{staged} Recheck original cluster, namespace and live CSI snapshot identities before recovery. Volume data remains with the CSI provider."
-            ));
-        }
-        restore_registered(a, dir, bundle, destination, format)
+        self.restore_into(dir, o, bundle, destination, origin)
     }
-}
 
-fn restore_registered(
-    asset: &Asset,
-    dir: &Path,
-    bundle: &Path,
-    destination: &str,
-    format: Option<&str>,
-) -> Res<String> {
-    if format == Some(OVIRT_FORMAT) {
-        if asset.ovirt_ova.is_none() {
-            return Err("The oVirt recovery point requires an enrolled appliance source".into());
-        }
-        verify_ovirt(bundle, &asset.identity)?;
-        return recover_file(dir, bundle, destination, "ova");
+    fn restore_into(
+        &self,
+        dir: &Path,
+        o: &Object,
+        bundle: &Path,
+        destination: &str,
+        origin: Option<&Origin>,
+    ) -> Res<String> {
+        let asset = self.asset(o)?;
+        let format = asset.point_format();
+        let origin = format.check_origin(&o.kind, origin)?;
+        let (extension, guidance) = match format {
+            PointFormat::Postgres => ("dump", postgres::recovery_hint(bundle)?),
+            PointFormat::Kubernetes => {
+                kubernetes::verify(self, asset, bundle, Some(origin.captured))?;
+                (
+                    "json",
+                    "Recheck original cluster, namespace and live CSI snapshot identities before recovery. Volume data remains with the CSI provider."
+                        .into(),
+                )
+            }
+            PointFormat::Ovirt => {
+                // The disk set at capture can differ from the current disk enrollment.
+                verify_ovirt(bundle, &asset.identity)?;
+                (
+                    "ova",
+                    "Use the target Manager to import a separate VM.".into(),
+                )
+            }
+            PointFormat::Registered(format) => (
+                registered_extension(&self.provider, format),
+                "Check the export with the producer's recovery tool on an isolated target.".into(),
+            ),
+        };
+        let staged = recover_file(dir, bundle, destination, extension)?;
+        Ok(format!("{staged} {guidance}"))
     }
-    let staged = recover_file(dir, bundle, destination, "bundle")?;
-    Ok(format!(
-        "{staged} Use the vendor restore tool for application recovery."
-    ))
 }
 
 impl Manifest {

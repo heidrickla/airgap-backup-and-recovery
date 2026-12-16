@@ -26,4 +26,15 @@ Check that the backup set is full and belongs to the intended database. Preserve
 
 Follow [Register a producer](EXPORTS.md#register-a-producer) with `provider` set to `sql-server` and the workload `format` set to `mssql-bak`. Transfer the verified backup file to the protected intake location. Register it as an ordinary single-link file with the original capture timestamp, then add that workload to a backup job.
 
-The Console verifies the recovered bytes and writes a fresh file into its private staging directory. Use SQL Server's media checks on that file. Rehearse an actual restore to a new database on an isolated instance, specifying new data and log paths using the names from `FILELISTONLY`. Run the database consistency and application checks required for recovery. SQL Server's media verification covers backup readability and available checksums. A successful application rehearsal provides separate recovery evidence.
+In Restore, select the recovery point and stage it under a fresh name. Copy the resulting `.bak` to a location the recovery SQL Server service can read and compare its SHA-256 with the value reported by Airgap. Repeat the header, file-list and media checks above on that copy.
+
+Restore to a new database on an isolated compatible instance. Replace the example logical file names with those from `FILELISTONLY` and choose unused paths for every data and log file. Use the actual backup-set position. Check database consistency and run an application read against the recovered data. [Restore to a new database](https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/restore-a-database-to-a-new-location-sql-server?view=sql-server-ver17)
+
+```sql
+RESTORE DATABASE [Ledger_Rehearsal]
+FROM DISK = N'D:\Airgap\ledger-rehearsal.bak'
+WITH FILE = 1, CHECKSUM,
+     MOVE N'Ledger' TO N'D:\Airgap\Ledger_Rehearsal.mdf',
+     MOVE N'Ledger_log' TO N'D:\Airgap\Ledger_Rehearsal.ldf';
+DBCC CHECKDB (N'Ledger_Rehearsal') WITH NO_INFOMSGS;
+```

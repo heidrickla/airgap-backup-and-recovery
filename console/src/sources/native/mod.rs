@@ -451,10 +451,18 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
         .map(|point| {
             let lineage = &point.workload.lineage;
             let current = catalog.get(&lineage.source).ok();
-            let target = current.and_then(|s| historic(&point, s, profiles).ok());
-            let restore = target.and_then(|t| {
-                restore_label(&t).map(|label| json!({"label":label,"revision":t.fingerprint()}))
-            });
+            let offer = current
+                .ok_or_else(|| "The point's original native source is not enrolled".to_string())
+                .and_then(|source| historic(&point, source, profiles))
+                .and_then(|target| {
+                    let label = point_restore_label(&target, &point)?;
+                    Ok(json!({"label":label,"revision":target.fingerprint()}))
+                });
+            let (restore, restore_error) = match offer {
+                Ok(offer) => (Some(offer), None),
+                Err(error) if lineage.platform == "export" => (None, Some(error)),
+                Err(_) => (None, None),
+            };
             json!({
                 "snapshot":point.snapshot,"time":point.workload.origin.as_ref().map(|o|crate::timefmt::iso(o.captured)).unwrap_or_else(||point.time.clone()),"bytes":point.bytes,
                 "origin":point.workload.origin,"committed":point.time,"provider_check":provider_check(&point),
@@ -462,7 +470,8 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
                 "platform":lineage.platform,"consistency":point.workload.consistency,
-                "coordinated_storage":point.workload.coordinated_storage,"restore":restore
+                "coordinated_storage":point.workload.coordinated_storage,"restore":restore,
+                "restore_error":restore_error
             })
         })
         .collect()
@@ -499,11 +508,21 @@ fn historic(point: &Point, source: &Source, profiles: &Profiles) -> Res<Target> 
     Ok(target)
 }
 
+fn point_restore_label(target: &Target, point: &Point) -> Res<String> {
+    if target.profile.platform == Platform::Export {
+        return target
+            .export()?
+            .restore_label(&target.subject(), point.workload.origin.as_ref());
+    }
+    restore_label(target).ok_or_else(|| {
+        "Choose a new destination and check the original source's restore settings".into()
+    })
+}
+
 fn restore_label(target: &Target) -> Option<String> {
     let settings = target.profile.native.as_ref()?;
     match target.profile.platform {
         Platform::Cloud => target.cloud().ok()?.restore_label(&target.subject()),
-        Platform::Export => target.export().ok()?.restore_label(&target.subject()),
         Platform::Proxmox => Some(format!(
             "{} on {}",
             settings.restore_storage.as_ref()?,
@@ -565,7 +584,7 @@ impl Task {
             .ok_or_else(|| "Native recovery point is not in the working repository".into())
     }
 
-    fn destination(&self, point: &Point) -> Res<Option<(Target, String)>> {
+    fn destination(&self, point: &Point) -> Res<Option<(Target, String, String)>> {
         let Self::Restore {
             destination,
             revision,
@@ -600,12 +619,13 @@ impl Task {
             Platform::Hyperv => hyperv::valid_destination(destination, &target.name),
             _ => false,
         };
-        if !valid || restore_label(&target).is_none() {
+        if !valid {
             return Err(
                 "Choose a new destination and check the original source's restore settings".into(),
             );
         }
-        Ok(Some((target, destination.clone())))
+        let label = point_restore_label(&target, point)?;
+        Ok(Some((target, destination.clone(), label)))
     }
 
     pub fn validate(&self) -> Res<()> {
@@ -619,7 +639,7 @@ impl Task {
             "Read and verify the exact point for {}",
             point.workload.name
         ));
-        let Some((target, destination)) = destination else {
+        let Some((target, destination, label)) = destination else {
             if point.workload.lineage.platform == "cloud" {
                 return managed::verify_provider(&point);
             }
@@ -650,10 +670,7 @@ impl Task {
                 point.bytes, point.workload.name
             ));
         };
-        log.line(&format!(
-            "Restore a new copy to {}",
-            restore_label(&target).unwrap_or_default()
-        ));
+        log.line(&format!("Restore a new copy to {label}"));
         with_verified_bundle(&point, |bundle| match target.profile.platform {
             Platform::Cloud => {
                 target
@@ -916,6 +933,49 @@ mod tests {
         let rows = json!({"native":[invalid, {"snapshot":"incomplete"}, point]});
         fs::write(&state, rows.to_string()).map_err(|e| e.to_string())?;
         assert_eq!(points_at(&state), [point]);
+        Ok(())
+    }
+
+    #[test]
+    fn export_restore_offer_requires_the_original_enrolled_format() -> Res<()> {
+        let profile: Profile = serde_json::from_value(json!({
+            "platform":"export", "address":"database.example.test",
+            "native":{"export":{
+                "provider":"sql-server", "installation":"west", "tenant":"finance",
+                "project":"ledger", "spool":"/srv/airgap/ledger/incoming",
+                "recovery":"/srv/airgap/ledger/recovered", "max_age_seconds":3600,
+                "workloads":[{"id":"ledger","identity":"db-1","name":"Ledger","format":"mssql-bak"}]
+            }}
+        }))
+        .unwrap();
+        let target = Target {
+            profile,
+            source: "finance".into(),
+            instance: Some("sql-server/west/finance/ledger".into()),
+            object: "ledger".into(),
+            kind: "database".into(),
+            identity: "db-1".into(),
+            name: "Ledger".into(),
+            node: None,
+            label: "Finance".into(),
+        };
+        let mut point = point()?;
+        point.workload = target.workload();
+        point.snapshot = format!("20280229-235959_{}", point.workload.lineage.slot()?);
+        point.workload.origin = Some(crate::native_point::Origin {
+            kind: "database".into(),
+            captured: 1_830_000_000,
+            format: "mssql-bak".into(),
+        });
+        assert!(valid_point(&point));
+        assert!(point_restore_label(&target, &point)?.contains("Private export recovery"));
+        point.workload.origin.as_mut().unwrap().format = "legacy-export".into();
+        assert!(valid_point(&point));
+        assert!(
+            point_restore_label(&target, &point)
+                .unwrap_err()
+                .contains("Check the original enrollment")
+        );
         Ok(())
     }
 }
