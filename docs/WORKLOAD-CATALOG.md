@@ -49,13 +49,14 @@ The local [PostgreSQL release matrix](POSTGRESQL.md#run-the-local-release-matrix
 
 ## Export source labels
 
-Choose the closest source label below for inventory and lineage. Complete-file imports share the same registration contract. Native oVirt appliances add a VM and disk identity check. The PostgreSQL and read-only share adapters use their own capture settings.
+Choose the closest source label below for inventory and lineage. Complete-file imports share the same registration contract. For Kubernetes and OpenShift, enroll a [pinned projection](KUBERNETES.md) before capture. A generic bundle cannot replace that projection. Native oVirt appliances add a VM and disk identity check. The PostgreSQL and read-only share adapters use their own capture settings.
 
 | Family | Accepted source labels |
 |---|---|
 | Virtualization | `vsphere`, `vcloud-director`, `vcf-automation`, `morpheus-enterprise`, `morpheus-vme`, `hyper-v`, `azure-local`, `nutanix-ahv`, `ovirt`, `rhv`, `oracle-linux-virtualization`, `platform9-pcd`, `proxmox`, `openshift-virtualization`, `openstack`, `sangfor-asv`, `scale-hypercore`, `vergeos`, `virtuozzo`, `xcp-ng`, `xenserver` |
 | Cloud and disks | `ec2`, `azure-vm`, `gce`, `oci-vm`, `ebs`, `azure-disk`, `persistent-disk`, `block-device` |
 | Servers and containers | `aix`, `linux`, `macos`, `windows`, `solaris`, `bsd`, `docker` |
+| Cluster workload projections | `kubernetes`, `openshift` |
 | Files and objects | `smb`, `nfs`, `nas`, `s3`, `azure-blob`, `file-server`, `object-storage` |
 | Databases | `oracle-rman`, `sap-hana`, `sap-oracle`, `sap-maxdb`, `sql-server`, `db2`, `mongodb`, `postgresql`, `mysql`, `rds`, `azure-postgresql`, `azure-sql`, `cloud-sql` |
 | Applications and identity | `epic`, `exchange`, `sharepoint`, `active-directory`, `entra-id`, `microsoft-365`, `dynamics-365`, `salesforce` |

@@ -162,44 +162,97 @@ fn location(p: &Path) -> bool {
         && p.to_str().is_some_and(|s| bounded(s, 1024))
 }
 
+const EXPORT_FAMILIES: &[(&str, &[&str])] = &[
+    (
+        "vm",
+        &[
+            "vcloud-director",
+            "vcf-automation",
+            "morpheus-enterprise",
+            "morpheus-vme",
+            "vsphere",
+            "hyper-v",
+            "azure-local",
+            "nutanix-ahv",
+            "ovirt",
+            "rhv",
+            "oracle-linux-virtualization",
+            "platform9-pcd",
+            "proxmox",
+            "openshift-virtualization",
+            "openstack",
+            "sangfor-asv",
+            "scale-hypercore",
+            "vergeos",
+            "virtuozzo",
+            "xcp-ng",
+            "xenserver",
+            "ec2",
+            "azure-vm",
+            "gce",
+            "oci-vm",
+        ],
+    ),
+    (
+        "server",
+        &["aix", "linux", "macos", "windows", "solaris", "bsd"],
+    ),
+    (
+        "share",
+        &[
+            "smb",
+            "nfs",
+            "nas",
+            "s3",
+            "azure-blob",
+            "file-server",
+            "object-storage",
+        ],
+    ),
+    (
+        "database",
+        &[
+            "oracle-rman",
+            "sap-hana",
+            "sap-oracle",
+            "sap-maxdb",
+            "sql-server",
+            "db2",
+            "mongodb",
+            "postgresql",
+            "mysql",
+            "rds",
+            "azure-postgresql",
+            "azure-sql",
+            "cloud-sql",
+        ],
+    ),
+    (
+        "application",
+        &[
+            "epic",
+            "exchange",
+            "sharepoint",
+            "active-directory",
+            "entra-id",
+            "microsoft-365",
+            "dynamics-365",
+            "salesforce",
+            "kubernetes",
+            "openshift",
+        ],
+    ),
+    ("container", &["docker"]),
+    (
+        "volume",
+        &["ebs", "azure-disk", "persistent-disk", "block-device"],
+    ),
+];
+
 fn category(provider: &str) -> Option<&'static str> {
-    Some(match provider {
-        "vcloud-director"
-        | "vcf-automation"
-        | "morpheus-enterprise"
-        | "morpheus-vme"
-        | "vsphere"
-        | "hyper-v"
-        | "azure-local"
-        | "nutanix-ahv"
-        | "ovirt"
-        | "rhv"
-        | "oracle-linux-virtualization"
-        | "platform9-pcd"
-        | "proxmox"
-        | "openshift-virtualization"
-        | "openstack"
-        | "sangfor-asv"
-        | "scale-hypercore"
-        | "vergeos"
-        | "virtuozzo"
-        | "xcp-ng"
-        | "xenserver"
-        | "ec2"
-        | "azure-vm"
-        | "gce"
-        | "oci-vm" => "vm",
-        "aix" | "linux" | "macos" | "windows" | "solaris" | "bsd" => "server",
-        "smb" | "nfs" | "nas" | "s3" | "azure-blob" | "file-server" | "object-storage" => "share",
-        "oracle-rman" | "sap-hana" | "sap-oracle" | "sap-maxdb" | "sql-server" | "db2"
-        | "mongodb" | "postgresql" | "mysql" | "rds" | "azure-postgresql" | "azure-sql"
-        | "cloud-sql" => "database",
-        "epic" | "exchange" | "sharepoint" | "active-directory" | "entra-id" | "microsoft-365"
-        | "dynamics-365" | "salesforce" | "kubernetes" | "openshift" => "application",
-        "docker" => "container",
-        "ebs" | "azure-disk" | "persistent-disk" | "block-device" => "volume",
-        _ => return None,
-    })
+    EXPORT_FAMILIES
+        .iter()
+        .find_map(|(kind, labels)| labels.contains(&provider).then_some(*kind))
 }
 
 fn private(path: &Path) -> Res<()> {

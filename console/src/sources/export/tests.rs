@@ -104,6 +104,35 @@ fn reject_ambiguous_source_but_keep_each_missing_member_visible() -> Res<()> {
 }
 
 #[test]
+fn catalog_lists_each_export_label_once() {
+    let doc = include_str!("../../../../docs/WORKLOAD-CATALOG.md");
+    let table = doc.split_once("## Export source labels").unwrap().1;
+    let mut documented = BTreeSet::new();
+    for line in table
+        .lines()
+        .take_while(|s| !s.starts_with("## "))
+        .filter(|s| s.starts_with('|'))
+    {
+        for label in line.split('`').skip(1).step_by(2) {
+            assert!(
+                documented.insert(label),
+                "Duplicate label {label} in catalog"
+            );
+        }
+    }
+    for &(kind, providers) in EXPORT_FAMILIES {
+        for &provider in providers {
+            assert_eq!(category(provider), Some(kind));
+            assert!(
+                documented.remove(provider),
+                "Missing or repeated provider {provider}"
+            );
+        }
+    }
+    assert!(documented.is_empty(), "Unsupported labels {documented:?}");
+}
+
+#[test]
 fn stage_registered_exports_using_enrolled_provider_and_point_format() -> Res<()> {
     let root = TempDir::new("export-formats");
     let spool = root.join("spool");
@@ -134,7 +163,13 @@ fn stage_registered_exports_using_enrolled_provider_and_point_format() -> Res<()
         ("linux", "mssql-bak", "bundle"),
         ("sql-server", "legacy-export", "bundle"),
     ];
-    for (i, (provider, format, extension)) in known.into_iter().enumerate() {
+    // Projection workloads have a separate, pinned capture and restore test.
+    let complete_files = EXPORT_FAMILIES
+        .iter()
+        .flat_map(|(_, providers)| providers.iter().copied())
+        .filter(|provider| !kubernetes::family(provider))
+        .map(|provider| (provider, "complete-export", "bundle"));
+    for (i, (provider, format, extension)) in known.into_iter().chain(complete_files).enumerate() {
         let mut config = config(&spool);
         config.provider = provider.into();
         config.workloads[0].format = format.into();
