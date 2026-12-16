@@ -1,6 +1,6 @@
 // Render documentation from the generated UI fixture against the console's normal routes.
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { withArchive } from "./archive.mjs";
 import { withDestinations } from "./destinations.mjs";
@@ -166,7 +166,17 @@ function docsOverview(fixture) {
   const nightly=jobs.find(j=>j.id==="nightly");
   Object.assign(nightly.timer,{next:now+23*3600,last:now-3600,
     schedule:{days:[1,2,3,4,5,6,7],time:"01:00",zone:"UTC",every_hours:0}});
-  const completed=nightly.members.map(member=>[member,d.engine.points.find(p=>p.vm===member.name)]);
+  const completed=nightly.members.map(member=>[member,d.engine.points.filter(p=>p.vm===member.name && p.in_store)
+    .toSorted((a,b)=>b.time-a.time)[0]]);
+  // Use the same successful nightly points in Inventory and Jobs.
+  const coverage=d.workload_protection;
+  coverage.rows=completed.map(([member,point])=>({
+    name:member.name,source:member.source,source_label:source.label,platform:source.platform,
+    status:"current",reason:"A committed point meets the recovery age objective.",
+    latest:{id:point.snapshot,kind:"engine",time:point.time},policy:nightly.coverage,
+    jobs:[{id:nightly.id,name:nightly.name}]
+  }));
+  coverage.counts={current:coverage.rows.length};
   nightly.last.time=Math.max(...completed.map(([,point])=>point.time));
   nightly.last.results=completed.map(([member,point])=>({member,state:"done",point:{kind:"engine",id:point.snapshot}}));
   for (const job of jobs.filter(j=>j.id!==nightly.id && j.timer.enabled)) {
@@ -201,14 +211,17 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
   const docs=docsOverview(fixture);
   const restoreOverview=serve(JSON.stringify(docs));
   const before=posted.length;
+  const capturedFiles=[];
   const size=(width,height,mobile=false)=>s("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile});
   async function save(name,clip) {
     assert.equal(await evaluate('$("toast").getClientRects().length'),0,`Unexpected notification on ${name}`);
     // Let Chrome keep the actual viewport for popovers, which close on resize.
     const outside=clip.y+clip.height>await evaluate("innerHeight");
     const shot=await s("Page.captureScreenshot",{format:"png",captureBeyondViewport:outside,clip:{...clip,scale:1}});
-    const file=join(output,name+".png");
+    const filename=name+".png";
+    const file=join(output,filename);
     await writeFile(file,Buffer.from(shot.data,"base64"));
+    capturedFiles.push(filename);
     console.log("screenshot "+file);
   }
   const desktop=1280;
@@ -262,7 +275,7 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     await view("recovery-points",`go("points");$("rp-clear").click();
       $("rp-capacity").open=false;
       $("rp-chips").querySelector('[data-rpt="engine"]').click();`,
-      '$("rp-table").innerText.includes("CertManager") && $("rp-table").innerText.includes("Netbox")',
+      '$("rp-table").innerText.includes("CertManager") && $("rp-table").innerText.includes("Netbox") && $("rp-sub").textContent.includes($("k-points").textContent+" recovery points")',
       '$("rp-browser")');
     await size(1920,1170);
     await evaluate(`(() => {
@@ -292,7 +305,7 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     const primary=docs.infrastructure.sources.find(s=>s.primary);
     await view("inventory",`go("inventory");ivNavigate("");ivNotice("");
       [...$("iv-list").querySelectorAll("[data-row]")].find(button=>button.dataset.row===${JSON.stringify(primary.id+"|vm-1")}).click();`,
-      '$("iv-detail").querySelector("h2")?.textContent==="CertManager" && $("iv-point").options.length>0');
+      '$("iv-detail").querySelector("h2")?.textContent==="CertManager" && $("iv-point").options.length>0 && $("iv-coverage-count").textContent.includes("2 within objective")');
     await view("jobs",'JOBS_UI.selected="nightly";go("jobs")',
       '$("jb-detail").textContent.includes("Nightly workloads") && $("jb-detail").textContent.includes("Backed up") && $("jb-list").querySelector(\'[data-jb-job="local"] .jb-badges\').innerText==="Running"');
     await view("storage",'STORAGE_UI.selected.clear();go("storage")',
@@ -325,7 +338,8 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       $("report-filter").requestSubmit();`);
     const coverageReady=`$("report-result-title")?.textContent==="Workload protection" &&
       $("report-document").querySelectorAll(".report-chart i").length===14 &&
-      $("report-document").querySelector('[data-report-section="workloads"]')?.innerText.includes("Netbox")`;
+      $("report-document").querySelector('[data-report-section="workloads"]')?.innerText.includes("Retail site") &&
+      $("report-document").querySelector('[data-report-section="workloads"]')?.innerText.includes("Overdue")`;
     for (let i=0;i<100 && !await evaluate(coverageReady);i++) await sleep(50);
     await view("reports",'document.activeElement.blur();scrollTo(0,0)',coverageReady,
       '$("report-document").querySelector(\'[data-report-section="workloads"]\')');
@@ -372,6 +386,10 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     }
     await recoveryViews({evaluate,sleep,paint,save,size});
     assert.equal(posted.length,before,"Documentation screenshots submitted an action");
+    // Compare this run with the repository, even when output already contains older files.
+    const gallery=await readdir(new URL("../../docs/images/",import.meta.url),{recursive:true});
+    assert.deepEqual(capturedFiles.sort(),gallery.filter(file=>/\.png$/i.test(file)).sort(),
+      "Capture each gallery PNG exactly once. Refresh docs/images and remove retired examples.");
   } finally {
     restoreOverview();
     await evaluate("window.restoreDocsClock?.()");

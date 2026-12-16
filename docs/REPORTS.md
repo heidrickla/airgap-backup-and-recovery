@@ -14,7 +14,9 @@ Sign in to Airgap Console and open Reports. Choose a report, time window and any
 
 The report types follow the operational tasks described in the Veeam ONE catalog. [Veeam ONE reports](https://helpcenter.veeam.com/docs/one/userguide/reports.html), [job history](https://helpcenter.veeam.com/docs/one/userguide/job_history.html?ver=13), [protected computers](https://helpcenter.veeam.com/docs/one/userguide/protected_computers.html), [backup growth](https://helpcenter.veeam.com/docs/one/userguide/veeam_backup_files_growth.html), [backup infrastructure audit](https://helpcenter.veeam.com/docs/one/userguide/backup_infrastructure_audit.html), [report scheduling](https://helpcenter.veeam.com/docs/one/userguide/schedule.html?ver=13).
 
-![Workload protection showing five current systems, one overdue point and fourteen days of coverage evidence](images/reports.png)
+This example uses a separate retail site. Accounts last backed up 25 hours before the report, one hour beyond its daily objective. The other five workloads have current points. The chart shows 14 days of evidence in the 30-day window.
+
+![Retail site workload protection showing five current systems and one overdue backup for Accounts](images/reports.png)
 
 ## Read the measurements
 

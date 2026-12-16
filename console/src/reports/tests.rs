@@ -504,12 +504,12 @@ fn gallery_coverage() -> Value {
     let now = crate::timefmt::parse_iso("2026-11-17T02:00:00Z").unwrap();
     let mut ledger = Ledger::default();
     let names = [
-        "CertManager",
-        "Netbox",
-        "zabbix",
-        "Lab gateway",
-        "File server",
-        "Directory",
+        "Accounts",
+        "Billing",
+        "Catalog",
+        "Dispatch",
+        "Orders",
+        "Storefront",
     ];
     for (i, missed) in [2, 2, 1, 0, 0, 1, 1, 3, 2, 1, 0, 0, 0, 1]
         .into_iter()
@@ -520,13 +520,13 @@ fn gallery_coverage() -> Value {
         let rows: Vec<_> = names.iter().enumerate().map(|(n,name)| {
             let behind = n < missed;
             json!({
-                "source":"primary", "platform":"vcenter", "source_label":"Compute cluster",
+                "source":"retail", "platform":"vcenter", "source_label":"Retail site",
                 "object":format!("vm-{n}"), "name":name,
                 "policy":{"max_age_hours":24, "retention_days":7},
                 "status": if behind {"overdue"} else {"current"},
                 "retained_points":14, "retention_met":true,
                 "latest":{"id":format!("point-{n}-{i}"), "time":t-3600+n as i64*30-if behind {DAY} else {0}},
-                "jobs":[{"name":"Nightly workloads","automatic_active":true}]
+                "jobs":[{"name":"Retail VMs","automatic_active":true}]
             })
         }).collect();
         sample.workload_protection["rows"] = json!(rows);

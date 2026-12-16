@@ -55,7 +55,7 @@ Select a VM, server or container, test its backup access and add it to a job. Wh
 
 [Reports](docs/REPORTS.md) separates overdue backups from systems with incomplete evidence. Review protection trends, job outcomes, repository capacity and recovery history. Schedule reports or export results for review.
 
-![Protection report showing the overdue workload, latest points and daily coverage across the selected period](docs/images/reports.png)
+![Protection report for a sample retail site showing the overdue Accounts backup, latest points and daily coverage](docs/images/reports.png)
 
 [Configuration](docs/INVENTORY.md) brings together repository setup, encrypted settings transfers and approvals. [Signed maintenance](docs/UPDATES.md) lets you schedule server patches and update enrolled Airgap binaries on workers.
 

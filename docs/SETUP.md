@@ -127,7 +127,7 @@ bash tools/gate.sh node-check
 bash tools/gate.sh ui-test
 ```
 
-Run `AIRGAP_UI_DOCS="$PWD/docs/images" bash tools/gate.sh ui-test` to refresh the gallery. The browser uses the console’s own assets and fixed sample data. It checks the views before capture and rejects action submissions. Inspect the images at README width. Both CI hosts render the gallery in a temporary directory.
+Run `AIRGAP_UI_DOCS="$PWD/docs/images" bash tools/gate.sh ui-test` to refresh the gallery. The browser uses the console’s own assets and fixed sample data. It checks each view, rejects action submissions and requires exactly one fresh capture per gallery PNG. Both CI hosts render the gallery in a temporary directory and compare file names. Review the images at README width and run `bash tools/gate.sh node-check` to check the links. When retiring a view, remove its capture step, image and references together.
 
 To run the additional engine tests, install `qemu-img`, `qemu-io` and `qemu-nbd`. Allow space for two backup generations on the test host. The Windows script export needs a separate output directory.
 
