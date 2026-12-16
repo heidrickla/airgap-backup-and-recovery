@@ -33,25 +33,48 @@ impl Attempt {
     pub(super) fn bind(&self, identity: &str) -> Res<()> {
         record(&self.identity, identity).map(|_| ())
     }
+
+    // A saved ID is only a lookup key. Callers validate the native ID format
+    // and match the provider response to the original source and operation.
+    pub(super) fn bound_identity(&self) -> Res<Option<String>> {
+        read_marker(&self.identity, 4096)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .ok()
+                    .filter(|s| !s.chars().any(char::is_control))
+                    .ok_or_else(|| "Invalid cloud request identity".into())
+            })
+            .transpose()
+    }
 }
 
-fn matches(path: &Path, value: &str) -> Res<bool> {
+fn read_marker(path: &Path, limit: usize) -> Res<Option<Vec<u8>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("Cannot read cloud request state".into()),
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err("Invalid cloud request marker".into());
     }
     let mut bytes = Vec::new();
-    file.take(value.len() as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read cloud request state")?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err("Invalid cloud request marker length".into());
+    }
+    Ok(Some(bytes))
+}
+
+fn matches(path: &Path, value: &str) -> Res<bool> {
+    let Some(bytes) = read_marker(path, value.len())? else {
+        return Ok(false);
+    };
     if bytes != value.as_bytes() {
         return Err("cloud request state belongs to another operation or identity".into());
     }
@@ -116,6 +139,27 @@ mod tests {
         restart.bind("original").unwrap();
         attempt.bind("original").unwrap();
         assert!(attempt.bind("replacement").is_err());
+    }
+
+    #[test]
+    fn identity_is_bounded_and_reusable_after_restart() {
+        let dir = TempDir::new("cloud-bound-identity");
+        let a = Attempt::new(&dir, "test", "db");
+        assert_eq!(a.bound_identity().unwrap(), None);
+        a.bind("abc-123").unwrap();
+        let restarted = Attempt::new(&dir, "test", "db");
+        assert_eq!(
+            restarted.bound_identity().unwrap().as_deref(),
+            Some("abc-123")
+        );
+        for bad in [vec![], vec![0xff], vec![0], vec![b'x'; 4097]] {
+            fs::write(&a.identity, bad).unwrap();
+            assert!(a.bound_identity().is_err());
+        }
+        fs::remove_file(&a.identity).unwrap();
+        fs::write(&a.intent, "abc-123").unwrap();
+        symlink(&a.intent, &a.identity).unwrap();
+        assert!(a.bound_identity().is_err());
     }
 
     #[test]

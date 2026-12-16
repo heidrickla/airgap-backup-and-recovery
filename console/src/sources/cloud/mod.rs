@@ -122,7 +122,7 @@ impl Config {
         object: &Object,
         receipt: &Receipt,
     ) -> Res<()> {
-        if receipt.points.is_empty() || p.points(cli, object, &receipt.name)? != receipt.points {
+        if receipt.points.is_empty() || p.readback(cli, object, receipt)? != receipt.points {
             return Err("Cloud recovery point differs from the saved receipt".into());
         }
         Ok(())
@@ -214,6 +214,28 @@ pub(super) enum RecoveryHint {
         account: String,
         snapshot: String,
     },
+    AwsBackup {
+        account: String,
+        region: String,
+        vault: String,
+        recovery_point_arn: String,
+    },
+    AzureSql {
+        region: String,
+        server: String,
+        database: String,
+        backup_name: String,
+    },
+    Cosmos {
+        region: String,
+        instance_id: String,
+        restore_time: String,
+    },
+    Spanner {
+        project: String,
+        instance: String,
+        backup: String,
+    },
 }
 
 pub(super) fn recovery_hint(receipt: &Value) -> Option<RecoveryHint> {
@@ -257,6 +279,11 @@ trait Cloud {
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()>;
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>>;
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>>;
+    // Some providers assign opaque IDs or expose only a rolling restore window.
+    // They must independently read and validate the exact point in the receipt.
+    fn readback(&self, cli: &dyn Runner, object: &Object, receipt: &Receipt) -> Res<Vec<Point>> {
+        self.points(cli, object, &receipt.name)
+    }
     fn recover(
         &self,
         cli: &dyn Runner,
@@ -268,6 +295,9 @@ trait Cloud {
 }
 
 trait Runner {
+    fn now(&self) -> i64 {
+        crate::timefmt::now()
+    }
     fn state_dir(&self) -> &Path {
         Path::new(crate::paths::STATE_DIR)
     }
