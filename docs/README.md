@@ -23,7 +23,7 @@ Start with [installation and sign-in](SETUP.md). Open [Inventory](INVENTORY.md),
 |---|---|
 | Virtual machines and containers | [Native capture](NATIVE.md), [VMware tenant context](TENANT-BACKUPS.md), [Hyper-V](HYPERV.md), [Proxmox storage](PROXMOX-STORAGE.md) and [oVirt appliances](OVIRT.md) |
 | Provider volumes and cloud services | [OpenStack and Virtuozzo](OPENSTACK.md) and [AWS, Azure and Google Cloud](CLOUD.md) |
-| Files and applications | [File shares and exports](EXPORTS.md), [PostgreSQL](POSTGRESQL.md), [SQL Server](SQL-SERVER-EXPORT.md) and [Kubernetes and OpenShift configuration](KUBERNETES.md) |
+| Files and applications | [SMB and NFS shares](FILE-SHARES.md), [export setup](EXPORTS.md), [legacy recovery formats](LEGACY-EXPORTS.md), [PostgreSQL](POSTGRESQL.md), [SQL Server](SQL-SERVER-EXPORT.md) and [Kubernetes and OpenShift configuration](KUBERNETES.md) |
 
 ## Rehearse recovery
 

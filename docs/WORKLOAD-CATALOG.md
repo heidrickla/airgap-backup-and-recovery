@@ -23,7 +23,8 @@ Start in Inventory. Select the connection, check its identity and import the wor
 | Native SQL Server full backup file | [SQL Server export import](SQL-SERVER-EXPORT.md) | Airgap keeps the complete operator-produced backup file. Use SQL Server's media checks and rehearse a restore on an isolated instance. |
 | Kubernetes and OpenShift Deployments and StatefulSets | [Configuration and CSI snapshot evidence](KUBERNETES.md) scoped to a pinned namespace and workload. | Stage configuration and checked snapshot references. Recover persistent volume data through the CSI provider while the snapshots remain available. |
 | Microsoft Active Directory | [Forest discovery and point-age and retention assessment](WORKLOAD-PROTECTION.md#discover-an-active-directory-forest). Exact VMware mappings support eligible controller backups and scoped automatic enrollment. | [Signed directory recovery](DIRECTORY-RECOVERY.md) checks a scoped clean promotion or first-controller recovery plan in isolation. The review verifies directory evidence separately from backup coverage. |
-| Read-only SMB and NFS mounts | [File tree capture](EXPORTS.md) | Restore a POSIX archive to staging. Use a server-side snapshot to capture a fixed point in time. |
+| Read-only SMB and NFS mounts | [File tree capture](FILE-SHARES.md) | Restore a POSIX archive to staging. Use a server-side snapshot to capture a fixed point in time. |
+| Citrix XenServer and XCP-ng, AIX and Solaris | [Register a native export](LEGACY-EXPORTS.md) | Stage a VM appliance, system image, volume group or full filesystem stream for the platform's importer. Preserve the installation media, encryption keys and hardware requirements separately. |
 | Legacy systems, business applications, SaaS, unsupported VM types and other databases | [Import an export](EXPORTS.md) from a trusted producer | Protect complete export files and recover a verified copy for the platform's own importer. The producer owns consistency, application log handling and export completeness. |
 | SQLite in supported recovery points | [Select records](APPLICATION-RECOVERY.md) | Produce a separate SQLite database for review. |
 
@@ -32,6 +33,8 @@ Start in Inventory. Select the connection, check its identity and import the wor
 Use [Workload protection](WORKLOAD-PROTECTION.md) to check age, history, missed jobs and verification evidence. For a provider receipt, verify the remote point still exists. An old, signed export remains old when it is imported today. A passing hash check proves that the captured bytes survived. [Reports](REPORTS.md) tracks observed protection outcomes, history and unknowns. Use an isolated application exercise to assess service recovery.
 
 ## Recovery evidence
+
+For registered exports, recovery checks the enrolled provider, saved format and source before offering a staged file. A changed enrollment can still leave the historical point visible for verification. Restore the original enrollment to stage that point. The filename extension helps the operator choose the importer. Only a recovery rehearsal on the target platform can establish whether it boots or the application opens.
 
 The isolated Windows Server 2025 exercise verified one signed clean promotion from an existing writable controller. Both controllers checked all five partitions, including both DNS application partitions. Two test organizational units replicated across the pair. Console accepted the signed scope independently of backup coverage. First-controller restore from a backup, physical WinRE restore, multi-domain recovery and production cutover need separate exercises. [Directory recovery](DIRECTORY-RECOVERY.md)
 

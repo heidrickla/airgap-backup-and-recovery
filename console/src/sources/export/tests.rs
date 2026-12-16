@@ -263,3 +263,47 @@ fn bind_postgres_workload_to_exact_source_and_keep_connection_settings_private()
     assert!(unsafe_socket.check().is_err());
     Ok(())
 }
+
+// Optional integration rehearsal. The caller mounts read-only test shares
+// in advance. All writes go under a disposable root-owned staging tree.
+#[test]
+#[ignore = "requires isolated read-only SMB and NFS lab mounts and private staging"]
+fn mounted_shares_capture_and_recover() -> Res<()> {
+    let lab = std::env::var_os("AIRGAP_SHARE_TEST_ROOT")
+        .map(PathBuf::from)
+        .ok_or("Set AIRGAP_SHARE_TEST_ROOT to a new, private fixture directory")?;
+    private(&lab)?;
+    let cases = [
+        ("nfs", "NFS Files", "127.0.0.1:/srv/share-test-data"),
+        ("smb", "SMB Files", "//127.0.0.1/Engineering Files"),
+    ];
+    for (provider, mount, remote) in cases {
+        let mut c = config(&lab.join("incoming"));
+        c.provider = provider.to_owned();
+        c.recovery = Some(lab.join("recovered"));
+        c.workloads[0].format = "posix-tar".to_owned();
+        c.workloads[0].mount = Some(Mount {
+            directory: Path::new("/mnt").join(mount),
+            remote: remote.to_owned(),
+        });
+        let o = c.scan()?.objects.remove(0);
+        assert_eq!(o.state.as_deref(), Some("available"));
+        c.preflight(&o)?;
+        let path = lab.join(format!("{provider}.bundle"));
+        let (origin, _) = c.capture(&o, &path, 32 << 20, None)?;
+        let msg = c.restore(&o, &path, provider, Some(&origin))?;
+        assert!(msg.contains(&format!("{provider}.tar")));
+        let archive = lab.join(format!("recovered/{provider}.tar"));
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&archive).unwrap());
+        assert!(c.restore(&o, &path, provider, Some(&origin)).is_err());
+        let mut wrong = c.clone();
+        wrong.workloads[0]
+            .mount
+            .as_mut()
+            .unwrap()
+            .remote
+            .push_str("-other");
+        assert!(wrong.preflight(&o).is_err());
+    }
+    Ok(())
+}

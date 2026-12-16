@@ -6,6 +6,8 @@ Use one Export workload for each read-only SMB or NFS mount. Airgap archives the
 
 Mount the share at a dedicated path using a read-only account and the mount's `ro` option. Keep SMB credentials in the operating system's protected mount configuration. A mounted share must be readable by the backup process, including directories that require traverse permission. On NFS, check the effective access of the backup account when the server applies root squashing.
 
+Check filenames from the backup server before enrolling a share. Include a name with accented or non-Latin characters. If the SMB client displays it incorrectly, check [the client's character set](https://man7.org/linux/man-pages/man8/mount.cifs.8.html) and its kernel support for UTF-8. In our SMB 3.1.1 rehearsal, loading the client's missing `nls_utf8` module and mounting with `iocharset=utf8` preserved the original spelling. Compare the name again after extraction. A checksum alone cannot detect a renamed file.
+
 For a share with several server-side filesystems or SMB DFS referrals, identify each data-bearing tree. Mount, enroll, and schedule each tree separately at sibling mountpoints. Keep the spool, recovery area, and repository outside the share. If a mounted tree gains a nested mount, Airgap rejects the capture.
 
 Under [site connections](INVENTORY.md#site-connections), register an Export connection. Use the [export setup](EXPORTS.md) for its spool, recovery directory, and age policy. Set its provider to `smb` (Linux CIFS/SMB3) or `nfs`. This SMB workload uses a mount and source name that contain spaces.
@@ -35,7 +37,7 @@ To retain the original timestamp in Airgap, prepare a complete POSIX tar archive
 
 ## Rehearse recovery
 
-In Recovery points, open the exact point in Restore. Confirm the workload and timestamp, then stage the archive under a fresh destination name in the configured private recovery directory. Use the archive path reported by Restore in the commands below. List its contents first. Extract into a newly created private directory on an isolated recovery system as a user with access to the staged archive.
+In Recovery points, open the exact point in Restore. Confirm the workload and timestamp, then stage the archive under a fresh destination name in the configured private recovery directory. Join that directory with the filename Restore reports to get the archive path below. List its contents first. Extract into a newly created private directory on an isolated recovery system as a user with access to the staged archive.
 
 ```sh
 archive=/path/to/staged-archive
@@ -50,3 +52,20 @@ tar --extract --file "$archive" --directory /srv/recovery/engineering-rehearsal/
 Compare required directories, sample file hashes and sizes, and links with the source snapshot or a manifest from it. Test sparse files, ownership, ACLs, and extended attributes that matter to users on a recovery filesystem that supports them. The rehearsal command keeps ownership with the extracting user and applies the restrictive umask. Where the target uses the same UID and GID assignments, an administrator can rehearse the intended ownership and permissions with `--numeric-owner --same-owner --same-permissions` in the isolated environment.
 
 Airgap archives the POSIX metadata the Linux client exposes. SMB ownership and mode can be client mappings. Windows security descriptors, inheritance, alternate data streams, and server share permissions require a server-native backup and recovery procedure when they are part of the recovery requirement. Recreate the target share settings and test access as representative users before returning files to service.
+
+## Repeat the mount test
+
+Use an isolated Linux guest and synthetic files only. Export a small tree with a Unicode name and a binary file over both protocols. Keep its archive under 32 MiB. Mount `127.0.0.1:/srv/share-test-data` at `/mnt/NFS Files` and `//127.0.0.1/Engineering Files` at `/mnt/SMB Files`, both read-only. Precompute the SHA-256 sums from the original tree using relative paths.
+
+Under a private local directory outside those mounts, run the following from the repository root with permission to read both shares. Substitute the path to the private directory.
+
+```sh
+umask 077
+AIRGAP_SHARE_TEST_ROOT=$(mktemp -d /path/to/private/exercise.XXXXXXXX)
+export AIRGAP_SHARE_TEST_ROOT
+mkdir "$AIRGAP_SHARE_TEST_ROOT/incoming" "$AIRGAP_SHARE_TEST_ROOT/recovered"
+cargo test --locked --manifest-path console/Cargo.toml --bin airgap-console \
+  mounted_shares_capture_and_recover -- --ignored
+```
+
+The test exercises discovery, preflight, capture, staging, overwrite refusal and a mismatched remote. Extract `recovered/nfs.tar` and `recovered/smb.tar` from the test directory into separate empty directories. Run `sha256sum --check` against the original list from each extracted tree. Both files passed on NFS 4.2 and SMB 3.1.1 in the loopback rehearsal. Repeat the permission checks on your own filer.

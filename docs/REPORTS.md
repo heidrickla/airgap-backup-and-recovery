@@ -18,6 +18,8 @@ The report types follow the operational tasks described in the Veeam ONE catalog
 
 ## Read the measurements
 
+For a [Kubernetes or OpenShift workload](KUBERNETES.md), a recent configuration bundle establishes when the settings and snapshot references were captured. Reports leave volume recovery and retention unknown. Check that the CSI snapshots still exist and test a restore before counting the application's data as protected.
+
 The Current, Known gaps and Unknown counts cover all matching rows, including later pages. Search and outcome filters narrow these counts. The daily chart still covers the whole site. A missing job catalog or unresolved membership can leave an observed point without a known policy. That point remains visible, and the affected day has no coverage percentage. Incomplete controller discovery also prevents a site-wide percentage. An unavailable role cannot establish that a machine is a domain controller.
 
 - The existing `airgap-inventory.timer` updates reports every 15 minutes and shortly after boot. Reports read the collected ledger. The first collection can include existing session records still available from their source. Capacity and recovery-point age trends begin with saved observations. A gap in collection leaves missing sample days.
