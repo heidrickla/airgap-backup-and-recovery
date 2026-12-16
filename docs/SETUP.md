@@ -1,10 +1,17 @@
 # Set up Airgap
 
-The current Debian and [Arch Linux](ARCH.md) packages install `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`. Start with the [operator guides](README.md) in `/usr/share/doc/airgap-backup-and-recovery/` after installation. The earlier [v0.2.0 release](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0) ships the engine and console only.
+The Debian and [Arch Linux](ARCH.md) packages install `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`. The [operator guides](README.md) are in `/usr/share/doc/airgap-backup-and-recovery/`. For an existing server, [save the configuration and pause jobs](#move-an-existing-installation) before installing.
 
 ## Debian and Ubuntu
 
-Use the package and SHA-256 file from the same trusted build. After unpacking the downloaded artifact, check the digest in an otherwise empty directory. On a disconnected server with the required runtime tools already installed, `sudo dpkg --install ./airgap-backup-and-recovery_*_amd64.deb` installs the package without network access.
+For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb.sha256) from the same release in an empty directory. Release downloads are ready to use. If you use a CI artifact instead, extract the ZIP first. Run these commands from the directory containing both files.
+
+```sh
+pkg=airgap-backup-and-recovery_0.2.0-15_amd64.deb
+sha256sum --strict --check "$pkg.sha256" && sudo apt install "./$pkg"
+```
+
+If the checksum fails, stop and download both files again. On a disconnected server with the required runtime tools already installed, use `sudo dpkg --install "./$pkg"` after a successful checksum check.
 
 The package supplies server units in `/usr/lib/systemd/system`, an example site file and a polkit rule in `/usr/share/airgap`, and a setup guide in `/usr/share/doc/airgap-backup-and-recovery`. Installation leaves services stopped and timers disabled on a new server. It never initializes a store or changes administrator files.
 

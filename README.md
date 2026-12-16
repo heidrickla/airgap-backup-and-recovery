@@ -8,18 +8,22 @@ To preview the console offline, open `dashboard/mockup.html` in a source checkou
 
 ## Try it on Linux
 
-### Released installer
+### Install a package
 
-The [v0.2.0 release](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0) installs the engine and console in `/usr/bin`. Services and timers start disabled on a new server. The screenshots and feature guide below show the current source, which also includes the directory recovery tool, Reports and signed maintenance.
+[Airgap 0.2.0-15](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-15) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
 
-On Debian 13 or Ubuntu 24.04 for x86-64, download the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0/airgap-backup-and-recovery_0.2.0-1_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0/airgap-backup-and-recovery_0.2.0-1_amd64.deb.sha256) into the same folder. In that folder, verify the download before installing.
+On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb.sha256) in the same empty folder. Run these commands there.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-1_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-15_amd64.deb
 sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-### Build the current source
+On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
+
+If the checksum fails, stop and download both files again from the same release.
+
+### Build from source
 
 From a checkout with Rust 1.100.1, Cargo and a [C toolchain](docs/SETUP.md#requirements), install the three programs in `~/.cargo/bin`. For server units and offline guides, build the [Debian](docs/SETUP.md#build-from-source) or [Arch Linux](docs/ARCH.md#build-the-package) package instead.
 
@@ -29,7 +33,9 @@ for crate in engine console tools/airgap-directory; do
 done
 ```
 
-Test either installation with a local CPU hash benchmark. It needs no credentials and measures hashing only.
+### Check the installation
+
+Run a local CPU benchmark without credentials. The first line reports BLAKE3 throughput in GB/s. This measures hashing in memory. Backup speed also depends on storage and network throughput.
 
 ```sh
 demo=$(mktemp -d)
@@ -48,7 +54,8 @@ Select a VM, server or container, test its backup access and add it to a job. Wh
 - [Keep incremental backups](docs/SYNTHETIC-FULLS.md) with verified synthetic fulls. Choose an [independent workstation backup](docs/WORKSTATION-INDEPENDENT-BACKUP.md) when you need a new generation.
 - [Choose storage](docs/INVENTORY.md#primary-storage-and-archive-copies) and schedule archive copies separately. Review [B2 objects and retention locks](docs/INVENTORY.md#review-old-backups-in-b2) before cleanup.
 - [Preserve VMware tenant identity](docs/TENANT-BACKUPS.md), [capture changed volumes](docs/OPENSTACK.md) and [review the workload catalog](docs/WORKLOAD-CATALOG.md).
-- [Manage AWS, Azure and Google Cloud](docs/CLOUD.md). Capture Redshift and Spanner snapshots, protect EFS and supported FSx file systems, or record Azure SQL and Cosmos DB recovery points. Each guide shows which restores run in Airgap and which finish in the provider console.
+- [Manage AWS, Azure and Google Cloud](docs/CLOUD.md). Protect RDS, DynamoDB, Redshift, EFS and supported FSx file systems. Track Azure SQL, Cosmos DB, Cloud SQL and Spanner recovery points. Each guide shows which restores run in Airgap and which finish in the provider console.
+- Schedule [PostgreSQL logical backups](docs/POSTGRESQL.md), protect [oVirt appliances](docs/OVIRT.md) or [recover selected database records](docs/APPLICATION-RECOVERY.md) to a separate file.
 - [Recover a file or a VM](docs/INVENTORY.md#find-a-system-and-recover-a-point), [restore eligible Linux images to OCI](docs/OCI.md), [return a replica](docs/REPLICATION.md) or [rehearse a cleanroom recovery](docs/CLEANROOM.md).
 - [Monitor domain controller coverage](docs/WORKLOAD-PROTECTION.md) and [verify Active Directory recovery](docs/DIRECTORY-RECOVERY.md) separately. Check a replacement controller’s readiness before final verification, or repair selected domains and verify replication in both directions.
 - [Protect SMB and NFS shares](docs/FILE-SHARES.md), [recover legacy exports](docs/LEGACY-EXPORTS.md) or [stage Kubernetes configuration](docs/KUBERNETES.md). Check volume protection with the CSI provider.
@@ -63,4 +70,6 @@ Select a VM, server or container, test its backup access and add it to a job. Wh
 
 ## Compare coverage
 
-Start with the [Airgap, Veeam and NAKIVO comparison](docs/COMPARISON.md) for differences in capture, recovery and reporting. Use the [operator guides](docs/README.md) for platform limits and recovery steps, or see [how to contribute](docs/SETUP.md#contributing).
+Start with the [Airgap, Veeam and NAKIVO comparison](docs/COMPARISON.md) for differences in capture, recovery and reporting. The [operator guides](docs/README.md) cover platform limits and recovery steps.
+
+[Contributing](docs/SETUP.md#contributing) · [MIT license](LICENSE)

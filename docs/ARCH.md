@@ -1,11 +1,10 @@
 # Install Airgap on Arch Linux
 
-Use the x86_64 package from a trusted build of this checkout. The original v0.2.0 release supplied only a Debian installer. [Build the Arch package](#build-the-package) if you do not have one. Place only the selected package and its matching SHA-256 file in a directory, then run these commands there in Bash.
+For a new x86-64 server, save the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst.sha256) in an empty directory. You can also [build the package](#build-the-package). For an upgrade, read the rollback steps below first. Run these commands in Bash from the download directory.
 
 ```bash
-pkg=(airgap-backup-and-recovery-*-x86_64.pkg.tar.zst)
-[[ ${#pkg[@]} == 1 && -f "$pkg" ]] && sha256sum --strict --check "$pkg.sha256" && sudo pacman -U "./$pkg"
-pacman -Qkk airgap-backup-and-recovery
+pkg=airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst
+sha256sum --strict --check "$pkg.sha256" && sudo pacman -U "./$pkg" && pacman -Qkk airgap-backup-and-recovery
 ```
 
 If the checksum fails, stop and get both files again from the same trusted build.
