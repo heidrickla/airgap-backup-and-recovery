@@ -45,8 +45,7 @@ tar --list --verbose --file "$archive"
 umask 077
 mkdir /srv/recovery/engineering-rehearsal
 mkdir /srv/recovery/engineering-rehearsal/tree
-tar --extract --file "$archive" --directory /srv/recovery/engineering-rehearsal/tree \
-  --no-same-owner --no-same-permissions --acls --xattrs
+tar --extract --file "$archive" --directory /srv/recovery/engineering-rehearsal/tree --no-same-owner --no-same-permissions --acls --xattrs
 ```
 
 Compare required directories, sample file hashes and sizes, and links with the source snapshot or a manifest from it. Test sparse files, ownership, ACLs, and extended attributes that matter to users on a recovery filesystem that supports them. The rehearsal command keeps ownership with the extracting user and applies the restrictive umask. Where the target uses the same UID and GID assignments, an administrator can rehearse the intended ownership and permissions with `--numeric-owner --same-owner --same-permissions` in the isolated environment.
@@ -64,8 +63,7 @@ umask 077
 AIRGAP_SHARE_TEST_ROOT=$(mktemp -d /path/to/private/exercise.XXXXXXXX)
 export AIRGAP_SHARE_TEST_ROOT
 mkdir "$AIRGAP_SHARE_TEST_ROOT/incoming" "$AIRGAP_SHARE_TEST_ROOT/recovered"
-cargo test --locked --manifest-path console/Cargo.toml --bin airgap-console \
-  mounted_shares_capture_and_recover -- --ignored
+cargo test --locked --manifest-path console/Cargo.toml --bin airgap-console mounted_shares_capture_and_recover -- --ignored
 ```
 
 The test exercises discovery, preflight, capture, staging, overwrite refusal and a mismatched remote. Extract `recovered/nfs.tar` and `recovered/smb.tar` from the test directory into separate empty directories. Run `sha256sum --check` against the original list from each extracted tree. Both files passed on NFS 4.2 and SMB 3.1.1 in the loopback rehearsal. Repeat the permission checks on your own filer.

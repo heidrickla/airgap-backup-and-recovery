@@ -459,16 +459,17 @@ fn read_report(input: impl Read) -> Result<Report, Box<dyn std::error::Error>> {
     let report: Report = serde_json::from_slice(&bytes)?;
     if report.observed_at <= 0
         || report
-            .updates
-            .as_ref()
-            .is_some_and(|u| !u.worker(report.observed_at))
-        || report
             .job
             .as_ref()
             .and_then(|job| job.started)
             .is_some_and(|start| start <= 0 || start > report.observed_at)
     {
         return Err("invalid backup status timestamps".into());
+    }
+    if let Some(receipt) = &report.updates
+        && !receipt.worker(report.observed_at)
+    {
+        return Err("invalid worker update receipt".into());
     }
     if let Some(job) = &report.job
         && let Some(work) = &job.work
@@ -1678,6 +1679,36 @@ mod tests {
         assert!(read_report(base.replace("195", "95").as_bytes()).is_err());
         assert!(read_report(base.replace("195", "208").as_bytes()).is_err());
         assert!(read_report(base.replace("20}", "8}").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn worker_update_rejections_do_not_blame_the_backup_clock() {
+        let mut report = serde_json::json!({
+            "observed_at": 200, "job": null,
+            "updates": {
+                "schema": 1, "role": "worker", "state": "updated", "message": "Done",
+                "started_at": 100, "updated_at": 195, "release_sequence": 1, "os_applied": false
+            }
+        });
+        let read = |v: &serde_json::Value| read_report(v.to_string().as_bytes());
+        assert!(read(&report).unwrap().updates.is_some());
+        for (field, value) in [
+            ("os_applied", serde_json::json!(true)),
+            ("role", serde_json::json!("server")),
+            ("reboot_required", serde_json::json!(false)),
+        ] {
+            let mut invalid = report.clone();
+            invalid["updates"][field] = value;
+            assert_eq!(
+                read(&invalid).unwrap_err().to_string(),
+                "invalid worker update receipt"
+            );
+        }
+        report["observed_at"] = serde_json::json!(0);
+        assert_eq!(
+            read(&report).unwrap_err().to_string(),
+            "invalid backup status timestamps"
+        );
     }
 
     #[test]

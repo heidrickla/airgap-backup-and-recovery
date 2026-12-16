@@ -62,9 +62,7 @@ These examples show the `cloud` settings under the connection's `native` configu
 Use the source DB instance's `DbiResourceId`. Record the engine and version alongside the configuration so you can check that the snapshot's major version and instance class are available in the recovery Region.
 
 ```sh
-aws rds describe-db-instances --profile airgap-production --region us-east-1 \
-  --db-instance-identifier inventory-sql \
-  --query 'DBInstances[0].{Identity:DbiResourceId,Engine:Engine,Version:EngineVersion,Class:DBInstanceClass}'
+aws rds describe-db-instances --profile airgap-production --region us-east-1 --db-instance-identifier inventory-sql --query 'DBInstances[0].{Identity:DbiResourceId,Engine:Engine,Version:EngineVersion,Class:DBInstanceClass}'
 ```
 
 - SQL Server. Airgap creates a manual snapshot in the source Region and copies it to a different Region in the same AWS account. Supply the destination Region's enabled customer-managed symmetric encryption key. Set `sql_copy.option_group` to a compatible destination option group for TDE or a nondefault source option group. The copy has a separate creation time. Airgap records the original capture time and checks the source instance identity, source snapshot ARN, encryption, key status and configured option group. Keep the original snapshot when RDS omits the source instance ID from the copy description. Airgap needs the original snapshot to prove the copy's lineage in that case. [AWS snapshot copy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_CopySnapshot.html), [AWS snapshot metadata](https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBSnapshot.html), [AWS KMS key metadata](https://docs.aws.amazon.com/kms/latest/APIReference/API_DescribeKey.html)
@@ -99,9 +97,7 @@ Set `identity` to the exact `systemData.createdAt` value returned by Azure for t
 ```sh
 subscription=00000000-0000-0000-0000-000000000012
 source_server_resource_id="/subscriptions/${subscription}/resourceGroups/prod/providers/Microsoft.DBforPostgreSQL/flexibleServers/inventory-db"
-az rest --subscription "$subscription" --method get \
-  --url "https://management.azure.com${source_server_resource_id}?api-version=2025-08-01" \
-  --query systemData.createdAt --output tsv
+az rest --subscription "$subscription" --method get --url "https://management.azure.com${source_server_resource_id}?api-version=2025-08-01" --query systemData.createdAt --output tsv
 ```
 
 Flexible Server backup creates a named on-demand full backup. Airgap verifies the backup type, resource ID and exact completion timestamp after the provider finishes it. Verification and restore require the original server identity and that backup to remain visible. The normal Flexible Server backup retention window is 7–35 days. The receipt does not extend it. [Azure on-demand backups](https://learn.microsoft.com/en-us/rest/api/postgresql/backups-automatic-and-on-demand/create?view=rest-postgresql-2025-08-01), [Azure backup inventory](https://learn.microsoft.com/en-us/rest/api/postgresql/backups-automatic-and-on-demand/list-by-server?view=rest-postgresql-2025-08-01), [Azure retention](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore)

@@ -85,9 +85,7 @@ Choose a separate PostgreSQL instance for rehearsal with no production access an
 
 ```sh
 createdb --maintenance-db='service=isolated-rehearsal' ledger_rehearsal
-pg_restore --dbname='service=isolated-rehearsal dbname=ledger_rehearsal' \
-  --single-transaction --exit-on-error --no-owner --no-acl \
-  /srv/airgap/ledger/recovery/ledger-test.dump
+pg_restore --dbname='service=isolated-rehearsal dbname=ledger_rehearsal' --single-transaction --exit-on-error --no-owner --no-acl /srv/airgap/ledger/recovery/ledger-test.dump
 ```
 
 The UTF-8 archive contains one database's logical data and definitions. Keep role and tablespace definitions, replication publications and subscriptions, extensions and foreign data under separate recovery procedures. Keep provider snapshots or a physical and WAL backup strategy when transaction-log replay or point-in-time recovery is required. A decoded archive proves readability. The isolated rehearsal proves what restored on the version and configuration used for that exercise.
@@ -114,9 +112,7 @@ Point a local JSON file at the binaries. Each `bin` contains `initdb`, `postgres
 
 ```sh
 mkdir -p -m 0700 "$HOME/.airgap-pg-lab"
-TMPDIR="$HOME/.airgap-pg-lab" \
-AIRGAP_TEST_POSTGRES_MATRIX="$HOME/postgres-matrix.json" \
-CARGO_BUILD_JOBS=2 bash tools/gate.sh postgres-matrix
+TMPDIR="$HOME/.airgap-pg-lab" AIRGAP_TEST_POSTGRES_MATRIX="$HOME/postgres-matrix.json" CARGO_BUILD_JOBS=2 bash tools/gate.sh postgres-matrix
 ```
 
 The gate checks the actual source and tool versions, captures and stages Airgap archives, and uses `pg_restore` on fresh targets. It compares 5,000 rows, the identity table, primary key, sequence state and an unlogged table. In the local run on 2026-12-15, both the matched-client same-major restore and the PostgreSQL 18 client restore into PostgreSQL 18 succeeded for 12.22, 13.23, 14.25, 15.20, 16.16, 17.12 and 18.7.

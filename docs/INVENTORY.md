@@ -193,15 +193,16 @@ For attributable results, upgrade the backup server's report receiver before the
 
 #### Check delivery without starting a backup
 
-1. On the backup server, read the report twice, allowing one reporting interval between reads. This example shows the observation time, whether the reporter found the request service template and the committed run IDs. Adjust the host ID to match your configuration.
+1. On the backup server, read the report twice, allowing one reporting interval between reads. Adjust the host ID to match your configuration. The update fields can be empty before the worker's first maintenance check.
 
    ```sh
-   jq '{observed_at, request_template: (.request_receipts // false), runs: [.committed_points[]?.run]}' \
-     /var/lib/airgap-backup-progress/workstation-a/status.json
+   report=/var/lib/airgap-backup-progress/workstation-a/status.json
+   jq '{observed_at, request_template: (.request_receipts // false), runs: [.committed_points[]?.run], update: (.updates | {role, state, release_sequence, updated_at})}' "$report"
    ```
 
-2. Check that `observed_at` advances, then match the run IDs to `Engine` in the console. An idle workstation can still have recovery points. The template flag only indicates support for request receipts. A specific job needs its own matching receipt.
+2. Check that `observed_at` advances. In Recovery points, select Workstations and match the run IDs. An idle workstation can still have recovery points. The template flag only indicates support for request receipts. A specific job needs its own matching receipt.
 3. If the time stops advancing, check the reporter timer, the service exit status, its access to the system journal and the authenticated delivery path. Compare the service duration with its timeout. If the time advances but a point is missing, check that the reporter watches the right writer service and that its commit is still in the journal.
+4. For [signed maintenance](UPDATES.md#check-the-result-and-recover), compare the worker’s `airgap-engine updates status` output with the received `update` fields. Look for that worker and its last result under Configuration, Software updates. If the status file is current but the worker is absent from the console, check that you imported its `report-` connection in Inventory.
 
 #### Match a workstation capture across views
 

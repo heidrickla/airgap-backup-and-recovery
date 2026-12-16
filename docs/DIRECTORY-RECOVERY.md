@@ -126,8 +126,7 @@ Sign the initial checks before verifying the restored seed. Collect its receipt 
 For a single replacement controller with no seed, copy the two JSON files to the signing system and prepare the review as follows.
 
 ```sh
-jq -n --slurpfile r replication.json --slurpfile s source.json --argjson t "$(date +%s)" \
-  '{schema:1,plan_sha256:$r[0].plan_sha256,reviewed_at:$t,receipts:$r,source_checks:$s,seed_checks:[]}' > review.json
+jq -n --slurpfile r replication.json --slurpfile s source.json --argjson t "$(date +%s)" '{schema:1,plan_sha256:$r[0].plan_sha256,reviewed_at:$t,receipts:$r,source_checks:$s,seed_checks:[]}' > review.json
 openssl pkeyutl -sign -rawin -inkey operator.pem -in review.json -out review.sig.bin
 xxd -p -c 64 review.sig.bin > review.sig
 ```

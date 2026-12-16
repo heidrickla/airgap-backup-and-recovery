@@ -77,6 +77,14 @@ Before the first worker rollout, upgrade the receiving Console and the executabl
 
 `airgap-engine updates status` reads `/var/lib/airgap-updates/status.json`. Check local status and the updater journal if the worker has no result in the receiving Console. A deferred attempt reports the active job it is waiting for by class. `reboot_required` is the host package indicator on Debian and Ubuntu. On Arch the updater checks whether the running kernel's module directory is still installed. Worker status leaves `reboot_required` empty.
 
+[Check delivery without starting a backup](INVENTORY.md#check-delivery-without-starting-a-backup). The receiver keeps the last accepted report when it rejects a new one. Check the reporter’s service log for the reason.
+
+| Receiver message | What to check |
+| --- | --- |
+| `backup status report is out of date` | Check both clocks, the reporting interval and delivery latency. The observation can be up to 120 seconds old or 10 seconds ahead of the receiver. |
+| `invalid backup status timestamps` | Check the observation time and whether the job start falls after it. |
+| `invalid worker update receipt` | Check the worker role, installed versions and update timestamps. A worker can report only Airgap updates. It cannot claim an OS upgrade or a reboot decision. |
+
 When `os_updates` is `true`, the backup server runs the native OS upgrade before the signed Airgap package, including on checks with no new Airgap release. Ubuntu and Debian refresh signed package indexes, preserve pinning and holds, and refuse package removal. Arch refreshes its indexes and upgrades the system in one transaction using repositories that require trusted package signatures. Native package transaction logs give package-level errors. Correct package-manager errors before retrying.
 
 A higher manifest sequence cannot authorize an older or identical server package. For a planned rollback, use the package manager while idle. Keep the enrollment and release counter intact. Check the staged release before re-enabling the timer so a pending update cannot undo your rollback.
