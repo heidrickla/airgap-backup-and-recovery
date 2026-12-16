@@ -23,7 +23,7 @@ printf '%s  airgap.deb\n' "$digest" > "$work/airgap.deb.sha256"
 cd "$work"
 sha256sum --strict --check airgap.deb.sha256
 
-bsdtar -xOf airgap.deb control.tar.xz | bsdtar -xOf - ./control > control
+bsdtar -xOf airgap.deb control.tar.xz | bsdtar -xf - ./control
 grep -Fxq 'Package: airgap-backup-and-recovery' control
 grep -Fxq 'Architecture: amd64' control
 version=$(awk '$1 == "Version:" {print $2}' control)
@@ -41,8 +41,10 @@ doc_digest=$(sha256sum ARCH.md)
     cat "$recipe/PKGBUILD"
 } > PKGBUILD
 
-# Preserve the release binaries and use the official Arch makepkg metadata.
-export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$recipe" log -1 --format=%ct)}
+# dpkg-deb stamps control with the build time. Use the verified input even in a
+# source archive or a container where the runner owns the Git checkout.
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(stat -c %Y control)}
+export SOURCE_DATE_EPOCH
 export PKGDEST="$work"
 makepkg --clean --noconfirm --nosign
 package="airgap-backup-and-recovery-$pkgver-$pkgrel-x86_64.pkg.tar.zst"

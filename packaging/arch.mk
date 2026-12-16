@@ -8,6 +8,6 @@ check-arch: deb
 		--mount "type=bind,source=$(CURDIR),target=/src,readonly" \
 		--mount "type=bind,source=$(abspath $(out)),target=/debs,readonly" \
 		--mount "type=bind,source=$(abspath $(CARGO_TARGET_DIR)/arch),target=/artifacts" \
-		-e SOURCE_DATE_EPOCH -w /src \
+		-w /src \
 		archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a \
 		bash packaging/arch/ci.sh "/debs/$(name)" /artifacts
