@@ -218,7 +218,7 @@ fn captures_verifies_and_reuses_the_same_azure_files_snapshot() -> Res<()> {
         );
         assert_eq!(receipt["points"][0]["captured_at"], SNAPSHOT_AT);
         assert_eq!(
-            recovery_hint(&receipt),
+            crate::sources::cloud::recovery_hint(&receipt),
             Some(RecoveryHint::AzureFiles {
                 account: "testfiles".into(),
                 snapshot: SNAPSHOT_AT.into()
@@ -226,7 +226,7 @@ fn captures_verifies_and_reuses_the_same_azure_files_snapshot() -> Res<()> {
         );
         let mut altered = receipt.clone();
         altered["points"][0]["captured_at"] = json!(SHARE_AT);
-        assert!(recovery_hint(&altered).is_none());
+        assert!(crate::sources::cloud::recovery_hint(&altered).is_none());
         assert_eq!(receipt["points"][0]["identity"], ETAG);
         let workload = crate::native_point::Workload {
             lineage: crate::native_point::Lineage {

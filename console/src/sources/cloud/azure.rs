@@ -1,4 +1,5 @@
 pub(super) mod files;
+mod managed;
 mod vm;
 
 use super::*;
@@ -35,6 +36,10 @@ struct Target {
     identity: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_account: Option<files::StorageAccount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sql_server: Option<managed::SqlServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cosmos_account: Option<managed::CosmosAccount>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +48,8 @@ enum Kind {
     Postgres,
     Vm,
     FileShare,
+    SqlDatabase,
+    CosmosContainer,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,7 +76,13 @@ impl Kind {
             Self::Postgres => PSQL_API,
             Self::Vm => VM_API,
             Self::FileShare => files::API,
+            Self::SqlDatabase => managed::SQL_API,
+            Self::CosmosContainer => managed::COSMOS_API,
         }
+    }
+
+    fn managed(self) -> bool {
+        matches!(self, Self::SqlDatabase | Self::CosmosContainer)
     }
 }
 
@@ -100,10 +113,13 @@ impl Cloud for Azure {
                         && uuid(&target.identity)
                 }
                 Kind::FileShare => files::valid_target(target),
+                Kind::SqlDatabase | Kind::CosmosContainer => managed::valid_target(target),
             };
             if !valid
+                || (!target.kind.managed()
+                    && (target.sql_server.is_some() || target.cosmos_account.is_some()))
                 || !resource_group(&target.resource_group)
-                || !ids.insert(self.target_id(target).to_ascii_lowercase())
+                || !ids.insert(self.target_key(target))
             {
                 return Err("Invalid or duplicate Azure target".into());
             }
@@ -146,7 +162,7 @@ impl Cloud for Azure {
         let group = match target.kind {
             Kind::Postgres => &self.postgres_restore.as_ref()?.resource_group,
             Kind::Vm => &self.vm_restore.as_ref()?.resource_group,
-            Kind::FileShare => return None,
+            Kind::FileShare | Kind::SqlDatabase | Kind::CosmosContainer => return None,
         };
         Some(format!(
             "Azure {}, {group}, private virtual network",
@@ -177,7 +193,9 @@ impl Cloud for Azure {
                 object.state = Some(match target.kind {
                     Kind::Postgres => required(properties, "state")?.into(),
                     Kind::Vm => required(properties, "provisioningState")?.into(),
-                    Kind::FileShare => "available".into(),
+                    Kind::FileShare | Kind::SqlDatabase | Kind::CosmosContainer => {
+                        "available".into()
+                    }
                 });
                 Ok(object)
             },
@@ -191,7 +209,7 @@ impl Cloud for Azure {
             Kind::Postgres if live["properties"]["state"] == "Ready" => Ok(()),
             Kind::Postgres => Err("Azure Flexible Server is not ready for backup".into()),
             Kind::Vm => self.vm_disks(cli, target, &live).map(|_| ()),
-            Kind::FileShare => Ok(()),
+            Kind::FileShare | Kind::SqlDatabase | Kind::CosmosContainer => Ok(()),
         }
     }
 
@@ -200,6 +218,9 @@ impl Cloud for Azure {
         match target.kind {
             Kind::Vm => return self.capture_vm(cli, target, name),
             Kind::FileShare => return self.capture_file_share(cli, target, name),
+            Kind::SqlDatabase | Kind::CosmosContainer => {
+                return self.capture_managed(cli, target, name);
+            }
             Kind::Postgres => {}
         }
         let id = self.backup_id(target, name);
@@ -224,6 +245,12 @@ impl Cloud for Azure {
                 });
             }
             Kind::FileShare => return self.file_share_points(cli, target, name),
+            Kind::SqlDatabase | Kind::CosmosContainer => {
+                let point = self
+                    .saved_managed(cli, name)?
+                    .ok_or("Azure managed database point is missing")?;
+                return self.read_managed(cli, target, &point).map(|p| vec![p]);
+            }
             Kind::Postgres => {}
         }
         self.live(cli, target)?;
@@ -242,6 +269,17 @@ impl Cloud for Azure {
         }])
     }
 
+    fn readback(&self, cli: &dyn Runner, object: &Object, receipt: &Receipt) -> Res<Vec<Point>> {
+        let target = self.target(object)?;
+        if !target.kind.managed() {
+            return self.points(cli, object, &receipt.name);
+        }
+        let [point] = receipt.points.as_slice() else {
+            return Err("Azure managed database receipt requires one recovery point".into());
+        };
+        self.read_managed(cli, target, point).map(|p| vec![p])
+    }
+
     fn recover(
         &self,
         cli: &dyn Runner,
@@ -255,6 +293,9 @@ impl Cloud for Azure {
             Kind::Vm => return self.recover_vm(cli, target, receipt, destination_name, marker),
             Kind::FileShare => {
                 return Err("Recover Azure Files snapshots from a private client".into());
+            }
+            Kind::SqlDatabase | Kind::CosmosContainer => {
+                return Err("Restore the verified recovery point in the Azure portal".into());
             }
             Kind::Postgres => {}
         }
@@ -361,21 +402,26 @@ impl Azure {
 
     fn object(&self, t: &Target) -> Object {
         let kind = match t.kind {
-            Kind::Postgres => "database",
+            Kind::Postgres | Kind::SqlDatabase | Kind::CosmosContainer => "database",
             Kind::Vm => "vm",
             Kind::FileShare => "share",
         };
-        let identity = match &t.storage_account {
-            Some(account) => format!("{}/{}", account.identity, t.identity),
-            None => t.identity.clone(),
+        let (name, identity) = match (&t.storage_account, &t.sql_server, &t.cosmos_account) {
+            (_, Some(server), _) => (format!("{}/{}", server.name, t.name), t.identity.clone()),
+            (_, _, Some(account)) => (
+                format!("{}/{}/{}", account.name, account.database, t.name),
+                format!(
+                    "{}/{}/{}",
+                    account.instance_id, account.database_rid, t.identity
+                ),
+            ),
+            (Some(account), _, _) => (
+                t.name.clone(),
+                format!("{}/{}", account.identity, t.identity),
+            ),
+            _ => (t.name.clone(), t.identity.clone()),
         };
-        object(
-            &self.scope(),
-            &self.target_id(t).to_ascii_lowercase(),
-            kind,
-            &t.name,
-            &identity,
-        )
+        object(&self.scope(), &self.target_key(t), kind, &name, &identity)
     }
 
     fn id(&self, rg: &str, resource: &str, name: &str) -> String {
@@ -390,7 +436,25 @@ impl Azure {
             Kind::Postgres => self.id(&t.resource_group, POSTGRES, &t.name),
             Kind::Vm => self.id(&t.resource_group, VM, &t.name),
             Kind::FileShare => format!("{}/{}", self.file_share_list(t), t.name),
+            Kind::SqlDatabase => self.sql_database_id(t),
+            Kind::CosmosContainer => {
+                format!("{}/containers/{}", self.cosmos_database_id(t), t.name)
+            }
         }
+    }
+
+    fn target_key(&self, t: &Target) -> String {
+        if let Some(account) = &t.cosmos_account {
+            // Cosmos data-plane names are case-sensitive inside the ARM account.
+            return format!(
+                "{}/sqlDatabases/{}/containers/{}",
+                self.id(&t.resource_group, managed::COSMOS_ACCOUNT, &account.name)
+                    .to_ascii_lowercase(),
+                account.database,
+                t.name
+            );
+        }
+        self.target_id(t).to_ascii_lowercase()
     }
 
     fn backup_id(&self, t: &Target, name: &str) -> String {
@@ -486,6 +550,9 @@ impl Azure {
     }
 
     fn live(&self, cli: &dyn Runner, t: &Target) -> Res<Value> {
+        if t.kind.managed() {
+            return self.live_managed(cli, t);
+        }
         if t.kind == Kind::FileShare {
             self.confirm_storage_account(cli, t)?;
         }
@@ -497,6 +564,9 @@ impl Azure {
         let identity = match t.kind {
             Kind::Postgres | Kind::FileShare => &row["systemData"]["createdAt"],
             Kind::Vm => &row["properties"]["vmId"],
+            Kind::SqlDatabase | Kind::CosmosContainer => {
+                unreachable!("managed identity checked above")
+            }
         };
         if !equals(&row["id"], &id)
             || !equals(&row["location"], &self.region)
@@ -577,6 +647,8 @@ impl Azure {
         Ok(true)
     }
 }
+
+pub(super) use managed::recovery_hint;
 
 fn arm_list_page<'a>(value: &'a Value, list: &str, api: &str) -> Res<&'a str> {
     let next = value
