@@ -1,4 +1,4 @@
-use super::Res;
+use super::{PENDING_NAME, Res};
 use ring::{digest, signature};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -181,7 +181,11 @@ pub(super) fn authenticate(
     let mut names = BTreeSet::new();
     for a in &release.artifacts {
         component(&a.name, 128, "artifact name")?;
-        if a.name == "manifest.json" || a.name == "manifest.sig" || !names.insert(&a.name) {
+        if matches!(
+            a.name.as_str(),
+            "manifest.json" | "manifest.sig" | PENDING_NAME
+        ) || !names.insert(&a.name)
+        {
             return Err("Duplicate or reserved update artifact name".into());
         }
         if a.version.len() > 96

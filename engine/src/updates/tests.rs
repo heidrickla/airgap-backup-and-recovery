@@ -137,6 +137,9 @@ fn worker_enrollment_only_accepts_its_declared_binaries() {
     assert!(signed_config(&config, &release, Platform::Linux, 150).is_err());
     release.artifacts = vec![fixture(Slot::EngineAdapters, "engine", "0.3.0", b"engine")];
     assert!(signed_config(&config, &release, Platform::Linux, 150).is_ok());
+    release.artifacts[0].name = PENDING_NAME.into();
+    assert!(signed_config(&config, &release, Platform::Linux, 150).is_err());
+    release.artifacts[0].name = "engine".into();
     release
         .artifacts
         .push(fixture(Slot::Console, "console", "0.3.0", b"console"));
@@ -146,6 +149,138 @@ fn worker_enrollment_only_accepts_its_declared_binaries() {
     config.os_updates = false;
     config.worker_url = Some("http://updates.example.net/worker".into());
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn failed_worker_preflight_retains_only_the_validated_enrollment_role() {
+    let mut native_header = [0; 64];
+    File::open("/proc/self/exe")
+        .unwrap()
+        .read_exact(&mut native_header)
+        .unwrap();
+    let mut wrong_machine = native_header;
+    wrong_machine[18] ^= 0x80;
+    let cases = [
+        (
+            "bad-signature",
+            Some(native_header),
+            false,
+            "signature did not verify",
+        ),
+        ("missing-artifact", None, true, "Cannot open update file"),
+        (
+            "wrong-machine",
+            Some(wrong_machine),
+            true,
+            "ELF architecture differs",
+        ),
+        (
+            "truncated-elf",
+            Some(native_header),
+            true,
+            "Invalid ELF entry point or program header table",
+        ),
+        (
+            "non-elf",
+            Some([b'x'; 64]),
+            true,
+            "Expected a native-endian Linux ELF executable",
+        ),
+    ];
+
+    for slot in [Slot::EngineAdapters, Slot::Console] {
+        for (case, contents, authentic, expected_error) in cases {
+            let dir = TempDir::new(case);
+            let state = State::new(&dir.join("state"));
+            let _lock = state.lock().unwrap();
+            ensure_dir(&state.transaction, 0o700).unwrap();
+            let source = state.root.join("incoming");
+            ensure_dir(&source, 0o700).unwrap();
+
+            let mut config = config();
+            config.role = Role::Worker;
+            config.worker_slots.insert(slot);
+            let config_path = dir.join("config.json");
+            write_json(&config_path, &config).unwrap();
+
+            let host = Host {
+                platform: Platform::Linux,
+                arch: std::env::consts::ARCH.into(),
+            };
+            let now = unix_now();
+            let bytes = contents.unwrap_or(native_header);
+            let name = slot.binary().unwrap();
+            let release = Release {
+                role: Role::Worker,
+                platform: host.platform,
+                arch: host.arch.clone(),
+                issued_at: now,
+                expires_at: now + 60,
+                artifacts: vec![fixture(slot, name, "0.3.0", &bytes)],
+                ..release()
+            };
+            let manifest = serde_json::to_vec(&release).unwrap();
+            let signature = if authentic {
+                crate::store::crypto::to_hex(signer().sign(&manifest).as_ref())
+            } else {
+                "0".repeat(128)
+            };
+            write_file_atomic(&source.join("manifest.json"), &manifest).unwrap();
+            write_file_atomic(&source.join("manifest.sig"), signature.as_bytes()).unwrap();
+            if contents.is_some() {
+                write_file_atomic(&source.join(name), &bytes).unwrap();
+            }
+
+            let error = run_attempt(&state, &config_path, |state, config| {
+                stage(state, config, &host).map(|app| app.is_some())
+            })
+            .unwrap_err();
+            assert!(error.contains(expected_error), "{case}: {error}");
+            let status: serde_json::Value = read_optional(&state.status()).unwrap().unwrap();
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["role"], "worker");
+            assert_eq!(status["message"], error);
+            assert_eq!(status["os_applied"], false);
+            assert!(status["reboot_required"].is_null());
+            assert!(!state.pending().exists());
+            assert!(!state.last().exists());
+        }
+    }
+}
+
+#[test]
+fn failed_or_missing_enrollment_never_guesses_the_worker_role() {
+    let dir = TempDir::new("invalid-update-enrollment");
+    let state = State::new(&dir.join("state"));
+    let _lock = state.lock().unwrap();
+    let config_path = dir.join("config.json");
+    for input in [
+        None,
+        Some(r#"{"role":"worker"}"#),
+        Some(
+            r#"{"role":"worker","target":"test-site","public_key":"bad","worker_slots":["console"]}"#,
+        ),
+    ] {
+        if let Some(input) = input {
+            write_file_atomic(&config_path, input.as_bytes()).unwrap();
+        }
+        assert!(
+            run_attempt(&state, &config_path, |_, _| panic!(
+                "Invalid enrollment ran"
+            ))
+            .is_err()
+        );
+        let status: serde_json::Value = read_optional(&state.status()).unwrap().unwrap();
+        assert_eq!(status["state"], "failed");
+        assert!(status["role"].is_null());
+        assert!(!state.pending().exists());
+    }
+}
+
+#[test]
+fn native_airgap_executable_passes_worker_preflight() {
+    let engine = File::open("/proc/self/exe").unwrap();
+    executable::check(&engine, executable::running_architecture().unwrap()).unwrap();
 }
 
 #[test]

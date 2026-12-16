@@ -1,4 +1,5 @@
 //! Local, signed and role-scoped Airgap maintenance.
+mod executable;
 mod host;
 mod policy;
 
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 const ROOT: &str = "/var/lib/airgap-updates";
 const CONFIG: &str = "/etc/airgap-updates/config.json";
 const BINARIES: &str = "/usr/local/libexec/airgap";
+const PENDING_NAME: &str = "pending.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -67,6 +69,23 @@ struct Status<'a> {
     reboot_required: Option<bool>,
 }
 
+impl<'a> Status<'a> {
+    fn new(role: Option<Role>, state: &'a str, message: &'a str) -> Self {
+        let now = unix_now();
+        Self {
+            schema: 1,
+            role,
+            state,
+            message,
+            started_at: now,
+            updated_at: now,
+            release_sequence: None,
+            os_applied: false,
+            reboot_required: None,
+        }
+    }
+}
+
 struct State {
     root: PathBuf,
     transaction: PathBuf,
@@ -81,7 +100,7 @@ impl State {
     }
 
     fn pending(&self) -> PathBuf {
-        self.transaction.join("pending.json")
+        self.transaction.join(PENDING_NAME)
     }
 
     fn last(&self) -> PathBuf {
@@ -111,24 +130,19 @@ impl State {
 
     fn record(
         &self,
-        pending: Option<&Pending>,
+        pending: &Pending,
         host: Option<&Host>,
         state: &str,
         message: &str,
     ) -> Res<()> {
-        let now = unix_now();
         write_json(
             &self.status(),
             &Status {
-                schema: 1,
-                role: pending.map(|p| p.role),
-                state,
-                message,
-                started_at: pending.map_or(now, |p| p.started_at),
-                updated_at: now,
-                release_sequence: pending.and_then(|p| p.app.as_ref().map(|a| a.attempt.sequence)),
-                os_applied: pending.is_some_and(|p| p.os_applied),
+                started_at: pending.started_at,
+                release_sequence: pending.app.as_ref().map(|app| app.attempt.sequence),
+                os_applied: pending.os_applied,
                 reboot_required: host.and_then(Host::reboot_required),
+                ..Status::new(Some(pending.role), state, message)
             },
         )
     }
@@ -175,22 +189,33 @@ pub(crate) fn command(args: &[String]) -> Res<bool> {
         return Ok(true);
     }
 
-    let result = run(&state);
+    run_attempt(&state, Path::new(CONFIG), run)
+}
+
+fn run_attempt(
+    state: &State,
+    path: &Path,
+    operation: impl FnOnce(&State, &Config) -> Res<bool>,
+) -> Res<bool> {
+    let config = read_optional::<Config>(path).and_then(|config| {
+        let config = config.ok_or("Airgap maintenance is not enrolled")?;
+        config.validate()?;
+        Ok(config)
+    });
+    let role = config.as_ref().ok().map(|config| config.role);
+    let result = config.and_then(|config| operation(state, &config));
     if let Err(error) = &result {
         if let Ok(Some(pending)) = read_optional::<Pending>(&state.pending()) {
             let host = Host::detect(pending.role).ok();
-            state.record(Some(&pending), host.as_ref(), "recovery-required", error)?;
+            state.record(&pending, host.as_ref(), "recovery-required", error)?;
         } else {
-            state.record(None, None, "failed", error)?;
+            write_json(&state.status(), &Status::new(role, "failed", error))?;
         }
     }
     result
 }
 
-fn run(state: &State) -> Res<bool> {
-    let config: Config =
-        read_optional(Path::new(CONFIG))?.ok_or("Airgap maintenance is not enrolled")?;
-    config.validate()?;
+fn run(state: &State, config: &Config) -> Res<bool> {
     let host = Host::detect(config.role)?;
     let mut pending = Pending {
         phase: Phase::Quiescing,
@@ -207,11 +232,11 @@ fn run(state: &State) -> Res<bool> {
     };
     state.remove_transaction()?;
     ensure_dir(&state.transaction, 0o700)?;
-    pending.app = stage(state, &config, &host)?;
+    pending.app = stage(state, config, &host)?;
     if pending.app.is_none() && !config.os_updates {
         state.remove_transaction()?;
         state.record(
-            Some(&pending),
+            &pending,
             Some(&host),
             "no-update",
             "No new signed Airgap release",
@@ -220,18 +245,13 @@ fn run(state: &State) -> Res<bool> {
     }
     let Some(_work_lock) = crate::journal::try_engine_lock()? else {
         state.remove_transaction()?;
-        state.record(
-            Some(&pending),
-            Some(&host),
-            "deferred",
-            "The engine is working",
-        )?;
+        state.record(&pending, Some(&host), "deferred", "The engine is working")?;
         return Ok(true);
     };
-    let Some(window) = host::snapshot(&config)? else {
+    let Some(window) = host::snapshot(config)? else {
         state.remove_transaction()?;
         state.record(
-            Some(&pending),
+            &pending,
             Some(&host),
             "deferred",
             "A scheduled Airgap job is working",
@@ -245,7 +265,7 @@ fn run(state: &State) -> Res<bool> {
         if worker_active(&app.release)? {
             state.remove_transaction()?;
             state.record(
-                Some(&pending),
+                &pending,
                 Some(&host),
                 "deferred",
                 "An enrolled worker binary is running",
@@ -290,7 +310,7 @@ fn run(state: &State) -> Res<bool> {
         }
     }
     state.record(
-        Some(&pending),
+        &pending,
         Some(&host),
         "updating",
         "Airgap maintenance window is active",
@@ -374,7 +394,7 @@ fn apply(state: &State, host: &Host, update_os: bool, pending: &mut Pending) -> 
 fn recover_transaction(state: &State, host: &Host, mut pending: Pending) -> Res<()> {
     let Some(_lock) = crate::journal::try_engine_lock()? else {
         return state.record(
-            Some(&pending),
+            &pending,
             Some(host),
             "recovery-required",
             "Recovery is waiting for the engine lock",
@@ -384,7 +404,7 @@ fn recover_transaction(state: &State, host: &Host, mut pending: Pending) -> Res<
     if pending.phase == Phase::Installing {
         if !host::quiesce(&pending.window, &mask)? {
             return state.record(
-                Some(&pending),
+                &pending,
                 Some(host),
                 "recovery-required",
                 "Recovery is waiting for an active job",
@@ -397,7 +417,7 @@ fn recover_transaction(state: &State, host: &Host, mut pending: Pending) -> Res<
                 .is_some_and(|a| worker_active(&a.release).unwrap_or(true))
         {
             return state.record(
-                Some(&pending),
+                &pending,
                 Some(host),
                 "recovery-required",
                 "Recovery is waiting for an enrolled worker binary to exit",
@@ -455,7 +475,7 @@ fn finish(
     message: &str,
 ) -> Res<()> {
     host::restore(&pending.window, mask)?;
-    state.record(Some(pending), Some(host), result, message)?;
+    state.record(pending, Some(host), result, message)?;
     fs::remove_file(mask).map_err(|e| format!("Cannot remove maintenance mask marker: {e}"))?;
     state.remove_transaction()
 }
@@ -559,6 +579,9 @@ fn stage(state: &State, config: &Config, host: &Host) -> Res<Option<App>> {
     if !policy::fresh(&attempt, prior.as_ref())? {
         return Ok(None);
     }
+    let worker_arch = (config.role == Role::Worker)
+        .then(executable::running_architecture)
+        .transpose()?;
     for a in &release.artifacts {
         if let Some(url) = &config.worker_url {
             host::fetch(
@@ -573,6 +596,10 @@ fn stage(state: &State, config: &Config, host: &Host) -> Res<Option<App>> {
         writer
             .sync_all()
             .map_err(|e| format!("Cannot sync staged artifact: {e}"))?;
+        if let Some(arch) = worker_arch {
+            executable::check(&open(&target)?, arch)
+                .map_err(|e| format!("Worker artifact {}: {e}", a.name))?;
+        }
     }
     sync_dir(&state.transaction)?;
     let mut app = App {
