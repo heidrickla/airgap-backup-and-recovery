@@ -46,6 +46,7 @@ impl Target {
         let path = stage.path().join(BUNDLE);
         let mut workload = self.workload();
         let object = self.subject();
+        let mut recovery = None;
         let (origin, consistency) = match self.profile.platform {
             Platform::Cloud => {
                 if !object_id(request) {
@@ -55,6 +56,7 @@ impl Target {
                 log.line("Confirm the account and create or resume the provider snapshot");
                 let data = self.cloud()?.backup(&object, request)?;
                 let origin = cloud_origin(&data, &self.kind, now())?;
+                recovery = cloud::recovery_hint(&data);
                 let bytes = serde_json::to_vec(&data).map_err(|_| "Invalid cloud receipt")?;
                 if bytes.len() as u64 > MAX_RECEIPT {
                     return Err("Cloud receipt exceeds size limit".into());
@@ -78,7 +80,7 @@ impl Target {
         workload.consistency = consistency;
         let point = Self::seal(&stage, workload, log)?;
         if point.workload.lineage.platform == "cloud" {
-            remember(&point, true)?;
+            remember(&point, true, recovery)?;
         }
         Ok(point)
     }
@@ -104,18 +106,33 @@ fn proof_file(p: &Point) -> Res<String> {
     Ok(format!("{STATE_DIR}/provider-{key}.json"))
 }
 
-fn remember(point: &Point, passed: bool) -> Res<()> {
-    let bytes = serde_json::to_vec(&ProviderCheck { at: now(), passed })
-        .map_err(|_| "Invalid provider observation")?;
+#[derive(Deserialize, Serialize)]
+pub(super) struct ProviderObservation {
+    #[serde(flatten)]
+    check: ProviderCheck,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<cloud::RecoveryHint>,
+}
+
+fn remember(point: &Point, passed: bool, recovery: Option<cloud::RecoveryHint>) -> Res<()> {
+    let bytes = serde_json::to_vec(&ProviderObservation {
+        check: ProviderCheck { at: now(), passed },
+        recovery,
+    })
+    .map_err(|_| "Invalid provider observation")?;
     sys::write_atomic(&proof_file(point)?, &bytes, 0o640, sys::gid_of(GROUP))
 }
 
 pub(crate) fn provider_check(p: &Point) -> Option<ProviderCheck> {
+    observation(p).map(|o| o.check)
+}
+
+pub(super) fn observation(p: &Point) -> Option<ProviderObservation> {
     if p.workload.lineage.platform != "cloud" {
         return None;
     }
     let file = fs::File::open(proof_file(p).ok()?).ok()?;
-    if file.metadata().ok()?.len() > 256 {
+    if file.metadata().ok()?.len() > 512 {
         return None;
     }
     serde_json::from_reader(file).ok()
@@ -128,12 +145,19 @@ pub(crate) struct ProviderCheck {
 }
 
 pub(super) fn verify_provider(point: &Point) -> Res<String> {
-    let result = check_provider(point);
-    remember(point, result.is_ok())?;
-    result
+    match check_provider(point) {
+        Ok((message, recovery)) => {
+            remember(point, true, recovery)?;
+            Ok(message)
+        }
+        Err(error) => {
+            remember(point, false, None)?;
+            Err(error)
+        }
+    }
 }
 
-fn check_provider(point: &Point) -> Res<String> {
+fn check_provider(point: &Point) -> Res<(String, Option<cloud::RecoveryHint>)> {
     let catalog = load(Path::new(CATALOG))?;
     let profiles = connections(&catalog)?;
     let source = catalog.get(&point.workload.lineage.source)?;
@@ -144,9 +168,12 @@ fn check_provider(point: &Point) -> Res<String> {
         if point.workload.origin != Some(cloud_origin(&data, &target.kind, now())?) {
             return Err("Provider snapshot capture times changed".into());
         }
-        Ok(format!(
-            "Verified the encrypted receipt and provider snapshot for {}",
-            target.name
+        Ok((
+            format!(
+                "Verified the encrypted receipt and provider snapshot for {}",
+                target.name
+            ),
+            cloud::recovery_hint(&data),
         ))
     })
 }

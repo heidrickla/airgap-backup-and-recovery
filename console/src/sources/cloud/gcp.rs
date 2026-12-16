@@ -41,7 +41,7 @@ struct Restore {
     prefix: String,
 }
 
-fn numeric_id(value: &str) -> bool {
+pub(super) fn numeric_id(value: &str) -> bool {
     value
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == value)

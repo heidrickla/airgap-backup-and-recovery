@@ -1,13 +1,9 @@
 use super::*;
 use serde_json::json;
-use std::path::Path;
 
-mod attempt;
 mod restore;
 #[cfg(test)]
 mod tests;
-
-use attempt::Attempt;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,14 +77,6 @@ impl Aws {
             return Err("DynamoDB backup requires an active table".into());
         }
         Ok(())
-    }
-
-    fn dynamodb_attempt(&self, operation: &str, resource: &str) -> Attempt {
-        #[cfg(test)]
-        if let Some(path) = &self.dynamodb_state {
-            return Attempt::new(path, operation, resource);
-        }
-        Attempt::new(Path::new(crate::paths::STATE_DIR), operation, resource)
     }
 
     fn dynamodb_pages(
@@ -228,7 +216,7 @@ impl Aws {
     ) -> Res<Point> {
         let source_arn = self.dynamodb_table_arn(&target.name);
         let mut listed = self.dynamodb_backup_arn(cli, target, name)?;
-        let attempt = self.dynamodb_attempt("backup", &format!("{source_arn}/{name}"));
+        let attempt = cli.attempt("dynamodb-backup", &format!("{source_arn}/{name}"));
         if listed.is_none() {
             self.dynamodb_confirm(cli, target)?;
             if attempt.reserve(name)?

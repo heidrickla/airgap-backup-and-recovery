@@ -43,7 +43,7 @@ impl Aws {
             source_arn: &self.dynamodb_table_arn(&target.name),
             source_identity: &target.identity,
             backup: point,
-            attempt: self.dynamodb_attempt("restore", &arn),
+            attempt: cli.attempt("dynamodb-restore", &arn),
         };
         let marker = hash(&[marker, &point.locator]);
         let attempted = restore.attempt.exists(&marker)?;

@@ -22,6 +22,7 @@ Start with [installation and sign-in](SETUP.md). Open [Inventory](INVENTORY.md),
 | Source | Guide |
 |---|---|
 | Virtual machines and containers | [Native capture](NATIVE.md), [VMware tenant context](TENANT-BACKUPS.md), [Hyper-V](HYPERV.md), [Proxmox storage](PROXMOX-STORAGE.md) and [oVirt appliances](OVIRT.md) |
+| Managed databases and shares | [DynamoDB](DYNAMODB.md), [Cloud SQL](CLOUD-SQL.md), [Azure Files](AZURE-FILES.md), [RDS](CLOUD.md#aws) and [Azure PostgreSQL](CLOUD.md#azure) |
 | Provider volumes and cloud services | [OpenStack and Virtuozzo](OPENSTACK.md) and [AWS, Azure and Google Cloud](CLOUD.md) |
 | Files and applications | [SMB and NFS shares](FILE-SHARES.md), [export setup](EXPORTS.md), [legacy recovery formats](LEGACY-EXPORTS.md), [PostgreSQL](POSTGRESQL.md), [SQL Server](SQL-SERVER-EXPORT.md) and [Kubernetes and OpenShift configuration](KUBERNETES.md) |
 

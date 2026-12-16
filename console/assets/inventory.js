@@ -770,6 +770,21 @@ function ivNativePoints(d) {
   }));
 }
 
+function ivRecoveryScope(p) {
+  const fallback=[["Platform",PLATFORMS[p.platform]],["Account or tenant",managedPlatform(p.platform) ? p.instance : null]];
+  if (p.platform!=="cloud") return fallback;
+  const parts=String(p.instance || "").split(":");
+  if (parts.some(part=>!part)) return fallback;
+  const [provider,account,resource,region]=parts;
+  if (provider==="azure" && parts.length===4)
+    return [["Platform","Microsoft Azure"],["Tenant",account],["Subscription",resource],["Region",region]];
+  if (provider==="gcp" && parts.length===3)
+    return [["Platform","Google Cloud"],["Project ID",account],["Project number",resource]];
+  if (provider==="aws" && parts.length===3)
+    return [["Platform","Amazon Web Services"],["Account",account],["Region",resource]];
+  return fallback;
+}
+
 function ivNativeRecovery(points, selected) {
   if (!points.length) return;
   const labels=points.map(p=>[p.key,`${p.name} · ${p.source_label} · ${when(p.time)}`]);
@@ -784,6 +799,8 @@ function ivNativeRecovery(points, selected) {
     const storage=p.coordinated_storage;
     const postgres=p.platform==="export" && p.origin?.format==="PostgreSQL custom archive";
     const kubernetes=p.platform==="export" && p.origin?.format===KUBERNETES_POINT_FORMAT;
+    const recovery=p.platform==="cloud" && p.provider_check?.passed && !p.restore ? p.provider_check.recovery : null;
+    const sql=recovery?.kind==="cloud-sql", files=recovery?.kind==="azure-files";
     const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
     const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
     const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
@@ -793,13 +810,20 @@ function ivNativeRecovery(points, selected) {
       : kubernetes ? "Encrypted configuration and CSI references. Volume recovery depends on the original provider snapshots."
       : p.platform==="export" ? "Encrypted data. Recovery writes a new file for the original application or archive tool." : null;
     $("iv-native-details").innerHTML=ivFacts([
-      ["Workload",p.name],["Source",p.source_label],["Platform",PLATFORMS[p.platform]],
-      ["Object ID",p.object],["Account or tenant",managedPlatform(p.platform) ? p.instance : null],
+      ["Workload",p.name],["Source",p.source_label],...ivRecoveryScope(p),
+      ["Object ID",p.object],
       ["Captured",when(p.time)],[p.platform==="cloud"?"Receipt size":"Bundle size",gb(p.bytes)],
       ["Format",p.origin?.format],
       ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+when(p.provider_check.at) : "No recent evidence"):null],
-      ["Stored in Airgap",stored],
       ["Consistency",consistency],
+      ["Stored in Airgap",stored],
+      ["Cloud SQL backup ID",sql ? recovery.backup_id : null],
+      ["Backup description",sql ? recovery.description : null],
+      ["Storage account",files ? recovery.account : null],
+      ["Share snapshot (UTC)",files ? recovery.snapshot : null],
+      ["Manual recovery",sql ? "In Cloud SQL, match this backup ID and description. Restore to a new private instance. Check the database before reconnecting clients."
+        : files ? "In Azure Files, open this share snapshot and copy the selected files to a separate recovery share. Check their contents and permissions."
+        : p.platform==="cloud" && !p.restore ? "Check the provider snapshot for this point before starting recovery in the provider console." : null],
       ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
       ["Captured disks",storage&&String(storage.disks)],
       ["Disk storage",media],

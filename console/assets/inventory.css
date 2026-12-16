@@ -1,3 +1,43 @@
+#ir-dialog:has(#iv-native-details) {
+  width: min(46rem, 94vw);
+  max-width: 94vw;
+  overscroll-behavior: contain;
+}
+
+#iv-native-details {
+  container-type: inline-size;
+}
+
+#iv-native-details dl {
+  display: grid;
+  grid-template-columns: 10rem minmax(0, 1fr);
+  column-gap: 1rem;
+  margin: 0;
+}
+
+#iv-native-details :is(dt, dd) {
+  margin: 0;
+  padding-block: .45rem;
+  border-block-start: 1px solid var(--line);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#iv-native-details dt {
+  color: var(--muted, var(--dim));
+}
+
+#iv-native-details dd:first-of-type {
+  color: var(--cyan);
+  font-weight: 650;
+}
+
+@container (max-width: 33rem) {
+  #iv-native-details dl { grid-template-columns: minmax(0, 1fr); }
+  #iv-native-details dt { padding-block-end: 0; font-size: .825rem; }
+  #iv-native-details dd { padding-block-start: .15rem; border: 0; }
+}
+
 #iv-page {
   justify-content: flex-start;
   padding-block: 0 12px;

@@ -17,6 +17,13 @@ pub(super) struct StorageAccount {
     pub(super) identity: String,
 }
 
+pub(in crate::sources::cloud) fn valid_account_name(name: &str) -> bool {
+    (3..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 pub(super) fn valid_target(target: &Target) -> bool {
     (3..=63).contains(&target.name.len())
         && token(&target.name, 63, b"-")
@@ -29,12 +36,7 @@ pub(super) fn valid_target(target: &Target) -> bool {
         && target.name.bytes().all(|b| !b.is_ascii_uppercase())
         && timestamp(&target.identity).is_ok()
         && target.storage_account.as_ref().is_some_and(|account| {
-            (3..=24).contains(&account.name.len())
-                && account
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && timestamp(&account.identity).is_ok()
+            valid_account_name(&account.name) && timestamp(&account.identity).is_ok()
         })
 }
 
@@ -93,6 +95,9 @@ impl Azure {
         }
         self.live(cli, target)?;
         let id = self.target_id(target);
+        if !cli.attempt("azure-files", name).reserve(name)? {
+            return Err("Azure Files request already reserved. Check the provider and retry this run to verify the existing snapshot.".into());
+        }
         let url = format!("{ARM_ORIGIN}{id}?api-version={API}&$expand=snapshots");
         let body = json!({"properties": {"metadata": {SNAPSHOT_MARKER: name}}}).to_string();
         // This is the management-plane snapshot operation used by az storage share-rm snapshot.

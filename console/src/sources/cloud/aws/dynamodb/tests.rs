@@ -10,8 +10,8 @@ const RECOVERED_ID: &str = "87654321-4321-4321-4321-cba987654321";
 const CAPTURE: &str = "2026-12-15T20:20:20.123000+00:00";
 const DEST: &str = "ddb-recovery-orders";
 
-fn config(state: &Path) -> Config {
-    let mut config: Config = serde_json::from_value(json!({
+fn config() -> Config {
+    let config: Config = serde_json::from_value(json!({
         "provider": "aws", "account": ACCOUNT, "region": REGION,
         "auth_home": "/home/ddb-test", "profile": "airgap",
         "targets": [{"kind": "dynamodb", "name": SOURCE, "identity": SOURCE_ID}],
@@ -19,10 +19,6 @@ fn config(state: &Path) -> Config {
     }))
     .unwrap();
     config.check().unwrap();
-    let Provider::Aws(aws) = &mut config.0 else {
-        panic!("expected AWS connection");
-    };
-    aws.dynamodb_state = Some(state.to_owned());
     config
 }
 
@@ -36,6 +32,7 @@ fn backup_arn() -> String {
 
 #[derive(Default)]
 struct Fixture {
+    state: std::path::PathBuf,
     backup: RefCell<Option<String>>,
     tables: RefCell<BTreeSet<String>>,
     creates: Cell<usize>,
@@ -133,6 +130,9 @@ impl Fixture {
 }
 
 impl Runner for Fixture {
+    fn state_dir(&self) -> &Path {
+        &self.state
+    }
     fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value> {
         assert_eq!(program, "aws");
         assert_eq!(home, "/home/ddb-test");
@@ -248,8 +248,11 @@ impl Runner for Fixture {
 #[test]
 fn dynamodb_reconciles_lost_responses_and_verifies_historic_table_lineage() {
     let state = TempDir::new("dynamodb");
-    let config = config(&state);
-    let cli = Fixture::default();
+    let config = config();
+    let cli = Fixture {
+        state: state.to_path_buf(),
+        ..Default::default()
+    };
     cli.lose_backup_reply.set(true);
     cli.lose_restore_reply.set(true);
     cli.backup_wait.set(4);
@@ -310,8 +313,11 @@ fn dynamodb_reconciles_lost_responses_and_verifies_historic_table_lineage() {
 #[test]
 fn dynamodb_unresolved_attempts_remain_read_only_on_replay() {
     let state = TempDir::new("dynamodb-intent");
-    let cli = Fixture::default();
-    let original = config(&state);
+    let cli = Fixture {
+        state: state.to_path_buf(),
+        ..Default::default()
+    };
+    let original = config();
     let object = &original.scan_with(&cli).unwrap().objects[0];
     cli.lose_backup_reply.set(true);
     cli.backup_invisible.set(true);
@@ -321,7 +327,7 @@ fn dynamodb_unresolved_attempts_remain_read_only_on_replay() {
             .unwrap_err()
             .contains("did not confirm")
     );
-    let reopened = config(&state);
+    let reopened = config();
     assert!(
         reopened
             .backup_with(&cli, object, "run-123")
@@ -358,8 +364,11 @@ fn dynamodb_unresolved_attempts_remain_read_only_on_replay() {
 #[test]
 fn dynamodb_invalid_lookup_backup_identity_and_receipt_stop_before_any_restore() {
     let state = TempDir::new("dynamodb-refusal");
-    let config = config(&state);
-    let cli = Fixture::default();
+    let config = config();
+    let cli = Fixture {
+        state: state.to_path_buf(),
+        ..Default::default()
+    };
     let object = &config.scan_with(&cli).unwrap().objects[0];
     cli.bad_cursor.set(true);
     assert!(
@@ -412,8 +421,11 @@ fn dynamodb_invalid_lookup_backup_identity_and_receipt_stop_before_any_restore()
 #[test]
 fn dynamodb_restores_only_into_fresh_configured_tables_with_verified_metadata() {
     let state = TempDir::new("dynamodb-destinations");
-    let config = config(&state);
-    let cli = Fixture::default();
+    let config = config();
+    let cli = Fixture {
+        state: state.to_path_buf(),
+        ..Default::default()
+    };
     let object = &config.scan_with(&cli).unwrap().objects[0];
     let receipt = config.backup_with(&cli, object, "run-123").unwrap();
     assert!(

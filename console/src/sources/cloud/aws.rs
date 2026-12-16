@@ -21,9 +21,6 @@ pub(super) struct Aws {
     ec2_restore: Option<Ec2Restore>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamodb_restore: Option<dynamodb::RestoreBinding>,
-    #[cfg(test)]
-    #[serde(skip)]
-    dynamodb_state: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

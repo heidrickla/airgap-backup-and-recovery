@@ -45,6 +45,48 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
   });
   const errors=pageErrors().length;
   try {
+    await check("manual cloud recovery shows only the checked point and suppresses stale details after failure",async()=>{
+      await evaluate('load().then(()=>go("inventory"))');
+      const results=await evaluate(`(()=>{
+        const p={...ivNativePoints(D)[0],platform:"cloud",restore:null};
+        const rows=[
+          {kind:"cloud-sql",backup_id:"1700000000123",description:"airgap-ff"},
+          {kind:"azure-files",snapshot:"2026-01-01T02:03:04.007Z",account:"testfiles"}
+        ];
+        ivNativeRecovery([rows[0],rows[1],rows[0]].map((recovery,i)=>({...p,key:String(i),provider_check:{at:D.now,passed:i<2,recovery}})));
+        const result=[];
+        for (const id of ["0","1","2"]) {
+          $("iv-native-point").value=id;
+          $("iv-native-point").onchange();
+          result.push({text:$("iv-native-details").innerText,hidden:$("iv-native-restore").hidden});
+        }
+        $("ir-dialog").close();
+        return result;
+      })()`);
+      const [sql,files,failed]=results.map(r=>r.text);
+      expect(results.every(r=>r.hidden) && sql.includes("1700000000123") && sql.includes("airgap-ff") &&
+        sql.includes("new private instance") && !sql.includes("recovery share") &&
+        files.includes("02:03:04.007Z") && files.includes("testfiles") && files.includes("recovery share") && !files.includes("1700000000123") &&
+        failed.includes("Check the provider snapshot") && !failed.includes("airgap-ff"),JSON.stringify(results));
+    });
+    await check("a verified Azure Files account and UTC timestamp fit a phone without horizontal scrolling",async()=>{
+      await s("Emulation.setDeviceMetricsOverride",{width:360,height:740,deviceScaleFactor:1,mobile:true});
+      try {
+        const ok=await evaluate(`(()=>{
+          const p={...ivNativePoints(D)[0],platform:"cloud",instance:"azure:"+"a".repeat(36)+":"+"b".repeat(36)+":eastus",
+            restore:null,provider_check:{at:D.now,passed:true,recovery:{kind:"azure-files",account:"testfiles",snapshot:"2026-11-17T00:00:00.1234567Z"}}};
+          ivNativeRecovery([p]);
+          const dialog=$("ir-dialog"), details=$("iv-native-details");
+          return dialog.scrollWidth<=dialog.clientWidth && details.scrollWidth<=details.clientWidth &&
+            ["Microsoft Azure","Subscription","Tenant","eastus","1234567Z"].every(label=>details.innerText.includes(label)) &&
+            [...details.querySelectorAll("dd")].every(dd=>dd.scrollWidth<=dd.clientWidth);
+        })()`);
+        expect(ok,"Manual recovery details overflow a phone or omit the provider");
+      } finally {
+        await evaluate('$("ir-dialog").close()');
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
+    });
     await check("cloud and export recovery identify the account, billing and where data lives",async()=>{
       await evaluate('load().then(()=>go("inventory"))');
       const results=await evaluate(`(()=>{

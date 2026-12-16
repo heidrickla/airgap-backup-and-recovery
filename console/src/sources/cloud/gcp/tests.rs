@@ -77,6 +77,9 @@ exit "$(cat "$HOME/status")"
 }
 
 impl Runner for Fixture {
+    fn state_dir(&self) -> &Path {
+        &self.home
+    }
     fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value> {
         assert_eq!(program, "gcloud");
         assert_eq!(home, self.auth_home());
@@ -158,6 +161,17 @@ fn cloud_sql_standard_engines_capture_read_back_and_resume_without_restoring() {
         assert_eq!(fixture.wait.get(), 1);
         assert_eq!(receipt["source_identity"], CREATED);
         assert_eq!(receipt["points"][0]["captured_at"], START);
+        assert_eq!(
+            recovery_hint(&receipt),
+            Some(RecoveryHint::CloudSql {
+                backup_id: "1700000000123".into(),
+                description: receipt["name"].as_str().unwrap().into()
+            })
+        );
+        let mut altered = receipt.clone();
+        altered["points"][0]["locator"] =
+            json!("https://sqladmin.googleapis.com/v1/a/backupRuns/1?private=do-not-show");
+        assert!(recovery_hint(&altered).is_none());
         assert_eq!(
             receipt["points"][0]["locator"],
             "https://sqladmin.googleapis.com/v1/projects/example-lab/instances/shop/backupRuns/1700000000123"

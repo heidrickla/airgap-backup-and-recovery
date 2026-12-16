@@ -328,6 +328,33 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     for (let i=0;i<100 && !await evaluate(coverageReady);i++) await sleep(50);
     await view("reports",'document.activeElement.blur();scrollTo(0,0)',coverageReady,
       '$("report-document").querySelector(\'[data-report-section="workloads"]\')');
+    await size(1280,1050);
+    await evaluate('go("inventory");scrollTo(0,0)');
+    const captured=new Date((docs.now-7200)*1000).toISOString();
+    for (const [name,source,workload,instance,recovery,expected] of [
+      ["cloud-sql","Google Cloud · Shop","orders-db","gcp:example-shop:123456789012",
+        {kind:"cloud-sql",backup_id:String(Date.parse(captured)),description:"airgap-2509f671a94c4f83a77e010851395d50"},"Cloud SQL backup ID"],
+      ["azure-files","Azure · Operations","department-files","azure:00000000-0000-0000-0000-000000000013:00000000-0000-0000-0000-000000000012:eastus",
+        {kind:"azure-files",account:"examplefiles",snapshot:captured.replace(".000Z",".1234567Z")},"Share snapshot (UTC)"]
+    ]) {
+      const example={key:name,platform:"cloud",name:workload,source_label:source,instance,
+        object:"cloud:01db247cd6f5836082bb3b810751846d",time:docs.now-7200,bytes:1452,
+        consistency:"provider-snapshot",origin:{format:"Provider snapshot receipt"},
+        provider_check:{at:docs.now-60,passed:true,recovery}};
+      await evaluate(`ivNativeRecovery([${JSON.stringify(example)}]);document.activeElement.blur()`);
+      await paint();
+      const rect=await evaluate(`(() => {
+        const dialog=$("ir-dialog"),r=dialog.getBoundingClientRect();
+        return {visible:dialog.open && $("iv-native-details").innerText.includes(${JSON.stringify(expected)}) &&
+          $("iv-native-restore").hidden && dialog.scrollHeight<=dialog.clientHeight+1 && r.bottom<=innerHeight,
+          x:Math.floor(r.left+scrollX),y:Math.floor(r.top+scrollY),
+          width:Math.ceil(r.width),height:Math.ceil(r.height)};
+      })()`);
+      const {visible,...clip}=rect;
+      assert.ok(visible,"Missing or clipped recovery instructions on "+name);
+      await save(name,clip);
+      await evaluate('$("ir-dialog").close()');
+    }
     assert.equal(posted.length,before,"Documentation screenshots submitted an action");
   } finally {
     restoreOverview();

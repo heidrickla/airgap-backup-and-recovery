@@ -27,6 +27,7 @@ enum ProviderState {
 
 #[derive(Default)]
 struct AzureCli {
+    dir: std::cell::OnceCell<crate::testdir::TempDir>,
     state: Cell<ProviderState>,
     marker: RefCell<String>,
     writes: Cell<usize>,
@@ -62,6 +63,10 @@ impl AzureCli {
 }
 
 impl Runner for AzureCli {
+    fn state_dir(&self) -> &Path {
+        self.dir
+            .get_or_init(|| crate::testdir::TempDir::new("azure-files"))
+    }
     fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value> {
         assert_eq!(program, "az");
         assert_eq!(home, "/home/cloud-test");
@@ -212,6 +217,16 @@ fn captures_verifies_and_reuses_the_same_azure_files_snapshot() -> Res<()> {
             format!("{}?sharesnapshot={SNAPSHOT_AT}", AzureCli::share_id())
         );
         assert_eq!(receipt["points"][0]["captured_at"], SNAPSHOT_AT);
+        assert_eq!(
+            recovery_hint(&receipt),
+            Some(RecoveryHint::AzureFiles {
+                account: "testfiles".into(),
+                snapshot: SNAPSHOT_AT.into()
+            })
+        );
+        let mut altered = receipt.clone();
+        altered["points"][0]["captured_at"] = json!(SHARE_AT);
+        assert!(recovery_hint(&altered).is_none());
         assert_eq!(receipt["points"][0]["identity"], ETAG);
         let workload = crate::native_point::Workload {
             lineage: crate::native_point::Lineage {
@@ -328,6 +343,20 @@ fn bounds_missing_azure_files_snapshot_reconciliation_and_rechecks_generation() 
         assert_eq!(cli.writes.get(), 1);
         assert_eq!(cli.pauses.get(), pauses);
         assert_eq!(cli.exact_reads.get(), 0);
+        if state == ProviderState::MissingPoint {
+            let reopened: Config = serde_json::from_value(config_value()).unwrap();
+            let source = &scan.objects[0];
+            assert!(
+                reopened
+                    .backup_with(&cli, source, "request-001")
+                    .unwrap_err()
+                    .contains("already reserved")
+            );
+            cli.state.set(ProviderState::Ready);
+            let receipt = reopened.backup_with(&cli, source, "request-001")?;
+            reopened.verify_with(&cli, source, &receipt)?;
+            assert_eq!(cli.writes.get(), 1);
+        }
     }
     Ok(())
 }

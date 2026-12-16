@@ -1,5 +1,7 @@
 //! Provider-hosted recovery points for explicitly enrolled cloud resources.
+mod attempt;
 mod aws;
+use attempt::Attempt;
 mod azure;
 mod gcp;
 #[cfg(test)]
@@ -199,6 +201,53 @@ struct Point {
     captured_at: String,
 }
 
+// Only expose the fields needed to locate a manually restored snapshot.
+// Do not forward a provider URL, arbitrary metadata or credentials to the UI.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum RecoveryHint {
+    CloudSql {
+        backup_id: String,
+        description: String,
+    },
+    AzureFiles {
+        account: String,
+        snapshot: String,
+    },
+}
+
+pub(super) fn recovery_hint(receipt: &Value) -> Option<RecoveryHint> {
+    let [row] = receipt["points"].as_array()?.as_slice() else {
+        return None;
+    };
+    let locator = row["locator"].as_str()?;
+    let scope = receipt["scope"].as_str()?;
+    if scope.starts_with("gcp:") && locator.starts_with("https://sqladmin.googleapis.com/v1/") {
+        let (_, id) = locator.rsplit_once("/backupRuns/")?;
+        let description = receipt["name"].as_str()?;
+        if gcp::numeric_id(id) && hex(description.strip_prefix("airgap-")?, 32) {
+            return Some(RecoveryHint::CloudSql {
+                backup_id: id.into(),
+                description: description.into(),
+            });
+        }
+    } else if scope.starts_with("azure:") {
+        let (resource, snapshot) = locator.rsplit_once("?sharesnapshot=")?;
+        let (prefix, _) = resource.rsplit_once("/fileServices/default/shares/")?;
+        let (_, account) = prefix.rsplit_once("/storageAccounts/")?;
+        if azure::files::valid_account_name(account)
+            && row["captured_at"] == snapshot
+            && timestamp(snapshot).is_ok()
+        {
+            return Some(RecoveryHint::AzureFiles {
+                account: account.into(),
+                snapshot: snapshot.into(),
+            });
+        }
+    }
+    None
+}
+
 trait Cloud {
     fn check(&self) -> Res<()>;
     fn scope(&self) -> String;
@@ -219,6 +268,12 @@ trait Cloud {
 }
 
 trait Runner {
+    fn state_dir(&self) -> &Path {
+        Path::new(crate::paths::STATE_DIR)
+    }
+    fn attempt(&self, operation: &str, key: &str) -> Attempt {
+        Attempt::new(self.state_dir(), operation, key)
+    }
     fn run(&self, program: &'static str, home: &str, args: &[&str]) -> Res<Value>;
     fn pause(&self) {
         std::thread::sleep(Duration::from_secs(10));

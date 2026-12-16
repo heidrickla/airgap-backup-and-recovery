@@ -1,5 +1,4 @@
 use super::*;
-use std::fs::File;
 
 const SQL_API: &str = "https://sqladmin.googleapis.com/v1/";
 
@@ -125,7 +124,9 @@ impl Sql {
             || self.backup(gcp, cli, marker),
             || {
                 self.confirm(gcp, cli)?;
-                reserve_submission(Path::new(&gcp.auth_home), marker)?;
+                if !cli.attempt("cloud-sql", marker).reserve(marker)? {
+                    return Err("Cloud SQL submission already reserved. Check the backup inventory and retry the same run to verify it.".into());
+                }
                 gcp.run(
                     cli,
                     &[
@@ -229,17 +230,4 @@ fn run_id(row: &Value) -> Res<String> {
         .map(str::to_owned)
         .or_else(|| id.as_u64().filter(|v| *v > 0).map(|v| v.to_string()))
         .ok_or_else(|| "Cloud SQL backup ID is missing or invalid".into())
-}
-
-// Cloud SQL assigns the ID. Reserve this request before sending it so that retries and
-// concurrent jobs can only observe a prior submission, even when the provider list lags.
-fn reserve_submission(home: &Path, marker: &str) -> Res<()> {
-    let path = home.join(format!(".{marker}.cloud-sql-submitted"));
-    let file = File::create_new(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => "Cloud SQL submission already reserved. Check the backup inventory and retry the same run to verify it.",
-        _ => "Cannot record a Cloud SQL submission in the configured operator home",
-    })?;
-    file.sync_all()
-        .and_then(|()| File::open(home)?.sync_all())
-        .map_err(|_| "Cannot persist the Cloud SQL submission before capture".into())
 }

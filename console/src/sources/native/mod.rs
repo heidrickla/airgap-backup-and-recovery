@@ -470,7 +470,7 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
             };
             json!({
                 "snapshot":point.snapshot,"time":point.workload.origin.as_ref().map(|o|crate::timefmt::iso(o.captured)).unwrap_or_else(||point.time.clone()),"bytes":point.bytes,
-                "origin":point.workload.origin,"committed":point.time,"provider_check":provider_check(&point),
+                "origin":point.workload.origin,"committed":point.time,"provider_check":managed::observation(&point),
                 "name":point.workload.name,"source":lineage.source,"object":lineage.object,
                 "identity":lineage.identity,"instance":lineage.instance,
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),

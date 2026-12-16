@@ -4,6 +4,9 @@ Enroll cloud resources in the site configuration and scan them from Inventory. A
 
 | Connection | Recovery point | Recovery target |
 |---|---|---|
+| [Amazon DynamoDB](DYNAMODB.md) | Full on-demand table backup | New table in the same account and Region |
+| [Azure Files](AZURE-FILES.md) | Snapshot of one share | Copy the selected files manually from the checked snapshot |
+| [Google Cloud SQL](CLOUD-SQL.md) | Standard on-demand backup of a primary | Restore manually to a new private instance with Cloud SQL |
 | Amazon RDS for SQL Server | Manual DB snapshot copied to a separate AWS Region using a customer-managed KMS key | New private RDS instance in the copy Region |
 | Amazon RDS for Oracle 19c and PostgreSQL 12–18 | Manual DB instance snapshot | New private RDS instance in the source Region |
 | Amazon EC2 | Private AMI and its EBS snapshots | New EC2 instance in a separate recovery VPC and private subnet |
@@ -15,7 +18,7 @@ Enroll cloud resources in the site configuration and scan them from Inventory. A
 
 Install the current AWS CLI v2, Azure CLI, or Google Cloud CLI in a system executable directory. Prepare each credential profile separately in the operator-controlled home directory Airgap uses for that connection. AWS reads `.aws` and the named profile. Azure reads `.azure`. Google Cloud reads `.config/gcloud` and the named configuration and account. Grant the account access to the enrolled sources, the read and write APIs for recovery points, and the designated isolated recovery network. Give the AWS SQL Server principal permission to use the destination key for copy and restore. Give the principal that verifies receipts permission to describe that key. Use a separate restricted identity for each site where practical.
 
-Every target has an exact name and an immutable provider identity. For RDS this is `DbiResourceId`, for EC2 it is the instance ID, for Azure it is the VM ID or PostgreSQL server `systemData.createdAt`, and for Google Cloud it is the numeric instance ID. Scope fields bind requests and receipts to the AWS account and Region, Azure tenant and subscription, or Google Cloud project ID and number. Azure configurations use the public Azure cloud. AWS configurations use the commercial partition.
+Enroll the resource's exact name and identity. Use the DB resource ID for RDS, instance ID for EC2 and table ID for DynamoDB. On Azure, use the VM ID, the PostgreSQL server creation time or both creation times for the storage account and share. On Google Cloud, record the numeric Compute Engine instance ID or the creation time of the Cloud SQL instance. Each connection also identifies the AWS account and Region, Azure tenant and subscription or Google Cloud project ID and number. The adapters use commercial AWS and public Azure.
 
 These examples show the `cloud` settings under the connection's `native` configuration. Add restore bindings for the workloads you want to recover. Use a separate recovery VPC or virtual network and restrict its connectivity to production. Destination names start with the configured prefix followed by a hyphen.
 
@@ -127,17 +130,18 @@ Google Cloud backups require one VM NIC and persistent boot and data disks. Stor
 
 ## Verification and retries
 
-A recovery receipt records provider scope, the enrolled source identity, the point locator and the provider capture timestamp. Verification rereads the provider state and checks lineage and completion against the receipt. Restore submits a separate, named recovery target and confirms the configured network and provider state. Run guest and application checks on the recovered system before allowing access to production.
+Each encrypted receipt identifies the account, source, provider recovery point and capture time. In Inventory, open the point and choose Check provider snapshot to compare the receipt with current provider state. After a successful check, reopen the point. For Google Cloud SQL, match the backup ID and description. For Azure Files, match the full UTC timestamp including fractional seconds. Follow the linked service guide for manual recovery. For services with Restore in cloud, choose a separate, unused target and check the restored data, application and access controls before reconnecting clients.
 
 If a scheduled backup times out, open the job and choose `Retry unsuccessful systems` for the same run. This preserves the request's provider snapshot name. For an aborted restore, open the same recovery point and use the same destination name. Airgap checks the existing provider resource before issuing a write. Check provider status, quotas, and access when the CLI reports a failure. Review any partially provisioned restore resources using the cloud console before deciding which resources to retain or remove. Cloud snapshots, images, transfer, IP networking, disks, and restored workloads can incur charges.
 
+DynamoDB, Cloud SQL and Azure Files persist a small request record under `/var/lib/airgap-console` before sending a create request. Keep this directory across upgrades and restarts. Use one submitting console per job. If the reply is lost, retry the original run. Airgap looks for the same resource without submitting the request again. A missing resource may still be appearing in provider inventory. Review the provider's operation history before starting another run. A damaged or conflicting record stops that request. Preserve it for review.
+
 ## Local provider fixtures
 
-Run these commands from the source tree. The AWS and Azure adapter tests use disposable executable fixtures with synthetic provider responses. They execute the console's subprocess timeout, environment isolation and JSON handling without provider credentials or an account.
+Run this command from the source tree. Local tests use synthetic AWS, Azure and Google Cloud responses. They check request construction and reconciliation. They do not establish live access or prove that the restored application works.
 
 ```sh
-cargo test --locked --manifest-path console/Cargo.toml sources::cloud::tests::rds_sql_copy_oracle_19c_and_each_postgres_major_have_verified_receipts
-cargo test --locked --manifest-path console/Cargo.toml sources::cloud::tests::azure_postgres_uses_a_named_backup_completion_time_and_private_subnet
+cargo test --locked --manifest-path console/Cargo.toml sources::cloud
 ```
 
 The fixtures check native create, verify and private restore requests. They simulate a lost CLI response after provider submission, repeat the same request, and check that each provider write happens once. The identity cases cover an unrelated snapshot, a disabled encryption key, a changed restore engine, a replaced Azure server and an out-of-scope backup continuation. Live recovery adds provider-specific permissions, version and network availability, and guest-level database validation.
