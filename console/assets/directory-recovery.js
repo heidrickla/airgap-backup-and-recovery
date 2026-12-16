@@ -26,7 +26,15 @@
       }
       targets.hidden = false;
       const verified = result.review?.verified_domains;
-      status.textContent = verified
+      const passed = Array.isArray(verified) && verified.length > 0;
+      if (passed) {
+        for (const dc of result.review.retired_controllers || []) {
+          const item = document.createElement("li");
+          item.textContent = `Retired in the signed review: ${dc.controller} (${dc.controller_guid}).`;
+          targets.append(item);
+        }
+      }
+      status.textContent = passed
         ? `Replication verified in the isolated network for ${verified.join(", ")}.`
         : `Signed plan for ${plan.forest.dns_name}. Awaiting replication evidence.`;
     } catch (error) {

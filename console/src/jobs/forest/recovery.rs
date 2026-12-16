@@ -111,6 +111,9 @@ fn bind_topology(
 ) -> Option<()> {
     let forest = &plan["forest"];
     let mut additions = BTreeMap::new();
+    // Only a signed first-controller review can explain a removed original.
+    // Match the entire post-recovery topology, or the exact unchanged original.
+    let mut missing = BTreeSet::new();
     for domain in &report.domains {
         let signed = &forest["domains"][&domain.dns_name];
         if domain.directory_guid.as_deref() != Some(signed["directory_guid"].as_str()?)
@@ -136,13 +139,38 @@ fn bind_topology(
                 return None;
             }
         }
-        if originals.len() != controllers.len() {
-            return None;
+        for (name, original) in controllers {
+            if !originals.contains(name) {
+                missing.insert((
+                    domain.dns_name.as_str(),
+                    name.as_str(),
+                    original["guid"].as_str()?,
+                ));
+            }
         }
     }
     if additions.is_empty() {
         // An isolated exercise may leave the discovered forest unchanged.
-        return Some(());
+        return missing.is_empty().then_some(());
+    }
+    let retired = match reviewed.get("retired_controllers") {
+        Some(rows) => rows.as_array()?.as_slice(),
+        None => &[],
+    };
+    for dc in retired {
+        let domain = dc["domain"].as_str()?;
+        let name = dc["controller"].as_str()?;
+        let guid = dc["controller_guid"].as_str()?;
+        let checked = dc["reviewed_at"].as_i64()?;
+        if !selected.contains(domain)
+            || !(plan["issued_at"].as_i64()?..=report.observed_at.min(t)).contains(&checked)
+            || !missing.remove(&(domain, name, guid))
+        {
+            return None;
+        }
+    }
+    if !missing.is_empty() {
+        return None;
     }
     let replicas = reviewed["verified_replicas"].as_array()?;
     let planned = plan["targets"].as_array()?;
@@ -335,6 +363,45 @@ mod tests {
         let mut changed_original = report;
         changed_original.domains[0].controllers[0].guid = NEW_GUID.into();
         assert!(bind(&changed_original, "exercise", &preview, &proof, NOW).is_none());
+    }
+
+    #[test]
+    fn restored_domain_requires_exact_signed_retirements_and_all_new_replicas() {
+        let (mut report, mut preview, mut proof) = promoted();
+        preview["plan"]["scope"]["kind"] = json!("domain");
+        preview["plan"]["forest"]["domains"]["corp.example"]["controllers"]["former.corp.example"] =
+            json!({"guid":"former-guid","read_only":false,"created_at":NOW-95});
+        assert!(bind(&report, "exercise", &preview, &proof, NOW).is_none());
+        let entry = json!({"domain":"corp.example","controller":"former.corp.example","controller_guid":"former-guid","reviewed_at":NOW-31});
+        proof["retired_controllers"] = json!([entry]);
+        assert_eq!(
+            bind(&report, "exercise", &preview, &proof, NOW).unwrap()["state"],
+            "selected_scope_reviewed"
+        );
+        for (field, value) in [
+            ("controller_guid", json!("wrong-guid")),
+            ("controller", json!("other.corp.example")),
+            ("domain", json!("other.example")),
+            ("reviewed_at", json!(NOW - 9)),
+            ("reviewed_at", json!(NOW - 51)),
+        ] {
+            let mut edited = proof.clone();
+            edited["retired_controllers"][0][field] = value;
+            assert!(bind(&report, "exercise", &preview, &edited, NOW).is_none());
+        }
+        let mut duplicate = proof.clone();
+        duplicate["retired_controllers"] = json!([entry, entry]);
+        assert!(bind(&report, "exercise", &preview, &duplicate, NOW).is_none());
+        report.domains[0].controllers.pop();
+        assert!(bind(&report, "exercise", &preview, &proof, NOW).is_none());
+        report.domains[0].controllers.push(Controller {
+            dns_name: "former.corp.example".into(),
+            guid: "former-guid".into(),
+            created_at: NOW - 95,
+            read_only: false,
+            vmware_bios_uuid: None,
+        });
+        assert!(bind(&report, "exercise", &preview, &proof, NOW).is_some());
     }
 
     #[test]

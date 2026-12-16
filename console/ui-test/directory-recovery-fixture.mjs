@@ -31,6 +31,13 @@ test("only reviewed replication evidence is presented as verified", async () => 
   reviewed = { verified_domains: ["forest.test"] };
   await ui.submit();
   assert.match(ui.status.textContent, /Replication verified in the isolated network for forest.test/);
+  reviewed.retired_controllers = [{controller:"former.forest.test", controller_guid:"old-guid"}];
+  await ui.submit();
+  assert.match(ui.targets.children[1].textContent, /former\.forest\.test \(old-guid\)/);
+  reviewed.verified_domains = [];
+  await ui.submit();
+  assert.match(ui.status.textContent, /Awaiting replication evidence/);
+  assert.equal(ui.targets.children.length, 1);
 });
 
 test("a late plan response cannot overwrite a newer refusal", async () => {
