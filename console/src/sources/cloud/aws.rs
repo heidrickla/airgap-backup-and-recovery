@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod dynamodb;
+
 const POINT_TAG: &str = "AirgapPoint";
 const RESTORE_TAG: &str = "AirgapRestore";
 const VPC_TAG: &str = "AirgapSourceVpc";
@@ -17,6 +19,11 @@ pub(super) struct Aws {
     #[serde(default)]
     rds_restore: BTreeMap<String, RdsRestore>,
     ec2_restore: Option<Ec2Restore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamodb_restore: Option<dynamodb::RestoreBinding>,
+    #[cfg(test)]
+    #[serde(skip)]
+    dynamodb_state: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +42,8 @@ enum Kind {
     RdsOracle19c,
     RdsPostgres,
     Ec2,
+    #[serde(rename = "dynamodb")]
+    DynamoDb,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,7 +119,7 @@ impl Kind {
             Self::RdsPostgres => {
                 engine == "postgres" && major.parse::<u8>().is_ok_and(|n| (12..=18).contains(&n))
             }
-            Self::Ec2 => false,
+            Self::Ec2 | Self::DynamoDb => false,
         }
     }
 }
@@ -141,6 +150,7 @@ impl Cloud for Aws {
         for target in &self.targets {
             let valid = match target.kind {
                 Kind::Ec2 => target.name == target.identity && ec2_id(&target.name, "i-"),
+                Kind::DynamoDb => dynamodb::table_name(&target.name) && uuid(&target.identity),
                 _ => rds_id(&target.name) && db_identity(&target.identity),
             };
             if !valid || !names.insert(&target.name) {
@@ -183,7 +193,7 @@ impl Cloud for Aws {
         }) {
             return Err("Invalid AWS restore network binding".into());
         }
-        Ok(())
+        self.dynamodb_check_restore()
     }
 
     fn scope(&self) -> String {
@@ -192,6 +202,9 @@ impl Cloud for Aws {
 
     fn restore_label(&self, object: &Object) -> Option<String> {
         let target = self.target(object).ok()?;
+        if target.kind == Kind::DynamoDb {
+            return self.dynamodb_restore_label();
+        }
         if target.kind == Kind::Ec2 {
             self.ec2_restore.as_ref().map(|_| {
                 format!(
@@ -225,6 +238,9 @@ impl Cloud for Aws {
 
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {
         let target = self.target(object)?;
+        if target.kind == Kind::DynamoDb {
+            return self.dynamodb_confirm(cli, target);
+        }
         let (_, row) = self.live(cli, target)?;
         if target.kind == Kind::Ec2 {
             let bootable = row["RootDeviceType"] == "ebs"
@@ -253,6 +269,11 @@ impl Cloud for Aws {
 
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if target.kind == Kind::DynamoDb {
+            return self
+                .dynamodb_capture(cli, target, name)
+                .map(|point| vec![point]);
+        }
         if target.kind == Kind::Ec2 {
             let (_, live) = self.live(cli, target)?;
             let vpc = required(&live, "VpcId")?;
@@ -334,6 +355,11 @@ impl Cloud for Aws {
 
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         let target = self.target(object)?;
+        if target.kind == Kind::DynamoDb {
+            return self
+                .dynamodb_point(cli, target, name)
+                .map(|point| vec![point]);
+        }
         if target.kind == Kind::Ec2 {
             let row = self
                 .image(cli, name)?
@@ -407,6 +433,9 @@ impl Cloud for Aws {
         marker: &str,
     ) -> Res<String> {
         let source = self.target(object)?;
+        if source.kind == Kind::DynamoDb {
+            return self.dynamodb_recover(cli, source, receipt, dest, marker);
+        }
         if source.kind == Kind::Ec2 {
             return self.restore_ec2(cli, source, receipt, dest, marker);
         }
@@ -607,6 +636,11 @@ impl Aws {
 
     fn live(&self, cli: &dyn Runner, target: &Target) -> Res<(Object, Value)> {
         let mut object = target.object(&self.scope());
+        if target.kind == Kind::DynamoDb {
+            let row = self.dynamodb_source(cli, target)?;
+            object.state = Some(required(&row, "TableStatus")?.into());
+            return Ok((object, row));
+        }
         if target.kind == Kind::Ec2 {
             let row = self
                 .ec2(cli, &format!("Name=instance-id,Values={}", target.name))?

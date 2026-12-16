@@ -236,7 +236,18 @@ impl Runner for Process {
 impl Process {
     fn invoke(program: &str, home: &str, args: &[&str]) -> Res<Value> {
         const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
-        let mut child = crate::sys::isolated_cmd("timeout")
+        let mut command = crate::sys::isolated_cmd("timeout");
+        if Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == "aws")
+            && args
+                .windows(2)
+                .any(|pair| pair == ["dynamodb", "create-backup"])
+        {
+            // DynamoDB backup names are not idempotency tokens.
+            command.env("AWS_MAX_ATTEMPTS", "1");
+        }
+        let mut child = command
             .env(
                 "PATH",
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
