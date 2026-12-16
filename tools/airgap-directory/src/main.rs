@@ -1,5 +1,6 @@
 mod model;
 mod operations;
+mod replication;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -43,7 +44,8 @@ fn run(args: &[String]) -> Result<()> {
             );
             #[cfg(windows)]
             println!(
-                "airgap-directory windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]"
+                "airgap-directory windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]\n\
+                 Steps: promote, bare-metal, verify, source (read-only on the selected source controller)"
             );
             Ok(())
         }
@@ -56,10 +58,7 @@ fn run(args: &[String]) -> Result<()> {
         [command, plan, sig, public, review, review_sig] if command == "verify-scope" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
             let review = review_from(review, review_sig, public)?;
-            let domains = operations::review_scope(&plan, &hash, &review, now())?;
-            print(
-                &serde_json::json!({"schema":1,"plan_sha256":hash,"verified_domains":domains,"network":"isolated"}),
-            )
+            print(&replication::summary(&plan, &hash, &review, now())?)
         }
         [command, plan, sig, public, target, output] if command == "stage" => {
             let (plan, hash) = plan_from(plan, sig, public)?;
@@ -345,6 +344,23 @@ fn windows_run(
         .ok_or("Invalid local operator trust path")?;
     let (plan, hash) = plan_from(plan, signature, key)?;
     let target = plan.target(target)?;
+    if step == "source" {
+        if !review.is_empty() || !matches!(target.method, Method::Replica { .. }) {
+            return Err("Source evidence needs one signed replica target, without a review".into());
+        }
+        let output = Path::new(output);
+        ensure_new(output)?;
+        let proof = windows::Windows::new(&home)?.source(&plan, target)?;
+        let check = replication::SourceCheck {
+            plan_sha256: hash.clone(),
+            target: target.id.clone(),
+            observed_at: now(),
+            proof,
+        };
+        replication::check_source(&plan, &hash, target, &check, now())?;
+        create_json(output, &check)?;
+        return print(&check);
+    }
     let review = match review {
         [] => None,
         [body, sig] => Some(review_from(body, sig, key)?),

@@ -60,6 +60,8 @@ pub(crate) struct Replication {
     pub dcdiag_ok: bool,
     pub writable: bool,
     pub failures: usize,
+    #[serde(default)]
+    pub dns_partitions: BTreeSet<String>,
     pub partners: Vec<Partner>,
 }
 
@@ -81,6 +83,8 @@ pub(crate) struct Review {
     pub reviewed_at: u64,
     pub receipts: Vec<Receipt>,
     pub seed_checks: Vec<SeedReview>,
+    #[serde(default)]
+    pub source_checks: Vec<crate::replication::SourceCheck>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -402,9 +406,44 @@ pub(crate) fn verify_replication(
     proof: &Replication,
     now: u64,
 ) -> Result<Outcome> {
+    if proof.controller != target.controller_name() {
+        return Err("Controller name differs from the recovery target".into());
+    }
+    validate_health(plan, target, proof, now)?;
+    match &target.method {
+        Method::Replica { source, .. } => {
+            let source_guid = &plan.forest.domains[&target.domain].controllers[source].guid;
+            let context = crate::replication::dn(&target.domain);
+            if proof.partners.iter().any(|p| {
+                &p.controller == source
+                    && p.naming_context.eq_ignore_ascii_case(&context)
+                    && source_guid == &p.guid
+            }) {
+                Ok(Outcome::Replicated)
+            } else {
+                Err(
+                    "No fresh domain-partition replication from the selected writable source"
+                        .into(),
+                )
+            }
+        }
+        Method::Seed { point } => {
+            if proof.controller_guid != point.controller_guid {
+                return Err("Restored seed has the wrong controller generation".into());
+            }
+            Ok(Outcome::SeedReady)
+        }
+    }
+}
+
+pub(crate) fn validate_health(
+    plan: &Plan,
+    target: &Target,
+    proof: &Replication,
+    now: u64,
+) -> Result<()> {
     let domain = &plan.forest.domains[&target.domain];
-    if proof.controller != target.controller_name()
-        || !model::guid(&proof.controller_guid)
+    if !model::guid(&proof.controller_guid)
         || proof.domain_guid != domain.directory_guid
         || proof.forest_guid != plan.forest.directory_guid
         || !proof.dns_ok
@@ -422,43 +461,17 @@ pub(crate) fn verify_replication(
             || p.controller == proof.controller
             || !model::fresh_observation(now, p.last_success)
             || p.last_success < plan.issued_at
-            || !plan.isolation.peers.contains_key(&p.controller)
+            || !(plan.isolation.peers.contains_key(&p.controller)
+                || plan
+                    .targets
+                    .iter()
+                    .any(|target| target.controller_name() == p.controller))
     }) {
         return Err(
             "Replication includes a failed, stale or unapproved partner observation".into(),
         );
     }
-    let context = target
-        .domain
-        .split('.')
-        .map(|part| format!("DC={part}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    match &target.method {
-        Method::Replica {
-            source,
-            source_guid,
-        } => {
-            if proof.partners.iter().any(|p| {
-                &p.controller == source
-                    && p.naming_context.eq_ignore_ascii_case(&context)
-                    && source_guid.as_ref().is_none_or(|id| id == &p.guid)
-            }) {
-                Ok(Outcome::Replicated)
-            } else {
-                Err(
-                    "No fresh domain-partition replication from the selected writable source"
-                        .into(),
-                )
-            }
-        }
-        Method::Seed { point } => {
-            if proof.controller_guid != point.controller_guid {
-                return Err("Restored seed has the wrong controller generation".into());
-            }
-            Ok(Outcome::SeedReady)
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn review_scope(
@@ -490,14 +503,9 @@ pub(crate) fn review_scope(
             "A selected target or domain lacks reviewed post-recovery replication evidence".into(),
         );
     }
+    crate::replication::verify_pairs(plan, plan_hash, review, now)?;
     if verified.len() > 1 {
-        let forest_context = plan
-            .forest
-            .dns_name
-            .split('.')
-            .map(|part| format!("DC={part}"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let forest_context = crate::replication::dn(&plan.forest.dns_name);
         let config = format!("CN=Configuration,{forest_context}");
         let controllers: BTreeMap<_, _> = review
             .receipts

@@ -82,6 +82,7 @@ fn proof() -> Replication {
         dcdiag_ok: true,
         writable: true,
         failures: 0,
+        dns_partitions: BTreeSet::new(),
         partners: vec![Partner {
             controller: OLD.into(),
             guid: OLD_GUID.into(),
@@ -89,6 +90,35 @@ fn proof() -> Replication {
             last_success: NOW - 10,
             failures: 0,
         }],
+    }
+}
+
+fn pair(review: &mut Review) {
+    for receipt in &mut review.receipts {
+        let local = receipt.proof.as_mut().unwrap();
+        let origin = local.partners.first().unwrap().clone();
+        for partition in [
+            "CN=Configuration,DC=forest,DC=test",
+            "CN=Schema,CN=Configuration,DC=forest,DC=test",
+        ] {
+            local.partners.push(Partner {
+                naming_context: partition.into(),
+                ..origin.clone()
+            });
+        }
+        let mut peer = local.clone();
+        peer.controller = origin.controller;
+        peer.controller_guid = origin.guid;
+        for row in &mut peer.partners {
+            row.controller = local.controller.clone();
+            row.guid = local.controller_guid.clone();
+        }
+        review.source_checks.push(crate::replication::SourceCheck {
+            plan_sha256: receipt.plan_sha256.clone(),
+            target: receipt.target.clone(),
+            observed_at: NOW,
+            proof: peer,
+        });
     }
 }
 
@@ -249,11 +279,13 @@ fn partial_forest_requires_exactly_the_selected_domains() {
         plan_sha256: "fixture".into(),
         reviewed_at: NOW,
         seed_checks: Vec::new(),
+        source_checks: Vec::new(),
         receipts: vec![
             receipt(&plan.targets[0], proof()),
             receipt(&plan.targets[1], east_proof),
         ],
     };
+    pair(&mut review);
     assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
     review.receipts[0]
         .proof
@@ -362,7 +394,46 @@ fn fresh_replication_from_the_selected_source_is_required_for_any_scope_receipt(
         reviewed_at: NOW,
         receipts: vec![receipt],
         seed_checks: Vec::new(),
+        source_checks: Vec::new(),
     };
+    assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
+    pair(&mut review);
+    let summary = crate::replication::summary(&plan, "fixture", &review, NOW).unwrap();
+    assert_eq!(
+        summary["verified_replicas"][0],
+        serde_json::json!({
+            "target":"target-one","domain":ROOT,"controller":NEW,
+            "controller_guid":NEW_GUID,"observed_at":NOW
+        })
+    );
+    let mut stale = review.clone();
+    stale.source_checks[0].proof.partners[0].failures = 1;
+    assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let mut stale = review.clone();
+    stale.source_checks[0].proof.partners[0].guid = OLD_GUID.to_string();
+    assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let mut stale = review.clone();
+    stale.source_checks[0].proof.partners.pop();
+    assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let mut stale = review.clone();
+    stale.source_checks[0].observed_at = NOW - 3600;
+    assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let mut stale = review.clone();
+    stale.source_checks.push(stale.source_checks[0].clone());
+    assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let dns = "DC=ForestDnsZones,DC=forest,DC=test";
+    let mut missing = review.clone();
+    missing.source_checks[0]
+        .proof
+        .dns_partitions
+        .insert(dns.into());
+    missing.receipts[0]
+        .proof
+        .as_mut()
+        .unwrap()
+        .dns_partitions
+        .insert(dns.into());
+    assert!(review_scope(&plan, "fixture", &missing, NOW).is_err());
     assert_eq!(
         review_scope(&plan, "fixture", &review, NOW).unwrap(),
         BTreeSet::from([ROOT.to_string()])

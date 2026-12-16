@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Observe','Apply','Contain')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Observe','Source','Apply','Contain')][string]$Action,
     [Parameter(Mandatory)][string]$RequestPath,
     [Parameter(Mandatory)][string]$ResultPath
 )
@@ -109,44 +109,94 @@ function Assert-Isolation($observation) {
     if (@($nic.dns | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected recovery DNS server' }
 }
 
-function Candidate-Proof {
+function Replication-Partners($name, $controller, $domain, $address) {
+    # The AD cmdlet can omit DNS application partitions even with -Partition '*'.
+    # Read the native local neighbors, including those replicas, without asking
+    # an administrative session to delegate credentials to another controller.
+    $ctx = [System.DirectoryServices.ActiveDirectory.DirectoryContext]::new('DirectoryServer', $name)
+    $dc = [System.DirectoryServices.ActiveDirectory.DomainController]::GetDomainController($ctx)
+    try {
+        $configuration = (Get-ADRootDSE -Server $name).configurationNamingContext
+        $identities = @{}
+        foreach ($row in $dc.GetAllReplicationNeighbors()) {
+            $peerName = $row.SourceServer.ToLowerInvariant()
+            if (!$identities.ContainsKey($peerName)) {
+                $selected = @($request.targets | Where-Object {
+                    $hostName = if ($_.method.kind -eq 'replica') { "$($_.computer_name).$($_.domain)" } else { $_.method.point.controller }
+                    $hostName -ieq $peerName
+                })
+                $ip = if ($selected.Count -eq 1) { $selected[0].ipv4 } else { DirectoryValue $isolation.peers $peerName }
+                $answers = @(Resolve-DnsName -Name ($peerName + '.') -Type A -Server $address -DnsOnly | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+                if ($answers.Count -ne 1 -or $answers[0] -ne $ip) { throw 'Unexpected replication partner address' }
+                $servers = @(Get-ADObject -Filter { objectClass -eq 'server' -and dNSHostName -eq $peerName } -SearchBase $configuration -Server $name -Properties serverReference)
+                if ($servers.Count -ne 1) { throw 'Cannot identify the replication partner' }
+                $ntds = Get-ADObject -Identity ('CN=NTDS Settings,' + $servers[0].DistinguishedName) -Server $name -Properties invocationId
+                $reference = $servers[0].serverReference
+                $directory = if (($reference -replace '^.*?,(?=DC=)', '') -ieq $domain.DistinguishedName) { $name }
+                             elseif ($controller.IsGlobalCatalog) { "${name}:3268" }
+                             else { throw 'A global catalog is required to verify a different domain' }
+                $account = Get-ADComputer -Identity $reference -Server $directory -Properties dNSHostName
+                if ($account.dNSHostName -ine $peerName) { throw 'Replication peer and computer account disagree' }
+                $identities[$peerName] = @{ invocation = [Guid]$ntds.invocationId; guid = ([Guid]$account.ObjectGUID).ToString('D') }
+            }
+            $identity = $identities[$peerName]
+            if ($row.SourceInvocationId -ne $identity.invocation) { throw 'Replication partner generation has changed' }
+            $failureCount = [int]$row.ConsecutiveFailureCount
+            if ($row.LastSyncResult -ne 0) { $failureCount = [Math]::Max($failureCount,1) }
+            @{ controller = $peerName; guid = $identity.guid; naming_context = [string]$row.PartitionName
+                last_success = (Epoch $row.LastSuccessfulSync); failures = $failureCount }
+        }
+    } finally { $dc.Dispose() }
+}
+
+function Candidate-Proof([switch]$Source) {
     Import-Module ActiveDirectory
-    $name = if ($target.method.kind -eq 'replica') { "$($target.computer_name).$($target.domain)".ToLowerInvariant() } else { $target.method.point.controller }
+    $name = if ($Source) { $target.method.source }
+            elseif ($target.method.kind -eq 'replica') { "$($target.computer_name).$($target.domain)".ToLowerInvariant() }
+            else { $target.method.point.controller }
+    $address = if ($Source) { DirectoryValue $isolation.peers $name } else { $target.ipv4 }
     $forest = Get-ADForest -Server $name
     $domain = Get-ADDomain -Server $name
     $root = Get-ADDomain -Identity $forest.RootDomain -Server $name
     $controller = Get-ADDomainController -Identity $name -Server $name
     $account = Get-ADComputer -Identity $controller.ComputerObjectDN -Server $name
     $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
-    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'DFS Replication'; Id = @(4602,4604) } -MaxEvents 100 -ErrorAction SilentlyContinue)
-    $recentSysvol = @($events | Where-Object { (Epoch $_.TimeCreated) -ge $request.issued_at }).Count -ne 0
-    $records = @(Resolve-DnsName -Name ('_ldap._tcp.dc._msdcs.' + $target.domain + '.') -Type SRV -Server $target.ipv4 -DnsOnly)
+    # Existing writable sources are already initialized. Only newly recovered
+    # targets must have initialized SYSVOL after the plan was issued.
+    $recentSysvol = [bool]$Source
+    if (!$Source) {
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'DFS Replication'; Id = @(4602,4604) } -MaxEvents 100 -ErrorAction SilentlyContinue)
+        $recentSysvol = @($events | Where-Object { (Epoch $_.TimeCreated) -ge $request.issued_at }).Count -ne 0
+    }
+    $records = @(Resolve-DnsName -Name ('_ldap._tcp.dc._msdcs.' + $target.domain + '.') -Type SRV -Server $address -DnsOnly)
     $dnsOk = @($records | Where-Object { $_.Type -eq 'SRV' -and $_.NameTarget.TrimEnd('.') -ieq $name }).Count -ne 0
     $diag = & "$env:SystemRoot\System32\dcdiag.exe" /q "/s:$name" /test:Advertising /test:SysVolCheck /test:NetLogons 2>&1
     $diagOk = $LASTEXITCODE -eq 0 -and @($diag | Where-Object { "$_".Trim() }).Count -eq 0
     $failures = @(Get-ADReplicationFailure -Target $name -Scope Server -EnumeratingServer $name)
-    $partners = @(foreach ($replication in @(Get-ADReplicationPartnerMetadata -Target $name -Scope Server -EnumerationServer $name -PartnerType Inbound -Partition '*')) {
-        if ($replication.Partner -notmatch '^CN=NTDS Settings,(CN=.+)$') { throw 'Unknown replication peer identity' }
-        $peerObject = Get-ADObject -Identity $Matches[1] -Server $name -Properties dNSHostName
-        $peerName = $peerObject.dNSHostName.ToLowerInvariant()
-        $expectedIp = DirectoryValue $isolation.peers $peerName
-        $peerAnswers = @(Resolve-DnsName -Name ($peerName + '.') -Type A -Server $target.ipv4 -DnsOnly | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
-        if ($peerAnswers.Count -ne 1 -or $peerAnswers[0] -ne $expectedIp) { throw 'Replication partner does not match its approved isolated address' }
-        $peer = Get-ADDomainController -Identity $peerName -Server $peerName
-        $peerAccount = Get-ADComputer -Identity $peer.ComputerObjectDN -Server $peerName
-        $failureCount = [int]$replication.ConsecutiveReplicationFailures
-        if ([int]$replication.LastReplicationResult -ne 0) { $failureCount = [Math]::Max($failureCount,1) }
-        @{ controller = $peer.HostName.ToLowerInvariant(); guid = ([Guid]$peerAccount.ObjectGUID).ToString('D'); naming_context = [string]$replication.Partition
-            last_success = (Epoch $replication.LastReplicationSuccess); failures = $failureCount }
-    })
+    $partners = @(Replication-Partners $name $controller $domain $address)
+    $dnsPartitions = @((Get-ADRootDSE -Server $name).namingContexts | Where-Object { $_ -match '^DC=(Domain|Forest)DnsZones,' })
     return @{ controller = $controller.HostName.ToLowerInvariant(); controller_guid = ([Guid]$account.ObjectGUID).ToString('D')
         domain_guid = ([Guid]$domain.ObjectGUID).ToString('D'); forest_guid = ([Guid]$root.ObjectGUID).ToString('D'); dns_ok = $dnsOk
         sysvol = ($shares -contains 'SYSVOL' -and $recentSysvol); netlogon = ($shares -contains 'NETLOGON'); dcdiag_ok = $diagOk
-        writable = !$controller.IsReadOnly; failures = $failures.Count; partners = $partners }
+        writable = !$controller.IsReadOnly; failures = $failures.Count; partners = $partners; dns_partitions = $dnsPartitions }
 }
 
 try {
     $observed = Local-Observation
+    if ($Action -eq 'Source') {
+        if ($target.method.kind -ne 'replica' -or !$observed.dc -or $observed.default_route -or $observed.unexpected_route -or
+            $observed.network.Count -ne 1 -or $observed.computer_name -ine $target.method.source.Split('.')[0]) {
+            throw 'This machine is not the isolated source controller'
+        }
+        $nic = $observed.network[0]
+        $sourceIp = DirectoryValue $isolation.peers $target.method.source
+        $allowed = @($isolation.peers.PSObject.Properties.Value) + @('127.0.0.1', $target.ipv4)
+        if ($nic.addresses.Count -ne 1 -or $nic.addresses[0] -ne $sourceIp -or $nic.routable_ipv6 -or
+            @($nic.dns | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected source address or DNS' }
+        $stage = 'source replication evidence'
+        Save-Result (Candidate-Proof -Source)
+        exit 0
+    }
     if ($Action -eq 'Contain') {
         if ($observed.machine_uuid -ne $target.machine_uuid -or $observed.hardware -ne $target.hardware) { throw 'Refusing to act on a different Windows machine' }
         $adapters = @(Get-NetAdapter | Where-Object { (Mac $_) -eq $target.mac })

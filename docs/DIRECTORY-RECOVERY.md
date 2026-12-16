@@ -61,19 +61,42 @@ Use the Windows binary locally on the designated destination. For clean promotio
 ```powershell
 airgap-directory.exe windows bare-metal plan.json plan.sig target-dc target-dc "$env:USERPROFILE\bare-metal.json"
 airgap-directory.exe windows promote plan.json plan.sig target-dc target-dc "$env:USERPROFILE\promotion.json"
-airgap-directory.exe windows verify plan.json plan.sig target-dc target-dc "$env:USERPROFILE\replication.json" review.json review.sig
 ```
 
 Promotion checks the local target and queries the selected source through the approved DNS address. Windows prompts for authorized directory credentials and the new controller's DSRM password. The adapter passes them directly to the AD DS command and leaves reboot to the operator. On failure after a matched operation, it closes the selected recovery adapter and checks whether any other adapters remain active. `containment-required` means the operator must immediately check the destination's isolation. [Install-ADDSDomainController](https://learn.microsoft.com/en-us/powershell/module/addsdeployment/install-addsdomaincontroller) [Windows BMR](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wbadmin-start-sysrecovery)
 
 ## Review the receipts
 
-Prepare `review.json` with `schema` 1, `plan_sha256`, `reviewed_at` in UTC Unix seconds, collected destination `receipts` and `seed_checks` for restored first controllers. Each seed check names the target and recent review time and records the selected-point restore, independent cleanliness scan, SYSVOL initialization, metadata cleanup, and cross-domain global catalog and lingering-object review when applicable. Sign the exact review bytes using the same detached signature procedure as the plan. Receipt freshness applies at each dependent step and during final verification.
+Wait for the destination to reboot, publish DNS records and share SYSVOL and NETLOGON. Compare UTC times on the recovery machines and the signing system before collecting evidence. A future observation fails verification. Receipts, checks and the last successful replication must be less than an hour old when reviewed.
 
-A first controller can produce `seed-ready` after its signed review and live directory, DNS, SYSVOL and NETLOGON checks. Final scope proof requires fresh inbound domain-partition replication from the chosen writable source for a clean replica in every selected domain. A multi-domain result also needs observed configuration-partition links connecting the selected domains. Production cutover has its own operator approval and validation. [Verify replication](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-verify-replication)
+Run the first command on the isolated writable source for each replica. Use the new replica's target ID in both commands. The source check only reads the local directory. Confirm it succeeds before running the second command on the replacement. Each output path must be new.
+
+```powershell
+airgap-directory.exe windows source plan.json plan.sig target-dc target-dc "$env:USERPROFILE\source.json"
+airgap-directory.exe windows verify plan.json plan.sig target-dc target-dc "$env:USERPROFILE\replication.json"
+```
+
+For a seed or a target with prerequisites, append `review.json review.sig` to the destination command. That preliminary review must already contain the seed checks and any prerequisite receipts. A first controller can reach `seed-ready` after the operator's checks and working DNS, SYSVOL and NETLOGON. A failed destination check can isolate its adapter. Keep console access available.
+
+Prepare the final `review.json` with `schema` 1, `plan_sha256`, `reviewed_at` in UTC Unix seconds, a `receipts` array of final destination observations, a `source_checks` array with one complete source result per replica, and `seed_checks` for restored first controllers. A promotion receipt requesting a reboot cannot establish replication. Each seed check names its target and recent review time and records the selected-point restore, independent cleanliness scan, SYSVOL initialization, metadata cleanup and cross-domain review where applicable. Sign the exact review bytes as for the plan.
+
+For example, prepare a review for a single replacement controller with no seed after copying the two JSON files to the signing system.
+
+```sh
+jq -n --slurpfile r replication.json --slurpfile s source.json --argjson t "$(date +%s)" \
+  '{schema:1,plan_sha256:$r[0].plan_sha256,reviewed_at:$t,receipts:$r,source_checks:$s,seed_checks:[]}' > review.json
+openssl pkeyutl -sign -rawin -inkey operator.pem -in review.json -out review.sig.bin
+xxd -p -c 64 review.sig.bin > review.sig
+```
+
+The final check matches controller identities and both directions of domain, configuration, schema and shared DNS partition replication. A source with no direct inbound link to the selected replica cannot confirm that pair. Check the [replication topology](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-verify-replication), wait for convergence and collect new observations. Airgap uses [local replication neighbors](https://learn.microsoft.com/dotnet/api/System.DirectoryServices.ActiveDirectory.DomainController.GetAllReplicationNeighbors) so DNS application partitions are included. Cross-domain identity checks need a local global catalog. A multi-domain result also requires configuration-partition links connecting the selected domains. Production cutover requires its own validation.
 
 ```sh
 airgap-directory verify-scope plan.json plan.sig /etc/airgap-directory/operator.pub review.json review.sig
 ```
 
 Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/plans/PLAN_ID` under their standard filenames. Give the console service account read access. In Recovery options, enter the signed plan ID to see its selected destinations and verified domains. The console keeps Windows operations in the isolated destination's local workflow.
+
+## Rehearsal scope
+
+In an isolated Windows Server 2025 forest, Airgap promoted a fresh VM, checked the rebooted controller and its writable source, and verified five partitions on each. An organizational unit created on each controller appeared under the same object GUID on the other. The Linux Console matched the signed review to the updated two-controller inventory. It reported the selected scope and left backup coverage unknown for both unmapped machines. This exercise covered a single controller. A physical WinRE restore, restoration of the first controller from backup, multi-domain replication and production cutover need separate rehearsals.

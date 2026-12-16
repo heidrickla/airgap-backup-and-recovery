@@ -63,6 +63,16 @@ impl Windows {
         Ok(session)
     }
 
+    pub(crate) fn source(
+        &self,
+        plan: &Plan,
+        target: &Target,
+    ) -> Result<crate::operations::Replication> {
+        let file = self.run("Source", plan, target, Step::Verify)?;
+        serde_json::from_slice(&crate::bounded(&file, crate::model::MAX_DOCUMENT)?)
+            .map_err(|_| "Invalid local source replication evidence".into())
+    }
+
     fn run(&self, action: &str, plan: &Plan, target: &Target, step: Step) -> Result<PathBuf> {
         let input = self.scratch.join(format!("{action}.json"));
         let output = self.scratch.join(format!("{action}-receipt.json"));
