@@ -28,10 +28,6 @@ pub const STAGE_DIR: &str = "/var/backups/vmimages/airgap-engine";
 pub const STORE_KEY: &str = "/etc/airgap-engine/store.key";
 pub const WORKERS_CONF: &str = "/etc/airgap-engine/workers.json";
 
-pub fn store_root() -> crate::util::Res<std::path::PathBuf> {
-    crate::repository::root()
-}
-
 /// The worker list; `AIRGAP_WORKERS_CONF` names another for a trial run.
 pub fn workers_conf() -> String {
     std::env::var("AIRGAP_WORKERS_CONF").unwrap_or_else(|_| WORKERS_CONF.into())

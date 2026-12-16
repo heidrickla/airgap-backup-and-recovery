@@ -3,12 +3,12 @@ pub(crate) mod updates;
 
 use crate::act::{Log, stream_observe, stream_redacted};
 use crate::model::Inventory;
-use crate::paths::{BACKUP_DISK, ENGINE_BIN, ENGINE_STATE};
+use crate::paths::{ENGINE_BIN, ENGINE_STATE};
 use crate::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -242,11 +242,11 @@ impl Task {
             return Err("The Airgap engine is not installed on this server.".into());
         }
         match self {
-            Self::StoreInit {} if catalog.store_exists => {
-                Err("The backup store is already initialized.".into())
-            }
             Self::StoreInit {} if !catalog.backup_disk => {
-                Err("The backup disk is not mounted.".into())
+                Err("Check that the local backup disk is mounted once, writable and accessible.".into())
+            }
+            Self::StoreInit {} if catalog.store_in_use => {
+                Err("The store path is in use or cannot be inspected. Check the repository and its permissions.".into())
             }
             Self::GpuAdapters {} if !catalog.gpu_device => {
                 Err("No local GPU render device was detected.".into())
@@ -272,18 +272,13 @@ impl Task {
         if let Self::RunJob { job } = self {
             return start_job(job);
         }
-        let _init_lock = if matches!(self, Self::StoreInit {}) {
-            let lock = engine_lock()?;
-            if store_exists() || !backup_disk_mounted() {
-                return Err(
-                    "Store initialization requires a mounted backup disk and an unused store path."
-                        .into(),
-                );
-            }
-            Some(lock)
-        } else {
-            None
-        };
+        // The engine repeats the checks under its lock for both CLI and Console callers.
+        if matches!(self, Self::StoreInit {}) && (!backup_disk_mounted() || store_in_use()) {
+            return Err(
+                "Store initialization requires a mounted backup disk and an unused store path."
+                    .into(),
+            );
+        }
         let args = self
             .engine_args()
             .ok_or("No engine command for this action.")?;
@@ -402,26 +397,18 @@ fn service_running(shown: &str) -> Result<bool, String> {
     }
 }
 
-fn engine_lock() -> Result<File, String> {
-    fs::create_dir_all("/run/airgap-engine").map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open("/run/airgap-engine/engine.lock")
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|_| "Another engine job is using the store.".to_string())?;
-    Ok(lock)
-}
-
 fn backup_disk_mounted() -> bool {
-    fs::read_to_string("/proc/self/mountinfo")
-        .is_ok_and(|text| crate::engine::is_mount_point(&text, BACKUP_DISK))
+    crate::repository::find(crate::repository::LOCAL_ID)
+        .and_then(|target| target.pin_mount())
+        .is_ok()
 }
 
-fn store_exists() -> bool {
-    crate::repository::root().map_or(true, |root| root.join("config.json").exists())
+fn store_in_use() -> bool {
+    !matches!(crate::repository::selection(), Ok(None))
+        || !matches!(
+            crate::repository::unused_store(Path::new(crate::repository::DEFAULT_ROOT)),
+            Ok(true)
+        )
 }
 
 fn vm_name_ok(name: &str) -> bool {
@@ -437,7 +424,7 @@ fn vm_name_ok(name: &str) -> bool {
 struct Catalog {
     engine: bool,
     backup_disk: bool,
-    store_exists: bool,
+    store_in_use: bool,
     gpu_device: bool,
     hosts: BTreeSet<String>,
     vms: BTreeSet<String>,
@@ -468,7 +455,7 @@ impl Catalog {
             engine: fs::metadata(ENGINE_BIN)
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0),
             backup_disk: backup_disk_mounted(),
-            store_exists: inv.engine.listed || store_exists(),
+            store_in_use: inv.engine.listed || store_in_use(),
             gpu_device: fs::read_dir("/sys/class/drm").is_ok_and(|mut entries| {
                 entries.any(|e| {
                     e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("renderD"))
@@ -642,6 +629,20 @@ mod tests {
             request[field] = json!("unreviewed");
             assert!(serde_json::from_value::<Task>(request).is_err());
         }
+    }
+
+    #[test]
+    fn initialization_requires_a_mounted_and_unused_store() {
+        let task = Task::StoreInit {};
+        let mut catalog = Catalog {
+            engine: true,
+            ..Catalog::default()
+        };
+        assert!(task.validate_with(&catalog).is_err());
+        catalog.backup_disk = true;
+        assert!(task.validate_with(&catalog).is_ok());
+        catalog.store_in_use = true;
+        assert!(task.validate_with(&catalog).is_err());
     }
 
     #[test]

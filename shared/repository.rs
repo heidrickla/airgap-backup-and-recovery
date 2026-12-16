@@ -385,11 +385,24 @@ pub fn root() -> Result<PathBuf> {
     Ok(pin_active()?.path)
 }
 
+/// A missing config alone could indicate a damaged or inaccessible repository.
+pub(crate) fn unused_store(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
+            .and_then(|mut entries| entries.next().transpose())
+            .map(|entry| entry.is_none())
+            .map_err(|e| format!("inspect store {}: {e}", path.display())),
+        Ok(_) => Err(format!("{} must be a real directory", path.display())),
+        Err(e) => Err(format!("inspect store {}: {e}", path.display())),
+    }
+}
+
 pub fn choices() -> Result<Value> {
     let selection = selection()?;
     let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
     let candidates = mounts(Purpose::Primary)?;
-    let active = pin_active();
+    let active = root();
     let mut targets = vec![];
     for target in &candidates {
         let local = target.id == LOCAL_ID;
@@ -397,7 +410,7 @@ pub fn choices() -> Result<Value> {
         targets.push(json!({
             "id": target.id,
             "label": if local { "Local backup disk".into() } else { format!("{} at {}", target.kind.to_uppercase(), target.mount.display()) },
-            "path": if live { active.as_ref().map_or(target.base.as_path(), |r| r.path.as_path()) } else { target.base.as_path() },
+            "path": if live { active.as_deref().unwrap_or(target.base.as_path()) } else { target.base.as_path() },
             "kind": if local { "local" } else { target.kind.as_str() },
             "available": if live { active.is_ok() } else { target.writable },
         }));

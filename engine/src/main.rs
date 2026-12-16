@@ -72,7 +72,7 @@ use crate::guest::Source;
 use crate::util::{Res, gb, log};
 
 const USAGE: &str = "\
-airgap-engine init                        create the store key (if absent) and the repository
+airgap-engine init                        initialize an empty mounted store or check an existing one
 airgap-engine updates <run|status|recover>  maintain enrolled Airgap software and inspect its last result
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
@@ -761,8 +761,34 @@ fn dispatch(args: &[String]) -> Res<bool> {
 
 /// Creates the store key on first use (hex, root 600, never printed) and the repository.
 fn init() -> Res<()> {
-    let key_path = Path::new(paths::STORE_KEY);
-    if !key_path.exists() {
+    let _lock = journal::try_engine_lock()?.ok_or("another engine job is running")?;
+    if repository::selection()?.is_some() {
+        store::open_default()?;
+        log("repository exists and opens with the key");
+        return Ok(());
+    }
+    let mount = repository::find(repository::LOCAL_ID)?.pin_mount()?;
+    init_local(&mount, Path::new(paths::STORE_KEY))
+}
+
+fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
+    let path = mount.io_path().join("airgap-store");
+    // Recheck the pinned directory before creating anything inside it. A missing
+    // key or config on a populated store calls for recovery, never a new identity.
+    match std::fs::create_dir(&path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(format!("create local repository directory: {e}")),
+    }
+    let root = mount.directory("airgap-store")?;
+    if !repository::unused_store(&path)? {
+        let key = store::crypto::load_key(key_path)
+            .map_err(|e| format!("store directory in use, recover the original key: {e}"))?;
+        store::Repo::open_pinned(vec![root], &key)?;
+        log("repository exists and opens with the key");
+        return Ok(());
+    }
+    if !key_path.try_exists().map_err(|e| e.to_string())? {
         let dir = key_path.parent().ok_or("key dir")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let key: [u8; 32] = store::crypto::random();
@@ -785,20 +811,72 @@ fn init() -> Res<()> {
         ));
     }
     let key = store::crypto::load_key(key_path)?;
-    let root = &paths::store_root()?;
-    if repository::selection()?.is_some() || root.join("config.json").exists() {
-        store::Repo::open_active(&key)?;
-        log("repository exists and opens with the key");
-        return Ok(());
-    }
-    store::Repo::init(root, &key, 1 << 20, store::pack::default_pack_target())?;
-    log(&format!("repository created at {}", root.display()));
+    store::Repo::init(
+        &root.io_path(),
+        &key,
+        1 << 20,
+        store::pack::default_pack_target(),
+    )?;
+    log(&format!("repository created at {}", root.path.display()));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_init_only_generates_a_key_for_an_empty_store() -> Res<()> {
+        use std::fs;
+        let dir = testdir::TempDir::new("init");
+        let key = dir.join("store.key");
+        let root = dir.join("airgap-store");
+        let config = root.join("config.json");
+        let mount = repository::pin_test(&dir)?;
+        assert!(repository::unused_store(&root)?);
+        init_local(&mount, &key)?;
+        let saved_key = fs::read(&key).unwrap();
+        let saved_config = fs::read(&config).unwrap();
+        assert!(!repository::unused_store(&root)?);
+        init_local(&mount, &key)?;
+        assert_eq!(fs::read(&config).unwrap(), saved_config);
+        fs::remove_file(&key).unwrap();
+        assert!(
+            init_local(&mount, &key)
+                .unwrap_err()
+                .contains("original key")
+        );
+        assert!(!key.exists());
+        assert_eq!(fs::read(&config).unwrap(), saved_config);
+        fs::remove_file(&config).unwrap();
+        fs::write(root.join("packs/resident"), b"preserve").unwrap();
+        assert!(init_local(&mount, &key).is_err());
+        assert!(!key.exists());
+        fs::write(&key, &saved_key).unwrap();
+        assert!(init_local(&mount, &key).is_err());
+        assert!(!config.exists());
+        assert!(fs::read(&key).unwrap() == saved_key);
+        assert_eq!(fs::read(root.join("packs/resident")).unwrap(), b"preserve");
+        Ok(())
+    }
+
+    #[test]
+    fn local_init_requires_a_real_store_directory() -> Res<()> {
+        let dir = testdir::TempDir::new("init-link");
+        let mount = repository::pin_test(&dir)?;
+        let root = dir.join("airgap-store");
+        let key = dir.join("store.key");
+        let other = dir.join("other");
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+        assert!(repository::unused_store(&root).is_err());
+        assert!(init_local(&mount, &key).is_err());
+        std::fs::create_dir(&other).unwrap();
+        assert!(repository::unused_store(&root).is_err());
+        assert!(init_local(&mount, &key).is_err());
+        assert!(!key.exists());
+        assert!(repository::unused_store(&other)?);
+        Ok(())
+    }
 
     #[test]
     fn every_flag_read_as_an_option_takes_a_value() {
