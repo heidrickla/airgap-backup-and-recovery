@@ -7,6 +7,45 @@ export async function testPoints({evaluate,check,expect,s,sleep,posted}) {
     await s("Input.dispatchKeyEvent",{type:"keyUp",key,code:key,windowsVirtualKeyCode});
   };
 
+  await check("Overview and Recovery points agree on history and keep unfinished VM images visible outside the count",async () => {
+    const result=await js(()=>{
+      const d=structuredClone(D);
+      const inv=d.inventory;
+      inv.ha.count=inv.ha.commits.length+406;
+      const vm=inv.b2.vms[0];
+      inv.b2.vms=[{...vm,points:[true,false,null].map((complete,i)=>({
+        ...vm.points[0],stamp:"image-"+i,export_status:null,complete
+      }))}];
+      const other=1+inv.ha.count+inv.b2.vcenter.length+inv.ca.length+
+        inv.mirrors.groups.flatMap(g=>g.repos).length;
+      const counted=enginePoints(d).length+workstationRecoveryPoints(d).length+other;
+      try {
+        renderKpis(d);
+        renderPoints(d);
+        const summary=$("rp-sub").textContent;
+        const breakdown=$("k-points-l").textContent;
+        const matches=$("k-points").textContent===n0(counted) &&
+          summary.includes(n0(counted)+" recovery points") && summary.includes(n0(counted-406)+" listed here") &&
+          summary.includes("406 older") && summary.includes("2 VM images excluded") &&
+          breakdown.includes(n0(other)+" other") &&
+          $("rp-chips").querySelector('[data-rpt="vm"]').textContent.includes("3");
+        inv.b2.vms[0].points.length=1;
+        inv.ha.count=inv.ha.commits.length;
+        renderKpis(d);
+        renderPoints(d);
+        const current=$("rp-sub").textContent;
+        inv.ha.count=0;
+        renderKpis(d);
+        renderPoints(d);
+        const listed=$("k-points").textContent===n0(counted-406) &&
+          current===$("rp-sub").textContent && $("rp-older").hidden;
+        return {matches,summary,breakdown,current,clean:listed && !current.includes("excluded") &&
+          !current.includes("older") && current.includes($("k-points").textContent+" recovery points")};
+      } finally {renderKpis(D);renderPoints(D);}
+    });
+    expect(result.matches && result.clean, JSON.stringify(result));
+  });
+
   await check("workstation reports merge by host and run, with only an exact available Restore target",async () => {
     const before = posted.length;
     const result = await js(() => {

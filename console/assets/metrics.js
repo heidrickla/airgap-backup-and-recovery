@@ -276,6 +276,26 @@ function workstationRecoveryPoints(d) {
   }).sort(newestPointFirst);
 }
 
+// Overview counts complete VM images and the full Home Assistant history.
+// The table also shows unfinished exports but only the latest config commits.
+function recoveryPointCounts(d, workstations=workstationRecoveryPoints(d)) {
+  const inv=d.inventory;
+  let complete=0, excluded=0;
+  for (const vm of inv.b2.vms) {
+    for (const point of vm.points) {
+      if (point.complete===true) complete++;
+      else excluded++;
+    }
+  }
+  const engine=enginePoints(d).length;
+  const mirrors=inv.mirrors.groups.reduce((n,g)=>n+g.repos.length,0);
+  const history=Math.max(0,inv.ha.count-inv.ha.commits.length);
+  const versions=inv.ha.commits.length+history;
+  const other=complete+inv.b2.vcenter.length+mirrors+versions+inv.ca.length;
+  return {engine,workstations:workstations.length,complete,excluded,mirrors,versions,history,other,
+    total:engine+workstations.length+other};
+}
+
 const renderPoints = (() => {
   const date = new Intl.DateTimeFormat("en-CA",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit"});
   const search = $("rp-search"), reset = $("rp-clear"), fold = $("rp-fold");
@@ -393,7 +413,7 @@ const renderPoints = (() => {
     const matches = groups.map(g => ({...g, rows:g.rows.filter(p => terms.every(term => p.index.includes(term)))}));
     const visible = matches.filter(g => g.rows.length && (selected === "all" || g.id === selected));
     const n = visible.reduce((a,g) => a + g.rows.length,0);
-    const count = n === total ? "Newest first" : n0(n) + " of " + n0(total) + " points";
+    const count = n === total ? "Newest first" : n0(n) + " of " + n0(total) + " entries";
     if ($("rp-count").textContent !== count) $("rp-count").textContent = count;
     reset.disabled = !terms.length && selected === "all";
     fold.disabled = !visible.length;
@@ -471,10 +491,13 @@ const renderPoints = (() => {
     const workstations = workstationRecoveryPoints(d);
     const pts = allPoints(d,workstations);
     total = pts.length;
-    const extra = d.inventory.ha.count - d.inventory.ha.commits.length;
-    $("rp-older").hidden=extra<=0 || !d.inventory.ha.commits.length;
-    const history = extra > 0 ? `, plus ${n0(extra)} older HA versions in history` : "";
-    $("rp-sub").textContent = `${n0(total)} points listed${history}. Inventory ${when(d.inventory.generated)} Central.`;
+    const counts = recoveryPointCounts(d,workstations);
+    $("rp-older").hidden=!counts.history || !d.inventory.ha.commits.length;
+    const summary=[n0(counts.total)+(counts.total===1?" recovery point":" recovery points")];
+    if (counts.history || counts.excluded) summary.push(n0(counts.total-counts.history)+" listed here");
+    if (counts.history) summary.push(n0(counts.history)+" older Home Assistant "+(counts.history===1?"version":"versions"));
+    if (counts.excluded) summary.push(n0(counts.excluded)+(counts.excluded===1?" VM image":" VM images")+" excluded until confirmed complete");
+    $("rp-sub").textContent = summary.join(" · ")+". Inventory "+when(d.inventory.generated)+" Central.";
     const opened = [...$("rp-types").querySelectorAll("details[open]")].map(node => node.closest("[data-rptype]").dataset.rptype);
     irRefreshView($("rp-capacity"), focusKey, $("rp-capacity").querySelector("summary"), () => {
       capacity(d,workstations);

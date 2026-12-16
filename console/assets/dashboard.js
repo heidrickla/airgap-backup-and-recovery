@@ -56,14 +56,11 @@ function timerSeconds(value) {
 
 function renderKpis(d) {
   const {inventory:inv,now}=d;
-  const vmPts=inv.b2.vms.reduce((sum,v)=>sum+v.points.filter(p=>p.complete===true).length,0);
-  const mirrors=inv.mirrors.groups.reduce((sum,g)=>sum+g.repos.length,0);
-  const engine=enginePoints(d).length, workstations=workstationRecoveryPoints(d).length;
-  const total=engine+workstations+vmPts+inv.b2.vcenter.length+mirrors+inv.ha.count+inv.ca.length;
+  const {engine,workstations,complete,mirrors,versions,other,total}=recoveryPointCounts(d);
   $("k-points").textContent=n0(total);
-  $("k-points-l").textContent=n0(engine)+" engine · "+n0(workstations)+" workstation";
-  $("k-points").parentElement.title=[vmPts+" complete VM images",engine+" engine snapshots",workstations+" workstation points",
-    inv.b2.vcenter.length+" vCenter archives",mirrors+" repository mirrors",inv.ha.count+" HA config versions",inv.ca.length+" CA backups"].join(" · ");
+  $("k-points-l").textContent=n0(engine)+" engine · "+n0(workstations)+" workstation · "+n0(other)+" other";
+  $("k-points").parentElement.title=[complete+" complete VM images",engine+" engine snapshots",workstations+" workstation points",
+    inv.b2.vcenter.length+" vCenter archives",mirrors+" repository mirrors",versions+" HA config versions",inv.ca.length+" CA backups"].join(" · ");
 
   const vms=inv.b2.vms;
   const newest=vms.flatMap(v=>v.points).filter(p=>p.complete).sort((a,b)=>b.time-a.time)[0];
