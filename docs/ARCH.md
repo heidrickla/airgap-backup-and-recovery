@@ -16,6 +16,19 @@ For updates, pause timers and let active jobs finish. Keep a copy of the configu
 
 To remove Airgap, disable the timers and stop its idle services, then run `sudo pacman -R airgap-backup-and-recovery`. Administrators keep their configuration, state, repositories and keys.
 
+## Boot a recovery server on an isolated network
+
+Give the recovery network a reachable time source before starting a cloud image. In the hardened Arch test VM, `pacman-init.service` waited for `time-sync.target` and SSH waited for package initialization. The console login prompt appeared while SSH and calendar timers were still waiting. From the VM console, check the dependency order on your image.
+
+```bash
+timedatectl show -p NTPSynchronized
+systemctl list-jobs
+systemctl show -p After sshd.service pacman-init.service
+journalctl -b -u systemd-time-wait-sync.service
+```
+
+Use a trusted clock inside the cleanroom if it has no external route. Confirm time synchronization, console health and the next scheduled runs before relying on the server. The rehearsal verified that the updater deferred during a running job, installed when idle and restored the original disk byte for byte.
+
 ## Build the package
 
 Build the [Debian package](SETUP.md#build-from-source) from the same revision first. Copy the resulting `.deb` and adjacent `.deb.sha256` to the Arch build host. Install `base-devel` and `git` there. From the matching checkout, set `deb` to the exact path of that package. The recipe verifies it, then reuses all three static binaries, units, guides and license notices.
