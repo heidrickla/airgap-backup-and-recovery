@@ -22,6 +22,7 @@ import { testNative } from "./native.mjs";
 import { testHyperv } from "./hyperv.mjs";
 import { testReplication } from "./replication.mjs";
 import { cleanroomFixture, testCleanroom } from "./cleanroom.mjs";
+import { recoveryExamples } from "./docs-recovery.mjs";
 import { withArchive, testArchive } from "./archive.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
@@ -48,6 +49,7 @@ let overview = fs.readFileSync(fixture, "utf8");
 const posted = [];
 const repoFixture = repositoryFixture();
 const cleanrooms = cleanroomFixture();
+let guideRecovery;
 const reportFixture = reportingFixture(process.env.AIRGAP_REPORTING_UI);
 const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
@@ -77,7 +79,10 @@ const server = http.createServer((req, res) => {
     const queue = repoFixture.queue();
     return send(200, "application/json", JSON.stringify({...queue, records:[...queue.records,...cleanrooms.queue()]}));
   }
-  if (url.pathname === "/api/cleanrooms") return send(200, "application/json", JSON.stringify(cleanrooms.list()));
+  if (url.pathname === "/api/cleanrooms") return send(200, "application/json", JSON.stringify(guideRecovery ? [guideRecovery.cleanroom] : cleanrooms.list()));
+  if (guideRecovery && url.pathname === "/api/directory-recovery/corp-recovery") {
+    return send(200, "application/json", JSON.stringify(guideRecovery.directory));
+  }
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
   if (reportFixture?.route(url,send)) return;
   const applicationFixture = process.env.AIRGAP_APPLICATION_UI;
@@ -984,11 +989,14 @@ async function main() {
     await s("Emulation.clearDeviceMetricsOverride");
   }
 
-  if (process.env.AIRGAP_UI_DOCS) await captureDocs(controls, {
-    reports:reportFixture,origin,
-    fixture:fs.readFileSync(fixture,"utf8"), output:process.env.AIRGAP_UI_DOCS,
-    serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
-  });
+  if (process.env.AIRGAP_UI_DOCS) {
+    guideRecovery=recoveryExamples();
+    await captureDocs(controls, {
+      reports:reportFixture,origin,
+      fixture:fs.readFileSync(fixture,"utf8"), output:process.env.AIRGAP_UI_DOCS,
+      serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
+    });
+  }
   ws.close();
 }
 

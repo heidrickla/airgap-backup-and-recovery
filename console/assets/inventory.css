@@ -1,21 +1,21 @@
-#ir-dialog:has(#iv-native-details) {
+#ir-dialog:has(#iv-native-details, #rp-details) {
   width: min(46rem, 94vw);
   max-width: 94vw;
   overscroll-behavior: contain;
 }
 
-#iv-native-details {
+:is(#iv-native-details, #rp-details) {
   container-type: inline-size;
 }
 
-#iv-native-details dl {
+:is(#iv-native-details, #rp-details) dl {
   display: grid;
   grid-template-columns: 10rem minmax(0, 1fr);
   column-gap: 1rem;
   margin: 0;
 }
 
-#iv-native-details :is(dt, dd) {
+:is(#iv-native-details, #rp-details) :is(dt, dd) {
   margin: 0;
   padding-block: .45rem;
   border-block-start: 1px solid var(--line);
@@ -23,19 +23,19 @@
   overflow-wrap: anywhere;
 }
 
-#iv-native-details dt {
+:is(#iv-native-details, #rp-details) dt {
   color: var(--muted, var(--dim));
 }
 
-#iv-native-details dd:first-of-type {
+:is(#iv-native-details, #rp-details) dd:first-of-type {
   color: var(--cyan);
   font-weight: 650;
 }
 
 @container (max-width: 33rem) {
-  #iv-native-details dl { grid-template-columns: minmax(0, 1fr); }
-  #iv-native-details dt { padding-block-end: 0; font-size: .825rem; }
-  #iv-native-details dd { padding-block-start: .15rem; border: 0; }
+  :is(#iv-native-details, #rp-details) dl { grid-template-columns: minmax(0, 1fr); }
+  :is(#iv-native-details, #rp-details) dt { padding-block-end: 0; font-size: .825rem; }
+  :is(#iv-native-details, #rp-details) dd { padding-block-start: .15rem; border: 0; }
 }
 
 #iv-page {

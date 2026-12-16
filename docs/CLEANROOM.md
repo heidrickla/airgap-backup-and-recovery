@@ -9,6 +9,8 @@ Use Restore > Cleanroom orchestration to recover workloads in dependency order a
 3. Save and validate the draft. Validation records the exact native point, origin lineage, and recovery identity and rejects duplicate slots. Verify dry run to read the full backup back from the repository, check the recovery endpoint and placement, and confirm each destination is empty. Allow time for full verification. The dry run changes only the plan's local evidence.
 4. Request execution and enter the displayed confirmation. Execution must start within 30 minutes of the dry run completing, including the wait for approval. If the evidence expires, run and check a fresh dry run before requesting execution again. A different signed-in administrator opens Configuration > Approvals and reviews the revision and proof through Review cleanroom plan. Edits and subsequent validation or dry runs supersede pending requests for an older revision.
 
+![Validated finance recovery drill with two prerequisites for billing and a request for separate approval](images/cleanroom.png)
+
 Airgap imports a distinct copy into the pinned slot and checks its ownership, power state and isolation. For a stopped recovery, the provider verifies its disconnected link. For an offline start, Airgap verifies the running copy has no virtual NIC. Use the provider console for application startup and guest cleanliness checks. Service availability requires a separate acceptance test.
 
 ## Resume or contain

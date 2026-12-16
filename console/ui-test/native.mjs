@@ -196,6 +196,8 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
           $("iv-native-restore").click();
           const input=$("iv-native-destination");
           const dialog=$("ir-dialog").getBoundingClientRect();
+          const fieldFits=input.offsetHeight>=38 && input.offsetWidth>=input.parentElement.clientWidth-1 &&
+            input.getBoundingClientRect().right<=dialog.right;
           input.value="new/web";
           $("ir-ok").click();
           const invalid=$("ir-error").textContent;
@@ -208,7 +210,7 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
           $("dlg-in").value="web-recovered";
           $("dlg-in").dispatchEvent(new Event("input"));
           $("dlg-ok").click();
-          return {invalid,prompted,refused,fit:dialog.width<=innerWidth};
+          return {invalid,prompted,refused,fit:dialog.width<=innerWidth && fieldFits};
         })()`);
         const end=Date.now()+2200;
         while (!posted[start] && Date.now()<end) await sleep(25);

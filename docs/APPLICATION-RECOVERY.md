@@ -10,6 +10,8 @@ An Airgap administrator can extract selected SQLite records from a particular gu
 4. Choose one table. Use Text contains to search its text columns, then select the records to keep. You can page through matches and keep your selection while changing the search. Changing tables clears the selection.
 5. Choose Export selected records. Download the verified `selected-records.sqlite3` file from the result. Open it with SQLite or your application's supported import process as a separate database. Close the workspace when done. Staging copies expire after one hour, and prepared downloads follow the console's two-hour download lifetime.
 
+![SQLite workspace with two expense records selected for export to a separate database](images/sqlite-selection.png)
+
 The output contains the selected records and ordinary column names in one new table. It preserves SQLite's NULL, integer, real, text and BLOB storage classes. It uses a simple schema with its own row IDs and leaves original data and application schema untouched. Constraints, declared types, relationships, indexes, views, triggers, virtual/shadow tables and generated columns are outside this workflow. Recorder does not support importing selected records as a migration. For an operational Recorder restore, recover the complete database and any WAL as a set, or restore the whole guest. [Home Assistant Recorder](https://www.home-assistant.io/integrations/recorder/#supported-databases).
 
 ## SQLite and recovery point limits

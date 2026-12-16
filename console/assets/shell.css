@@ -22,8 +22,12 @@ button:not(.pt):not(.chip):not(.row-menu-trigger):not(.ir-item):not(.iv-row):not
 button.g {color:var(--dim);border-color:var(--line2)}
 button.g:enabled:hover {color:var(--cyan);border-color:var(--cyan);background:#112d3b}
 button:focus-visible,summary:focus-visible {outline:2px solid var(--cyan);outline-offset:2px}
-select,input[type="text"],input[type="search"] {font:14px/1.4 var(--sans); color:var(--text); background:var(--inset); border-color:var(--line2); min-height:38px}
+select,input[type="text"],input[type="search"],input:not([type]) {font:14px/1.4 var(--sans); color:var(--text); background:var(--inset); border-color:var(--line2); min-height:38px}
 input::placeholder,.infra input::placeholder {color:#8ea7be;opacity:1}
+#directory-recovery-form {display:grid; grid-template-columns:minmax(0,1fr); gap:8px}
+#directory-recovery-form button {justify-self:start; min-height:40px}
+#directory-recovery-targets {margin:0; padding-inline-start:1.2rem; overflow-wrap:anywhere}
+#directory-recovery-status {overflow-wrap:anywhere}
 .note {font:12px/1.5 var(--sans); letter-spacing:0; color:var(--dim)}
 #stale {margin-bottom:14px;font:14px/1.5 var(--sans);background:#332718;border:1px solid #94682a;color:var(--amber)}
 .bar-top {margin:0; padding:0 var(--pad);min-height:66px; gap:18px; background:var(--bg2);border-block-end:1px solid var(--line)}
@@ -405,7 +409,7 @@ button.row-toggle:hover {border-color:var(--line2);background:var(--inset)}
   .card {padding:15px}
   .grid,.mv,.wsg {gap:12px}
   .infra-top .infra-tools {width:100%;margin-left:0}
-  :is(input[type="search"],input[type="text"],select) {font-size:16px}
+  :is(input[type="search"],input[type="text"],input:not([type]),select) {font-size:16px}
 }
 @media(max-width:620px) {
   :root {--pad:12px}

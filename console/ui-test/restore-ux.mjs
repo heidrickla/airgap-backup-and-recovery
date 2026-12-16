@@ -2,6 +2,23 @@
 export async function testRestoreUx({evaluate,check,expect,s,sleep,posted}) {
   const before=posted.length;
   const js=fn=>evaluate("("+fn.toString()+")()");
+  await check("Directory plan review is readable and reachable from Overview on a narrow phone",async()=>{
+    await s("Emulation.setDeviceMetricsOverride",{width:360,height:800,deviceScaleFactor:1,mobile:true});
+    try {
+      const layout=await js(()=>{
+        go("home","engine");
+        const form=$("directory-recovery-form");
+        const field=$("directory-plan").getBoundingClientRect();
+        const button=form.querySelector("button").getBoundingClientRect();
+        return {width:field.width,gap:button.top-field.bottom,right:Math.max(field.right,button.right),
+          height:button.height,visible:form.getClientRects().length};
+      });
+      expect(layout.visible && layout.width>=200 && layout.gap>=6 && layout.height>=38 && layout.right<=360,JSON.stringify(layout));
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+      await evaluate('go("home","summary")');
+    }
+  });
   await check("Overview opens points for exactly one VM. A refresh cannot retarget a selection or its log",async()=>{
     const state=await js(()=>{
       const original=D, saved={...W,sel:{...W.sel}};

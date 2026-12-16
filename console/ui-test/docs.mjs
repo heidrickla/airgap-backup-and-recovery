@@ -6,6 +6,7 @@ import { withArchive } from "./archive.mjs";
 import { withDestinations } from "./destinations.mjs";
 import { withInfrastructure } from "./infrastructure.mjs";
 import { withJobs } from "./jobs.mjs";
+import { recoveryViews } from "./docs-recovery.mjs";
 
 const DAY=86400;
 const GB=1000**3;
@@ -369,6 +370,7 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       await save(name,clip);
       await evaluate('$("ir-dialog").close()');
     }
+    await recoveryViews({evaluate,sleep,paint,save,size});
     assert.equal(posted.length,before,"Documentation screenshots submitted an action");
   } finally {
     restoreOverview();

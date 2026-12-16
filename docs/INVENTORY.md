@@ -6,7 +6,7 @@ Sign in with an account in the configured administrator group. See [Console setu
 
 | View | What to do |
 |---|---|
-| Overview | Start on Summary for backup progress, alerts and storage. Use Engine for snapshot and run history, Activity for schedules and requests, and Infrastructure for workers, transports and readers. |
+| Overview | Start on Summary for backup progress, alerts and storage. Use Engine for snapshot history and Active Directory recovery plans, Activity for schedules and requests, and Infrastructure for workers, transports and readers. |
 | Inventory and Jobs | Enroll sources, review workload details and backup access, assign systems to jobs, and inspect the latest results and retries. |
 | Back up, Recovery points and Restore | Start a reviewed backup, find a recovery point, or choose its verification and recovery actions. Open Restore for application recovery and cleanroom orchestration. |
 | Storage and B2 archive | Manage the working repository and independent archive profiles in Storage. Inspect bucket use, stored versions and recovery listings in B2 archive. |
@@ -31,7 +31,9 @@ On a phone, open the navigation menu to reach every view. In Inventory, select a
 
 ### Recover an application or several dependent workloads
 
-Open Restore > Single files to find a SQLite database in a local engine snapshot or a completed VM image stage. Use the guest file browser to open the SQLite workspace and export selected records to a separate database. For Active Directory, enter a signed plan ID under Recovery options > Active Directory recovery and choose Review plan. Restoration and replication checks run in the designated Windows recovery environment. [SQLite application recovery](APPLICATION-RECOVERY.md), [Active Directory recovery](DIRECTORY-RECOVERY.md).
+Open Restore > Single files to find a SQLite database in a local engine snapshot or a completed VM image stage. Use the guest file browser to open the SQLite workspace and export selected records to a separate database. See [SQLite application recovery](APPLICATION-RECOVERY.md).
+
+To [review Active Directory recovery](DIRECTORY-RECOVERY.md#review-the-receipts), open Overview > Engine > Recovery options. Under Active Directory recovery, enter a signed plan ID and choose Review plan. Restoration and replication checks run in the isolated Windows environment.
 
 For ordered recovery at a different site, first enroll the origin and the isolated destination and save a plan in Inventory > Replication. In Restore > Cleanroom orchestration, choose New plan, add steps in dependency order and select an exact native VM point and unused destination for each recovery step. Validate the plan, then select Verify dry run. Another administrator reviews execution, resume or containment in Configuration > Approvals. Use Refresh evidence and Review evidence and action history to inspect the outcome. [Cleanroom orchestration](CLEANROOM.md), [cross-site replication](REPLICATION.md).
 
@@ -66,7 +68,7 @@ Older points keep their original manifests. An administrator with verified vCent
 
 ## Discover a server
 
-Open Inventory and select Add server. Pick a platform and a configured connection. Check connection previews the inventory and counts the systems with a configured backup route. Import inventory saves the discovered systems. To enroll a server before its connection is provisioned, select New address and Register server. Match the connection ID, platform and address in the site file, then select Rescan.
+Open Inventory and select Add server. Pick a platform and a configured connection. Check connection previews the inventory and counts the systems with a configured backup route. Import inventory saves the discovered systems. For cloud, tenant and export sources, configure the connection and permitted workloads on the backup server before importing. On platforms that offer New address, use it with Register server to save the address ahead of provisioning. Match the connection ID, platform and address in the site file, then select Rescan.
 
 Inventory displays source and workload state, backup routes and known recovery points. Use Backup access on the selected workload to test its binding. Use Manage jobs to assign it to a backup job. Check the [workload catalog](WORKLOAD-CATALOG.md) and the prerequisites for [native capture](NATIVE.md), [cloud workloads](CLOUD.md) or [export-based workloads](EXPORTS.md) before selecting a protection route.
 
@@ -122,7 +124,9 @@ Merge the example keys into `/etc/airgap/site.json`. Change the sample addresses
 
 Install `govc` on the backup server for VMware discovery. Provision `VCENTER_USERNAME` and `VCENTER_PASSWORD` for the built-in connection. Each other VMware credential prefix names a matching `_USERNAME` and `_PASSWORD`, such as `ESXI_INVENTORY_USERNAME` and `ESXI_INVENTORY_PASSWORD`. Deliver the values through the backup server's credential configuration. The configured CA bundle must trust the endpoint certificate. A connection without its own `ca_bundle` uses system certificate trust.
 
-Eligible VMs discovered through `primary` can use the built-in vCenter backup account. To protect a workload through a standalone ESXi connection, a secondary vCenter, or another imported platform, bind its discovered object ID to an installed service in the connection's `jobs` map. View the ID under `Identity and connection` on the object's Inventory page. Use the service name without `.service`. Mapped services have names beginning with `airgap-inventory-` and use `Type=oneshot`. Bind each service to the intended workload and its own backup credentials.
+Eligible VMs discovered through `primary` can use the built-in vCenter backup account. On a secondary vCenter or standalone ESXi host, configure the [native VMware connection](NATIVE.md#additional-vcenter-and-standalone-esxi). In Inventory, select the VM, open Backup access, choose its native profile and select Save and test. Other platforms have their own [capture methods](WORKLOAD-CATALOG.md#choose-a-recovery-method).
+
+For a service-based backup, map the discovered object ID to its installed service in the connection's `jobs` field. View the ID under `Identity and connection` on the object's Inventory page. Use the service name without `.service`. Mapped services have names beginning with `airgap-inventory-` and use `Type=oneshot`. Bind each service to the intended workload and its own backup credentials.
 
 Use the exact ID shown by the endpoint, such as `vm-42` or `42`. The example services must independently verify the intended endpoint and VM UUID and report success only after a verified backup. The service owns the recovery artifacts. A service exit alone cannot tell Airgap which native recovery point to display. Keep identical VM names on different endpoints in separate histories.
 
@@ -228,7 +232,7 @@ Use `Replace source` when moving the same backup name and job memberships to a d
 | Waiting for a matching site connection | Check the saved connection ID, address, and platform against `console.inventory_connections`, then rescan. |
 | Discovery failed | Check the endpoint, service account, trusted CA or pinned SSH host key, and access to the platform's discovery commands. For VMware, check that the credential prefix resolves to the backup service's username and password. |
 | Proxmox guest listed without a UID | Rescan after the guest has a provider-assigned UID. Airgap can display its inventory while the backup route is blocked. |
-| No backup route | Configure the workload's service or workstation control alias. On primary vCenter, check that the VM has an identity and a supported, unique name. |
+| No backup route | In Backup access, check the native profile or the mapped service and select Save and test. On the primary vCenter, check the VM identity and unique name. For a workstation, check the control alias. |
 | Backup access is limited | Read each check. The primary VMware profile tests the selected VM identity, effective snapshot, disk read, clone, and CBT privileges, and datastore browse. For a mapped service, the check confirms a loaded, idle one-shot unit. A backup run establishes whether the service's own provider permissions suffice. For native storage, a backup run checks snapshot creation and cleanup. |
 | Workstation unavailable | Check the reporter, control alias, forced command, and local services. Wait for a fresh, idle report before submitting a backup, scrub, or restore. |
 | Inventory is stale | Select `Rescan` after fixing the connection. The last good list remains visible until discovery succeeds. |

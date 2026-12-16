@@ -40,10 +40,10 @@ Plans are schema `1` JSON, signed over their exact bytes with an operator-owned 
 
 | Plan value | What to enter |
 | --- | --- |
-| `id`, `issued_at`, `expires_at` | Unique plan identifier and UTC Unix seconds for its approval window. Sign a new plan after expiration. |
-| `forest` | DNS name, root directory GUID, complete and current report, tombstone lifetime in days, domains and source controller identities. Domain entries keyed by DNS name carry `directory_guid`, `parent` and `controllers`. |
+| `id`, `issued_at`, `expires_at` | Unique plan identifier and UTC Unix seconds. The window starts at issue and can last up to 24 hours. Sign a new plan after expiration. |
+| `forest` | DNS name, root directory GUID, complete report less than 24 hours old at validation, tombstone lifetime in days, domains and source controller identities. Domain entries keyed by DNS name carry `directory_guid`, `parent` and `controllers`. |
 | `scope` | A scope from the table and its exact selection. |
-| `isolation` | Reviewed switch or port group ID, observation time, private IPv4 `network` and `prefix`, and exact expected controller DNS names and peer IPv4 addresses. Disable uplinks and routing outside the recovery network before signing. |
+| `isolation` | Reviewed switch or port group ID, review time less than 24 hours old at validation, private IPv4 `network` and `prefix`, and exact expected controller DNS names and peer IPv4 addresses. Disable uplinks and routing outside the recovery network before signing. |
 | `targets` | Ordered recovery destinations with `id`, domain, new computer name, SMBIOS UUID, physical or virtual type, MAC, IPv4 and prerequisite destination IDs. Supply the exact pristine destination disk `empty_disks` IDs for WinRE. |
 | `method` | `replica` with source DNS name and controller GUID, or `seed` with the chosen verified point. A selected recovered seed uses its earlier target ID in `dependencies` and a null `source_guid`; its authenticated receipt and original controller GUID are required. |
 
@@ -125,7 +125,9 @@ The final check matches controller identities and both directions of domain, con
 airgap-directory verify-scope plan.json plan.sig /etc/airgap-directory/operator.pub review.json review.sig
 ```
 
-Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/plans/PLAN_ID` under their standard filenames. Give the console service account read access. In Recovery options, enter the signed plan ID to see its selected destinations and verified domains. The console keeps Windows operations in the isolated destination's local workflow.
+Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/plans/PLAN_ID` under their standard filenames. Give the console service account read access. Open Overview > Engine > Recovery options. Under Active Directory recovery, enter the signed plan ID and select Review plan. Check the selected destinations and verified domains. The console keeps Windows operations in the isolated destination's local workflow.
+
+![Active Directory plan review showing the restored first controller, the new replica and verified replication](images/directory-review.png)
 
 ## Rehearsal scope
 
