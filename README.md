@@ -4,6 +4,8 @@ Airgap is a self-hosted backup console and Rust engine. Schedule encrypted backu
 
 ![Airgap overview showing a backup at 78%, its estimated finish time, 14 days of activity and protection status](docs/images/console-overview.png)
 
+To preview the console offline, open `dashboard/mockup.html` in a source checkout. Select a view to see a full-size screenshot and a short explanation. The preview uses sample data and makes no connection to a backup server.
+
 ## Try it on Linux
 
 ### Released installer

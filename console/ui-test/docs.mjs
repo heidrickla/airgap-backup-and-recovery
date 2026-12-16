@@ -12,6 +12,43 @@ const DAY=86400;
 const GB=1000**3;
 const VM="CertManager";
 
+// Exercise the checked-in preview directly from disk, independent of the fixture server.
+export async function testPreview({check, s, sleep, evaluate}) {
+  await check("the offline preview opens each guide screenshot exactly once", async () => {
+    const url = new URL("../../dashboard/mockup.html", import.meta.url).href;
+    const opened = await s("Page.navigate", {url});
+    assert.ok(!opened.errorText, opened.errorText);
+    const ready = `location.href === ${JSON.stringify(url)} && document.readyState === "complete"`;
+    for (let i = 0; i < 100 && !await evaluate(ready).catch(() => false); i++) await sleep(50);
+    assert.ok(await evaluate(ready), "The offline preview did not open");
+    const images = await readdir(new URL("../../docs/images/", import.meta.url), {recursive:true});
+    const expected = images.filter(name => /\.png$/i.test(name)).map(name => new URL("../docs/images/" + name, url).href).sort();
+    for (const width of [1280, 390]) {
+      await s("Emulation.setDeviceMetricsOverride", {width, height:850, deviceScaleFactor:1, mobile:width < 600});
+      const actual = await evaluate(`(async () => {
+        const views = [];
+        for (const link of document.querySelectorAll("nav a")) {
+          link.click();
+          const shown = [...document.querySelectorAll("section")].filter(el => el.offsetWidth);
+          if (shown.length !== 1 || "#" + shown[0].id !== link.hash) throw Error("Wrong view for " + link.hash);
+          const img = shown[0].querySelector("img");
+          // A newly visible lazy image can have no selected source until the next layout.
+if (!img.complete) await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(Error("Preview did not load " + img.src)), 3000);
+            img.onload = img.onerror = () => { clearTimeout(timer); resolve(); };
+          });
+          await img.decode();
+          if (!img.alt.trim() || img.src !== shown[0].querySelector(".full").href ||
+              document.documentElement.scrollWidth > innerWidth) throw Error("Check preview for " + link.hash);
+          views.push(img.src);
+        }
+        return views.sort();
+      })()`);
+      assert.deepEqual(actual, expected, "Match the preview to docs/images at " + width + " px");
+    }
+  });
+}
+
 function docsOverview(fixture) {
   const d=JSON.parse(withArchive(withDestinations(withJobs(withInfrastructure(fixture)))));
   const now=d.now;

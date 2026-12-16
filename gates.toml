@@ -44,7 +44,7 @@ paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml
 [[gate]]
 name = "ui-test"
 command = ["bash", "tools/gate.sh", "ui-test"]
-paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml"]
+paths = ["console/**", "shared/**", "tools/gate.sh", "gates.toml", "dashboard/mockup.html", "docs/images/**"]
 
 [[gate]]
 name = "service-policy"

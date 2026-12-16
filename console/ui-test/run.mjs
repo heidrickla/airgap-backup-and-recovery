@@ -27,7 +27,7 @@ import { withArchive, testArchive } from "./archive.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
 import { testRestoreHa } from "./restore-ha.mjs";
-import { captureDocs } from "./docs.mjs";
+import { captureDocs, testPreview } from "./docs.mjs";
 import { testStagedVm } from "./staged-vm.mjs";
 import { applicationFixtureDownload, testApplicationRecovery } from "./application-recovery.mjs";
 import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
@@ -1014,6 +1014,7 @@ async function main() {
       serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
     });
   }
+  await testPreview(controls);
   ws.close();
 }
 
