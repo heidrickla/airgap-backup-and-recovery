@@ -39,7 +39,7 @@ paths = ["console/**", "shared/**", "docs/*.md", "etc/systemd/system/**", "gates
 [[gate]]
 name = "node-check"
 command = ["bash", "tools/gate.sh", "node-check"]
-paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml"]
+paths = ["console/assets/**", "console/ui-test/**", "tools/gate.sh", "gates.toml", "docs/**", "README.md", "tools/airgap-ntfs/README.md"]
 
 [[gate]]
 name = "ui-test"
@@ -54,12 +54,12 @@ paths = ["tests/systemd-hardening*.sh", "etc/systemd/system/airgap-engine-*.serv
 [[gate]]
 name = "debian-package"
 command = ["make", "-f", "packaging/debian.mk", "check"]
-paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "docs/*.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
+paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "tools/airgap-ntfs/README.md", "tools/gate.sh", "docs/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "arch-package"
 command = ["make", "-f", "packaging/arch.mk", "check-arch"]
-paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "docs/*.md", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
+paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "tools/airgap-ntfs/README.md", "tools/gate.sh", "docs/**", "etc/**", "engine/**", "console/**", "shared/**", "gates.toml"]
 
 [[gate]]
 name = "directory"

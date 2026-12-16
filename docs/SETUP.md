@@ -1,10 +1,10 @@
 # Set up Airgap
 
-The [Linux quickstart](../README.md#try-it-on-linux) installs both programs in `/usr/bin` from one amd64 Debian package. The benchmark exercises local hashing with two threads. Its temporary directory contains `bench-history.jsonl` and `workers.json`. It leaves the backup store alone.
+The current Debian and [Arch Linux](ARCH.md) packages install `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`. Start with the [operator guides](README.md) in `/usr/share/doc/airgap-backup-and-recovery/` after installation. The earlier [v0.2.0 release](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0) ships the engine and console only.
 
 ## Debian and Ubuntu
 
-Use the package and SHA-256 file from the same trusted build. After unpacking the downloaded artifact, check the digest in an otherwise empty directory. On a disconnected server with the required runtime tools already installed, `sudo dpkg --install ./airgap-backup-and-recovery_*_amd64.deb` installs both programs without network access.
+Use the package and SHA-256 file from the same trusted build. After unpacking the downloaded artifact, check the digest in an otherwise empty directory. On a disconnected server with the required runtime tools already installed, `sudo dpkg --install ./airgap-backup-and-recovery_*_amd64.deb` installs the package without network access.
 
 The package supplies server units in `/usr/lib/systemd/system`, an example site file and a polkit rule in `/usr/share/airgap`, and a setup guide in `/usr/share/doc/airgap-backup-and-recovery`. Installation leaves services stopped and timers disabled on a new server. It never initializes a store or changes administrator files.
 
@@ -18,14 +18,16 @@ For [application recovery](APPLICATION-RECOVERY.md), install SQLite 3.37 or late
 4. Move the previous binaries out of `PATH`. Run `systemctl daemon-reload` and restart the configured console. Verify the loaded executable, HTTPS, sign-in, job membership, schedules, recent workstation reports and recovery points. Resume the same timers. Use `dpkg --verify airgap-backup-and-recovery` to check installed files.
 5. For rollback, pause the same timers and stop the console while idle. Remove the package or reinstall the prior version. Restore the saved binaries, unit files and any changed overrides, reload systemd and restore the original service and timer states. Keep the existing store, manifests and keys in place.
 
-For subsequent package upgrades, use the same idle window. The package leaves running processes alone. Reload systemd and restart the console to use the new executable. Before removal, disable the timers and stop idle services that use the package. `sudo apt remove airgap-backup-and-recovery` leaves local data and configuration intact.
+For manual package upgrades, use the same idle window. To schedule future maintenance, set up [signed updates](UPDATES.md) separately on each server or worker. The package leaves running processes alone. Reload systemd and restart the console to use the new executable. Before removal, disable the timers and stop idle services that use the package. `sudo apt remove airgap-backup-and-recovery` leaves local data and configuration intact.
 
 ## Build from source
 
-To run the benchmark without installing system services, install Git, Rust 1.100.1 with Cargo and the build tools below. Then run the following command. Cargo installs into `~/.cargo/bin` by default.
+To run the benchmark without installing system services, install Git, Rust 1.100.1 with Cargo and the build tools below. Run these commands at the root of this checkout. Cargo installs into `~/.cargo/bin` by default.
 
 ```sh
-cargo install --locked --git https://github.com/heidrickla/airgap-backup-and-recovery --tag v0.2.0 airgap-engine airgap-console
+for crate in engine console tools/airgap-directory; do
+    cargo install --locked --path "$crate" || exit 1
+done
 ```
 
 To make a package from a checkout, run these commands on an amd64 build host with Rust 1.100.1. The package uses static musl binaries with the CPU backend. Run the build as a regular user.
@@ -36,7 +38,7 @@ rustup target add x86_64-unknown-linux-musl
 make -f packaging/debian.mk check
 ```
 
-The installer and SHA-256 file are in `target/debian/` or `$CARGO_TARGET_DIR/debian/` if you set a target directory. The check extracts the package, verifies the binaries and units and runs both programs on temporary data.
+The installer and SHA-256 file are in `target/debian/` or `$CARGO_TARGET_DIR/debian/` if you set a target directory. The check extracts the package, checks all three programs, compares the units and offline manual with the source, and runs the engine and console on temporary data.
 
 ## Requirements
 
@@ -112,11 +114,14 @@ For the test suite, install `rustfmt`, Clippy, Node.js 24, Chromium or Google Ch
 ```sh
 cargo fetch --locked --manifest-path engine/Cargo.toml
 cargo fetch --locked --manifest-path console/Cargo.toml
+cargo fetch --locked --manifest-path tools/airgap-directory/Cargo.toml
+cargo fetch --locked --manifest-path tools/airgap-ntfs/Cargo.toml
 bash tools/gate.sh fmt
 bash tools/gate.sh clippy
 bash tools/gate.sh clippy-gpu
 bash tools/gate.sh engine-test
 bash tools/gate.sh console-test
+bash tools/gate.sh directory
 bash tools/gate.sh node-check
 bash tools/gate.sh ui-test
 ```

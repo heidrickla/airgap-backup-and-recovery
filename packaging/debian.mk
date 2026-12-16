@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 6
+revision := 7
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -51,7 +51,14 @@ deb:
 	done
 	install -m644 etc/airgap/site.example.json etc/polkit-1/rules.d/50-airgap-console.rules "$$share/"
 	install -m644 tools/hyperv-native.ps1 tools/airgap-forest-inventory.ps1 tools/airgap-directory/windows-recovery.ps1 "$$share/"
-	install -m644 $(filter-out docs/ARCH.md,$(wildcard docs/*.md)) engine/NOTICE "$$doc/"
+	install -m644 docs/*.md engine/NOTICE "$$doc/"
+	install -d "$$doc/images"
+	install -m644 docs/images/*.png "$$doc/images/"
+	# Keep relative links usable offline, including examples outside the source docs tree.
+	for file in console/src/paths.rs etc/airgap/site.example.json etc/systemd/system/airgap-*.{timer,service} tools/{airgap-forest-inventory.ps1,hyperv-native.ps1,gate.sh,airgap-ntfs/README.md}; do
+		install -Dm644 "$$file" "$$doc/reference/$$file"
+	done
+	sed -i 's|](\.\./|](reference/|g' "$$doc/"*.md
 	install -m644 packaging/README.Debian "$$doc/"
 	# Carry the license terms of the locked crates used by the static builds.
 	jq -r '.packages[] | select(.source != null) | .manifest_path' "$$dir/"*.json | sort -u > "$$dir/deps"
@@ -90,7 +97,15 @@ check: deb
 	test -f "$$units/airgap-engine-backup.service"
 	test -f "$$units/airgap-updates.service"
 	test -f "$$units/airgap-updates.timer"
-	test -f "$$dir/usr/share/doc/$(package)/UPDATES.md"
+	doc="$$dir/usr/share/doc/$(package)"
+	for guide in docs/*.md; do
+		cmp <(sed 's|](\.\./|](reference/|g' "$$guide") "$$doc/$${guide##*/}"
+	done
+	diff -r docs/images "$$doc/images"
+	grep -hoE '\]\(reference/[^)#]+' "$$doc/"*.md | cut -c3- | sort -u > "$$dir/links"
+	while IFS= read -r ref; do
+		test -e "$$doc/$$ref" || { echo "Missing manual reference $$ref" >&2; exit 1; }
+	done < "$$dir/links"
 	test -f "$$dir/usr/share/airgap/workstation/airgap-engine-tree-backup.service"
 	cmp tools/hyperv-native.ps1 "$$dir/usr/share/airgap/hyperv-native.ps1"
 	cmp tools/airgap-forest-inventory.ps1 "$$dir/usr/share/airgap/airgap-forest-inventory.ps1"

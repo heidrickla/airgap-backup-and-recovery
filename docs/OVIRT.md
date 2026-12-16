@@ -5,7 +5,7 @@ Use the native Export to OVA action in oVirt, Red Hat Virtualization (RHV), or O
 ## Enroll and capture
 
 1. Record the VM UUID and the IDs of every attached image disk from the correct Manager, data center, and tenant or project. Use disk IDs from the Manager's disk list. Volume or snapshot UUIDs can change between exports. Use a powered-off guest with all its disks available in the Manager. Direct LUNs, external boot files, and backing chains that need separate images require their own protection.
-2. Set up separate private spool and recovery directories as described in [Export connections](EXPORTS.md#register-a-producer). Add the connection to `console.inventory_connections`. Use `ovirt`, `rhv`, or `oracle-linux-virtualization` for the installed Manager.
+2. Set up separate private spool and recovery directories as described in [Export connections](EXPORTS.md#register-a-producer). Add the connection to `console.inventory_connections`. Use `ovirt`, `rhv`, or `oracle-linux-virtualization` for the installed Manager. The example uses `engineering` as the Inventory connection ID passed to `register-export`.
 
 ```json
 {

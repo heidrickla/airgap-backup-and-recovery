@@ -67,7 +67,11 @@ Verify the release artifact against the reviewed build checksum before signing i
 
 For a worker, verify the exported executable on the enrolled Linux architecture and sign exactly the slots in `worker_slots`. Worker release files must be native Linux ELF executables for the same architecture and word size as the installed updater. Staged files can be read-only. The updater preserves the existing executable's installed mode.
 
-Artifact `name` values are filenames in the release directory. `bytes` is the exact file size and `sha256` contains 64 hexadecimal digits. Get the values with `stat -c %s FILE` and `sha256sum FILE`. For local staging, copy the artifacts and `manifest.sig` into `/var/lib/airgap-updates/incoming` as root-owned regular files. Publish `manifest.json` last with an atomic rename in that directory. For HTTPS workers, publish the same set through the enrolled HTTPS origin. The updater uses the enrolled slots and their fixed destination paths and verifies every artifact against the signed manifest before applying it.
+Artifact `name` values are filenames in the release directory. Reserve `manifest.json`, `manifest.sig` and `pending.json` for updater metadata. `bytes` is the exact file size and `sha256` contains 64 hexadecimal digits. Get the values with `stat -c %s FILE` and `sha256sum FILE`. For local staging, copy the artifacts and `manifest.sig` into `/var/lib/airgap-updates/incoming` as root-owned regular files. Publish `manifest.json` last with an atomic rename in that directory. For HTTPS workers, publish the same set through the enrolled HTTPS origin. The updater uses the enrolled slots and their fixed destination paths and verifies every artifact against the signed manifest before applying it.
+
+## Upgrade the receiver first
+
+Before the first worker rollout, upgrade the receiving Console and the executable used by its restricted `backup-progress receive` command. Send a report from the existing worker and verify its arrival. Older receivers reject the entire message if a new worker includes an `updates` field. Check the executable paths in local overrides, user timers and scheduled services. A launcher pinned to an older filename keeps using that build even after the enrolled slot updates.
 
 ## Check the result and recover
 

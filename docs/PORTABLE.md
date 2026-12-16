@@ -16,9 +16,9 @@ The version 1 archive uses ring's ChaCha20-Poly1305 with an HKDF-SHA256 key deri
 | --- | --- |
 | Site configuration, console preferences and named connection bindings | TLS certificates and private keys, OIDC client settings and secrets, trusted CA material, SSH configuration and keys |
 | Source identities and backup-access assignments, VM selections, jobs and cloud destination definitions | Worker credentials, cloud application keys and service principals, and workstation systemd credentials |
-| Primary repository selection and identity, console-managed calendars and persistent boot enablement recorded in the preview | The original repository and its original store key, storage mounts, filesystem and systemd packages, custom units and scripts |
+| Primary repository selection and identity, managed backup and archive calendars and persistent boot enablement recorded in the preview | The original repository and its original store key, storage mounts, filesystem and systemd packages, custom units and scripts |
 
-The archive covers the schema supported by this Airgap build. Host-local bootstrap, administrator-authored unit overrides, runtime enablement, backup data, run history and access-test receipts have separate recovery paths. Protect a copy of local overrides and credentials independently. Reissue host-bound systemd credentials on the replacement server from the original secure inputs.
+The archive covers the schema supported by this Airgap build. Host-local bootstrap, administrator-authored unit overrides, runtime enablement, backup data, run history and access-test receipts have separate recovery paths. Preserve `/var/lib/airgap-console/reports/` independently for recurring schedules, reports and history. Re-enroll [software maintenance](UPDATES.md) and restore its timer separately. Protect a copy of local overrides and credentials independently. Reissue host-bound systemd credentials on the replacement server from the original secure inputs.
 
 ## Prepare a replacement
 

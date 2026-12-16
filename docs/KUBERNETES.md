@@ -6,7 +6,7 @@ Kubernetes and OpenShift use the same `snapshot.storage.k8s.io/v1` API for this 
 
 ## Enroll one namespace
 
-Use the normal [export connection](EXPORTS.md#register-a-producer) with private spool and recovery directories. Set `provider` to `kubernetes` or `openshift`. Each connection selects one namespace and uses a private spool. Enroll applications separately so a missing point for one workload does not replace another workload's evidence.
+Use the normal [export connection](EXPORTS.md#register-a-producer) with private spool and recovery directories. Set `provider` to `kubernetes` or `openshift`. The example uses `kube-payments` as the Inventory connection ID. Each connection selects one namespace and uses a private spool. Enroll applications separately so a missing point for one workload does not replace another workload's evidence.
 
 ```json
 {

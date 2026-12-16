@@ -32,6 +32,7 @@ for path in usr/bin usr/lib/systemd/system usr/share/airgap; do
 done
 cmp "$work/debian/usr/share/doc/$name/copyright" "$root/usr/share/licenses/$name/LICENSE"
 cmp "$recipe/../../docs/ARCH.md" "$root/usr/share/doc/$name/ARCH.md"
+diff -r --exclude=README.Debian --exclude=copyright "$work/debian/usr/share/doc/$name" "$root/usr/share/doc/$name"
 test ! -e "$root/etc"
 "$root/usr/bin/airgap-engine" --help > "$work/engine-help"
 "$root/usr/bin/airgap-directory" --help | grep -qF 'airgap-directory verify-scope'

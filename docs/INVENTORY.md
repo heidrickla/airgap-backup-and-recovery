@@ -322,6 +322,8 @@ In `Staged archives`, choose `Open points`. Select a point and use `Browse files
 
 ## Monitor and test
 
+![Configuration showing encrypted settings transfer, repository setup, maintenance schedules, a worker update and approvals](images/configuration.png)
+
 ![Operations with backup and diagnostic tasks alongside their action history](images/operations.png)
 
 Use Operations to find a recovery, maintenance or diagnostic task and inspect any unavailable reason. Open Action history to follow requests and read or download a log. Test alert delivery checks the configured mail route without changing alert state.

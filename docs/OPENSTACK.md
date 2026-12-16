@@ -98,18 +98,20 @@ Native restore uses the encrypted Airgap point, creates a private raw Glance ima
 
 In the Console, open Operations, choose OpenStack and select the registered volume. For Red Hat OpenStack and native Virtuozzo, choose an Airgap recovery point listed for that volume. For managed Virtuozzo, enter the backup UUID from the backup action log or provider UI. Restore requires typing the registration ID. Check the action log for the outcome and resource IDs.
 
+Run each backup separately. Copy the Airgap snapshot ID or Cinder backup UUID from its receipt into the corresponding shell variable. Check status before requesting a restore. Each restore creates a separate destination.
+
 ```sh
 airgap-engine openstack-volume backup rhoso-data
-airgap-engine openstack-volume status rhoso-data <airgap-snapshot>
-airgap-engine openstack-volume restore rhoso-data <airgap-snapshot>
+airgap-engine openstack-volume status rhoso-data "${rhoso_point:?Set rhoso_point to the Airgap snapshot ID}"
+airgap-engine openstack-volume restore rhoso-data "${rhoso_point:?Set rhoso_point to the Airgap snapshot ID}"
 
 airgap-engine openstack-volume backup vhi-data
-airgap-engine openstack-volume status vhi-data <cinder-backup-uuid>
-airgap-engine openstack-volume restore vhi-data <cinder-backup-uuid>
+airgap-engine openstack-volume status vhi-data "${vhi_backup:?Set vhi_backup to the Cinder backup UUID}"
+airgap-engine openstack-volume restore vhi-data "${vhi_backup:?Set vhi_backup to the Cinder backup UUID}"
 
 airgap-engine openstack-volume backup vhi-native-data
-airgap-engine openstack-volume status vhi-native-data <airgap-snapshot>
-airgap-engine openstack-volume restore vhi-native-data <airgap-snapshot>
+airgap-engine openstack-volume status vhi-native-data "${vhi_native_point:?Set vhi_native_point to the Airgap snapshot ID}"
+airgap-engine openstack-volume restore vhi-native-data "${vhi_native_point:?Set vhi_native_point to the Airgap snapshot ID}"
 ```
 
 Use `status` to look up the selected point and its capture statistics. For native points, `read_bytes` and `reused_bytes` show how much of the source Airgap read or retained. Full native captures record a BLAKE3 from the source bytes. `airgap-engine check-restore <airgap-snapshot>` checks stored chunks and compares the restored disk against that digest when present. Older points and CBT captures can carry per-chunk evidence alone. The command returns status 1 when the whole-disk comparison is unavailable. The native Cinder restore action verifies the new detached volume from independent provider readback for either capture mode.

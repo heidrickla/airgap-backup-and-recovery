@@ -214,7 +214,7 @@ Engine operations use the same root action worker and target checks. Live readin
 | Action | Effect | Checked against |
 |---|---|---|
 | Engine backup now | `airgap-engine backup --vms <vm>` (waits for the engine lock) | a VM the image job covers or one with engine snapshots |
-| Verify a snapshot | `airgap-engine check-restore <snapshot>`: every file restored to a hash and compared, every chunk authenticated | a snapshot in the store |
+| Verify a snapshot | `airgap-engine check-restore <snapshot>` authenticates each restored chunk and compares every whole-file BLAKE3 hash recorded at capture. It reports missing whole-file evidence and exits unsuccessfully if it cannot make the comparison. | a snapshot in the store |
 | Mount and browse | `airgap-engine mount`, then `airgap-console-guest@<run>_<vm>_<disk>` (guestmount `--ro -i`) in its own unit, so it outlives the action; the directory is listed by `act` and returned in the result | a snapshot in the store, a disk it has, a plain absolute guest path |
 | Download one file | the file copied out to the downloads folder (two hours), at most 16 GiB and what `/` can spare | as browse; a regular file |
 | Unmount | the guest units stopped (and any guest mount left by the engine's own `ls --keep`), then `airgap-engine unmount` | a snapshot in the store or mounted |

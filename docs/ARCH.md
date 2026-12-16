@@ -1,16 +1,16 @@
 # Install Airgap on Arch Linux
 
-Download the x86_64 `.pkg.tar.zst` and its matching `.sha256` from the same release. Verify the download and install it with pacman.
+Use the x86_64 package from a trusted build of this checkout. The original v0.2.0 release supplied only a Debian installer. [Build the Arch package](#build-the-package) if you do not have one. Place only the selected package and its matching SHA-256 file in a directory, then run these commands there in Bash.
 
 ```bash
-pkg=airgap-backup-and-recovery-0.2.0-1-x86_64.pkg.tar.zst
-sha256sum --check "$pkg.sha256" && sudo pacman -U "./$pkg"
+pkg=(airgap-backup-and-recovery-*-x86_64.pkg.tar.zst)
+[[ ${#pkg[@]} == 1 && -f "$pkg" ]] && sha256sum --strict --check "$pkg.sha256" && sudo pacman -U "./$pkg"
 pacman -Qkk airgap-backup-and-recovery
 ```
 
-Use the filenames from the release you install. If the checksum fails, download both files again from the same release before installing.
+If the checksum fails, stop and get both files again from the same trusted build.
 
-The package installs `/usr/bin/airgap-engine`, `/usr/bin/airgap-console`, server units in `/usr/lib/systemd/system`, and workstation templates in `/usr/share/airgap/workstation`. Install `polkit` for a console server. Follow the [server setup](SETUP.md#connect-the-console), then enable the schedules you configure.
+The package installs `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`, server units in `/usr/lib/systemd/system` and workstation templates in `/usr/share/airgap/workstation`. Install `polkit` for a console server. Follow the [server setup](SETUP.md#connect-the-console), review [service hardening](HARDENING.md) and enable the schedules you configure. [Automatic maintenance](UPDATES.md) is optional.
 
 For updates, pause timers and let active jobs finish. Keep a copy of the configuration and previous package. Install the new package with `pacman -U`, run `systemctl daemon-reload`, and restart the idle console. Confirm the health endpoint and schedules before resuming jobs. To roll back, install the previous package and restore any changed configuration.
 
@@ -18,10 +18,10 @@ To remove Airgap, disable the timers and stop its idle services, then run `sudo 
 
 ## Build the package
 
-Use the matching project Debian package and SHA-256 file as build inputs. The Arch recipe reuses the two static binaries and their third-party license notices. Use the repository checkout for the same release, and install `base-devel` and `git` on the Arch build host.
+Build the [Debian package](SETUP.md#build-from-source) from the same revision first. Copy the resulting `.deb` and adjacent `.deb.sha256` to the Arch build host. Install `base-devel` and `git` there. From the matching checkout, set `deb` to the exact path of that package. The recipe verifies it, then reuses all three static binaries, units, guides and license notices.
 
 ```bash
-bash packaging/arch/build.sh /path/to/airgap-backup-and-recovery_0.2.0-1_amd64.deb target/arch
+bash packaging/arch/build.sh "${deb:?Set deb to your .deb path}" target/arch
 ```
 
 The command runs `makepkg` as the invoking user and writes the pacman package and SHA-256 file to `target/arch`.
