@@ -46,6 +46,7 @@ pub(crate) fn protected_home() -> Result<PathBuf> {
 
 pub(crate) struct Windows {
     scratch: PathBuf,
+    media: Option<String>,
 }
 
 impl Windows {
@@ -57,10 +58,22 @@ impl Windows {
         let scratch = home.join(format!("run-{}", crate::model::sha256(&nonce)));
         fs::create_dir(&scratch)
             .map_err(|e| format!("Cannot create protected recovery scratch directory: {e}"))?;
-        let session = Self { scratch };
+        let session = Self {
+            scratch,
+            media: None,
+        };
         fs::write(session.scratch.join("adapter.ps1"), ADAPTER)
             .map_err(|e| format!("Cannot stage the fixed Windows recovery adapter: {e}"))?;
         Ok(session)
+    }
+
+    pub(crate) fn check_media(&mut self, plan: &Plan, target: &Target) -> Result<()> {
+        let file = self.run("CheckMedia", plan, target, Step::BareMetal)?;
+        self.media = Some(
+            serde_json::from_slice(&crate::bounded(&file, 128)?)
+                .map_err(|_| "Missing recovery media identifier")?,
+        );
+        Ok(())
     }
 
     pub(crate) fn source(
@@ -78,7 +91,7 @@ impl Windows {
         let output = self.scratch.join(format!("{action}-receipt.json"));
         crate::create_json(
             &input,
-            &serde_json::json!({"isolation":plan.isolation,"forest":plan.forest,"issued_at":plan.issued_at,"targets":plan.targets,"target":target,"step":step}),
+            &serde_json::json!({"isolation":plan.isolation,"forest":plan.forest,"issued_at":plan.issued_at,"targets":plan.targets,"target":target,"step":step,"media":self.media}),
         )?;
         let result = powershell()?
             .arg("-File")
@@ -118,7 +131,12 @@ impl Adapter for Windows {
     }
 
     fn contain(&mut self, plan: &Plan, target: &Target) -> Result<()> {
-        self.run("Contain", plan, target, Step::Verify).map(|_| ())
+        let step = if self.media.is_some() {
+            Step::BareMetal
+        } else {
+            Step::Verify
+        };
+        self.run("Contain", plan, target, step).map(|_| ())
     }
 }
 

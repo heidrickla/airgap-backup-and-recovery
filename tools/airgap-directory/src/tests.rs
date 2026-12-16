@@ -449,8 +449,7 @@ fn fresh_replication_from_the_selected_source_is_required_for_any_scope_receipt(
     assert_eq!(adapter.calls, ["inspect", "contain"]);
 }
 
-#[test]
-fn winre_refuses_unreviewed_disks_and_accepts_the_exact_offline_shape() {
+fn seeded_plan() -> Plan {
     let mut plan = plan();
     plan.scope = Scope::Domain {
         domain: ROOT.into(),
@@ -487,6 +486,91 @@ fn winre_refuses_unreviewed_disks_and_accepts_the_exact_offline_shape() {
         source_guid: None,
     };
     plan.targets.insert(0, seed);
+    plan
+}
+
+#[test]
+fn retirement_is_confined_to_unused_originals_of_the_reviewed_seed() {
+    let mut plan = seeded_plan();
+    let former = "retired.forest.test";
+    let guid = "ffbbbbbb-8888-8888-8888-888888888888";
+    plan.forest
+        .domains
+        .get_mut(ROOT)
+        .unwrap()
+        .controllers
+        .insert(
+            former.into(),
+            Controller {
+                guid: guid.into(),
+                read_only: false,
+                created_at: NOW - 900,
+            },
+        );
+    let receipt = |t: &Target, outcome, p| Receipt {
+        schema: 1,
+        plan_sha256: "fixture".into(),
+        target: t.id.clone(),
+        machine_uuid: t.machine_uuid.clone(),
+        isolation: plan.isolation.id.clone(),
+        observed_at: NOW,
+        outcome,
+        proof: Some(p),
+    };
+    let mut review = Review {
+        schema: 1,
+        plan_sha256: "fixture".into(),
+        reviewed_at: NOW,
+        source_checks: Vec::new(),
+        receipts: vec![receipt(&plan.targets[1], Outcome::Replicated, proof())],
+        seed_checks: vec![SeedReview {
+            target: plan.targets[0].id.clone(),
+            reviewed_at: NOW - 30,
+            selected_point_restored: true,
+            clean_scan_passed: true,
+            sysvol_recovery_checked: true,
+            metadata_cleanup_checked: true,
+            cross_domain_review: false,
+            retired_controllers: vec![RetiredController {
+                controller: former.into(),
+                controller_guid: guid.into(),
+            }],
+        }],
+    };
+    pair(&mut review);
+    let seed = receipt(
+        &plan.targets[0],
+        Outcome::SeedReady,
+        review.source_checks[0].proof.clone(),
+    );
+    review.receipts.insert(0, seed);
+    let summary = crate::replication::summary(&plan, "fixture", &review, NOW).unwrap();
+    assert_eq!(summary["retired_controllers"][0]["controller_guid"], guid);
+    for (name, g) in [
+        (former, OLD_GUID),
+        (OLD, OLD_GUID),
+        ("other.forest.test", guid),
+    ] {
+        let mut bad = review.clone();
+        bad.seed_checks[0].retired_controllers[0] = RetiredController {
+            controller: name.into(),
+            controller_guid: g.into(),
+        };
+        assert!(review_scope(&plan, "fixture", &bad, NOW).is_err());
+    }
+    let mut duplicate = review.clone();
+    duplicate.seed_checks.push(review.seed_checks[0].clone());
+    assert!(review_scope(&plan, "fixture", &duplicate, NOW).is_err());
+    let mut missing = review.clone();
+    missing.seed_checks.clear();
+    assert!(review_scope(&plan, "fixture", &missing, NOW).is_err());
+    review.seed_checks[0].metadata_cleanup_checked = false;
+    assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
+}
+
+#[test]
+fn winre_refuses_unreviewed_disks_and_accepts_the_exact_offline_shape() {
+    let plan = seeded_plan();
     let req = paired(&plan, Step::BareMetal);
     let mut adapter = Dummy {
         observation: observation(),
@@ -514,8 +598,46 @@ fn winre_refuses_unreviewed_disks_and_accepts_the_exact_offline_shape() {
         .observation
         .empty_disks
         .clone_from(&plan.targets[0].empty_disks);
-    assert_eq!(
-        execute(&req, &mut adapter, || Ok(())).unwrap().outcome,
-        Outcome::BareMetalApplied
-    );
+    adapter.observation.backup_read_only = false;
+    assert!(execute(&req, &mut adapter, || panic!("writable source")).is_err());
+    adapter.observation.backup_read_only = true;
+    adapter.observation.other_internal_disks = true;
+    assert!(execute(&req, &mut adapter, || panic!("extra disk")).is_err());
+    adapter.observation.other_internal_disks = false;
+    adapter.observation.observed_at = NOW - 5;
+    let applied = execute(&req, &mut adapter, || Ok(())).unwrap();
+    assert_eq!(applied.outcome, Outcome::BareMetalApplied);
+    assert_eq!(applied.observed_at, NOW);
+}
+
+#[test]
+fn bare_metal_staging_requires_the_entire_reviewed_tree_and_matching_bytes() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("airgap-wsb-{}-{}", std::process::id(), NOW));
+    fs::create_dir(&root).unwrap();
+    let name = "WindowsImageBackup/OLD/Backup 2026-04-30/data.vhdx";
+    let file = root.join(name);
+    let extra = file.with_file_name("unknown.vhdx");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let format = PointFormat::BareMetal {
+        version: "04/30/2026-09:00".into(),
+        volume: "E:".into(),
+        machine: "OLD".into(),
+        files: BTreeMap::from([(
+            name.into(),
+            Blob {
+                bytes: 4,
+                sha256: sha256(b"data"),
+            },
+        )]),
+    };
+    assert!(crate::stage(&format, &root).is_err());
+    fs::write(&file, b"data").unwrap();
+    crate::stage(&format, &root).unwrap();
+    fs::write(&extra, b"data").unwrap();
+    assert!(crate::stage(&format, &root).is_err());
+    fs::remove_file(&extra).unwrap();
+    fs::write(&file, b"edit").unwrap();
+    assert!(crate::stage(&format, &root).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Observe','Source','Apply','Contain')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Observe','Source','Apply','Contain','CheckMedia')][string]$Action,
     [Parameter(Mandatory)][string]$RequestPath,
     [Parameter(Mandatory)][string]$ResultPath
 )
@@ -45,13 +45,40 @@ function In-RecoveryNetwork([string]$address) {
     return $true
 }
 
+function Media-Id {
+    $drive = $target.method.point.format.volume.Substring(0,1)
+    $partitions = @(Get-Partition -DriveLetter $drive)
+    if ($partitions.Count -ne 1) { throw 'Recovery media must occupy a single partition' }
+    $source = Get-Disk -Number $partitions[0].DiskNumber
+    if (!$source.IsReadOnly -or $source.IsOffline -or $source.PartitionStyle -ne 'GPT' -or !($source.Guid) -or [guid]$source.Guid -eq [guid]::Empty) {
+        throw 'Attach the Windows backup on a read-only GPT disk with a unique identifier'
+    }
+    $id = ([guid]$source.Guid).ToString('B')
+    $listed = & "$env:SystemRoot\System32\wbadmin.exe" get disks | Out-String
+    if ($LASTEXITCODE -ne 0 -or [regex]::Matches($listed, [regex]::Escape($id), 'IgnoreCase').Count -ne 1) {
+        throw 'Windows Server Backup could not identify the media for disk exclusion'
+    }
+    return $id
+}
+
 function Local-Observation {
     $system = Get-CimInstance -ClassName Win32_ComputerSystem
     $hardware = if ("$($system.Manufacturer) $($system.Model)" -match 'hyper-v|virtual machine|vmware|qemu|virtualbox|kvm|xen') { 'virtual' } else { 'physical' }
     $uuid = ([Guid](Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID).ToString('D')
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
     $winre = Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
-    $nics = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+    # Stock recovery media with WinPE-PowerShell lacks the desktop NetTCPIP module.
+    # With loopback alone, no physical or virtual link can reach another machine.
+    $offline = $winre -and $request.step -eq 'bare-metal' -and !(Get-Command Get-NetAdapter -ErrorAction SilentlyContinue)
+    if ($offline) {
+        $interfaces = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+        if ($interfaces.Count -eq 0 -or @($interfaces | Where-Object { $_.NetworkInterfaceType -ne 'Loopback' }).Count) {
+            throw 'Disconnect network adapters or use WinRE media with the Windows networking cmdlets'
+        }
+        $nics = @()
+    } else {
+        $nics = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+    }
     $network = @(
         foreach ($nic in $nics) {
             $addresses = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex)
@@ -60,7 +87,7 @@ function Local-Observation {
                 dns = $dns; routable_ipv6 = @($addresses | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.IPAddress -notmatch '^fe80:|^::1$' }).Count -ne 0 }
         }
     )
-    $routes = @(Get-NetRoute -PolicyStore ActiveStore)
+    $routes = @(if (!$offline) { Get-NetRoute -PolicyStore ActiveStore })
     $default = @($routes | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') }).Count -ne 0
     $expected = "$($isolation.network)/$($isolation.prefix)"
     $unexpected = @($routes | Where-Object {
@@ -74,9 +101,10 @@ function Local-Observation {
     if ($request.step -eq 'bare-metal' -and $winre) {
         $sourceDisk = (Get-Partition -DriveLetter $target.method.point.format.volume.Substring(0,1)).DiskNumber
         $backupReadOnly = [bool](Get-Disk -Number $sourceDisk).IsReadOnly
-        $disks = @(Get-Disk | Where-Object { $_.Number -ne $sourceDisk -and $_.BusType -notin @('USB','SD','1394') })
+        # Recreate only on the signed set. Reject even unrelated read-only data disks.
+        $disks = @(Get-Disk | Where-Object { $_.Number -ne $sourceDisk })
         $emptyDisks = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' -and !$_.IsOffline -and !$_.IsReadOnly } | ForEach-Object { $_.UniqueId.Trim() })
-        $otherDisks = $disks.Count -ne $emptyDisks.Count
+        $otherDisks = $disks.Count -ne $emptyDisks.Count -or @($disks | Where-Object { $_.BusType -in @('USB','SD','1394') }).Count -ne 0 -or @($emptyDisks | Sort-Object -Unique).Count -ne $emptyDisks.Count
     }
     $observation = @{ observed_at = (Epoch ([datetime]::UtcNow)); machine_uuid = $uuid; hardware = $hardware; computer_name = $system.Name
         windows_server = $os.ProductType -in @(2,3); winre = $winre; domain_member = [bool]$system.PartOfDomain; dc = $os.ProductType -eq 2
@@ -161,8 +189,11 @@ function Candidate-Proof([switch]$Source) {
     $controller = Get-ADDomainController -Identity $name -Server $name
     $account = Get-ADComputer -Identity $controller.ComputerObjectDN -Server $name
     $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
-    # Existing writable sources are already initialized. Only newly recovered
-    # targets must have initialized SYSVOL after the plan was issued.
+    # A restored DC can publish both shares while DFSR still waits for its
+    # old partner. Check the current folder state even for an existing source.
+    $sysvol = @(Get-CimInstance -Namespace 'root\MicrosoftDFS' -ClassName DfsrReplicatedFolderInfo -Filter "ReplicatedFolderName = 'SYSVOL Share'")
+    $sysvolNormal = $sysvol.Count -eq 1 -and $sysvol[0].State -eq 4
+    # Recovered targets must also have initialized SYSVOL during this plan.
     $recentSysvol = [bool]$Source
     if (!$Source) {
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'DFS Replication'; Id = @(4602,4604) } -MaxEvents 100 -ErrorAction SilentlyContinue)
@@ -177,12 +208,18 @@ function Candidate-Proof([switch]$Source) {
     $dnsPartitions = @((Get-ADRootDSE -Server $name).namingContexts | Where-Object { $_ -match '^DC=(Domain|Forest)DnsZones,' })
     return @{ controller = $controller.HostName.ToLowerInvariant(); controller_guid = ([Guid]$account.ObjectGUID).ToString('D')
         domain_guid = ([Guid]$domain.ObjectGUID).ToString('D'); forest_guid = ([Guid]$root.ObjectGUID).ToString('D'); dns_ok = $dnsOk
-        sysvol = ($shares -contains 'SYSVOL' -and $recentSysvol); netlogon = ($shares -contains 'NETLOGON'); dcdiag_ok = $diagOk
+        sysvol = ($shares -contains 'SYSVOL' -and $sysvolNormal -and $recentSysvol); netlogon = ($shares -contains 'NETLOGON'); dcdiag_ok = $diagOk
         writable = !$controller.IsReadOnly; failures = $failures.Count; partners = $partners; dns_partitions = $dnsPartitions }
 }
 
 try {
     $observed = Local-Observation
+    if ($Action -eq 'CheckMedia') {
+        if ($request.step -ne 'bare-metal') { throw 'Media check requires a bare-metal seed' }
+        Assert-Isolation $observed
+        Save-Result (Media-Id)
+        exit 0
+    }
     if ($Action -eq 'Source') {
         if ($target.method.kind -ne 'replica' -or !$observed.dc -or $observed.default_route -or $observed.unexpected_route -or
             $observed.network.Count -ne 1 -or $observed.computer_name -ine $target.method.source.Split('.')[0]) {
@@ -199,6 +236,10 @@ try {
     }
     if ($Action -eq 'Contain') {
         if ($observed.machine_uuid -ne $target.machine_uuid -or $observed.hardware -ne $target.hardware) { throw 'Refusing to act on a different Windows machine' }
+        if ($observed.winre -and $observed.network.Count -eq 0 -and !$observed.default_route -and !$observed.unexpected_route) {
+            Save-Result @{ contained = $true }
+            exit 0
+        }
         $adapters = @(Get-NetAdapter | Where-Object { (Mac $_) -eq $target.mac })
         if ($adapters.Count -ne 1) { throw 'Cannot prove the selected recovery adapter' }
         if ($adapters[0].Status -eq 'Up') { $adapters[0] | Disable-NetAdapter -Confirm:$false }
@@ -221,7 +262,10 @@ try {
     if ($request.step -eq 'bare-metal' -and $target.method.kind -eq 'seed' -and $target.method.point.format.kind -eq 'bare-metal') {
         $stage = 'Windows bare-metal recovery'
         $point = $target.method.point.format
-        & "$env:SystemRoot\System32\wbadmin.exe" start sysrecovery "-version:$($point.version)" "-backupTarget:$($point.volume)" "-machine:$($point.machine)" -restoreAllVolumes
+        $exclude = Media-Id
+        if ($exclude -ne $request.media) { throw 'The backup disk changed after preflight' }
+        Assert-Isolation (Local-Observation)
+        & "$env:SystemRoot\System32\wbadmin.exe" start sysrecovery "-version:$($point.version)" "-backupTarget:$($point.volume)" "-machine:$($point.machine)" -restoreAllVolumes -recreateDisks "-excludeDisks:$exclude"
         if ($LASTEXITCODE -ne 0) { throw 'Native whole-server recovery failed' }
         Save-Result @{ applied = $true }
         exit 0

@@ -128,6 +128,16 @@ pub(crate) fn verify_pairs(plan: &Plan, hash: &str, review: &Review, now: u64) -
 
 pub(crate) fn summary(plan: &Plan, hash: &str, review: &Review, now: u64) -> Result<Value> {
     let domains = operations::review_scope(plan, hash, review, now)?;
+    let mut retired = Vec::new();
+    for seed in &review.seed_checks {
+        let target = plan.target(&seed.target)?;
+        for dc in &seed.retired_controllers {
+            retired.push(json!({
+                "domain":target.domain, "controller":dc.controller, "controller_guid":dc.controller_guid,
+                "reviewed_at":seed.reviewed_at
+            }));
+        }
+    }
     let replicas = review
         .receipts
         .iter()
@@ -146,6 +156,6 @@ pub(crate) fn summary(plan: &Plan, hash: &str, review: &Review, now: u64) -> Res
         .collect::<Result<Vec<Value>>>()?;
     Ok(
         json!({"schema":1,"plan_sha256":hash,"verified_domains":domains,
-        "verified_replicas":replicas,"network":"isolated"}),
+        "verified_replicas":replicas,"retired_controllers":retired,"network":"isolated"}),
     )
 }

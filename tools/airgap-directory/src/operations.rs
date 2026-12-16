@@ -97,6 +97,15 @@ pub(crate) struct SeedReview {
     pub sysvol_recovery_checked: bool,
     pub metadata_cleanup_checked: bool,
     pub cross_domain_review: bool,
+    #[serde(default)]
+    pub retired_controllers: Vec<RetiredController>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetiredController {
+    pub controller: String,
+    pub controller_guid: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -181,6 +190,9 @@ pub(crate) fn execute(
     let now = adapter.now();
     plan.validate(now)?;
     validate_dependencies(plan, target, plan_sha256, review, now)?;
+    if step == Step::Verify && matches!(target.method, Method::Seed { .. }) {
+        validate_seed_review(plan, target, plan_sha256, review, now)?;
+    }
     // A mismatch must never result in a command on the inspected machine.
     if observed.machine_uuid != target.machine_uuid
         || observed.hardware != target.hardware
@@ -223,6 +235,8 @@ pub(crate) fn execute(
             before_apply()?;
             match adapter.apply(plan, target, step) {
                 Ok(()) => Ok(Receipt {
+                    // A whole-server restore can take hours after preflight.
+                    observed_at: adapter.now(),
                     outcome: if step == Step::Promote {
                         Outcome::RebootRequired
                     } else {
@@ -324,6 +338,9 @@ fn validate_dependencies(
     let review = verified_review(review, plan_hash, now)?;
     for dependency in &target.dependencies {
         let dependency_target = plan.target(dependency)?;
+        if matches!(dependency_target.method, Method::Seed { .. }) {
+            validate_seed_review(plan, dependency_target, plan_hash, Some(review), now)?;
+        }
         let receipt = review
             .receipts
             .iter()
@@ -348,6 +365,8 @@ fn validate_seed_review(
         .find(|r| r.target == target.id)
         .ok_or("The restored first controller has no operator-reviewed evidence")?;
     if !model::fresh_observation(now, seed.reviewed_at)
+        || seed.reviewed_at < plan.issued_at
+        || seed.reviewed_at > review.reviewed_at
         || !seed.selected_point_restored
         || !seed.clean_scan_passed
         || !seed.sysvol_recovery_checked
@@ -355,6 +374,23 @@ fn validate_seed_review(
         || plan.forest.domains.len() > 1 && !seed.cross_domain_review
     {
         return Err("First-controller restore, cleanliness, SYSVOL, metadata or cross-domain review is incomplete".into());
+    }
+    let original = &plan.forest.domains[&target.domain].controllers;
+    let mut retired = BTreeSet::new();
+    for dc in &seed.retired_controllers {
+        let name = &dc.controller;
+        if !retired.insert(name)
+            || !original
+                .get(name)
+                .is_some_and(|prior| prior.guid == dc.controller_guid)
+            || plan.isolation.peers.contains_key(name)
+            || plan.targets.iter().any(|t| {
+                t.controller_name() == *name
+                    || matches!(&t.method, Method::Replica {source, ..} if source == name)
+            })
+        {
+            return Err("Retired controller must identify a distinct, unused original in the restored domain".into());
+        }
     }
     Ok(())
 }
@@ -484,7 +520,18 @@ pub(crate) fn review_scope(
     let review = verified_review(Some(review), plan_hash, now)?;
     let mut verified = BTreeSet::new();
     let mut target_receipts = BTreeSet::new();
+    let mut seeds = BTreeSet::new();
+    for check in &review.seed_checks {
+        if !seeds.insert(&check.target)
+            || !matches!(plan.target(&check.target)?.method, Method::Seed { .. })
+        {
+            return Err("Unexpected or duplicate first-controller review".into());
+        }
+    }
     for receipt in &review.receipts {
+        if receipt.observed_at > review.reviewed_at {
+            return Err("Review predates a destination observation".into());
+        }
         let target = plan.target(&receipt.target)?;
         if !target_receipts.insert(&target.id) {
             return Err("Review contains duplicate target receipts".into());

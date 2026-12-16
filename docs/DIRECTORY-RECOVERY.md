@@ -56,7 +56,17 @@ airgap-directory stage plan.json plan.sig /etc/airgap-directory/operator.pub tar
 
 For a staged VM image, `ARTIFACT` is the existing image. For a bare-metal point, it is the root of the local Windows Server Backup volume. For an Airgap native or archive point, select a new artifact path. The program compares signed digests and sizes before acknowledging the stage.
 
-Use the Windows binary locally on the designated destination. For clean promotion, prepare the Active Directory PowerShell management module on the clean Windows image. For BMR, use recovery media with the Windows Server Backup command and PowerShell, CIM and networking cmdlets. Mount the backup disk read-only and confirm the signed disk identities are still pristine. Native BMR prompts for its own confirmation. The workflow keeps the destination isolated after restoration.
+## Recover the first controller
+
+Use the Windows binary locally on the designated destination. Keep a separate copy of the signed plan, trusted public key, executable and receipts. After promotion, a domain account can have a different profile directory from the original local administrator.
+
+1. Prepare WinRE with Windows Server Backup, PowerShell, CIM and the Storage module. Check that `wbadmin get disks`, `Get-Disk` and `Get-Partition` work. If the network cmdlets are unavailable, disconnect all network adapters. The helper must see only loopback interfaces in that case.
+2. Attach the Windows Server Backup disk as a read-only GPT disk. Map the exact drive letter in the signed plan. Disconnect every other data disk. The target disks must be writable, online and RAW. Check their unique IDs against `empty_disks`. A USB source can hold the backup. Select internal disks for the destination.
+3. Run the bare-metal command below. Airgap checks the media GUID against the Windows disk list, checks the entire file inventory before and after hashing, and reports SHA-256 progress. It checks the destination again before starting Windows recovery. A changed file, an extra disk or a writable backup disk stops the recovery.
+4. Review the Windows prompt before allowing disk recreation. The command restores all volumes and explicitly excludes the backup media by its GPT disk GUID. Recreating disks destroys their existing layout. A `bare-metal-applied` receipt establishes that the native restore completed. Keep physical and virtual production networks disconnected.
+5. Shut down, remove the boot and backup media and start the destination on the reviewed isolated network. Check time, addresses, DNS, directory identity and the expected data from the selected point before proceeding.
+
+For a clean replica, first install the Active Directory PowerShell management module on the new Windows Server. Use the promotion command below after the recovery source is healthy. If the source is a restored first controller, append the signed preliminary review with its `seed-ready` receipt.
 
 ```powershell
 airgap-directory.exe windows bare-metal plan.json plan.sig target-dc target-dc "$env:USERPROFILE\bare-metal.json"
@@ -64,6 +74,22 @@ airgap-directory.exe windows promote plan.json plan.sig target-dc target-dc "$en
 ```
 
 Promotion checks the local target and queries the selected source through the approved DNS address. Windows prompts for authorized directory credentials and the new controller's DSRM password. The adapter passes them directly to the AD DS command and leaves reboot to the operator. On failure after a matched operation, it closes the selected recovery adapter and checks whether any other adapters remain active. `containment-required` means the operator must immediately check the destination's isolation. [Install-ADDSDomainController](https://learn.microsoft.com/en-us/powershell/module/addsdeployment/install-addsdomaincontroller) [Windows BMR](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wbadmin-start-sysrecovery)
+
+## Validate the recovered directory
+
+Follow [Microsoft's initial forest recovery procedure](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/ad-forest-recovery-perform-initial-recovery) for the first writable controller. Keep the original controllers offline. The operator remains responsible for recovery-specific steps such as role checks, authoritative SYSVOL initialization, cleanup of failed controllers and security review. Never perform these steps against a healthy production domain as a test.
+
+Check the recovered server's share list and the current DFS Replication state. A restored controller can publish both shares while it is still waiting for an old partner. Run this read-only check locally.
+
+```powershell
+Get-SmbShare -Name SYSVOL,NETLOGON
+Get-CimInstance -Namespace root/MicrosoftDFS -ClassName DfsrReplicatedFolderInfo -Filter "ReplicatedFolderName = 'SYSVOL Share'" | Select-Object ReplicatedFolderName,State
+Get-WinEvent -FilterHashtable @{LogName='DFS Replication'; Id=4602,4604} -MaxEvents 5 | Select-Object TimeCreated,Id
+```
+
+Require one SYSVOL record in state 4 (Normal). Recovered targets also need event 4602 or 4604 after the plan was issued. A new first controller awaiting a partner needs the [authoritative SYSVOL procedure](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-authoritative-recovery-sysvol). Use it only on the designated first controller. See [Microsoft's DFSR state checks](https://learn.microsoft.com/troubleshoot/windows-server/networking/troubleshoot-missing-sysvol-and-netlogon-shares).
+
+Recheck the discovery report, directory objects, DNS records and replication partners after [retiring old controller metadata](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/deploy/ad-ds-metadata-cleanup). A successful cleanup command alone cannot establish that the old identity is gone. Complete the independent scan with current definitions. Review the result and investigate any detection before signing.
 
 ## Review the receipts
 
@@ -80,7 +106,11 @@ For a seed or a target with prerequisites, append `review.json review.sig` to th
 
 Prepare the final `review.json` with `schema` 1, `plan_sha256`, `reviewed_at` in UTC Unix seconds, a `receipts` array of final destination observations, a `source_checks` array with one complete source result per replica, and `seed_checks` for restored first controllers. A promotion receipt requesting a reboot cannot establish replication. Each seed check names its target and recent review time and records the selected-point restore, independent cleanliness scan, SYSVOL initialization, metadata cleanup and cross-domain review where applicable. Sign the exact review bytes as for the plan.
 
-For example, prepare a review for a single replacement controller with no seed after copying the two JSON files to the signing system.
+For a recovered domain, include a seed check with the first controller's target ID, UTC review time and the results of the operator checks. Use `selected_point_restored`, `clean_scan_passed`, `sysvol_recovery_checked` and `metadata_cleanup_checked`. Set `cross_domain_review` to the actual result. Multi-domain plans require it. An original controller that has been explicitly retired after metadata cleanup belongs in that seed check's optional `retired_controllers` list. Each entry has a `controller` (original fully qualified DNS name) and `controller_guid` (original computer object GUID). Use only entries from that domain's signed inventory. Never list an active source, selected destination or recovery peer. An empty list preserves the original controller set.
+
+Sign the initial checks before verifying the restored seed. Collect its receipt and sign an updated review before promoting a dependent replica. After promotion, reboot the destination and recheck replication on both machines. In the final review include both destination receipts and a source check for every new replica. Use a fresh inventory from the recovered domain to confirm all retained, retired and newly promoted identities. Sign the review after the latest observation.
+
+For a single replacement controller with no seed, copy the two JSON files to the signing system and prepare the review as follows.
 
 ```sh
 jq -n --slurpfile r replication.json --slurpfile s source.json --argjson t "$(date +%s)" \
@@ -99,4 +129,11 @@ Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/
 
 ## Rehearsal scope
 
-In an isolated Windows Server 2025 forest, Airgap promoted a fresh VM, checked the rebooted controller and its writable source, and verified five partitions on each. An organizational unit created on each controller appeared under the same object GUID on the other. The Linux Console matched the signed review to the updated two-controller inventory. It reported the selected scope and left backup coverage unknown for both unmapped machines. This exercise covered a single controller. A physical WinRE restore, restoration of the first controller from backup, multi-domain replication and production cutover need separate rehearsals.
+Two Windows Server 2025 exercises used a single, isolated test domain.
+
+- For a single-controller repair, Airgap promoted a clean VM from a healthy writable controller. A signed review established replication in both directions.
+- For a domain recovery, both original controllers stayed off. The helper verified 22 files totaling 16,335,859,166 bytes on read-only media. Windows restored all three volumes including the EFI system partition to a blank UEFI VM. The restored controller booted with its original directory identity and both original test objects. The full Defender scan reported zero detections. Authoritative SYSVOL initialization produced event 4602 and state 4. The operator removed the failed peer's metadata and checked the actual directory and DNS results. A clean replacement then joined from the recovered controller.
+
+The final observations on both controllers showed successful inbound replication of the domain, configuration, schema, DomainDnsZones and ForestDnsZones partitions. A new organizational unit created on each machine appeared with its original object GUID on the other. The Ubuntu console rejected the new inventory without the signed retirement and accepted it with the exact retired name and GUID. Both lab VMs remained unmapped, so backup compliance stayed unknown.
+
+These exercises used virtual targets. Physical hardware, multi-domain recovery, recovery of a production forest and return to a production network remain unverified. A successful scan alone does not establish that an incident has been eradicated.

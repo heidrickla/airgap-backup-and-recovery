@@ -152,7 +152,14 @@ fn stage(point: &PointFormat, output: &Path) -> Result<()> {
         }
         PointFormat::VmImage { bundle, .. } => bundle,
         PointFormat::BareMetal { files, .. } => {
-            for (name, expected) in files {
+            verify_inventory(output, files.keys().cloned().collect())?;
+            for (index, (name, expected)) in files.iter().enumerate() {
+                eprintln!(
+                    "Checking recovery file {} of {} ({} bytes)",
+                    index + 1,
+                    files.len(),
+                    expected.bytes
+                );
                 verify_blob(&safe_join(output, name)?, expected)?;
             }
             verify_inventory(output, files.keys().cloned().collect())?;
@@ -209,6 +216,9 @@ fn verify_blob(path: &Path, expected: &Blob) -> Result<()> {
             return Err("Recovery artifact grew during verification".into());
         }
         hash.update(&bytes[..count]);
+        if total >> 30 != (total - count as u64) >> 30 {
+            eprintln!("SHA-256 read {total} of {} bytes", expected.bytes);
+        }
     }
     if total != expected.bytes || model::hex_digest(hash.finish()) != expected.sha256 {
         return Err("Recovery artifact does not match the signed SHA-256".into());
@@ -374,12 +384,13 @@ fn windows_run(
     };
     let output = Path::new(output);
     ensure_new(output)?;
+    let mut adapter = windows::Windows::new(&home)?;
     if let (Step::BareMetal, Method::Seed { point }) = (step, &target.method)
         && let format @ PointFormat::BareMetal { volume, .. } = &point.format
     {
+        adapter.check_media(&plan, target)?;
         stage(format, Path::new(&format!(r"{volume}\")))?;
     }
-    let mut adapter = windows::Windows::new(&home)?;
     let request = Request {
         plan: &plan,
         target,
