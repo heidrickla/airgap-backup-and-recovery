@@ -396,12 +396,7 @@ impl Report {
         let open = observation
             .workloads
             .iter()
-            .filter(|row| {
-                matches!(
-                    self.workload_status(row, observation),
-                    "overdue" | "missing" | "retention_gap"
-                )
-            })
+            .filter(|row| has_gap(self.workload_status(row, observation)))
             .count();
         self.card(
             "Workloads with a protection gap",
@@ -497,19 +492,22 @@ impl Report {
         let mut issues: Vec<_> = observation
             .workloads
             .iter()
-            .filter(|row| self.workload_status(row, observation) != "current")
-            .filter(|row| self.matches_workload(row, observation))
+            .filter_map(|row| {
+                self.matching_workload_status(row, observation)
+                    .filter(|status| *status != "current")
+                    .map(|status| (row, status))
+            })
             .collect();
-        issues.sort_by_key(|row| (!has_gap(row), row.name.to_lowercase()));
+        issues.sort_by_key(|(row, status)| (!has_gap(status), row.name.to_lowercase()));
         let rows = issues
             .into_iter()
-            .map(|row| {
+            .map(|(row, status)| {
                 Row::new(json!([
                     row.name,
                     row.source,
-                    self.workload_status(row, observation),
+                    status,
                     row.latest,
-                    recommendation(row, self.workload_status(row, observation))
+                    recommendation(row, status)
                 ]))
                 .with_link(Link::new(Kind::Coverage, &row.id, "Workload detail"))
             })
@@ -853,39 +851,46 @@ impl Report {
         workload_display_status(row)
     }
 
-    fn matches_workload(&self, row: &Workload, observed: &Observation) -> bool {
-        (self.filter.detail.is_empty() || self.filter.detail == row.id)
-            && self
-                .filter
-                .matches_status(self.workload_status(row, observed))
+    fn matching_workload_status<'a>(
+        &self,
+        row: &'a Workload,
+        observed: &Observation,
+    ) -> Option<&'a str> {
+        let status = self.workload_status(row, observed);
+        ((self.filter.detail.is_empty() || self.filter.detail == row.id)
+            && self.filter.matches_status(status)
             && (self
                 .filter
                 .matches_text(&[&row.name, &row.source, &row.platform])
-                || row.jobs.iter().any(|job| self.filter.matches_text(&[job])))
+                || row.jobs.iter().any(|job| self.filter.matches_text(&[job]))))
+        .then_some(status)
     }
 
     fn coverage(&mut self, ledger: &Ledger) {
         let samples = &ledger.coverage;
         let observation = &ledger.latest;
-        if self.observed.is_some() && !observation.workload_evidence {
+        if self.observed.is_some() && !self.workload_scope_current(observation) {
             self.notes.push(
-                "Latest workload coverage is incomplete. Unknown evidence is shown in the table."
+                "Current workload coverage is incomplete or unavailable. Counts cover only matching rows."
                     .into(),
             );
         }
         let mut workloads: Vec<_> = observation
             .workloads
             .iter()
-            .filter(|row| self.matches_workload(row, observation))
+            .filter_map(|row| {
+                self.matching_workload_status(row, observation)
+                    .map(|status| (row, status))
+            })
             .collect();
-        workloads.sort_by_key(|row| {
+        workloads.sort_by_key(|(row, status)| {
             (
-                !has_gap(row),
-                !is_unknown(&row.status),
+                !has_gap(status),
+                !is_unknown(status),
                 row.name.to_lowercase(),
             )
         });
-        if let Some(workload) = workloads.first().filter(|_| !self.filter.detail.is_empty()) {
+        if let Some((workload, _)) = workloads.first().filter(|_| !self.filter.detail.is_empty()) {
             self.title = format!("{} protection detail", workload.name);
             self.card(
                 "Recovery point age objective",
@@ -912,7 +917,7 @@ impl Report {
                 "Boot results describe the available point check. Application recovery requires its own exercise evidence.",
                 &[("Latest point", Format::Time), ("Recovery point", Format::Text), ("Boot check", Format::Status),
                     ("Retention met", Format::Bool), ("Domain controller", Format::Bool)],
-                vec![Row::new(json!([workload.latest, workload.point, workload.boot_check, workload.retention_met, workload.controller]))]));
+                vec![Row::new(json!([workload.latest, workload.point, workload.boot_check, workload.retention_met, workload.controller.then_some(true)]))]));
             self.tables
                 .push(self.posture_changes(ledger, "workload_protection", &workload.id));
             if !workload.job_ids.is_empty() {
@@ -939,8 +944,7 @@ impl Report {
         }
         let rows = workloads
             .iter()
-            .map(|row| {
-                let status = self.workload_status(row, observation);
+            .map(|(row, status)| {
                 Row::new(json!([
                     row.name,
                     row.source,
@@ -961,6 +965,40 @@ impl Report {
                 ("Latest point", Format::Time), ("Retention met", Format::Bool), ("Automatic job active", Format::Bool),
                 ("Assigned jobs", Format::Text), ("Next step", Format::Text)], rows));
         if self.filter.detail.is_empty() {
+            let counts_available = self.observed.is_some();
+            let current = workloads
+                .iter()
+                .filter(|(_, status)| *status == "current")
+                .count();
+            let gaps = workloads
+                .iter()
+                .filter(|(_, status)| has_gap(status))
+                .count();
+            let unknown = workloads
+                .iter()
+                .filter(|(_, status)| is_unknown(status))
+                .count();
+            self.card(
+                "Current",
+                json!(counts_available.then_some(current)),
+                Format::Number,
+                "Matching workloads with current points and no known retention gap.",
+                None,
+            );
+            self.card(
+                "Known gaps",
+                json!(counts_available.then_some(gaps)),
+                Format::Number,
+                "Review overdue, missing or insufficiently retained points.",
+                None,
+            );
+            self.card(
+                "Unknown",
+                json!(counts_available.then_some(unknown)),
+                Format::Number,
+                "Check for stale inventory, missing policy or unverified evidence.",
+                None,
+            );
             let subset = self.filter.state != State::All || !self.filter.q.trim().is_empty();
             let caption = if subset {
                 "Site-wide scope regardless of the workload filter. Unknown counts are shown separately. Days without a collection are absent."
@@ -1675,8 +1713,8 @@ fn monday(at: i64) -> i64 {
     (day - (day + 3).rem_euclid(7)) * DAY
 }
 
-fn has_gap(row: &Workload) -> bool {
-    matches!(row.status.as_str(), "overdue" | "missing") || row.retention_met == Some(false)
+fn has_gap(status: &str) -> bool {
+    matches!(status, "overdue" | "missing" | "retention_gap")
 }
 
 fn workload_display_status(row: &Workload) -> &str {
@@ -1861,6 +1899,231 @@ fn write_csv_line(out: &mut String, fields: impl IntoIterator<Item = (String, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COVERAGE_NOW: i64 = 1_800_000_000;
+
+    fn coverage_workload(name: &str, status: &str) -> Workload {
+        Workload {
+            id: name.into(),
+            name: name.into(),
+            source: "Lab".into(),
+            platform: "vmware".into(),
+            status: status.into(),
+            jobs: vec![],
+            job_ids: vec![],
+            automatic: false,
+            max_age_hours: Some(24),
+            retention_days: Some(7),
+            retention_met: None,
+            retained: None,
+            latest: Some(COVERAGE_NOW - 60),
+            point: None,
+            boot_check: None,
+            controller: false,
+            source_valid_until: None,
+            provider_checked_at: None,
+        }
+    }
+
+    fn coverage_ledger(workloads: Vec<Workload>) -> Ledger {
+        Ledger {
+            latest: Observation {
+                at: COVERAGE_NOW,
+                inventory_at: Some(COVERAGE_NOW),
+                workload_evidence: true,
+                workloads,
+                ..Observation::default()
+            },
+            ..Ledger::default()
+        }
+    }
+
+    fn coverage_report(ledger: &Ledger, filter: Filter) -> Report {
+        Report::build(
+            ledger,
+            Filter {
+                kind: Kind::Coverage,
+                ..filter
+            },
+            COVERAGE_NOW,
+        )
+    }
+
+    fn coverage_table<'a>(report: &'a Report, key: &str) -> &'a Table {
+        report.tables.iter().find(|table| table.key == key).unwrap()
+    }
+
+    fn coverage_counts(report: &Report) -> Vec<(&str, Option<u64>)> {
+        report
+            .cards
+            .iter()
+            .map(|card| (card.label.as_str(), card.value.as_u64()))
+            .collect()
+    }
+
+    #[test]
+    fn coverage_view_counts_effective_status_in_table_order() {
+        let mut aged = coverage_workload("B aged", "current");
+        aged.latest = Some(COVERAGE_NOW - 2 * DAY);
+        let mut short = coverage_workload("C retention", "current");
+        short.retention_met = Some(false);
+        let mut expired = coverage_workload("A expired", "missing");
+        expired.source_valid_until = Some(COVERAGE_NOW - 1);
+        let mut cloud = coverage_workload("D cloud", "current");
+        cloud.platform = "cloud".into();
+        cloud.provider_checked_at = Some(COVERAGE_NOW - DAY - 1);
+        let mut current = coverage_workload("E current", "current");
+        current.jobs = vec!["Daily VMs".into()];
+        short.jobs = current.jobs.clone();
+        let ledger = coverage_ledger(vec![
+            current,
+            expired,
+            short,
+            aged,
+            cloud,
+            coverage_workload("F unobserved", "not_observed"),
+        ]);
+
+        let report = coverage_report(&ledger, Filter::default());
+        let rows = &coverage_table(&report, "workloads").rows;
+        let statuses: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.cells[0].as_str().unwrap(),
+                    row.cells[3].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("B aged", "overdue"),
+                ("C retention", "retention_gap"),
+                ("A expired", "unknown"),
+                ("D cloud", "unknown"),
+                ("F unobserved", "not_observed"),
+                ("E current", "current"),
+            ]
+        );
+        assert_eq!(
+            coverage_counts(&report),
+            [
+                ("Current", Some(1)),
+                ("Known gaps", Some(2)),
+                ("Unknown", Some(3)),
+                ("Days with coverage evidence", Some(0)),
+            ]
+        );
+
+        let filtered = coverage_report(
+            &ledger,
+            Filter {
+                q: "daily VMs".into(),
+                state: State::Attention,
+                ..Filter::default()
+            },
+        );
+        assert_eq!(
+            coverage_counts(&filtered)[..3],
+            [
+                ("Current", Some(0)),
+                ("Known gaps", Some(1)),
+                ("Unknown", Some(0)),
+            ]
+        );
+        let rows = &coverage_table(&filtered, "workloads").rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0], "C retention");
+    }
+
+    #[test]
+    fn coverage_view_distinguishes_partial_scope_stale_inventory_and_no_collection() {
+        let mut aged = coverage_workload("aged", "current");
+        aged.latest = Some(COVERAGE_NOW - 2 * DAY);
+        let mut ledger = coverage_ledger(vec![coverage_workload("verified", "current"), aged]);
+        ledger.latest.workload_evidence = false;
+        let partial = coverage_report(&ledger, Filter::default());
+        assert!(
+            partial
+                .notes
+                .iter()
+                .any(|note| note.contains("Counts cover only matching rows"))
+        );
+        assert_eq!(
+            coverage_counts(&partial)[..3],
+            [
+                ("Current", Some(1)),
+                ("Known gaps", Some(0)),
+                ("Unknown", Some(1)),
+            ]
+        );
+
+        ledger.latest.inventory_at = Some(COVERAGE_NOW - DAY);
+        let stale = coverage_report(
+            &ledger,
+            Filter {
+                state: State::Unknown,
+                ..Filter::default()
+            },
+        );
+        assert_eq!(coverage_table(&stale, "workloads").total, 2);
+        assert_eq!(
+            coverage_counts(&stale)[..3],
+            [
+                ("Current", Some(0)),
+                ("Known gaps", Some(0)),
+                ("Unknown", Some(2)),
+            ]
+        );
+
+        let empty = coverage_report(&Ledger::default(), Filter::default());
+        assert_eq!(
+            coverage_counts(&empty)[..3],
+            [("Current", None), ("Known gaps", None), ("Unknown", None),]
+        );
+    }
+
+    #[test]
+    fn coverage_view_counts_all_matching_pages() {
+        let ledger = coverage_ledger(
+            (0..=PAGE_ROWS)
+                .map(|number| coverage_workload(&number.to_string(), "current"))
+                .collect(),
+        );
+        let report = coverage_report(&ledger, Filter::default()).window("workloads", 1);
+        let table = coverage_table(&report, "workloads");
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.total, PAGE_ROWS + 1);
+        assert_eq!(
+            coverage_counts(&report)[0],
+            ("Current", Some(table.total as u64))
+        );
+    }
+
+    #[test]
+    fn coverage_view_detail_only_claims_confirmed_controller_role() {
+        let mut confirmed = coverage_workload("controller", "current");
+        confirmed.controller = true;
+        let ledger = coverage_ledger(vec![confirmed, coverage_workload("unassigned", "current")]);
+        for (id, role) in [("controller", json!(true)), ("unassigned", Value::Null)] {
+            let detail = coverage_report(
+                &ledger,
+                Filter {
+                    detail: id.into(),
+                    ..Filter::default()
+                },
+            );
+            assert_eq!(detail.title, format!("{id} protection detail"));
+            assert_eq!(detail.cards[0].label, "Recovery point age objective");
+            assert!(!detail.cards.iter().any(|card| card.label == "Current"));
+            assert_eq!(coverage_table(&detail, "workloads").total, 1);
+            assert_eq!(
+                coverage_table(&detail, "point_evidence").rows[0].cells[4],
+                role
+            );
+        }
+    }
 
     #[test]
     fn csv_escapes_active_cells_and_preserves_numeric_values() {
