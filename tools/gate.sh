@@ -54,7 +54,8 @@ case "${1:-}" in
     audit_manifest tools/airgap-directory/Cargo.toml "" "${linux[@]}" "${windows[@]}"
     audit_manifest tools/airgap-ntfs/Cargo.toml "" "${windows[@]}" ;;
   node-check)
-    for f in console/assets/*.js console/ui-test/*.mjs; do node --check "$f"; echo "ok $f"; done ;;
+    for f in console/assets/*.js console/ui-test/*.mjs; do node --check "$f"; echo "ok $f"; done
+    node console/ui-test/docs-check.mjs ;;
   ui-test)
     # The page in headless Chromium, with the overview the console composes from its samples.
     command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 \
