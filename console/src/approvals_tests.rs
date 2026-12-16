@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn oci_and_local_vm_deployments_use_the_same_approval_policy() {
+    let snapshot = "20261116-005413_Demo".to_string();
+    let local = Action::EngineRestore {
+        snapshot: snapshot.clone(),
+    };
+    let cloud = Action::EngineRestoreOci {
+        snapshot,
+        target: "lab".into(),
+        name: "demo-recovery".into(),
+        revision: "a".repeat(64),
+        confirm: "demo-recovery".into(),
+    };
+    assert_eq!(category(&cloud), Some(Category::LiveRecovery));
+    assert_eq!(category(&cloud), category(&local));
+}
+
+#[test]
 fn workstation_rollup_uses_retention_approval_and_preserves_existing_categories() {
     use crate::workstation_ops::Task;
     let operation = |task| Action::Workstation {

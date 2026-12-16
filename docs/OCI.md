@@ -50,7 +50,7 @@ The engine reads the API-key profile from `auth_home/.oci/config`. Keep that dir
 
 ## Restore and verify
 
-In Restore, choose an approved VM's local engine point. Select the OCI target, enter a distinct instance name that starts with the configured prefix and a hyphen, and type the confirmation shown. The action log reports completion or the phase that needs attention.
+In Restore, choose an approved VM's local engine point. Select the OCI target, enter a distinct instance name that starts with the configured prefix and a hyphen, and type the confirmation shown. If the site requires [live recovery approval](REPOSITORY-SETUP.md), another administrator must approve the request in Configuration before the Console starts the restore. The action log reports completion or the phase that needs attention.
 
 For the command line, copy the target revision from the first command into `revision`. Use the recovery point's exact `run_vm` name.
 

@@ -47,9 +47,11 @@ Install `/etc/airgap-console/approvals.json` as `root:airgap` with mode `0640`. 
 
 | Policy | Console operations |
 | --- | --- |
-| `repository` | Isolated preparation, legacy store initialization, archive profile add and remove, primary switch, native storage enrollment and confirmed replacement |
-| `retention` | VM and workstation roll-ups, manual store garbage collection, backup job definitions and enablement, archive schedules, inventory enrollment removal |
-| `live-recovery` | VM and KVM deployment, native workload restore, replication plans and operations including retries, instant recovery changes, live guest readiness fixes, Home Assistant rollback, workstation restore, and Forge push-back |
+| `repository` | Isolated preparation, legacy store initialization, archive profile add and remove, primary switch, capacity changes, native storage enrollment and confirmed replacement, software update schedules and manual update checks |
+| `retention` | VM and workstation roll-ups, manual store garbage collection, backup job definitions and enablement, archive and report schedules, inventory enrollment removal |
+| `live-recovery` | VM deployment including OCI and KVM, native workload restore, replication plans and operations including retries, instant recovery changes, live guest readiness fixes, Home Assistant rollback, workstation restore, and Forge push-back |
+
+Cleanroom execution, resume and containment always require a second administrator. Validation and dry runs can proceed without that approval.
 
 Submit the operation normally. Under Configuration → Approvals, another signed-in administrator expands the request, checks its exact parameters and chooses Approve or Reject. The requester can withdraw it by rejecting it. A decision applies to the reviewed request and policy. Expired, changed and previously decided requests require a new submission. Approval releases a single execution attempt. Follow the action receipt for its outcome.
 

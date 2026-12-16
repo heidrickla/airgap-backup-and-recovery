@@ -106,6 +106,7 @@ fn category(action: &Action) -> Option<Category> {
         | Action::HaRollback { .. }
         | Action::Replica { .. }
         | Action::EngineRestore { .. }
+        | Action::EngineRestoreOci { .. }
         | Action::NativeRecovery {
             task: crate::sources::native::Task::Restore { .. },
             ..
