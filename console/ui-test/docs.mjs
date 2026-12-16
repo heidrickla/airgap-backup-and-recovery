@@ -142,6 +142,14 @@ function docsOverview(fixture) {
     Object.assign(asset,{state:"ok",last_good:point.time,points:1,note:""});
   }
   const source=d.infrastructure.sources.find(s=>s.primary);
+  d.updates={
+    installed:true,enrolled:true,revision:"demo",
+    timer:{installed:true,enabled:true,active:true,next:now+2*3600,
+      schedule:{days:[1,2,3,4,5,6,7],time:"04:00",zone:"UTC",every_hours:0}},
+    status:{state:"updated",updated_at:now-22*3600,os_applied:true,release_sequence:12,
+      message:"Maintenance completed",reboot_required:false}
+  };
+  d.infrastructure.sources.find(s=>s.platform==="server").status.updates={state:"updated",updated_at:now-21*3600};
   for (const o of source.objects.filter(o=>o.kind==="vm")) {
     const point=d.engine.points.find(p=>p.vm===o.name);
     if (point) o.disk_bytes=point.logical_bytes;
@@ -188,7 +196,7 @@ function docsOverview(fixture) {
   return d;
 }
 
-export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
+export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,output,reports,origin}) {
   const docs=docsOverview(fixture);
   const restoreOverview=serve(JSON.stringify(docs));
   const before=posted.length;
@@ -221,12 +229,18 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
   }
   try {
     await mkdir(output,{recursive:true});
+    // Start with new client state. Previous tests have open confirmations,
+    // sample file selections, filters and results that do not belong in a guide.
+    const open=await s("Page.navigate",{url:origin+"/?gallery"});
+    assert.ok(!open.errorText,open.errorText);
+    const ready='location.search==="?gallery" && document.readyState==="complete" && typeof D!=="undefined" && D?.user==="Demo operator"';
+    for (let i=0;i<150 && !await evaluate(ready).catch(()=>false);i++) await sleep(100);
+    assert.ok(await evaluate(ready),"The documentation overview did not load");
     await s("Emulation.setScrollbarsHidden",{hidden:true});
     await size(desktop,1120);
     await s("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
     await s("Input.dispatchMouseEvent",{type:"mouseMoved",x:0,y:0});
     await evaluate(`(() => {
-      document.querySelectorAll("dialog[open]").forEach(d=>d.close());
       const nativeDate=Date, at=${docs.now*1000};
       window.restoreDocsClock=()=>{window.Date=nativeDate;delete window.restoreDocsClock;tick();};
       window.Date=class extends nativeDate {
@@ -234,7 +248,6 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
         static now() { return at; }
       };
       tick();
-      $("toast").style.display="none";
     })()`);
     await evaluate("load()");
     await view("console-overview",'go("home","summary");document.activeElement.blur()',
@@ -300,6 +313,21 @@ export async function captureDocs({evaluate,s,posted},{fixture,serve,output}) {
     await view("restore",`pick("engine",${JSON.stringify(point.snapshot)});go("restore")`,
       '$("rs-act").textContent.includes("Export to KVM") && $("rs-points").querySelector("button.on")!=null',
       '[...$("rs-act").querySelectorAll(".actx")].find(card=>card.firstElementChild.textContent==="Export to KVM")');
+    await size(1560,1780);
+    await view("configuration",'go("configuration");document.activeElement.blur();scrollTo(0,0)',
+      '!$("patch-schedule").hidden && $("patch-details").textContent.includes("Design workstation") && $("patch-details").textContent.includes("CT") && !$("portable-recovery-status").textContent.trim() && !$("portable-export-status").textContent.trim()',
+      'document.querySelector("#v-configuration .repo-setup-layout")');
+    reports.useGallery();
+    await size(1560,1480);
+    await evaluate(`go("reports");$("reports-explore").click();$("report-filter").reset();
+      $("report-kind").value="coverage";$("report-kind").dispatchEvent(new Event("change"));
+      $("report-filter").requestSubmit();`);
+    const coverageReady=`$("report-result-title")?.textContent==="Workload protection" &&
+      $("report-document").querySelectorAll(".report-chart i").length===14 &&
+      $("report-document").querySelector('[data-report-section="workloads"]')?.innerText.includes("Netbox")`;
+    for (let i=0;i<100 && !await evaluate(coverageReady);i++) await sleep(50);
+    await view("reports",'document.activeElement.blur();scrollTo(0,0)',coverageReady,
+      '$("report-document").querySelector(\'[data-report-section="workloads"]\')');
     assert.equal(posted.length,before,"Documentation screenshots submitted an action");
   } finally {
     restoreOverview();

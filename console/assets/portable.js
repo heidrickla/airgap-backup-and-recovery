@@ -142,17 +142,17 @@ function renderUpdates(d) {
   const workerLabels = (d.infrastructure?.sources || []).flatMap(s => {
     const worker = s.status?.updates;
     if (!worker) return [];
-    return [[s.label, [states[worker.state] || "Unknown",when(worker.updated_at),
+    return [[s.label, [states[worker.state] || "Unknown",worker.updated_at && jobDate(worker.updated_at),
       s.status.fresh ? "" : "Last known report"].filter(Boolean).join(" · ")]];
   });
   $("patch-details").innerHTML = ivFacts([
-    ["Last check", state.updated_at && when(state.updated_at)],
+    ["Last check", state.updated_at && jobDate(state.updated_at)],
     ["Signed release",state.release_sequence && String(state.release_sequence)],
     ["OS packages",state.os_applied ? "Upgrade completed" : null],
     ["Reboot",state.reboot_required ? "Required · plan separately" : null],
     ["Schedule", timer.installed ? timer.active && timer.enabled ? "Enabled" : "Paused" : null],
     ["Window",timer.schedule ? timer.schedule.days.map(i=>JOB_DAYS[i-1].slice(0,3)).join(", ")+" · "+jobScheduleLabel(timer.schedule) : timer.calendar?.join(", ")],
-    ["Next check", timer.active ? timer.next : null],
+    ["Next check", timer.active ? jobDate(timer.next) : null],
     ["Timer",timer.error], ...workerLabels
   ]);
   const run = $("patch-run"), schedule = $("patch-schedule");

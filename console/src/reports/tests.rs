@@ -456,6 +456,43 @@ fn archive_and_history_respect_file_ownership_permissions_and_paths() {
     assert!(store::Store::test(&symlink_root).lock().is_err());
 }
 
+// Use the same date as the Console gallery. Keep escaping and pagination
+// cases in the browser test data, and run both through the real report code.
+fn gallery_coverage() -> Value {
+    let now = crate::timefmt::parse_iso("2026-11-17T02:00:00Z").unwrap();
+    let mut ledger = Ledger::default();
+    let names = [
+        "CertManager",
+        "Netbox",
+        "zabbix",
+        "Lab gateway",
+        "File server",
+        "Directory",
+    ];
+    for (i, missed) in [2, 2, 1, 0, 0, 1, 1, 3, 2, 1, 0, 0, 0, 1]
+        .into_iter()
+        .enumerate()
+    {
+        let t = now - (13 - i as i64) * DAY;
+        let mut sample = gathered(t);
+        let rows: Vec<_> = names.iter().enumerate().map(|(n,name)| {
+            let behind = n < missed;
+            json!({
+                "source":"primary", "platform":"vcenter", "source_label":"Compute cluster",
+                "object":format!("vm-{n}"), "name":name,
+                "policy":{"max_age_hours":24, "retention_days":7},
+                "status": if behind {"overdue"} else {"current"},
+                "retained_points":14, "retention_met":true,
+                "latest":{"id":format!("point-{n}-{i}"), "time":t-3600+n as i64*30-if behind {DAY} else {0}},
+                "jobs":[{"name":"Nightly workloads","automatic_active":true}]
+            })
+        }).collect();
+        sample.workload_protection["rows"] = json!(rows);
+        observe(&mut ledger, &sample, Vec::new());
+    }
+    report(&ledger, json!({"kind":"coverage"}), now)
+}
+
 #[test]
 fn ui_fixture() {
     let Some(path) = std::env::var_os("AIRGAP_REPORTING_UI") else {
@@ -495,6 +532,7 @@ fn ui_fixture() {
         .clone();
     let docs = json!({
         "now": NOW,
+        "gallery_coverage": gallery_coverage(),
         "overview": report(&ledger, json!({}), NOW),
         "jobs": report(&ledger, json!({"kind":"jobs"}), NOW),
         "jobs_engine": report(&ledger, json!({"kind":"jobs","basis":"engine","days":90}), NOW),

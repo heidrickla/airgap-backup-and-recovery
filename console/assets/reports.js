@@ -84,16 +84,25 @@
     const first = points[0][0], last = points.at(-1)[0];
     const known = points.filter(([,v])=>Number.isFinite(v));
     if (!known.length || last <= first) return "";
+    // A sparse history still spans real elapsed time. Leave enough space at
+    // both ends for a full bar, using the closest pair for irregular series.
+    const span = last - first;
+    let slot = span;
+    for (let i = 1; i < points.length; i++) {
+      const gap = points[i][0] - points[i-1][0];
+      if (gap > 0) slot = Math.min(slot, gap);
+    }
+    const width = 66 * slot / (span + slot);
     const scale = Math.max(1, chart.ceiling || 0, ...known.map(([,v])=>v));
     const dots = points.map(([at, value])=>{
-      const x = Math.min(100, Math.max(0, (at - first) / (last - first) * 100));
+      const x = Math.min(100, Math.max(0, (at - first + slot / 2) / (span + slot) * 100));
       const y = value == null ? 0 : Math.min(100, Math.max(0, value / scale * 100));
       return `<i class="${value == null ? "report-chart-missing" : ""}" style="--x:${x}%;--y:${y}%" title="${esc(timeValue(at) + " · " + reportValue(value, chart.format))}"></i>`;
     }).join("");
     const point = known.at(-1);
     return `<figure class="report-chart">
       <figcaption><h3>${esc(chart.title)}</h3><span>${esc(reportValue(point[1], chart.format))} on ${esc(dateShort.format(point[0] * 1000))}</span></figcaption>
-      <div class="report-chart-area" aria-hidden="true">${dots}</div>
+      <div class="report-chart-area" style="--report-width:${width}%" aria-hidden="true">${dots}</div>
       <div class="report-chart-axis" aria-hidden="true"><span>${esc(dateShort.format(first * 1000))}</span><span>${esc(dateShort.format(last * 1000))} UTC</span></div>
     </figure>`;
   }

@@ -69,9 +69,10 @@ export async function testPortable({check, expect, evaluate, sleep}) {
       renderUpdates({...d,protection:{admin:false}});
       const refused=$("patch-run").hidden && $("patch-schedule").hidden;
       renderUpdates(D);
-      return {before,values,refused};
+      return {before,values,refused,timestamps:before.split(jobDate(1770000000)).length-1};
     })()`);
     expect(result.before.includes("Rolled back") && result.before.includes("Lab worker") && result.before.includes("Last known report"),"local or worker status lost");
+    expect(result.timestamps===2,"server and worker timestamps should use the same time zone");
     expect(result.refused && result.values.days.join()==="6" && result.values.time==="12:00" && result.values.zone==="UTC", "incorrect maintenance scope or schedule");
   });
   const until = async expression => {

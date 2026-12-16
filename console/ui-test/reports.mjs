@@ -24,6 +24,9 @@ export function reportingFixture(file) {
   }
   return {
     requests,
+    useGallery() {
+      docs.coverage = docs.gallery_coverage;
+    },
     route(url, send) {
       if (!url.pathname.startsWith("/api/reports/")) return false;
       requests.push(url.pathname+url.search);

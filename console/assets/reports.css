@@ -182,12 +182,12 @@
   inset-inline-start: var(--x);
   inset-block-end: 0;
   transform: translateX(-50%);
-  width: clamp(2px, .47vw, 6px);
+  width: clamp(1px, var(--report-width), 2.25rem);
   height: max(2px, var(--y));
   border-radius: 2px 2px 0 0;
   background: var(--report-signal);
 }
-.report-chart-area i.report-chart-missing { height: 8px; background: none; border-inline-start: 1px dashed var(--dim); }
+.report-chart-area i.report-chart-missing { height: 8px; width: 1px; background: none; border-inline-start: 1px dashed var(--dim); }
 .report-chart-axis { display: flex; justify-content: space-between; font-size: 12px; }
 .report-schedule-row {
   display: flex;
