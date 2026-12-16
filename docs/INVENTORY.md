@@ -1,13 +1,26 @@
-# Inventory, jobs, and storage
+# Airgap Console operator guide
 
-Start with a [Console overview](../README.md) or compare [Airgap, Veeam and NAKIVO](COMPARISON.md). The following screens use synthetic systems and include examples of unavailable workloads.
+Sign in with an account in the configured administrator group. See [Console setup](SETUP.md#connect-the-console) for TLS, OpenID Connect and repository prerequisites. The screenshots use synthetic systems.
+
+## Console navigation
+
+| View | What to do |
+|---|---|
+| Overview | Start on Summary for backup progress, alerts and storage. Use Engine for snapshot and run history, Activity for schedules and requests, and Infrastructure for workers, transports and readers. |
+| Inventory and Jobs | Enroll sources, review workload details and backup access, assign systems to jobs, and inspect the latest results and retries. |
+| Back up, Recovery points and Restore | Start a reviewed backup, find a recovery point, or choose its verification and recovery actions. Open Restore for application recovery and cleanroom orchestration. |
+| Storage and B2 archive | Manage the working repository and independent archive profiles in Storage. Inspect bucket use, stored versions and recovery listings in B2 archive. |
+| Operations and Reports | Follow requests and open their logs in Operations. Review collected job, storage, workload, forest and replica evidence in Reports. |
+| Configuration | Review approvals, inspect a repository workspace, export or prepare recovery settings, and select the maintenance schedule. |
+
+On a phone, open the navigation menu to reach every view. In Inventory, select a workload and choose View details if the detail panel is hidden. Use Back to list to return to the workload list. Use the row menu for actions.
 
 ![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
 
 ## Find a system and recover a point
 
-- Open Overview to check current work and alerts. Tab to a scrollable list to read through it with the arrow keys. In the 14-day activity chart use Left and Right to change days or Home and End to jump to the first and last day. On a narrow screen Up and Down move one week. Choose Engine to see each system’s most recent point. Expand the arrow beside a system to see its history, newest first. Engine run history opens below the list. Activity shows schedules, job results and requests. Infrastructure covers transports and readers.
-- Choose a VM’s point count in Protected assets, or find it in Inventory. Right-click an Inventory or Engine row, use its menu button or press Shift+F10 for the available actions. On a phone use the navigation menu and the action button on the row.
+- Select a system in Inventory to open its details and see its points, assigned jobs and backup access. Use the row menu or Shift+F10 for actions. In Overview, select a point count under Protected assets to open Restore for that system. Expand a system in Engine to see its older points, newest first.
+- Use Recovery points to browse by backup type. From B2 archive, use Open in Restore for a point matched to an available recovery target. Opening a point selects it for review.
 - In Restore, pick a type and filter by VM or search for a run. Check the selected identifier before confirming. When a new backup arrives, the selection stays put. If the selected point is removed, select another point explicitly. Only requests tied to the exact point appear here. Operations keeps the broader action history.
 - For an engine snapshot, Boot check tests the selected point on the isolated network. It cannot substitute the newest snapshot. The separate VM-level check tests the latest backup. A historical check leaves the scheduled alert state unchanged.
 - For a Home Assistant file, search the current page or use Older and Newer. The first page lists up to 400 versions. Earlier pages contain up to 100. Latest starts again from the newest inventory. Review the diff before confirming a rollback by file path.
@@ -15,6 +28,12 @@ Start with a [Console overview](../README.md) or compare [Airgap, Veeam and NAKI
 ![Recovery points filtered to engine snapshots with storage locations and verification results](images/recovery-points.png)
 
 ![Restore workspace showing the selected point and available actions](images/restore.png)
+
+### Recover an application or several dependent workloads
+
+Open Restore > Single files to find a SQLite database in a local engine snapshot or a completed VM image stage. Use the guest file browser to open the SQLite workspace and export selected records to a separate database. For Active Directory, enter a signed plan ID under Recovery options > Active Directory recovery and choose Review plan. Restoration and replication checks run in the designated Windows recovery environment. [SQLite application recovery](APPLICATION-RECOVERY.md), [Active Directory recovery](DIRECTORY-RECOVERY.md).
+
+For ordered recovery at a different site, first enroll the origin and the isolated destination and save a plan in Inventory > Replication. In Restore > Cleanroom orchestration, choose New plan, add steps in dependency order and select an exact native VM point and unused destination for each recovery step. Validate the plan, then select Verify dry run. Another administrator reviews execution, resume or containment in Configuration > Approvals. Use Refresh evidence and Review evidence and action history to inspect the outcome. [Cleanroom orchestration](CLEANROOM.md), [cross-site replication](REPLICATION.md).
 
 ### Download a file from a VM
 
@@ -47,9 +66,9 @@ Older points keep their original manifests. An administrator with verified vCent
 
 ## Discover a server
 
-Open `Inventory` and select `Add server`. Pick a platform and a configured connection. `Check connection` previews the inventory and counts the systems with a configured backup route. `Import inventory` saves the discovered systems. Use `New address` to save a server before provisioning its connection. Match the saved connection ID, platform, and address in the site file, then select `Rescan`.
+Open Inventory and select Add server. Pick a platform and a configured connection. Check connection previews the inventory and counts the systems with a configured backup route. Import inventory saves the discovered systems. To enroll a server before its connection is provisioned, select New address and Register server. Match the connection ID, platform and address in the site file, then select Rescan.
 
-Inventory displays source and workload state, backup routes, and known recovery points. Discovery can list a workload before its backup service is provisioned. Use `Backup access` on a workload to see the available profiles and test the selected binding. Use `Manage jobs` to assign the workload to a backup job.
+Inventory displays source and workload state, backup routes and known recovery points. Use Backup access on the selected workload to test its binding. Use Manage jobs to assign it to a backup job. Check the [workload catalog](WORKLOAD-CATALOG.md) and the prerequisites for [native capture](NATIVE.md), [cloud workloads](CLOUD.md) or [export-based workloads](EXPORTS.md) before selecting a protection route.
 
 ### Site connections
 
@@ -234,13 +253,17 @@ A VM added to the daily job after its last run shows `Awaiting first scheduled b
 
 The weekly image service receives the UTC attempt stamp in `AIRGAP_IMAGE_STAMP`. Use the same `YYYYMMDD-HHMMSS` folder name in the exporter. While that attempt runs, the console shows `Export in progress`. If it finishes after the last inventory, the image shows `Awaiting inventory` until the next listing. Only a matching complete export gets a link from the job to Restore. A failed transfer or an older overdue point still needs attention.
 
-While a job is active, its row and detail header show Running. The schedule stays in place. When the job finishes, the row shows its latest result and timer state.
-
 ![Jobs with an offsite copy running and the nightly job’s schedule, membership and member results](images/jobs.png)
+
+## Review coverage and reports
+
+In Inventory, expand Workload protection to review the latest matching point, point age, retained history and assigned jobs. Use Needs attention and Domain controllers to narrow the list. Open Active Directory forests to inspect discovery completeness, exact controller mappings, automatic job enrollment and any signed recovery review. Refresh stale discovery or provider checks before treating a row as current. [Workload protection](WORKLOAD-PROTECTION.md).
+
+In Reports, use Explore reports, choose the report and period, then select Run report. Select a detail link to see the evidence for a job, workload, repository, forest or replica. Job performance separates failed, partial and skipped sessions and shows missed members and pending offsite copies. Replica evidence shows preparation and point age. Check live placement at the recovery provider. Use Download CSV or Print report to share reviewed results, or Recurring reports to schedule a private archive. [Reporting](REPORTS.md).
 
 ## Primary storage and archive copies
 
-On `Storage`, test a local or mounted network target before choosing `Use as primary`. Mount NFS or SMB read-write on the backup server before selecting it. The switch copies and verifies the current repository before activation and preserves the existing copy. VM image exports and workstation backups continue to use their own configured storage.
+On Storage, test a local or mounted network target before choosing Use as primary. Mount NFS or SMB read-write on the backup server before selecting it. The switch copies and verifies the current repository before activation and preserves the existing copy. VM image exports and workstation backups use their own configured storage. Use [Repository capacity](REPOSITORY-CAPACITY.md) to manage working volumes and write reserves.
 
 Provision cloud connections in `console.cloud_connections` before adding archive profiles. The built-in `b2` connection uses `B2_AIRGAP`. Add separate connections with distinct key families for other buckets or accounts.
 
@@ -283,11 +306,9 @@ Open `B2 archive` in the main navigation or choose `Browse B2 archive` in Storag
 4. Expand the storage breakdown for current objects, previous versions, hidden names, unfinished uploads, shared packs and other encrypted folders. Independent profiles can refer to other accounts or overlap these buckets. Use `View in Storage` to review and refresh their cached sets separately.
 5. `Export review` saves the matching points across all pages, active filters, source timestamps and bucket context as JSON. Each system retains its overall totals and date range. Review is read-only. It never changes retention, deletes versions or treats a missing name as proof that a system was retired.
 
-Expand `Benchmark and lock-test data` to review objects under `benchmarks/airgap/<source-id>/<16 lowercase hexadecimal characters>` or the exact `airgap-lock-test` namespace. The hourly version listing separates these objects from systems and recovery points. The summary shows counts and bytes for current uploads, with repository identifiers shown as private fingerprints. Storage totals cover the listed objects. Reclaimable storage is outside the scope of this view.
+Expand Benchmark and lock-test data to inspect current uploads under `benchmarks/airgap/<source-id>/<16 lowercase hexadecimal characters>` and the exact `airgap-lock-test` prefix. Expand a repository fingerprint to see pack counts and bytes, metadata and recent recognized runs. A run with missing start, manifest or success evidence appears as partial. Pack totals belong to the repository. Compare the listing time and the observed active, expired and unknown lock evidence before drawing conclusions about retention. A failed scan keeps the last complete listing with its original timestamp.
 
-Each repository shows packs, metadata including `repository.json` when present, and the newest recognized backup run records. Missing start, manifest or commit markers are shown as partial metadata. Pack totals apply to the repository because object names alone cannot establish which runs share a pack. Lock counts use the listing date. Missing lock dates or legal hold status remain unknown. Failed refreshes retain the last completed listing with its original time.
-
-`Export review` includes the scratch listings separately from filtered systems. Older cached listings can show unclassified repositories in the systems view until the next complete hourly listing. Their recovery controls remain available under the same conditions.
+Export review includes scratch evidence outside the filtered system rows. The scratch section is read-only. Its size figures describe the listed current uploads. Reclaimable capacity also depends on version history, shared packs, retention and legal holds.
 
 For example, to review a decommissioned VM, select `Missing from inventory`, search for the old name and set the cutoff date. Save the review and compare it with the retirement record and any replacement system. Clear the date filter and check for newer or undated backups before you approve any cleanup. Keep the last required recovery point and check the retention and legal hold status in the provider. If the listing is stale or a hold is unknown, leave the data in place.
 
@@ -303,6 +324,10 @@ In `Staged archives`, choose `Open points`. Select a point and use `Browse files
 
 ![Operations with backup and diagnostic tasks alongside their action history](images/operations.png)
 
-Use `Operations` to inspect the installed maintenance, recovery and diagnostic tasks. Select `Test alert delivery` and review the recipient configuration before sending a test. This checks the delivery route without creating or clearing a production alert.
+Use Operations to find a recovery, maintenance or diagnostic task and inspect any unavailable reason. Open Action history to follow requests and read or download a log. Test alert delivery checks the configured mail route without changing alert state.
 
-Monitoring clients can read `/api/status` with the configured status bearer. The `protection` block reports job counts and windows, the active working target, primary commit and last independent copy results. Use the signed-in Console for member details. An absent or unavailable result needs inspection. It cannot establish that a backup succeeded.
+In Configuration, use Approvals to review pending requests and their receipts. Repository setup can inspect mounted storage or audit a registered archive before you prepare an isolated repository. Export downloads an encrypted settings archive. Recover verifies and prepares that archive for an administrator to install. [Repository setup](REPOSITORY-SETUP.md), [portable configuration](PORTABLE.md).
+
+In Configuration > Software updates, check enrollment, the next maintenance window, the latest result and any reboot indication. Use Edit schedule or Check and install on an enrolled server. Maintenance waits for active work. The server can apply its local operating system policy and a signed Airgap release. A managed worker can update its enrolled Airgap components. Reboot remains an operator action. [Scheduled Airgap maintenance](UPDATES.md).
+
+Monitoring clients can read `/api/status` with the configured status bearer. The `protection` block includes job counts and windows, the active working target, primary commit, independent copy results and coverage counts. Sign in to review evidence for individual workloads and failed or unobserved actions.
