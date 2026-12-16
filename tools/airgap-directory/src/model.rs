@@ -200,13 +200,20 @@ impl Plan {
         if self.forest.domains.len() > 64 || self.targets.is_empty() || self.targets.len() > 128 {
             return Err("Recovery plan exceeds the supported domain or target count".into());
         }
+        let mut domain_ids = BTreeSet::new();
+        let mut dc_names = BTreeSet::new();
+        let mut dc_ids = BTreeSet::new();
         for (name, domain) in &self.forest.domains {
             if !dns(name)
                 || !guid(&domain.directory_guid)
-                || domain
-                    .controllers
-                    .values()
-                    .any(|c| !guid(&c.guid) || c.created_at > now)
+                || !domain_ids.insert(&domain.directory_guid)
+                || domain.controllers.iter().any(|(host, c)| {
+                    !dns(host)
+                        || !guid(&c.guid)
+                        || c.created_at > now
+                        || !dc_names.insert(host)
+                        || !dc_ids.insert(&c.guid)
+                })
             {
                 return Err("Invalid forest inventory identity".into());
             }
@@ -261,7 +268,7 @@ impl Plan {
                         || !dns(source)
                         || !self.isolation.peers.contains_key(source)
                         || self.isolation.peers.get(source) == Some(&target.ipv4)
-                        || domain.controllers.contains_key(&target.controller_name())
+                        || dc_names.contains(&target.controller_name())
                     {
                         return Err(
                             "Replica source or new controller name is outside the signed selection"

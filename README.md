@@ -48,7 +48,7 @@ Select a VM, server or container, test its backup access and add it to a job. Wh
 - [Preserve VMware tenant identity](docs/TENANT-BACKUPS.md), [capture changed volumes](docs/OPENSTACK.md) and [review the workload catalog](docs/WORKLOAD-CATALOG.md).
 - [Manage AWS, Azure and Google Cloud](docs/CLOUD.md). Capture Redshift and Spanner snapshots, protect EFS and supported FSx file systems, or record Azure SQL and Cosmos DB recovery points. Each guide shows which restores run in Airgap and which finish in the provider console.
 - [Recover a file or a VM](docs/INVENTORY.md#find-a-system-and-recover-a-point), [restore eligible Linux images to OCI](docs/OCI.md), [return a replica](docs/REPLICATION.md) or [rehearse a cleanroom recovery](docs/CLEANROOM.md).
-- [Monitor domain controller coverage](docs/WORKLOAD-PROTECTION.md) and [verify Active Directory recovery](docs/DIRECTORY-RECOVERY.md) separately. A healthy replica can still need a backup.
+- [Monitor domain controller coverage](docs/WORKLOAD-PROTECTION.md) and [verify Active Directory recovery](docs/DIRECTORY-RECOVERY.md) separately. Check a replacement controller’s readiness before final verification, or repair selected domains and verify replication in both directions.
 - [Protect SMB and NFS shares](docs/FILE-SHARES.md), [recover legacy exports](docs/LEGACY-EXPORTS.md) or [stage Kubernetes configuration](docs/KUBERNETES.md). Check volume protection with the CSI provider.
 
 ## See what needs attention

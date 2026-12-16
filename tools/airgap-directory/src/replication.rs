@@ -4,7 +4,7 @@ use crate::model::{self, Method, Plan, Result, Target};
 use crate::operations::{self, Outcome, Replication, Review};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,7 +49,7 @@ pub(crate) fn check_source(
     {
         return Err("Source controller identity, plan or observation time differs".into());
     }
-    operations::validate_health(plan, target, proof, check.observed_at)?;
+    operations::validate_health(plan, target, proof, check.observed_at, now)?;
     let domain = dn(&target.domain);
     if !proof.partners.iter().any(|p| {
         p.controller == target.controller_name() && p.naming_context.eq_ignore_ascii_case(&domain)
@@ -67,19 +67,68 @@ fn has_partition(local: &Replication, other: &Replication, partition: &str) -> b
     })
 }
 
+// AD records inbound neighbors. Walking both ways from one controller proves
+// every selected controller can send to and receive from the rest, including
+// through intermediate controllers. Each partition has its own topology.
+fn check_paths(partition: &str, observations: &[&Replication]) -> Result<()> {
+    let mut nodes = BTreeMap::new();
+    for proof in observations {
+        let key = (&proof.controller, &proof.controller_guid);
+        let index = nodes.len();
+        nodes.entry(key).or_insert(index);
+    }
+    if nodes.len() < 2 {
+        return Ok(());
+    }
+    let mut inbound = vec![BTreeSet::new(); nodes.len()];
+    let mut outbound = vec![BTreeSet::new(); nodes.len()];
+    for proof in observations {
+        let local = nodes[&(&proof.controller, &proof.controller_guid)];
+        for p in &proof.partners {
+            if p.naming_context.eq_ignore_ascii_case(partition)
+                && let Some(&remote) = nodes.get(&(&p.controller, &p.guid))
+            {
+                inbound[local].insert(remote);
+                outbound[remote].insert(local);
+            }
+        }
+    }
+    for graph in [inbound, outbound] {
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![0];
+        while let Some(dc) = pending.pop() {
+            if reached.insert(dc) {
+                pending.extend(&graph[dc]);
+            }
+        }
+        if reached.len() != nodes.len() {
+            return Err(format!(
+                "Selected controllers lack two-way replication paths for {partition}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_pairs(plan: &Plan, hash: &str, review: &Review, now: u64) -> Result<()> {
     let mut checked = BTreeSet::new();
+    let mut observations = Vec::new();
+    let mut identities: BTreeMap<_, _> = plan
+        .forest
+        .domains
+        .values()
+        .flat_map(|d| d.controllers.iter().map(|(name, dc)| (name, &dc.guid)))
+        .collect();
+    let mut ids: BTreeSet<_> = identities.values().copied().collect();
     let config = format!("CN=Configuration,{}", dn(&plan.forest.dns_name));
     let schema = format!("CN=Schema,{config}");
     for receipt in &review.receipts {
-        if receipt.observed_at > review.reviewed_at {
-            return Err("Review predates a recovery receipt".into());
-        }
+        let local = receipt.proof.as_ref().ok_or("No controller observation")?;
+        observations.push(local);
         if receipt.outcome != Outcome::Replicated {
             continue;
         }
         let target = plan.target(&receipt.target)?;
-        let local = receipt.proof.as_ref().ok_or("No replica observation")?;
         let source = review
             .source_checks
             .iter()
@@ -90,13 +139,11 @@ pub(crate) fn verify_pairs(plan: &Plan, hash: &str, review: &Review, now: u64) -
         }
         check_source(plan, hash, target, source, now)?;
         let peer = &source.proof;
-        if local.controller_guid == peer.controller_guid
-            || plan
-                .forest
-                .domains
-                .values()
-                .flat_map(|d| d.controllers.values())
-                .any(|dc| dc.guid == local.controller_guid)
+        observations.push(peer);
+        if !ids.insert(&local.controller_guid)
+            || identities
+                .insert(&local.controller, &local.controller_guid)
+                .is_some()
         {
             return Err("The new replica reused a previous controller identity".into());
         }
@@ -122,6 +169,28 @@ pub(crate) fn verify_pairs(plan: &Plan, hash: &str, review: &Review, now: u64) -
     }
     if checked.len() != review.source_checks.len() {
         return Err("Unexpected or duplicate source replication evidence".into());
+    }
+    // A second valid path must not hide a neighbor from a different generation.
+    for p in observations.iter().flat_map(|proof| &proof.partners) {
+        if identities.get(&p.controller).copied() != Some(&p.guid) {
+            return Err(
+                "Replication partner differs from the inventory or verified targets".into(),
+            );
+        }
+    }
+    if plan.selected_domains()?.len() > 1 {
+        check_paths(&config, &observations)?;
+        check_paths(&schema, &observations)?;
+        let dns = format!("DC=ForestDnsZones,{}", dn(&plan.forest.dns_name));
+        let dns_hosts: Vec<_> = observations
+            .into_iter()
+            .filter(|p| {
+                p.dns_partitions
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&dns))
+            })
+            .collect();
+        check_paths(&dns, &dns_hosts)?;
     }
     Ok(())
 }

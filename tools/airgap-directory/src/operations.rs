@@ -2,7 +2,7 @@ use crate::model::{self, Method, Plan, Result, Target};
 #[cfg(any(windows, test))]
 use crate::model::{Hardware, PointFormat};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 #[cfg(any(windows, test))]
 use std::net::Ipv4Addr;
 
@@ -151,11 +151,10 @@ pub(crate) struct Request<'a> {
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn execute(
-    request: &Request<'_>,
+fn inspect_target<'a>(
+    request: &Request<'a>,
     adapter: &mut impl Adapter,
-    before_apply: impl FnOnce() -> Result<()>,
-) -> Result<Receipt> {
+) -> Result<(&'a Target, Observation, u64)> {
     let Request {
         plan,
         target,
@@ -196,10 +195,52 @@ pub(crate) fn execute(
     // A mismatch must never result in a command on the inspected machine.
     if observed.machine_uuid != target.machine_uuid
         || observed.hardware != target.hardware
+        || observed.observed_at < plan.issued_at
         || !model::fresh_observation(now, observed.observed_at)
     {
         return Err("Local target identity or timing disagrees with the signed plan".into());
     }
+    Ok((target, observed, now))
+}
+
+// A controller can publish SYSVOL before the directory services can answer
+// replication queries. Never apply or contain during a readiness check.
+#[cfg(any(windows, test))]
+pub(crate) fn readiness(request: &Request<'_>, adapter: &mut impl Adapter) -> Result<()> {
+    if request.step != Step::Verify {
+        return Err("Readiness only checks a destination after recovery".into());
+    }
+    let (target, observed, now) = inspect_target(request, adapter)?;
+    validate_local(request.plan, target, Step::Verify, &observed)?;
+    check_observation(request.plan, target, &observed, now).map(|_| ())
+}
+
+#[cfg(any(windows, test))]
+fn check_observation(
+    plan: &Plan,
+    target: &Target,
+    observed: &Observation,
+    now: u64,
+) -> Result<Outcome> {
+    let proof = observed.proof.as_ref().ok_or(
+        "Directory health is unavailable. Check DNS, directory services and replication readiness",
+    )?;
+    verify_replication(plan, target, proof, observed.observed_at, now)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn execute(
+    request: &Request<'_>,
+    adapter: &mut impl Adapter,
+    before_apply: impl FnOnce() -> Result<()>,
+) -> Result<Receipt> {
+    let (target, observed, now) = inspect_target(request, adapter)?;
+    let Request {
+        plan,
+        plan_sha256,
+        step,
+        ..
+    } = *request;
     let base = Receipt {
         schema: 1,
         plan_sha256: plan_sha256.into(),
@@ -218,13 +259,10 @@ pub(crate) fn execute(
     }
     match step {
         Step::Verify => {
-            let Some(proof) = observed.proof else {
-                return Ok(contain(base, adapter.contain(plan, target)));
-            };
-            if let Ok(outcome) = verify_replication(plan, target, &proof, now) {
+            if let Ok(outcome) = check_observation(plan, target, &observed, now) {
                 Ok(Receipt {
                     outcome,
-                    proof: Some(proof),
+                    proof: observed.proof,
                     ..base
                 })
             } else {
@@ -430,7 +468,7 @@ fn validate_receipt(
         .proof
         .as_ref()
         .ok_or("Recovery receipt contains no verified directory observation")?;
-    if verify_replication(plan, target, proof, now)? != receipt.outcome {
+    if verify_replication(plan, target, proof, receipt.observed_at, now)? != receipt.outcome {
         return Err("Recovery receipt overstates the directory evidence".into());
     }
     Ok(())
@@ -440,12 +478,13 @@ pub(crate) fn verify_replication(
     plan: &Plan,
     target: &Target,
     proof: &Replication,
+    observed_at: u64,
     now: u64,
 ) -> Result<Outcome> {
     if proof.controller != target.controller_name() {
         return Err("Controller name differs from the recovery target".into());
     }
-    validate_health(plan, target, proof, now)?;
+    validate_health(plan, target, proof, observed_at, now)?;
     match &target.method {
         Method::Replica { source, .. } => {
             let source_guid = &plan.forest.domains[&target.domain].controllers[source].guid;
@@ -476,6 +515,7 @@ pub(crate) fn validate_health(
     plan: &Plan,
     target: &Target,
     proof: &Replication,
+    observed_at: u64,
     now: u64,
 ) -> Result<()> {
     let domain = &plan.forest.domains[&target.domain];
@@ -495,6 +535,7 @@ pub(crate) fn validate_health(
         p.failures != 0
             || !model::guid(&p.guid)
             || p.controller == proof.controller
+            || p.last_success > observed_at
             || !model::fresh_observation(now, p.last_success)
             || p.last_success < plan.issued_at
             || !(plan.isolation.peers.contains_key(&p.controller)
@@ -551,51 +592,5 @@ pub(crate) fn review_scope(
         );
     }
     crate::replication::verify_pairs(plan, plan_hash, review, now)?;
-    if verified.len() > 1 {
-        let forest_context = crate::replication::dn(&plan.forest.dns_name);
-        let config = format!("CN=Configuration,{forest_context}");
-        let controllers: BTreeMap<_, _> = review
-            .receipts
-            .iter()
-            .filter_map(|r| {
-                let proof = r.proof.as_ref()?;
-                let target = plan.target(&r.target).ok()?;
-                Some((&proof.controller, (&proof.controller_guid, &target.domain)))
-            })
-            .collect();
-        let mut edges = Vec::new();
-        for receipt in &review.receipts {
-            let target = plan.target(&receipt.target)?;
-            let proof = receipt
-                .proof
-                .as_ref()
-                .ok_or("Missing reviewed controller evidence")?;
-            for partner in &proof.partners {
-                if partner.naming_context.eq_ignore_ascii_case(&config)
-                    && let Some((guid, domain)) = controllers.get(&partner.controller)
-                    && *guid == &partner.guid
-                    && *domain != &target.domain
-                {
-                    edges.push((&target.domain, *domain));
-                }
-            }
-        }
-        let mut linked = BTreeSet::from([verified.first().ok_or("Missing selected domains")?]);
-        loop {
-            let previous = linked.len();
-            for (left, right) in &edges {
-                if linked.contains(left) || linked.contains(right) {
-                    linked.insert(left);
-                    linked.insert(right);
-                }
-            }
-            if linked.len() == previous {
-                break;
-            }
-        }
-        if linked.len() != verified.len() {
-            return Err("Selected domains lack fresh configuration-partition replication connecting the recovery scope".into());
-        }
-    }
     Ok(verified)
 }

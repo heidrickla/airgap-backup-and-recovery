@@ -210,6 +210,16 @@ fn signature_is_required_and_stale_or_unknown_inventory_is_refused() {
 }
 
 #[test]
+fn every_inventory_controller_must_have_a_unique_identity() {
+    let mut p = plan();
+    let domain = p.forest.domains.get_mut(ROOT).unwrap();
+    domain
+        .controllers
+        .insert("alias.forest.test".into(), domain.controllers[OLD].clone());
+    assert!(p.validate(NOW).is_err());
+}
+
+#[test]
 fn partial_forest_requires_exactly_the_selected_domains() {
     let mut plan = plan();
     for (name, address, controller_guid) in [
@@ -287,22 +297,73 @@ fn partial_forest_requires_exactly_the_selected_domains() {
     };
     pair(&mut review);
     assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
-    review.receipts[0]
-        .proof
-        .as_mut()
-        .unwrap()
-        .partners
-        .push(Partner {
-            controller: east_name.into(),
-            guid: east_guid.into(),
-            naming_context: "CN=Configuration,DC=forest,DC=test".into(),
-            last_success: NOW - 10,
-            failures: 0,
-        });
+    let config = "CN=Configuration,DC=forest,DC=test";
+    let schema = "CN=Schema,CN=Configuration,DC=forest,DC=test";
+    let link = |controller: &str, guid: &str, partition: &str| Partner {
+        controller: controller.into(),
+        guid: guid.into(),
+        naming_context: partition.into(),
+        last_success: NOW - 10,
+        failures: 0,
+    };
+    let add = |r: &mut Review, i: usize, p: Partner| {
+        r.receipts[i].proof.as_mut().unwrap().partners.push(p);
+    };
+    add(&mut review, 0, link(east_name, east_guid, config));
+    assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
+    add(&mut review, 0, link(east_name, east_guid, schema));
+    assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
+    add(&mut review, 1, link(NEW, NEW_GUID, config));
+    assert!(review_scope(&plan, "fixture", &review, NOW).is_err());
+    let mut wrong = review.clone();
+    add(&mut wrong, 1, link(NEW, east_guid, schema));
+    assert!(review_scope(&plan, "fixture", &wrong, NOW).is_err());
+    add(&mut review, 1, link(NEW, NEW_GUID, schema));
     assert_eq!(
         review_scope(&plan, "fixture", &review, NOW).unwrap().len(),
         2
     );
+    // A working configuration path cannot cover a broken forest DNS path.
+    let dns = "DC=ForestDnsZones,DC=forest,DC=test";
+    let mut with_dns = review.clone();
+    for item in &mut with_dns.receipts {
+        item.proof
+            .as_mut()
+            .unwrap()
+            .dns_partitions
+            .insert(dns.into());
+    }
+    add(&mut with_dns, 0, link(east_name, east_guid, dns));
+    assert!(review_scope(&plan, "fixture", &with_dns, NOW).is_err());
+    add(&mut with_dns, 1, link(NEW, NEW_GUID, dns));
+    assert!(review_scope(&plan, "fixture", &with_dns, NOW).is_ok());
+    // The original writable DCs can also be the bridge between domains.
+    let mut via_sources = review.clone();
+    for receipt in &mut via_sources.receipts {
+        receipt.proof.as_mut().unwrap().partners.truncate(3);
+    }
+    for (i, j) in [(0, 1), (1, 0)] {
+        let other = via_sources.source_checks[j].proof.clone();
+        for partition in [config, schema] {
+            via_sources.source_checks[i].proof.partners.push(link(
+                &other.controller,
+                &other.controller_guid,
+                partition,
+            ));
+        }
+    }
+    assert_eq!(
+        review_scope(&plan, "fixture", &via_sources, NOW)
+            .unwrap()
+            .len(),
+        2
+    );
+    via_sources.source_checks[1].proof.partners.pop();
+    assert!(review_scope(&plan, "fixture", &via_sources, NOW).is_err());
+    // The direct route still works, but the extra neighbor has the wrong GUID.
+    let mut mixed = review.clone();
+    add(&mut mixed, 1, link(OLD, NEW_GUID, config));
+    assert!(review_scope(&plan, "fixture", &mixed, NOW).is_err());
     plan.targets.pop();
     assert!(plan.validate(NOW).is_err());
 }
@@ -376,6 +437,32 @@ fn dns_loopback_is_local_to_a_promoted_controller_only() {
 }
 
 #[test]
+fn readiness_never_changes_the_destination_or_creates_a_receipt() {
+    let plan = plan();
+    let req = paired(&plan, Step::Verify);
+    let mut adapter = Dummy {
+        observation: observation(),
+        fail: false,
+        calls: Vec::new(),
+    };
+    adapter.observation.dc = true;
+    assert!(readiness(&req, &mut adapter).is_err());
+    adapter.observation.proof = Some(proof());
+    adapter.observation.default_route = true;
+    assert!(readiness(&req, &mut adapter).is_err());
+    adapter.observation.default_route = false;
+    adapter.observation.proof.as_mut().unwrap().failures = 1;
+    assert!(readiness(&req, &mut adapter).is_err());
+    adapter.observation.proof = Some(proof());
+    assert_eq!(readiness(&req, &mut adapter), Ok(()));
+    adapter.observation.machine_uuid = OLD_GUID.into();
+    assert!(readiness(&req, &mut adapter).is_err());
+    assert_eq!(adapter.calls, ["inspect"; 5]);
+    assert!(readiness(&paired(&plan, Step::Promote), &mut adapter).is_err());
+    assert_eq!(adapter.calls, ["inspect"; 5]);
+}
+
+#[test]
 fn fresh_replication_from_the_selected_source_is_required_for_any_scope_receipt() {
     let plan = plan();
     let req = paired(&plan, Step::Verify);
@@ -409,6 +496,9 @@ fn fresh_replication_from_the_selected_source_is_required_for_any_scope_receipt(
     let mut stale = review.clone();
     stale.source_checks[0].proof.partners[0].failures = 1;
     assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());
+    let mut impossible = review.clone();
+    impossible.receipts[0].observed_at = NOW - 20;
+    assert!(review_scope(&plan, "fixture", &impossible, NOW).is_err());
     let mut stale = review.clone();
     stale.source_checks[0].proof.partners[0].guid = OLD_GUID.to_string();
     assert!(review_scope(&plan, "fixture", &stale, NOW).is_err());

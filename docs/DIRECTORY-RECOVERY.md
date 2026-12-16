@@ -23,7 +23,7 @@ Check the digest again at the destination. Run `airgap-directory.exe --version` 
 | `partial-forest` | An explicit proper subset of multiple forest `domains`. Include an authenticated parent dependency when a selected parent is also being restored. |
 | `forest` | All discovered domains, with one recovered seed per domain in parent-first order. |
 
-Use a complete forest discovery report. Carry its root DNS name and directory GUID, observation time, and per-domain directory GUID and parent DNS name into the plan. Record each source controller's computer-object GUID, `read_only` value and creation time. Keep the age of a selected backup within the recovered forest's tombstone lifetime. Choose known-good points before the incident or corruption. Complete Microsoft's single-domain global catalog and lingering object review when unrelated domains are retained. [Recover a single domain](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-recover-single-domain-multidomain-forest)
+Use a complete forest discovery report. Carry its root DNS name and directory GUID, observation time, and per-domain directory GUID and parent DNS name into the plan. Include each controller by fully qualified DNS name with its computer object GUID, `read_only` flag and creation time. Repeated controller names, controller GUIDs or domain GUIDs invalidate the inventory. Include every domain even when repairing just one. Keep the age of a selected backup within the recovered forest's tombstone lifetime. Choose known-good points before the incident or corruption. Complete Microsoft's single-domain global catalog and lingering object review when unrelated domains are retained. [Recover a single domain](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-recover-single-domain-multidomain-forest)
 
 | Point format | Recovery route |
 | --- | --- |
@@ -58,7 +58,7 @@ For a staged VM image, `ARTIFACT` is the existing image. For a bare-metal point,
 
 ## Recover the first controller
 
-Use the Windows binary locally on the designated destination. Keep a separate copy of the signed plan, trusted public key, executable and receipts. After promotion, a domain account can have a different profile directory from the original local administrator.
+Use the Windows binary locally on the designated destination. Keep a separate copy of the signed plan, trusted public key, executable and receipts. After promotion, a domain account can have a different profile directory from the original local administrator. Store the files outside the local profile in a folder writable only by the recovery administrators. If you copy them again after a reboot, recheck the executable digest and plan signature.
 
 1. Prepare WinRE with Windows Server Backup, PowerShell, CIM and the Storage module. Check that `wbadmin get disks`, `Get-Disk` and `Get-Partition` work. If the network cmdlets are unavailable, disconnect all network adapters. The helper must see only loopback interfaces in that case.
 2. Attach the Windows Server Backup disk as a read-only GPT disk. Map the exact drive letter in the signed plan. Disconnect every other data disk. The target disks must be writable, online and RAW. Check their unique IDs against `empty_disks`. A USB source can hold the backup. Select internal disks for the destination.
@@ -67,6 +67,8 @@ Use the Windows binary locally on the designated destination. Keep a separate co
 5. Shut down, remove the boot and backup media and start the destination on the reviewed isolated network. Check time, addresses, DNS, directory identity and the expected data from the selected point before proceeding.
 
 For a clean replica, first install the Active Directory PowerShell management module on the new Windows Server. Use the promotion command below after the recovery source is healthy. If the source is a restored first controller, append the signed preliminary review with its `seed-ready` receipt.
+
+Use the promotion account’s full sign-in name, such as `operator@east.example.test`, to specify its domain. A child domain controller needs a local global catalog to verify the forest root on that same machine. Check this on the source before promotion and on the new controller after it starts. Include the exact DNS names and addresses of other replication partners in the isolation plan.
 
 ```powershell
 airgap-directory.exe windows bare-metal plan.json plan.sig target-dc target-dc "$env:USERPROFILE\bare-metal.json"
@@ -93,16 +95,27 @@ Recheck the discovery report, directory objects, DNS records and replication par
 
 ## Review the receipts
 
-Wait for the destination to reboot, publish DNS records and share SYSVOL and NETLOGON. Compare UTC times on the recovery machines and the signing system before collecting evidence. A future observation fails verification. Receipts, checks and the last successful replication must be less than an hour old when reviewed.
+Wait for the destination to reboot, publish DNS records and share SYSVOL and NETLOGON. Compare UTC times on the recovery machines and the signing system before collecting evidence. Airgap checks every reported inbound neighbor, including links to controllers outside the selected domains. Each link must identify the expected partner and show a successful synchronization between plan issue and local observation. The observation must precede or coincide with the signed review. Receipts, checks and each last successful synchronization must be less than an hour old when verified. Wait for stale links to replicate and collect new receipts before signing.
 
-Run the first command on the isolated writable source for each replica. Use the new replica's target ID in both commands. The source check only reads the local directory. Confirm it succeeds before running the second command on the replacement. Each output path must be new.
+First collect source evidence on the isolated writable controller for each replica. Use the replica's target ID twice to confirm the selection. Choose a new filename for each receipt.
 
 ```powershell
 airgap-directory.exe windows source plan.json plan.sig target-dc target-dc "$env:USERPROFILE\source.json"
+```
+
+On the replacement, run the read-only readiness check. This tests the signed destination, network and local replication evidence without writing a receipt or disabling the adapter. The directory service may still be starting even after SYSVOL and NETLOGON appear. If the check fails, review DNS, global catalog readiness, directory service health and the last successful replication times. Retry after the issue clears.
+
+```powershell
+airgap-directory.exe windows readiness plan.json plan.sig target-dc target-dc
+```
+
+Once the source check passes and the destination reports `"ready":true`, run the final check on the destination with local console access available. It takes a fresh observation. A failed check on a matching controller can disable its recovery adapter.
+
+```powershell
 airgap-directory.exe windows verify plan.json plan.sig target-dc target-dc "$env:USERPROFILE\replication.json"
 ```
 
-For a seed or a target with prerequisites, append `review.json review.sig` to the destination command. That preliminary review must already contain the seed checks and any prerequisite receipts. A first controller can reach `seed-ready` after the operator's checks and working DNS, SYSVOL and NETLOGON. A failed destination check can isolate its adapter. Keep console access available.
+For a seed or a destination with prerequisites, append `review.json review.sig` to both `readiness` and `verify`. The preliminary review must already contain the seed checks and any prerequisite receipts. Skip the source command for a first controller restored from a backup. It can reach `seed-ready` after the operator's checks and working DNS, SYSVOL and NETLOGON.
 
 Prepare the final `review.json` with `schema` 1, `plan_sha256`, `reviewed_at` in UTC Unix seconds, a `receipts` array of final destination observations, a `source_checks` array with one complete source result per replica, and `seed_checks` for restored first controllers. A promotion receipt requesting a reboot cannot establish replication. Each seed check names its target and recent review time and records the selected-point restore, independent cleanliness scan, SYSVOL initialization, metadata cleanup and cross-domain review where applicable. Sign the exact review bytes as for the plan.
 
@@ -119,7 +132,9 @@ openssl pkeyutl -sign -rawin -inkey operator.pem -in review.json -out review.sig
 xxd -p -c 64 review.sig.bin > review.sig
 ```
 
-The final check matches controller identities and both directions of domain, configuration, schema and shared DNS partition replication. A source with no direct inbound link to the selected replica cannot confirm that pair. Check the [replication topology](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-verify-replication), wait for convergence and collect new observations. Airgap uses [local replication neighbors](https://learn.microsoft.com/dotnet/api/System.DirectoryServices.ActiveDirectory.DomainController.GetAllReplicationNeighbors) so DNS application partitions are included. Cross-domain identity checks need a local global catalog. A multi-domain result also requires configuration-partition links connecting the selected domains. Production cutover requires its own validation.
+The final check matches controller identities and both directions of domain, configuration, schema and shared DNS partition replication. A source with no direct inbound link to the selected replica cannot confirm that pair. Check the [replication topology](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-verify-replication), wait for convergence and collect new observations. Airgap uses [local replication neighbors](https://learn.microsoft.com/dotnet/api/System.DirectoryServices.ActiveDirectory.DomainController.GetAllReplicationNeighbors) so DNS application partitions are included. Check that each controller resolving cross-domain identities hosts a global catalog.
+
+For a multi-domain repair, the selected controllers and their observed sources must have paths in both directions for configuration and schema. The same check applies to the controllers that host ForestDnsZones. These paths can use intermediate observed controllers. A one-way link, a neighbor with an unexpected GUID or a working configuration path alone cannot establish recovery. Keep the recovery network isolated through the separate production cutover review.
 
 ```sh
 airgap-directory verify-scope plan.json plan.sig /etc/airgap-directory/operator.pub review.json review.sig
@@ -138,4 +153,10 @@ Two Windows Server 2025 exercises used a single, isolated test domain.
 
 The final observations on both controllers showed successful inbound replication of the domain, configuration, schema, DomainDnsZones and ForestDnsZones partitions. A new organizational unit created on each machine appeared with its original object GUID on the other. The Ubuntu console rejected the new inventory without the signed retirement and accepted it with the exact retired name and GUID. Both lab VMs remained unmapped, so backup compliance stayed unknown.
 
-These exercises used virtual targets. Physical hardware, multi-domain recovery, recovery of a production forest and return to a production network remain unverified. A successful scan alone does not establish that an incident has been eradicated.
+A later isolated forest exercise added a child domain. A clean server joined from its writable controller. The source check rejected three stale links and passed after they replicated. The signed review covered the child controller. Each controller received the other’s new organizational unit with the same GUID. Discovery found all four controllers across both domains. Replaying the 55 inbound neighbor records passed the topology check. Removing each direction separately for configuration, schema and forest DNS produced six refusals.
+
+A three-domain exercise selected the root and one child for repair. Each gained one clean replica. The other child kept its original controller. All three original controllers and both new identities matched fresh discovery. The signed review checked 58 inbound replication links with zero failures. Four new organizational units replicated in both directions within their respective domains.
+
+The readiness check rejected a different target and a plan issued after the last successful replication. Both adapters stayed up. The final verifier rejected six one-way cuts across configuration, schema and forest DNS, a changed partner GUID, a missing receipt and a review that predated the evidence. The Ubuntu console showed only the two selected domains as verified. Replacing a controller GUID in the unselected domain's test inventory changed the result to unverified. Backup compliance remained unknown for all five unmapped lab controllers.
+
+These exercises used virtual targets. Physical hardware, full multi-domain forest rebuilds, recovery of a production forest and return to a production network remain unverified. A successful scan alone does not establish that an incident has been eradicated.

@@ -177,16 +177,29 @@ function Replication-Partners($name, $controller, $domain, $address) {
     } finally { $dc.Dispose() }
 }
 
+function Forest-Root($name, $domain, $controller, $options) {
+    # ADWS resolves Get-ADDomain relative to the controller's own domain,
+    # even when asked for the root by its DNS name. Read the exact root
+    # object on this same approved controller instead of following referrals.
+    $rootDN = (Get-ADRootDSE -Server $name @options).rootDomainNamingContext
+    $expected = 'DC=' + ($request.forest.dns_name -replace '\.', ',DC=')
+    if ($rootDN -ine $expected) { throw 'Unexpected forest root naming context' }
+    if ($domain.DistinguishedName -ieq $rootDN) { return $domain }
+    if (!$controller.IsGlobalCatalog) { throw 'The child controller needs a local global catalog to confirm its forest' }
+    $root = Get-ADObject -Identity $rootDN -Server "${name}:3268" @options
+    if ($root.ObjectClass -ine 'domainDNS' -or $root.DistinguishedName -ine $rootDN) { throw 'Cannot verify the forest root domain' }
+    return $root
+}
+
 function Candidate-Proof([switch]$Source) {
     Import-Module ActiveDirectory
     $name = if ($Source) { $target.method.source }
             elseif ($target.method.kind -eq 'replica') { "$($target.computer_name).$($target.domain)".ToLowerInvariant() }
             else { $target.method.point.controller }
     $address = if ($Source) { DirectoryValue $isolation.peers $name } else { $target.ipv4 }
-    $forest = Get-ADForest -Server $name
     $domain = Get-ADDomain -Server $name
-    $root = Get-ADDomain -Identity $forest.RootDomain -Server $name
     $controller = Get-ADDomainController -Identity $name -Server $name
+    $root = Forest-Root $name $domain $controller @{}
     $account = Get-ADComputer -Identity $controller.ComputerObjectDN -Server $name
     $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
     # A restored DC can publish both shares while DFSR still waits for its
@@ -275,7 +288,7 @@ try {
     if ($observed.source_answers.Count -ne 1 -or $observed.source_answers[0] -ne (DirectoryValue $isolation.peers $source)) { throw 'Selected source does not resolve to its authorized address' }
     $stage = 'local credential entry'
     # Keep all prompts on the same local console, including Server Core.
-    $user = Read-Host 'Authorized promotion account for the isolated recovery domain (DOMAIN\user)'
+    $user = Read-Host 'Authorized promotion account for the isolated recovery domain (user@domain.example)'
     if ([string]::IsNullOrWhiteSpace($user)) { throw 'Promotion credential entry was canceled' }
     $password = Read-Host 'Directory promotion password' -AsSecureString
     if ($null -eq $password -or $password.Length -eq 0) { throw 'Promotion credential entry was canceled' }
@@ -287,8 +300,7 @@ try {
     $dc = Get-ADDomainController -Identity $source -Server $source -Credential $credential
     $sourceAccount = Get-ADComputer -Identity $dc.ComputerObjectDN -Server $source -Credential $credential
     $sourceDomain = Get-ADDomain -Server $source -Credential $credential
-    $sourceForest = Get-ADForest -Server $source -Credential $credential
-    $sourceRoot = Get-ADDomain -Identity $sourceForest.RootDomain -Server $source -Credential $credential
+    $sourceRoot = Forest-Root $source $sourceDomain $dc @{ Credential = $credential }
     $expectedGuid = $target.method.source_guid
     if ($null -eq $expectedGuid) {
         $prior = @($request.targets | Where-Object { $_.id -in $target.dependencies -and $_.method.kind -eq 'seed' -and $_.method.point.controller -eq $source })

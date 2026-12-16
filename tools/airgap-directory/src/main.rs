@@ -45,7 +45,8 @@ fn run(args: &[String]) -> Result<()> {
             #[cfg(windows)]
             println!(
                 "airgap-directory windows STEP PLAN SIGNATURE TARGET CONFIRM_TARGET RECEIPT [REVIEW REVIEW_SIGNATURE]\n\
-                 Steps: promote, bare-metal, verify, source (read-only on the selected source controller)"
+                 Steps: promote, bare-metal, verify, source (read-only on the selected source controller)\n\
+                 airgap-directory windows readiness PLAN SIGNATURE TARGET CONFIRM_TARGET [REVIEW REVIEW_SIGNATURE] (read-only on the destination)"
             );
             Ok(())
         }
@@ -72,16 +73,9 @@ fn run(args: &[String]) -> Result<()> {
                 &serde_json::json!({"schema":1,"plan_sha256":hash,"target":target.id,"artifact_verified":true,"isolation":plan.isolation.id}),
             )
         }
-        [
-            command,
-            step,
-            plan,
-            sig,
-            target,
-            confirm,
-            output,
-            review @ ..,
-        ] if command == "windows" => windows_run(step, plan, sig, target, confirm, output, review),
+        [command, step, plan, sig, target, confirm, args @ ..] if command == "windows" => {
+            windows_run(step, plan, sig, target, confirm, args)
+        }
         _ => Err("Run airgap-directory --help for command syntax".into()),
     }
 }
@@ -340,8 +334,7 @@ fn windows_run(
     signature: &str,
     target: &str,
     confirm: &str,
-    output: &str,
-    review: &[String],
+    args: &[String],
 ) -> Result<()> {
     use operations::{Outcome, Request, Step};
     if confirm != target {
@@ -354,12 +347,20 @@ fn windows_run(
         .ok_or("Invalid local operator trust path")?;
     let (plan, hash) = plan_from(plan, signature, key)?;
     let target = plan.target(target)?;
+    let readiness = step == "readiness";
+    let (output, review) = if readiness {
+        (None, args)
+    } else {
+        let (path, rest) = args.split_first().ok_or("Missing receipt path")?;
+        let output = Path::new(path);
+        ensure_new(output)?;
+        (Some(output), rest)
+    };
     if step == "source" {
         if !review.is_empty() || !matches!(target.method, Method::Replica { .. }) {
             return Err("Source evidence needs one signed replica target, without a review".into());
         }
-        let output = Path::new(output);
-        ensure_new(output)?;
+        let output = output.ok_or("Missing source receipt path")?;
         let proof = windows::Windows::new(&home)?.source(&plan, target)?;
         let check = replication::SourceCheck {
             plan_sha256: hash.clone(),
@@ -379,19 +380,11 @@ fn windows_run(
     let step = match step {
         "promote" => Step::Promote,
         "bare-metal" => Step::BareMetal,
-        "verify" => Step::Verify,
+        "verify" | "readiness" => Step::Verify,
         _ => return Err("Unknown Windows recovery step".into()),
     };
-    let output = Path::new(output);
-    ensure_new(output)?;
     let mut adapter = windows::Windows::new(&home)?;
-    if let (Step::BareMetal, Method::Seed { point }) = (step, &target.method)
-        && let format @ PointFormat::BareMetal { volume, .. } = &point.format
-    {
-        adapter.check_media(&plan, target)?;
-        stage(format, Path::new(&format!(r"{volume}\")))?;
-    }
-    let request = Request {
+    let request = || Request {
         plan: &plan,
         target,
         plan_sha256: &hash,
@@ -399,7 +392,20 @@ fn windows_run(
         review: review.as_ref(),
         now: now(),
     };
-    let receipt = operations::execute(&request, &mut adapter, || {
+    if readiness {
+        operations::readiness(&request(), &mut adapter)?;
+        return print(
+            &serde_json::json!({"target": target.id, "ready": true, "plan_sha256": hash}),
+        );
+    }
+    let output = output.ok_or("Missing destination receipt path")?;
+    if let (Step::BareMetal, Method::Seed { point }) = (step, &target.method)
+        && let format @ PointFormat::BareMetal { volume, .. } = &point.format
+    {
+        adapter.check_media(&plan, target)?;
+        stage(format, Path::new(&format!(r"{volume}\")))?;
+    }
+    let receipt = operations::execute(&request(), &mut adapter, || {
         let path = home.join(format!("attempt-{hash}-{}.json", target.id));
         create_json(
             &path,
@@ -424,7 +430,7 @@ fn windows_run(
 }
 
 #[cfg(not(windows))]
-fn windows_run(_: &str, _: &str, _: &str, _: &str, _: &str, _: &str, _: &[String]) -> Result<()> {
+fn windows_run(_: &str, _: &str, _: &str, _: &str, _: &str, _: &[String]) -> Result<()> {
     Err("This recovery step runs on the selected isolated Windows destination".into())
 }
 
