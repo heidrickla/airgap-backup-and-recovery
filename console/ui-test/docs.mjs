@@ -32,14 +32,17 @@ export async function testPreview({check, s, sleep, evaluate}) {
           const shown = [...document.querySelectorAll("section")].filter(el => el.offsetWidth);
           if (shown.length !== 1 || "#" + shown[0].id !== link.hash) throw Error("Wrong view for " + link.hash);
           const img = shown[0].querySelector("img");
+          const source = new URL("../docs/images/" + shown[0].id + ".png", location.href).href;
+          if (img.src !== source || img.closest("a").href !== source || shown[0].querySelector(".full").href !== source)
+            throw Error("Wrong screenshot for " + link.hash);
           // A newly visible lazy image can have no selected source until the next layout.
-if (!img.complete) await new Promise((resolve, reject) => {
+          if (!img.complete) await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(Error("Preview did not load " + img.src)), 3000);
             img.onload = img.onerror = () => { clearTimeout(timer); resolve(); };
           });
           await img.decode();
-          if (!img.alt.trim() || img.src !== shown[0].querySelector(".full").href ||
-              document.documentElement.scrollWidth > innerWidth) throw Error("Check preview for " + link.hash);
+          if (!img.alt.trim() || document.documentElement.scrollWidth > innerWidth)
+            throw Error("Check preview for " + link.hash);
           views.push(img.src);
         }
         return views.sort();
