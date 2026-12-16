@@ -196,18 +196,6 @@ impl Sql {
     }
 }
 
-// The shared time parser handles UTC offsets. Keep the fractional second for ordering.
-fn instant(value: &str) -> Res<(i64, &str)> {
-    let seconds = crate::timefmt::provider_time(value).ok_or("Invalid Cloud SQL timestamp")?;
-    let fraction = value[19..]
-        .strip_prefix('.')
-        .unwrap_or("")
-        .split(['Z', '+', '-'])
-        .next()
-        .unwrap_or("");
-    Ok((seconds, fraction.trim_end_matches('0')))
-}
-
 fn sql_link(row: &Value, path: &str) -> bool {
     [
         SQL_API,

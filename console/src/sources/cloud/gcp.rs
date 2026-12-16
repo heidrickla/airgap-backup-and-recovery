@@ -1,4 +1,5 @@
 mod compute;
+mod spanner;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ pub(super) struct Gcp {
 #[serde(untagged)]
 enum Target {
     Vm(Vm),
+    Spanner(spanner::Spanner),
     Sql(sql::Sql),
 }
 
@@ -45,6 +47,47 @@ pub(super) fn numeric_id(value: &str) -> bool {
     value
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == value)
+}
+
+pub(super) fn spanner_hint(scope: &str, locator: &str, name: &str) -> Option<super::RecoveryHint> {
+    let (project, number) = scope.strip_prefix("gcp:")?.split_once(':')?;
+    let path = locator.strip_prefix(spanner::SPANNER_API)?;
+    let mut parts = path.split('/');
+    let ("projects", actual_project, "instances", instance, "backups", backup) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    ) else {
+        return None;
+    };
+    (parts.next().is_none()
+        && project == actual_project
+        && project.len() >= 6
+        && label(project, 30)
+        && numeric_id(number)
+        && spanner::instance_id(instance)
+        && backup == name
+        && hex(backup.strip_prefix("airgap-")?, 32))
+    .then(|| super::RecoveryHint::Spanner {
+        project: project.into(),
+        instance: instance.into(),
+        backup: backup.into(),
+    })
+}
+
+// Keep fractional seconds when comparing resource lifetimes.
+fn instant(value: &str) -> Res<(i64, &str)> {
+    let seconds = crate::timefmt::provider_time(value).ok_or("Invalid Google Cloud timestamp")?;
+    let fraction = value[19..]
+        .strip_prefix('.')
+        .unwrap_or("")
+        .split(['Z', '+', '-'])
+        .next()
+        .unwrap_or("");
+    Ok((seconds, fraction.trim_end_matches('0')))
 }
 
 fn zone(value: &str) -> bool {
@@ -78,6 +121,7 @@ impl Cloud for Gcp {
         for target in &self.targets {
             let valid = match target {
                 Target::Vm(t) => zone(&t.zone) && label(&t.name, 63) && numeric_id(&t.identity),
+                Target::Spanner(t) => t.valid(),
                 Target::Sql(t) => t.valid(),
             };
             if !valid || !targets.insert(self.object(target).id) {
@@ -134,6 +178,7 @@ impl Cloud for Gcp {
                 let mut object = self.object(t);
                 object.state = Some(match t {
                     Target::Vm(vm) => required(&self.live(cli, vm)?, "status")?.into(),
+                    Target::Spanner(db) => db.inspect(self, cli)?,
                     Target::Sql(sql) => sql.inspect(self, cli)?,
                 });
                 Ok(object)
@@ -144,6 +189,7 @@ impl Cloud for Gcp {
     fn confirm(&self, cli: &dyn Runner, object: &Object) -> Res<()> {
         match self.target(object)? {
             Target::Vm(t) => self.image_binding(&self.live(cli, t)?).map(|_| ()),
+            Target::Spanner(t) => t.confirm(self, cli),
             Target::Sql(t) => t.confirm(self, cli),
         }
     }
@@ -151,6 +197,7 @@ impl Cloud for Gcp {
     fn capture(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         match self.target(object)? {
             Target::Vm(t) => self.vm_capture(cli, t, name),
+            Target::Spanner(t) => t.capture(self, cli, name),
             Target::Sql(t) => t.capture(self, cli, name),
         }
     }
@@ -158,6 +205,7 @@ impl Cloud for Gcp {
     fn points(&self, cli: &dyn Runner, object: &Object, name: &str) -> Res<Vec<Point>> {
         match self.target(object)? {
             Target::Vm(t) => self.vm_points(cli, t, name),
+            Target::Spanner(t) => t.points(self, cli, name),
             Target::Sql(t) => t.points(self, cli, name),
         }
     }
@@ -172,6 +220,7 @@ impl Cloud for Gcp {
     ) -> Res<String> {
         match self.target(object)? {
             Target::Vm(t) => self.vm_recover(cli, t, receipt, name, marker),
+            Target::Spanner(_) => Err("Use Spanner manual recovery to a new database".into()),
             Target::Sql(_) => Err("Use Cloud SQL manual recovery to a new private instance".into()),
         }
     }
@@ -196,6 +245,7 @@ impl Gcp {
     fn object(&self, t: &Target) -> Object {
         match t {
             Target::Vm(target) => self.vm_object(target),
+            Target::Spanner(target) => target.object(self),
             Target::Sql(target) => target.object(self),
         }
     }
