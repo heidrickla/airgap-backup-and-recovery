@@ -363,23 +363,28 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
     let effective = snapshot.map(|s| {
         s.as_ref()
             .map_err(Clone::clone)
-            .and_then(|s| membership::cached(s, j))
+            .and_then(|s| membership::expand(s, &j.members, &j.rules))
     });
-    let retry_scope: &[Member] = match &effective {
-        Some(Ok(members)) => members,
-        Some(Err(_)) => &[],
-        None => j.members.as_slice(),
+    let retry_scope = membership::Scope {
+        members: match &effective {
+            Some(Ok(plan)) => &plan.members,
+            Some(Err(_)) => &[],
+            None => &j.members,
+        },
+        snapshot: snapshot.and_then(|s| s.as_ref().ok()),
     };
     let mut timer = timers::view(id);
     let rev = revision(id, j, &timer);
-    let (running, last) = runner::status(id);
-    let retry = (!running && kind(id) != "service")
-        .then(|| serde_json::from_value::<batch::Batch>(last.clone()).ok())
-        .flatten()
-        .and_then(|b| {
-            let members = b.retry_members(retry_scope);
-            (!members.is_empty()).then(|| json!({"run":b.retry_token(),"members":members}))
-        });
+    let (running, mut last) = runner::status(id);
+    let mut retry = None;
+    if let Ok(batch) = serde_json::from_value::<batch::Batch>(last.clone()) {
+        last["until"] = json!(batch.effective_until(j.window_minutes));
+        if !running && kind(id) != "service" {
+            let members = batch.retry_members(retry_scope);
+            retry =
+                (!members.is_empty()).then(|| json!({"run":batch.retry_token(),"members":members}));
+        }
+    }
     if timer["calendar"].as_array().is_some_and(Vec::is_empty) {
         timer["calendar"] = Value::Null;
     }
@@ -396,7 +401,7 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
         }
     };
     json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"rules":j.rules,
-        "effective_members":effective.as_ref().and_then(|r|r.as_ref().ok()),
+        "effective_members":effective.as_ref().and_then(|r|r.as_ref().ok()).map(|plan| &plan.members),
         "membership_error":effective.as_ref().and_then(|r|r.as_ref().err()),
         "kind":kind(id),"options":j.options,"coverage":j.coverage,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
 }
@@ -614,9 +619,8 @@ impl Task {
                 id, run, members, ..
             } => {
                 let job = all.get(id).ok_or("Job is no longer available")?;
-                runner::load(id)?
-                    .ok_or("No recorded run to retry")?
-                    .reviewed(&cached_members(job)?, run, members)
+                let batch = runner::load(id)?.ok_or("No recorded run to retry")?;
+                membership::with_cached_scope(job, |scope| batch.reviewed(scope, run, members))?
             }
             _ => Ok(()),
         }

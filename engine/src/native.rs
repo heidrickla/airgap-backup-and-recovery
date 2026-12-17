@@ -302,7 +302,7 @@ mod tests {
             assert!(point(&bad).is_none(), "invalid point case {case}");
         }
         sealed.meta["blake3"][BUNDLE] = json!("0".repeat(64));
-        repo.save_snapshot(&sealed)?;
+        repo.replace_fixture_snapshot(&sealed)?;
         assert!(read(&repo, &saved.snapshot, &mut io::sink()).is_err());
         sealed.meta["native_verified"] = json!(false);
         assert!(point(&sealed).is_none());

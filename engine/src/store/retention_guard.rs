@@ -1,7 +1,7 @@
 //! Prove the surviving recovery points share a complete store before pruning any manifest.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     os::unix::fs::FileExt,
 };
 
@@ -72,14 +72,21 @@ impl Pause {
     }
 }
 
+/// Track a chunk once, regardless of how many snapshots refer to it.
+#[derive(Default)]
+pub(super) struct References {
+    pub(super) pinned: bool,
+    live: bool,
+    expiring: bool,
+    verify: bool,
+}
+
 struct Plan {
     obsolete: Vec<String>,
     held: Vec<String>,
     rollup_held: BTreeMap<String, u64>,
     survivors: Vec<String>,
-    live: HashSet<Id>,
-    pinned: HashSet<Id>,
-    shared_with_expiring: Vec<Id>,
+    live: HashMap<Id, References>,
     rollup: Rollup,
 }
 
@@ -93,7 +100,7 @@ impl Plan {
     ) -> Result<Self, Pause> {
         repo.check_pack_layout()
             .map_err(|e| Pause::Deferred(format!("check repository volumes: {e}")))?;
-        let (names, holds) = repo
+        let (mut names, holds) = repo
             .list_snapshot_entries()
             .map_err(|e| Pause::Deferred(format!("list recovery points: {e}")))?;
         if let Some(missing) = mounted.iter().find(|n| !names.contains(n)) {
@@ -103,14 +110,13 @@ impl Plan {
         }
 
         let scheduled = policy.map_or_else(HashSet::new, |policy| obsolete_points(&names, policy));
+        let mut expiring_vms = HashSet::new();
         let mut obsolete = Vec::new();
         let mut held = Vec::new();
         let mut rollup_held = BTreeMap::new();
         let mut survivors = Vec::new();
         let mut verified_packs = HashSet::new();
-        let mut expired_chunks = HashSet::new();
-        let mut live = HashSet::new();
-        let mut pinned = HashSet::new();
+        let mut live = HashMap::<Id, References>::new();
         for name in holds
             .iter()
             .filter(|name| names.binary_search(name).is_err())
@@ -119,6 +125,11 @@ impl Plan {
                 .map_err(|e| Pause::blocked(name, e))?;
         }
 
+        // Resolve deletion candidates before their replacements. A protected
+        // point alone must never trigger a full read of an unrelated VM.
+        if !scheduled.is_empty() {
+            names.sort_by_key(|n| !scheduled.contains(n));
+        }
         for name in names {
             if pending.contains(&name) {
                 return Err(Pause::blocked(
@@ -144,19 +155,24 @@ impl Plan {
                 .filter(|until| *until > now);
             let chunks = snapshot.files.iter().flat_map(|file| &file.chunks);
             if expires && !mounted && rollup_until.is_none() {
-                expired_chunks.extend(chunks.map(|(id, _)| *id));
+                expiring_vms.insert(snapshot.vm);
+                for (id, _) in chunks {
+                    live.entry(*id).or_default().expiring = true;
+                }
                 obsolete.push(name);
                 continue;
             }
 
-            // Each GFS winner must be usable before older recovery points can expire.
+            // A replacement also depends on its *new* data, even when it shares
+            // no blocks with the recovery point it is about to displace.
+            let replacement = expires || expiring_vms.contains(&snapshot.vm);
             for (id, len) in chunks {
                 check_extent(repo, id, *len, &mut verified_packs)
                     .map_err(|e| Pause::blocked(&name, e))?;
-                live.insert(*id);
-                if mounted {
-                    pinned.insert(*id);
-                }
+                let refs = live.entry(*id).or_default();
+                refs.live = true;
+                refs.pinned |= mounted;
+                refs.verify |= replacement;
             }
             if expires {
                 if mounted {
@@ -169,13 +185,10 @@ impl Plan {
             survivors.push(name);
         }
 
-        let shared_with_expiring: Vec<_> = expired_chunks
-            .into_iter()
-            .filter(|id| live.contains(id))
-            .collect();
+        live.retain(|_, refs| refs.live);
         let rollup = Rollup {
             obsolete_points: obsolete.len(),
-            shared_chunks_kept: shared_with_expiring.len(),
+            shared_chunks_kept: live.values().filter(|refs| refs.expiring).count(),
             authenticated_pack_indexes: verified_packs.len(),
         };
         Ok(Self {
@@ -184,8 +197,6 @@ impl Plan {
             rollup_held,
             survivors,
             live,
-            pinned,
-            shared_with_expiring,
             rollup,
         })
     }
@@ -206,68 +217,55 @@ impl Plan {
         }
     }
 
-    fn verify_rewrites(&self, repo: &Repo, packs: &GcPacks) -> Result<(), Pause> {
-        for (_, ids) in &packs.rewrite {
-            for id in ids {
-                // GC already authenticated at least one good payload for duplicate chunks.
-                if !repo.copies.contains_key(id) {
-                    repo.read_chunk(id)
-                        .map_err(|e| self.unreadable_chunk(repo, id, &e))?;
-                }
-            }
+    fn verify_payloads(&self, repo: &Repo, packs: &GcPacks) -> Result<usize, Pause> {
+        if self.obsolete.is_empty() && packs.rewrite.is_empty() {
+            return Ok(0);
         }
-        Ok(())
-    }
-
-    fn verify_shared(&mut self, repo: &Repo, packs: &GcPacks) -> Result<(), Pause> {
-        // Duplicate settlement and the rewrite preflight already verified their payloads.
-        self.shared_with_expiring.retain(|id| {
-            !repo.copies.contains_key(id)
-                && packs
-                    .rewrite
-                    .binary_search_by_key(&repo.index[id].pack, |(pack, _)| *pack)
-                    .is_err()
-        });
-        self.shared_with_expiring.sort_unstable_by_key(|id| {
-            let loc = repo.index[id];
-            (loc.pack, loc.offset)
-        });
-        // One reusable scratch buffer, bounded by the largest authenticated extent.
-        let capacity = self
-            .shared_with_expiring
-            .iter()
-            .map(|id| repo.index[id].sealed_len as usize)
-            .max()
-            .unwrap_or(0);
+        let rewriting: HashSet<_> = packs.rewrite.iter().map(|(i, _)| *i).collect();
         let mut sealed = Vec::new();
-        sealed
-            .try_reserve_exact(capacity)
-            .map_err(|e| Pause::Deferred(format!("reserve shared block buffer: {e}")))?;
-        sealed.resize(capacity, 0);
-        for ids in self
-            .shared_with_expiring
-            .chunk_by(|a, b| repo.index[a].pack == repo.index[b].pack)
-        {
-            let pack = &repo.packs[repo.index[&ids[0]].pack];
-            let file = repo
-                .open_pack(&pack.path)
-                .map_err(|e| self.unreadable_chunk(repo, &ids[0], &e))?;
-            for id in ids {
-                let loc = repo.index[id];
-                let len = loc.sealed_len as usize;
-                let mut verify = || -> Res<()> {
-                    let bytes = &mut sealed[..len];
-                    file.read_exact_at(bytes, loc.offset)
-                        .map_err(|e| e.to_string())?;
-                    authenticate_chunk(&repo.keys, id, loc.plain_len, bytes)?;
-                    Ok(())
+        let mut checked = 0;
+        // Pack indexes are already in write order. Read the selected payloads
+        // in that order without sorting a second copy of every live chunk ID.
+        for (i, pack) in repo.packs.iter().enumerate() {
+            let rewrite = rewriting.contains(&i);
+            let mut file = None;
+            for entry in &pack.entries {
+                let id = &entry.id;
+                let Some(refs) = self.live.get(id) else {
+                    continue;
                 };
-                verify().map_err(|e| {
-                    self.unreadable_chunk(repo, id, &format!("pack {}: {e}", pack.name))
-                })?;
+                // Duplicate settlement already authenticated one usable copy.
+                if !(rewrite || refs.expiring || refs.verify && !self.obsolete.is_empty())
+                    || repo.copies.contains_key(id)
+                {
+                    continue;
+                }
+                let reader = match &file {
+                    Some(f) => f,
+                    None => file.insert(
+                        repo.open_pack(&pack.path)
+                            .map_err(|e| self.unreadable_chunk(repo, id, &e))?,
+                    ),
+                };
+                let len = entry.sealed_len as usize;
+                if len > sealed.len() {
+                    sealed.try_reserve(len - sealed.len()).map_err(|e| {
+                        Pause::Deferred(format!("reserve verification buffer: {e}"))
+                    })?;
+                    sealed.resize(len, 0);
+                }
+                let bytes = &mut sealed[..len];
+                reader
+                    .read_exact_at(bytes, entry.offset)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| authenticate_chunk(&repo.keys, id, entry.plain_len, bytes))
+                    .map_err(|e| {
+                        self.unreadable_chunk(repo, id, &format!("pack {}: {e}", pack.name))
+                    })?;
+                checked += 1;
             }
         }
-        Ok(())
+        Ok(checked)
     }
 }
 
@@ -347,7 +345,7 @@ impl Repo {
         policy: Option<retention::Policy>,
         confirm: impl FnOnce(&Repo) -> Res<()>,
     ) -> Res<RetentionReport> {
-        let mut plan = match Plan::build(self, mounted, pending, policy, unix_now()) {
+        let plan = match Plan::build(self, mounted, pending, policy, unix_now()) {
             Ok(plan) => plan,
             Err(pause) => return Ok(pause.report()),
         };
@@ -358,14 +356,11 @@ impl Repo {
             )));
         }
         let mut gc = GcReport::default();
-        let packs = match self.plan_gc(&plan.live, &plan.pinned, &mut gc) {
+        let packs = match self.plan_gc(&plan.live, &mut gc) {
             Ok(packs) => packs,
             Err((id, error)) => return Ok(plan.unreadable_chunk(self, &id, &error).report()),
         };
-        if let Err(pause) = plan
-            .verify_rewrites(self, &packs)
-            .and_then(|()| plan.verify_shared(self, &packs))
-        {
+        if let Err(pause) = plan.verify_payloads(self, &packs) {
             return Ok(pause.report());
         }
 
@@ -424,7 +419,7 @@ mod tests {
         let mut old = backup(&mut repo, "vm", &stamp(first), &files);
         old.meta =
             json!({"source_host":"test","source_datastore":"test","hardware":{"disks":[{}]}});
-        repo.save_snapshot(&old).unwrap();
+        repo.replace_fixture_snapshot(&old).unwrap();
         let _newer = backup(&mut repo, "vm", &stamp(first + 86_400), &files);
         repo.promote_rollup(&old.name(), 30, first + 600).unwrap();
         let plan = |at| Plan::build(&repo, &[], &[], daily(), at).ok().unwrap();
@@ -450,6 +445,38 @@ mod tests {
     }
 
     #[test]
+    fn retention_checks_blocks_inherited_only_by_a_different_vm() {
+        let t = TempDir::new("expiry-cross-vm");
+        let mut repo = small_repo(&t);
+        let files = [("disk", b"shared with the old point".as_slice())];
+        let other = backup(&mut repo, "peer", "20261201-100000", &files);
+        let old = backup(&mut repo, "vm", "20261201-110000", &files);
+        backup(
+            &mut repo,
+            "vm",
+            "20261201-120000",
+            &[("disk", b"replacement")],
+        );
+        let pos = repo.index[&other.files[0].chunks[0].0];
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&repo.packs[pos.pack].path)
+            .unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, pos.offset).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], pos.offset).unwrap();
+        let report = repo.retain_and_collect(&[], &[]).unwrap();
+        assert_eq!(report.gc.blocked.unwrap().snapshot, other.name());
+        assert!(report.deleted.is_empty());
+        assert!(repo.load_snapshot(&old.name()).is_ok());
+        file.write_all_at(&byte, pos.offset).unwrap();
+        let retry = repo.retain_and_collect(&[], &[]).unwrap();
+        assert_eq!(retry.deleted, [old.name()]);
+        assert!(repo.verify().errors.is_empty());
+    }
+
+    #[test]
     fn retention_authenticates_multiple_packs_once_per_shared_chunk() {
         let t = TempDir::new("shared-rewrite");
         let mut repo = small_repo(&t);
@@ -457,7 +484,7 @@ mod tests {
         let files = [("a", data.as_slice())];
         backup(&mut repo, "vm", "20261201-120000", &files);
         let latest = backup(&mut repo, "vm", "20261202-120000", &files);
-        let mut plan = Plan::build(&repo, &[], &[], daily(), unix_now())
+        let plan = Plan::build(&repo, &[], &[], daily(), unix_now())
             .ok()
             .unwrap();
         assert!(repo.packs.len() >= 3);
@@ -468,17 +495,7 @@ mod tests {
             dead: vec![],
             rewrite: vec![(rewrite, ids)],
         };
-        let total = plan.shared_with_expiring.len();
-        assert!(plan.verify_rewrites(&repo, &packs).is_ok());
-        assert!(plan.verify_shared(&repo, &packs).is_ok());
-        assert_eq!(
-            plan.shared_with_expiring.len(),
-            total - repo.packs[rewrite].entries.len()
-        );
-        assert!(
-            plan.shared_with_expiring
-                .iter()
-                .all(|id| repo.index[id].pack != rewrite)
-        );
+        let total = plan.rollup.shared_chunks_kept;
+        assert_eq!(plan.verify_payloads(&repo, &packs).ok(), Some(total));
     }
 }

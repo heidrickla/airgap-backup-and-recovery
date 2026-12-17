@@ -17,7 +17,6 @@ const appRecovery = (() => {
   const exportButton = $("application-export");
   const maxSelection = 25;
   let session;
-  let revision = 0;
 
   function el(tag, content) {
     const element = document.createElement(tag);
@@ -25,15 +24,12 @@ const appRecovery = (() => {
     return element;
   }
 
-  function clear() {
-    ++revision;
-    session = undefined;
+  function hide() {
     box.hidden = true;
     form.hidden = true;
     scroll.hidden = true;
     controls.hidden = true;
     notice.replaceChildren();
-    sourceLabel.replaceChildren();
     rowTable.replaceChildren();
     tableSelect.replaceChildren();
     termInput.value = "";
@@ -60,10 +56,34 @@ const appRecovery = (() => {
     }
   }
 
-  async function actOn(task, live, location = "Operations") {
-    const result = await runAndWait({kind:"application-recovery", task}, {active:live, location});
-    if (result && result.state !== "ok") throw new Error(result.message || "SQLite recovery failed.");
-    return result;
+  function actOn(task, workspace) {
+    workspace.pending = runAndWait({kind:"application-recovery", task}, {
+      location:"Operations", onStart:id => {
+        workspace.receipt = id;
+        if (task.op === "stage") workspace.stage = id;
+      }
+    }).then(result => {
+      workspace.receipt = undefined;
+      if (result.state !== "ok") {
+        throw new Error(result.message || "SQLite recovery failed.");
+      }
+      return result;
+    });
+    return workspace.pending;
+  }
+
+  async function display(task, message, render) {
+    const workspace = session;
+    busy(true);
+    notice.textContent = message;
+    try {
+      const result = await actOn(task, workspace);
+      if (!workspace.detached) render(result);
+    } catch (error) {
+      if (!workspace.detached) notice.textContent = error.message;
+    } finally {
+      if (!workspace.detached) busy(false);
+    }
   }
 
   function draw(page) {
@@ -119,15 +139,9 @@ const appRecovery = (() => {
 
   async function browse(offset, search = session?.search || "") {
     if (!session?.stage || session.busy || !tableSelect.value) return;
-    const live = () => session && session.revision === revisionAtStart;
-    const revisionAtStart = session.revision;
     const stage = session.stage;
     const table = tableSelect.value;
-    busy(true);
-    notice.textContent = "Reading records…";
-    try {
-      const result = await actOn({op:"page",stage,table,search,offset}, live);
-      if (!result || !live()) return;
+    await display({op:"page",stage,table,search,offset}, "Reading records…", result => {
       const data = result.application;
       if (!data || data.stage !== stage || data.table !== table || data.page.offset !== offset) {
         throw new Error("The SQLite page did not match the selected recovery point.");
@@ -138,75 +152,67 @@ const appRecovery = (() => {
       notice.textContent = data.page.rows.length
         ? `Records ${offset + 1}–${offset + data.page.rows.length}`
         : "No matching records.";
-    } catch (error) {
-      if (live()) notice.textContent = error.message;
-    } finally {
-      if (live()) busy(false);
-    }
+    });
   }
 
   async function open(path) {
     const point = currentSource(D,$("gb-snap").value);
     const disk = $("gb-disk").value;
     if (!point || !disk || GB.source !== guestIdentity(point,disk)) return;
-    if (session?.stage || session?.busy) {
-      notice.textContent = "Close this workspace before opening another SQLite file.";
-      heading.focus();
+    if (session?.stage || session?.busy || session?.detached) {
+      toast("Close the current SQLite workspace before opening another.");
+      if (!box.hidden) closeButton.focus();
       return;
     }
-    clear();
-    const current = ++revision;
-    const live = () => revision === current;
-    session = {revision:current,selected:new Set()};
+    hide();
+    const workspace = session = {selected:new Set()};
     box.hidden = false;
-    busy(true);
     sourceLabel.textContent = `${point.label} · ${disk} · ${path}`;
-    notice.textContent = "Checking the SQLite database and its sidecar…";
     heading.focus();
     const guest = point.stage
       ? {origin:"vm-export",stage:point.stage,vm:point.vm,point:point.point,disk,path}
       : {origin:"engine",snapshot:point.snapshot,disk,path};
-    try {
-      const result = await actOn({op:"stage",guest}, live);
-      if (!result || !live()) return;
+    await display({op:"stage",guest}, "Checking the SQLite database and its sidecar…", result => {
       const data = result.application;
       const expected = point.stage ? {kind:"vm",key:point.vm+"|"+point.point}
         : {kind:"engine",key:point.snapshot};
-      if (!data || data.stage !== result.id || !Array.isArray(data.tables)
+      if (!data || data.stage !== result.id || result.id !== workspace.stage || !Array.isArray(data.tables)
         || result.recovery_point?.kind !== expected.kind || result.recovery_point?.key !== expected.key) {
         throw new Error("No verified SQLite workspace was returned.");
       }
-      session.stage = data.stage;
       sourceLabel.textContent += data.has_wal
         ? ` · WAL included (${data.wal_commits} committed frame groups)`
         : " · Main database only";
       notice.textContent = data.tables.length ? result.message : "No supported tables are available.";
       tableSelect.replaceChildren(...data.tables.map(table => new Option(table, table)));
       form.hidden = !data.tables.length;
-    } catch (error) {
-      if (live()) notice.textContent = error.message;
-    } finally {
-      if (live()) busy(false);
-    }
-    if (live() && session.stage && tableSelect.value) await browse(0, "");
+    });
+    if (!workspace.detached && tableSelect.value) await browse(0, "");
   }
 
-  async function close() {
-    if (!session?.stage) return clear();
-    const current = session.revision;
-    const live = () => revision === current;
+  async function close(focus = false) {
+    const workspace = session;
+    if (!workspace) return;
+    if (!focus) hide();
+    if (workspace.closing) return;
+    workspace.detached = true;
+    workspace.closing = true;
     busy(true);
+    notice.textContent = "Closing SQLite workspace…";
     try {
-      await actOn({op:"close",stage:session.stage}, live);
-      if (live()) {
-        clear();
-        $("gb-open").focus();
-      }
+      await workspace.pending?.catch(() => {});
+      // An accepted action can still hold or create the workspace after polling fails.
+      if (workspace.receipt) await waitForAction(workspace.receipt);
+      if (workspace.stage) await actOn({op:"close",stage:workspace.stage}, workspace);
+      session = undefined;
+      if (focus && !box.hidden) $("gb-open").focus();
+      hide();
     } catch (error) {
-      if (live()) {
-        clear();
-        $("gb-status").textContent = error.message;
-      }
+      workspace.closing = false;
+      hide();
+      box.hidden = false;
+      notice.textContent = error.message;
+      closeButton.disabled = false;
     }
   }
 
@@ -229,29 +235,20 @@ const appRecovery = (() => {
     session.selected.clear();
     draw(session.page);
   });
-  closeButton.addEventListener("click", close);
-  exportButton.addEventListener("click", async () => {
-    const current = session.revision;
-    const live = () => revision === current;
-    busy(true);
-    notice.textContent = "Preparing a new SQLite database…";
-    try {
-      const result = await actOn({op:"export",stage:session.stage,table:tableSelect.value,keys:[...session.selected]}, live);
-      if (!result || !live()) return;
+  closeButton.addEventListener("click", () => close(true));
+  exportButton.addEventListener("click", () => {
+    const task = {op:"export",stage:session.stage,table:tableSelect.value,keys:[...session.selected]};
+    display(task, "Preparing a new SQLite database…", result => {
       if (result.download !== result.id + ".file") throw new Error("No verified SQLite download was returned.");
       const link = el("a", "Download SQLite database");
       link.href = "/api/download/" + encodeURIComponent(result.id);
       notice.replaceChildren(result.message + " ", link);
       link.focus();
-    } catch (error) {
-      if (live()) notice.textContent = error.message;
-    } finally {
-      if (live()) busy(false);
-    }
+    });
   });
 
-  return {open,clear};
+  return {open,close};
 })();
 
 const openApplicationRecovery = appRecovery.open;
-const clearApplicationRecovery = appRecovery.clear;
+const closeApplicationRecovery = appRecovery.close;

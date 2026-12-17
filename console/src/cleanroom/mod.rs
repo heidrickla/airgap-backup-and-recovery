@@ -224,10 +224,27 @@ impl Task {
         }
 
         let mut record = existing.ok_or("Cleanroom plan does not exist")?;
-        let mut provider = Provider {
-            recovery: Access::open(log)?,
-        };
-        let persist = &mut |state: &Record| store.write(state);
+        self.execute_checkpoint(
+            &mut record,
+            action,
+            actor,
+            || {
+                Ok(Provider {
+                    recovery: Access::open(log)?,
+                })
+            },
+            &mut |state| store.write(state),
+        )
+    }
+
+    fn execute_checkpoint<B: Backend>(
+        &self,
+        record: &mut Record,
+        action: &str,
+        actor: &str,
+        open: impl FnOnce() -> Res<B>,
+        persist: &mut impl FnMut(&Record) -> Res<()>,
+    ) -> Res<String> {
         match self {
             Self::Validate { .. } => {
                 if !record.editable() {
@@ -236,25 +253,27 @@ impl Task {
                             .into(),
                     );
                 }
-                validate_record(&mut record, &mut provider)?;
+                record.begin_check(Phase::Draft, action, actor, "Started validation", persist)?;
+                validate_record(record, &mut open()?)?;
                 record.note(
                     action,
                     actor,
                     "Validated exact recovery points and destination identities",
                 );
-                persist(&record)?;
+                persist(record)?;
                 Ok("Cleanroom plan validated".into())
             }
             Self::DryRun { .. } => {
                 if !matches!(record.phase, Phase::Validated | Phase::DryRun) {
                     return Err("Validate the cleanroom draft before a dry run".into());
                 }
-                let evidence = dry_run(&record, &mut provider, action)?;
+                record.begin_check(Phase::Validated, action, actor, "Started dry run", persist)?;
+                let evidence = dry_run(record, &mut open()?, action)?;
                 let checked_at = now();
                 record.note(
                     action,
                     actor,
-                    "Dry run verified recovery points and empty slots",
+                    "Dry run verified import readiness and empty slots",
                 );
                 let digest = checksum(
                     &serde_json::to_vec(&(
@@ -269,15 +288,17 @@ impl Task {
                 record.dry_run = Some(DryRun {
                     digest,
                     checked_at,
+                    import_checked: true,
                     evidence,
                 });
                 record.phase = Phase::DryRun;
-                persist(&record)?;
+                persist(record)?;
                 Ok("Dry run verified and ready for separate approval".into())
             }
             Self::Execute { proof, .. } | Self::Resume { proof, .. } => {
+                let mut provider = open()?;
                 let resume = matches!(self, Self::Resume { .. });
-                authorize_run(&record, proof, resume, now())?;
+                authorize_run(record, proof, resume, now())?;
                 record.note(
                     action,
                     actor,
@@ -287,14 +308,14 @@ impl Task {
                         "Approved cleanroom execution"
                     },
                 );
-                run(&mut record, &mut provider, persist)
+                run(record, &mut provider, persist)
             }
             Self::Contain { .. } => {
                 if record.rows.iter().all(|row| row.owner.is_none()) {
                     return Err("This cleanroom has no owned recovery copies".into());
                 }
                 record.note(action, actor, "Approved cleanroom containment");
-                containment(&mut record, &mut provider, persist)
+                containment(record, &mut open()?, persist)
             }
             Self::Author { .. } => unreachable!(),
         }
@@ -367,6 +388,7 @@ enum StepState {
     Waiting,
     Intent,
     Materialized,
+    Rechecking,
     Verified,
     Contained,
 }
@@ -400,6 +422,8 @@ impl Row {
 struct DryRun {
     digest: String,
     checked_at: i64,
+    #[serde(default)]
+    import_checked: bool,
     evidence: Vec<Value>,
 }
 
@@ -441,6 +465,20 @@ impl Record {
 
     fn editable(&self) -> bool {
         matches!(self.phase, Phase::Draft | Phase::Validated | Phase::DryRun)
+    }
+
+    fn begin_check(
+        &mut self,
+        phase: Phase,
+        action: &str,
+        actor: &str,
+        message: &str,
+        save: &mut impl FnMut(&Record) -> Res<()>,
+    ) -> Res<()> {
+        self.phase = phase;
+        self.dry_run = None;
+        self.note(action, actor, message);
+        save(self)
     }
 
     fn note(&mut self, action: &str, actor: &str, message: &str) {
@@ -536,7 +574,6 @@ fn validate_record(record: &mut Record, backend: &mut impl Backend) -> Res<()> {
         }
     }
     record.phase = Phase::Validated;
-    record.dry_run = None;
     Ok(())
 }
 
@@ -545,7 +582,7 @@ fn dry_run(record: &Record, backend: &mut impl Backend, action: &str) -> Res<Vec
         Step::Recover { .. } => {
             let pin = row.pin.as_ref().ok_or("Cleanroom step is missing its pinned point or recovery site")?;
             backend.dry_run(pin, action)?;
-            Ok(json!({"step":row.step.id(),"selection":pin.receipt(),"point_verified":true,"slot_available":true}))
+            Ok(json!({"step":row.step.id(),"selection":pin.receipt(),"point_verified":true,"import_checked":true,"slot_available":true}))
         }
         Step::DirectoryEvidence { directory, .. } => Ok(json!({"step":row.step.id(),"directory":backend.directory(directory, false)?})),
     }).collect()
@@ -563,6 +600,8 @@ fn authorize_run(record: &Record, proof: &str, resume: bool, timestamp: i64) -> 
         if !matches!(record.phase, Phase::Running | Phase::Blocked) {
             return Err("Only an interrupted execution can resume".into());
         }
+    } else if !check.import_checked {
+        return Err("Run a new dry run to check recovery point import compatibility".into());
     } else if record.phase != Phase::DryRun
         || timestamp < check.checked_at
         || timestamp - check.checked_at >= DRY_RUN_SECONDS
@@ -577,6 +616,13 @@ fn run(
     backend: &mut impl Backend,
     save: &mut impl FnMut(&Record) -> Res<()>,
 ) -> Res<String> {
+    for row in &mut record.rows {
+        if row.state == StepState::Verified {
+            row.state = StepState::Rechecking;
+        }
+        row.evidence = None;
+        row.error = None;
+    }
     record.phase = Phase::Running;
     save(record)?;
     let mut verified = BTreeSet::new();
@@ -600,7 +646,6 @@ fn run(
                 let row = &mut record.rows[index];
                 row.evidence = Some(json!({"observed_at":now(),"proof":proof}));
                 row.state = StepState::Verified;
-                row.error = None;
                 verified.insert(spec.id().to_owned());
                 save(record)?;
             }
@@ -647,7 +692,7 @@ fn recover_step(
     }
     let row = &record.rows[index];
     let copy = row.copy.as_ref().ok_or("Missing owned recovery copy")?;
-    if row.state != StepState::Verified && boot {
+    if row.state == StepState::Materialized && boot {
         backend.boot(&pin, copy)?;
     }
     let running = backend.observe(&pin, copy, boot)?;
@@ -679,16 +724,24 @@ fn containment(
                 Some(copy) => Some(copy.clone()),
                 None => backend.find_owned(pin, owner, *boot)?,
             };
-            if let Some(ref copy) = copy {
-                backend.stop(pin, copy)?;
+            if let Some(ref copy) = copy
+                && let Err(error) = backend.stop(pin, copy)
+            {
+                return match backend.find_owned(pin, owner, *boot) {
+                    Ok(None) => Ok(None),
+                    _ => Err(error),
+                };
             }
             Ok::<_, String>(copy)
         })();
         match result {
             Ok(copy) => {
-                row.copy = copy;
+                let copy_present = copy.is_some();
+                if copy_present {
+                    row.copy = copy;
+                }
                 row.evidence = Some(
-                    json!({"observed_at":now(),"proof":{"contained":true,"copy_present":row.copy.is_some()}}),
+                    json!({"observed_at":now(),"proof":{"contained":true,"copy_present":copy_present}}),
                 );
                 row.state = StepState::Contained;
                 row.error = None;

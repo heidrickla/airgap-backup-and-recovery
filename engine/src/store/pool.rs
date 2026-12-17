@@ -134,7 +134,7 @@ pub(super) fn ensure_directory(root: &File, relative: &Path) -> Res<File> {
     child_directory(root, relative)
 }
 
-pub(super) fn rename_new(from_dir: &File, from: &Path, to_dir: &File, to: &Path) -> Res<()> {
+pub(crate) fn rename_new(from_dir: &File, from: &Path, to_dir: &File, to: &Path) -> Res<()> {
     let src = CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let dst = CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     // SAFETY: the directories and both NUL-terminated names live through the syscall.

@@ -41,20 +41,16 @@ pub(super) fn status(id: &str) -> (bool, Value) {
                     || last["ok"] == false
                     || result.is_empty()))
     {
-        if let Some(mut batch) = decode_batch(last.clone()).ok().flatten()
-            && refresh_batch(&mut batch)
-            && let Ok(settled) = batch.document(last["time"].as_i64().unwrap_or_else(now))
-        {
-            last = settled;
+        let mut member_running = false;
+        if let Some(mut batch) = decode_batch(last.clone()).ok().flatten() {
+            if refresh_batch(&mut batch)
+                && let Ok(settled) = batch.document(last["time"].as_i64().unwrap_or_else(now))
+            {
+                last = settled;
+            }
+            member_running = batch.running();
         }
-        let coverage_running = last["coverage"] == true
-            && last["results"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| matches!(row["state"].as_str(), Some("waiting" | "running")))
-            })
-            && serde_json::from_value::<Worker>(last["worker"].clone())
-                .is_ok_and(|worker| !worker.has_stopped());
-        return (running || coverage_running || retry_running(&last), last);
+        return (running || member_running || retry_running(&last), last);
     }
     (
         running,
@@ -188,6 +184,14 @@ pub(super) fn load(id: &str) -> Res<Option<Batch>> {
         Err(e) => Err(e.to_string()),
     }
 }
+
+fn load_in_window(id: &str, job: &Job) -> Res<Option<Batch>> {
+    let mut batch = load(id)?;
+    if let Some(batch) = &mut batch {
+        batch.until = batch.effective_until(job.window_minutes);
+    }
+    Ok(batch)
+}
 fn save(id: &str, b: &Batch) -> Res<()> {
     let doc = b.document(now())?;
     sys::write_atomic(
@@ -235,7 +239,7 @@ pub(super) fn dispatch() -> Res<()> {
     let mut monitor = None;
     for (id, job) in &jobs {
         let mut check = || -> Res<()> {
-            let batch = load(id)?;
+            let batch = load_in_window(id, job)?;
             if batch
                 .as_ref()
                 .is_some_and(|b| b.due(t) && (b.queued() || !b.scheduled || enabled(id)))
@@ -340,16 +344,13 @@ fn coverage_scope(
     })
     .into_iter()
     .filter(|member| {
-        let outstanding = previous
-            .into_iter()
-            .flat_map(|b| b.results.iter().chain(&b.outstanding))
-            .any(|row| {
-                snapshot.same_identity(&row.member, member)
-                    && matches!(
-                        row.state,
-                        State::Unconfirmed | State::Queued | State::Running
-                    )
-            });
+        let outstanding = previous.into_iter().flat_map(Batch::entries).any(|row| {
+            snapshot.same_identity(&row.member, member)
+                && matches!(
+                    row.state,
+                    State::Unconfirmed | State::Queued | State::Running
+                )
+        });
         !outstanding
             && !other_jobs.iter().any(|(key, job, scope)| {
                 input.forests.permits(member, key, t)
@@ -379,11 +380,15 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
         Err(e) => return vec![problem("jobs", e)],
     };
     for (id, j) in jobs {
-        match load(&id) {
+        match load_in_window(&id, &j) {
             Ok(Some(b)) => {
-                let scope = cached_members(&j)
-                    .unwrap_or_else(|_| b.results.iter().map(|r| r.member.clone()).collect());
-                alerts.extend(b.alerts(&id, &j, &scope));
+                alerts.extend(
+                    membership::with_cached_scope(&j, |scope| b.alerts(&id, &j, scope))
+                        .unwrap_or_else(|_| {
+                            let members: Vec<_> = b.entries().map(|r| r.member.clone()).collect();
+                            b.alerts(&id, &j, membership::Scope::exact(&members))
+                        }),
+                );
             }
             Ok(None) => {}
             Err(e) => alerts.push(problem(&id, e)),
@@ -447,8 +452,10 @@ fn vm_group(
         .collect();
     let names = names.iter().map(String::as_str).collect::<Vec<_>>();
     let request = crate::serve::api::new_id(now());
-    let mut matching = None;
-    let outcome = (|| {
+    let outcome = (|| -> Res<_> {
+        // Use the same shared lock as the engine so both read the same primary selection.
+        let directory = fs::File::open(crate::cloud::DIR).map_err(|e| e.to_string())?;
+        directory.lock_shared().map_err(|e| e.to_string())?;
         let registry = crate::cloud::Registry::load()?;
         let mut command = job.options.command_for(&names)?;
         command.env("AIRGAP_JOB_REQUEST", &request);
@@ -481,30 +488,22 @@ fn vm_group(
             );
         }
         let result = stream_redacted(&mut command, log, &sys::cred_values()?);
-        matching = receipts::engine(&request, &names, registry.primary.as_deref());
-        result
+        if let Err(error) = &result {
+            log.line(error);
+        }
+        let receipt = receipts::EngineReceipt::read(&request, &names, registry.primary.as_deref());
+        Ok((receipt, result))
     })();
-    for (&i, name) in indices.iter().zip(names) {
+    for &i in indices {
         let row = &mut b.results[i];
-        if let Some(run) = matching.as_ref() {
-            if let Some(snapshot) = receipts::snapshot(run, name) {
-                if crate::validate::snapshot_ok(snapshot) {
-                    row.point = Some(Point::Engine {
-                        id: snapshot.into(),
-                    });
-                }
-                row.update(State::Done, format!("Committed {snapshot}"));
-            } else {
-                row.update(
-                    State::Failed,
-                    "No recovery point was committed. See the engine log.",
-                );
-            }
-        } else {
-            row.complete(outcome.clone().map(|()| "VM backup completed".into()));
+        match &outcome {
+            Ok((receipt, _)) => receipt.record(row),
+            Err(error) => row.update(State::Failed, format!("VM backup was not started. {error}")),
         }
     }
-    if outcome.is_err() && indices.iter().all(|&i| b.results[i].state == State::Done) {
+    if matches!(outcome, Ok((_, Err(_))))
+        && indices.iter().all(|&i| b.results[i].state == State::Done)
+    {
         b.issue =
             Some("The VMs committed but engine maintenance failed. Check the engine log.".into());
     }
@@ -525,8 +524,7 @@ enum Run<'a> {
 
 struct Dispatch<'a> {
     mode: Run<'a>,
-    scope: &'a [Member],
-    snapshot: Option<&'a access::Snapshot>,
+    scope: membership::Scope<'a>,
     initialize: bool,
     forests: Option<&'a forest::Scope>,
 }
@@ -564,10 +562,10 @@ fn process(
     let Dispatch {
         mode,
         scope,
-        snapshot,
         initialize,
         forests,
     } = dispatch;
+    let snapshot = scope.snapshot;
     let t = now();
     let retry = matches!(mode, Run::Catchup);
     if retry {
@@ -589,17 +587,26 @@ fn process(
             return Ok(());
         }
     }
+    let retry_members = retry && !initialize;
     let selected = match mode {
         Run::Manual { members, .. } => members.to_vec(),
-        _ => b.eligible(scope, retry && !initialize, t),
+        _ => b.eligible(scope, retry_members, t),
     };
     if selected.is_empty() {
         return Ok(());
     }
     let rows = selected
         .iter()
-        .map(|&i| b.results[i].member.clone())
-        .collect::<Vec<_>>();
+        .map(|&i| {
+            let frozen = &b.results[i].member;
+            let member = if retry_members || matches!(mode, Run::Manual { .. }) {
+                scope.current(frozen).ok_or("Backup membership changed")?
+            } else {
+                frozen
+            };
+            Ok(member.clone())
+        })
+        .collect::<Res<Vec<_>>>()?;
     let routes = match snapshot {
         Some(s) => s.routes(&rows, &access::Resolution::Run),
         None => access::resolve(&rows, access::Resolution::Run)
@@ -609,7 +616,8 @@ fn process(
     let mut engines = vec![];
     let mut others = vec![];
     let mut misses = vec![];
-    for (&i, route) in selected.iter().zip(routes) {
+    for ((&i, member), route) in selected.iter().zip(rows).zip(routes) {
+        b.results[i].member = member;
         let member = &b.results[i].member;
         let route = route.and_then(|route| {
             if forests.is_some_and(|forest| forest.requires_probe(member)) {
@@ -660,6 +668,9 @@ fn process(
             Route::Workstation(alias, host) => receipts::prepare_workstation(alias, host).map(Some),
             _ => Ok(None),
         };
+        if retry && !b.in_window(now()) {
+            return Ok(());
+        }
         let row = &mut b.results[i];
         match prepared {
             Ok(receipt) => {
@@ -768,7 +779,7 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
     membership::validate_rules(&job.members, &job.rules)?;
     check_window(job.window_minutes)?;
     let started = now();
-    let before = load(id)?;
+    let before = load_in_window(id, &job)?;
     if matches!(mode, Run::Catchup) && before.as_ref().is_none_or(|batch| !batch.due(started)) {
         if !coverage_due(id, &job, before.as_ref(), started) {
             return Ok(String::new());
@@ -815,31 +826,41 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
         }
         scope = &coverage_members;
     }
+    let scope = membership::Scope {
+        members: scope,
+        snapshot: snapshot.as_ref().and_then(|s| s.as_ref().ok()),
+    };
     let mut initialize = false;
     let mut batch = {
         let _guard = lock()?;
         if read()?.get(id) != Some(&job) {
             return Err("The job changed during membership discovery. Run it again.".into());
         }
-        let previous = load(id)?;
+        let previous = if matches!(mode, Run::Manual { .. }) {
+            load(id)?
+        } else {
+            load_in_window(id, &job)?
+        };
         match mode {
             Run::Catchup => {
-                let Some(mut batch) = previous else {
+                let Some(batch) = previous else {
                     return Ok(String::new());
                 };
-                batch.until = batch
-                    .until
-                    .min(batch.started + i64::from(job.window_minutes) * 60);
                 if let Some(key) = &batch.pending_membership
                     && *key == membership::generation(&job)
                     && batch.in_window(now())
                     && (!batch.scheduled || enabled(id))
                     && let Some(Ok(plan)) = &effective
                 {
+                    let members = plan.run_members(Some(&batch));
                     let mut resumed = Batch::with_members(
                         &job,
-                        scope,
+                        membership::Scope {
+                            members: &members,
+                            ..scope
+                        },
                         batch.scheduled,
+                        false,
                         batch.started,
                         Some(&batch),
                     );
@@ -855,17 +876,30 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
                 }
             }
             Run::Start | Run::Coverage => {
-                if matches!(mode, Run::Coverage)
-                    && !coverage_due(id, &job, previous.as_ref(), now())
-                {
+                let coverage = matches!(mode, Run::Coverage);
+                if coverage && !coverage_due(id, &job, previous.as_ref(), now()) {
                     return Ok(String::new());
                 }
                 let scheduled = enabled(id);
                 let mut batch = match &effective {
                     None => Batch::start(&job, scheduled, started, previous.as_ref()),
                     Some(plan) => {
-                        let mut batch =
-                            Batch::with_members(&job, scope, scheduled, started, previous.as_ref());
+                        let members = plan
+                            .as_ref()
+                            .ok()
+                            .filter(|_| !coverage)
+                            .map(|plan| plan.run_members(previous.as_ref()));
+                        let mut batch = Batch::with_members(
+                            &job,
+                            membership::Scope {
+                                members: members.as_deref().unwrap_or(scope.members),
+                                ..scope
+                            },
+                            scheduled,
+                            coverage,
+                            started,
+                            previous.as_ref(),
+                        );
                         match plan {
                             Ok(plan) => batch.issue = plan.issue(),
                             Err(e) => {
@@ -878,7 +912,6 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
                     }
                 };
                 batch.worker = Some(worker.clone());
-                batch.coverage = matches!(mode, Run::Coverage);
                 use ring::rand::{SecureRandom, SystemRandom};
                 let mut random = [0u8; 16];
                 SystemRandom::new()
@@ -925,7 +958,6 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
             mode,
             scope,
             initialize,
-            snapshot: snapshot.as_ref().and_then(|s| s.as_ref().ok()),
             forests: coverage_context.as_ref().map(|input| &input.forests),
         },
         &worker,

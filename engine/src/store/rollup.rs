@@ -22,6 +22,8 @@ pub(crate) const MAX_RECORD: u64 = 4096;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hold {
     schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captured_at: Option<u64>,
     manifest_digest: String,
     pub(super) until: u64,
     days: u64,
@@ -143,9 +145,14 @@ impl Repo {
             }
             let body = self.keys.open(&body, self.rollup_aad(name).as_bytes())?;
             let hold: Hold = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-            if hold.schema != 1
-                || !ALLOWED_DAYS.contains(&hold.days)
-                || capture_time(name)?.checked_add(hold.days * DAY) != Some(hold.until)
+            let start = capture_time(name)?;
+            let capture = match (hold.schema, hold.captured_at) {
+                (1, None) => start,
+                (2, Some(t)) if t >= start && t <= hold.verified_at => t,
+                _ => return Err("invalid rollup capture time".into()),
+            };
+            if !ALLOWED_DAYS.contains(&hold.days)
+                || capture.checked_add(hold.days * DAY) != Some(hold.until)
                 || hold.verified_at >= hold.until
             {
                 return Err("invalid retained deadline or proof".into());
@@ -230,22 +237,30 @@ impl Repo {
 
     /// Call with the engine and exclusive GC locks held.
     pub(crate) fn promote_rollup(&self, name: &str, days: u64, now: u64) -> Res<Value> {
-        let captured = capture_time(name)?;
+        let start = capture_time(name)?;
         if !ALLOWED_DAYS.contains(&days) {
             return Err("rollup days must be 30, 90, or 365".into());
         }
-        if captured > now {
-            return Err("snapshot capture is in the future".into());
-        }
-        let until = captured
-            .checked_add(days * DAY)
-            .ok_or("invalid retained deadline")?;
         let dir = self.snapshot_dir()?;
         let sealed = Self::read_snapshot(&dir, name)?;
         let point = self.open_snapshot(name, &sealed)?;
         if point.name() != name || !is_vmware(&point) {
             return Err("rollup requires a stored VMware recovery point".into());
         }
+        // A later VM can be frozen long after the batch acquired its run ID.
+        let captured = match point.meta.get("captured_at") {
+            None | Some(Value::Null) => start,
+            Some(value) => value
+                .as_u64()
+                .filter(|&t| t >= start)
+                .ok_or("invalid VM capture time")?,
+        };
+        if captured > now {
+            return Err("snapshot capture is in the future".into());
+        }
+        let until = captured
+            .checked_add(days * DAY)
+            .ok_or("invalid retained deadline")?;
         let previous = self.read_hold(&dir, name, Some(&sealed))?;
         if until.max(previous.as_ref().map_or(0, |hold| hold.until)) <= now {
             return Err("the requested retention from capture has already elapsed".into());
@@ -261,7 +276,8 @@ impl Repo {
             Some(hold) if hold.until >= until => hold,
             _ => {
                 let hold = Hold {
-                    schema: 1,
+                    schema: if captured == start { 1 } else { 2 },
+                    captured_at: (captured != start).then_some(captured),
                     manifest_digest: blake3::hash(&sealed).to_hex().to_string(),
                     until,
                     days,
@@ -353,7 +369,7 @@ mod tests {
             "hardware":{"disks":[{"part":"disk0","capacity":data.len()}]}, "logical_bytes":data.len(),
             "vadp":{"disks":{"disk0":{"base_change_id":"prior","read_bytes":0}}}, "read_bytes":0,
         });
-        repo.save_snapshot(&point).unwrap();
+        repo.replace_fixture_snapshot(&point).unwrap();
         point
     }
 
@@ -461,6 +477,33 @@ mod tests {
         );
         assert_eq!(expired["status"], "expired");
         assert!(expired["until"].is_null());
+    }
+
+    #[test]
+    fn rollup_uses_the_vm_capture_even_when_the_job_started_earlier() {
+        let dir = TempDir::new("delayed-vm");
+        let mut repo = small_repo(&dir);
+        let start = unix_now() - 3600;
+        let captured = start + 3000;
+        let mut point = vm_point(&mut repo, start, b"second guest");
+        point.meta["captured_at"] = json!(captured);
+        repo.replace_fixture_snapshot(&point).unwrap();
+        let name = point.name();
+        assert!(repo.promote_rollup(&name, 30, captured - 1).is_err());
+        assert_eq!(
+            repo.promote_rollup(&name, 30, captured).unwrap()["until"],
+            captured + 30 * DAY
+        );
+        let reopened = crate::store::tests::reopen(&dir);
+        assert_eq!(
+            reopened.rollup_until(&name).unwrap(),
+            Some(captured + 30 * DAY)
+        );
+        assert_eq!(reopened.load_snapshot(&name).unwrap(), point);
+        assert_eq!(
+            reopened.promote_rollup(&name, 90, captured + 1).unwrap()["until"],
+            captured + 90 * DAY
+        );
     }
 
     #[test]
@@ -590,7 +633,7 @@ mod tests {
             match case {
                 "changed manifest" => {
                     point.time = rfc3339(now);
-                    repo.save_snapshot(&point).unwrap();
+                    repo.replace_fixture_snapshot(&point).unwrap();
                 }
                 "corrupt hold" => fs::write(path, b"corrupted record").unwrap(),
                 _ => {

@@ -234,9 +234,7 @@ impl Task {
                     db,
                 };
                 root.save(&staged.0.join("workspace.json"), &meta)?;
-                media::rename_new(&staged.0, &root.dir.join(id))
-                    .map_err(|_| "The SQLite workspace already exists or cannot be published.")?;
-                root.save_report(id, &json!({"stage":id,"tables":tables,"expires_at":at+TTL,"wal_commits":commits,"has_wal":has_wal}))?;
+                root.publish(&staged, id, &json!({"stage":id,"tables":tables,"expires_at":at+TTL,"wal_commits":commits,"has_wal":has_wal}))?;
                 result.recovery_point = Some(point);
                 Ok(format!(
                     "SQLite workspace verified. {} ordinary tables are available.",
@@ -296,9 +294,7 @@ impl Task {
             }
             Self::Close { stage } => {
                 let _guard = root.lock(true, false)?;
-                let _ = root.open(stage, now())?;
-                fs::remove_dir_all(root.dir.join(stage))
-                    .map_err(|_| "Cannot close the SQLite workspace.")?;
+                root.close(stage)?;
                 Ok("SQLite workspace closed.".into())
             }
         }
@@ -447,6 +443,23 @@ impl Storage {
         self.save(&self.dir.join(format!("{id}.json")), report)
     }
 
+    fn publish(&self, staged: &Pending, id: &str, report: &Value) -> Res<()> {
+        self.save(&staged.0.join("stage.json"), report)?;
+        media::rename_new(&staged.0, &self.dir.join(id))
+            .map_err(|_| "The SQLite workspace already exists or cannot be published.".into())
+    }
+
+    fn report(&self, id: &str, at: i64) -> Option<Value> {
+        let bytes = self
+            .read(&self.dir.join(id).join("stage.json"), REPORT_MAX)
+            // Page and legacy stage reports use the request ID in the storage root.
+            .or_else(|_| self.read(&self.dir.join(format!("{id}.json")), REPORT_MAX))
+            .ok()?;
+        let report: Value = serde_json::from_slice(&bytes).ok()?;
+        self.open(report["stage"].as_str()?, at).ok()?;
+        Some(report)
+    }
+
     fn read(&self, path: &Path, max: u64) -> Res<Vec<u8>> {
         let file = OpenOptions::new()
             .read(true)
@@ -469,15 +482,33 @@ impl Storage {
         Ok(bytes)
     }
 
-    fn open(&self, id: &str, at: i64) -> Res<Workspace> {
+    fn workspace_dir(&self, id: &str) -> Res<Option<PathBuf>> {
         if !validate::id_ok(id) {
             return Err("Invalid SQLite workspace ID.".into());
         }
         let dir = self.dir.join(id);
-        let md = fs::symlink_metadata(&dir).map_err(|_| "The SQLite workspace has expired.")?;
+        let md = match fs::symlink_metadata(&dir) {
+            Ok(md) => md,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Cannot inspect the SQLite workspace directory.".into()),
+        };
         if !md.is_dir() || md.uid() != self.owner || md.mode() & 0o027 != 0 {
             return Err("Invalid SQLite workspace directory.".into());
         }
+        Ok(Some(dir))
+    }
+
+    fn close(&self, id: &str) -> Res<()> {
+        if let Some(dir) = self.workspace_dir(id)? {
+            fs::remove_dir_all(dir).map_err(|_| "Cannot close the SQLite workspace.")?;
+        }
+        Ok(())
+    }
+
+    fn open(&self, id: &str, at: i64) -> Res<Workspace> {
+        let dir = self
+            .workspace_dir(id)?
+            .ok_or("The SQLite workspace has expired.")?;
         let meta: Workspace =
             serde_json::from_slice(&self.read(&dir.join("workspace.json"), 128 * 1024)?)
                 .map_err(|_| "The SQLite workspace record is malformed.")?;
@@ -622,13 +653,7 @@ pub fn report(id: &str, finished: i64, at: i64) -> Option<Value> {
     if !validate::id_ok(id) || !fresh(finished, at) {
         return None;
     }
-    let root = Storage::system();
-    let bytes = root
-        .read(&root.dir.join(format!("{id}.json")), REPORT_MAX)
-        .ok()?;
-    let report: Value = serde_json::from_slice(&bytes).ok()?;
-    root.open(report["stage"].as_str()?, at).ok()?;
-    Some(report)
+    Storage::system().report(id, at)
 }
 
 fn fresh(created: i64, at: i64) -> bool {

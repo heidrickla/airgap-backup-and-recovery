@@ -1,7 +1,7 @@
 //! Restricted Proxmox actions for stopped copies, private drills and fenced promotion.
 use super::*;
 use serde::Serialize;
-use std::os::unix::process::ExitStatusExt;
+use std::{os::unix::process::ExitStatusExt, path::PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -10,6 +10,7 @@ pub(in crate::sources) enum Command {
     Inspect { owner: Option<String> },
     InspectDrill { owner: String },
     Find { owner: String },
+    CheckImport { owner: String, bytes: u64 },
     Import { owner: String, bytes: u64 },
     Fence { owner: Option<String> },
     Drill { owner: String },
@@ -314,6 +315,21 @@ struct Import<'a> {
     bytes: u64,
 }
 
+fn accept_archive(
+    stage: &Stage,
+    guest: &Guest<'_>,
+    bytes: u64,
+    input: &mut dyn Read,
+) -> Res<PathBuf> {
+    // A standard archive filename lets qmrestore select the VMA reader.
+    let path = stage.path().join(format!(
+        "vzdump-qemu-{}-2000_01_01-00_00_00.vma.zst",
+        guest.id
+    ));
+    wire::accept_bundle(stage, &path, bytes, input)?;
+    Ok(path)
+}
+
 fn import(
     spool: &Path,
     guest: &Guest<'_>,
@@ -328,12 +344,7 @@ fn import(
     } = requested;
     let owner_tag = tag(owner)?;
     let stage = Stage::new(spool)?;
-    // A standard archive filename lets qmrestore select the VMA reader.
-    let path = stage.path().join(format!(
-        "vzdump-qemu-{}-2000_01_01-00_00_00.vma.zst",
-        guest.id
-    ));
-    wire::accept_bundle(&stage, &path, bytes, input)?;
+    let path = accept_archive(&stage, guest, bytes, input)?;
     if let Some(state) = find(guest, source_uid, owner)? {
         return Ok(state);
     }
@@ -481,7 +492,7 @@ pub(super) fn receive(
     subject: &Subject,
     request: Request,
     input: &mut dyn Read,
-) -> Res<Option<State>> {
+) -> Res<Reply> {
     let Request {
         bridge: expected_bridge,
         storage,
@@ -498,8 +509,17 @@ pub(super) fn receive(
         return Err("Replica actions require a Proxmox QEMU VM".into());
     }
     let _lock = site_lock(spool)?;
-    if let Command::Import { owner, bytes } = command {
-        return import(
+    match command {
+        Command::CheckImport { owner, bytes } => {
+            let stage = Stage::new(spool)?;
+            let archive = accept_archive(&stage, &guest, bytes, input)?;
+            if find(&guest, &subject.identity, &owner)?.is_some() {
+                return Err("The dry run requires an unused recovery slot".into());
+            }
+            archive_config(&archive)?;
+            Ok(Reply::ReplicaImportChecked)
+        }
+        Command::Import { owner, bytes } => import(
             spool,
             &guest,
             &subject.identity,
@@ -510,16 +530,21 @@ pub(super) fn receive(
             },
             input,
         )
-        .map(Some);
-    }
-    wire::no_extra(input)?;
-    match command {
-        Command::Site => {
-            bridge_available(node, bridge)?;
-            Ok(None)
+        .map(|guest| Reply::Replica { guest: Some(guest) }),
+        command => {
+            wire::no_extra(input)?;
+            let guest = match command {
+                Command::Site => {
+                    bridge_available(node, bridge)?;
+                    None
+                }
+                Command::Find { owner } => find(&guest, &subject.identity, &owner)?,
+                control_command => {
+                    Some(control(&guest, &subject.identity, bridge, control_command)?)
+                }
+            };
+            Ok(Reply::Replica { guest })
         }
-        Command::Find { owner } => find(&guest, &subject.identity, &owner),
-        control_command => control(&guest, &subject.identity, bridge, control_command).map(Some),
     }
 }
 
@@ -548,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_config_uses_only_a_complete_successful_vma_header() -> Res<()> {
+    fn cleanroom_and_replication_check_only_a_complete_successful_vma_header() -> Res<()> {
         fn pipe(script: &str, reader: &str) -> Res<()> {
             let mut decoder = wire::provider_command("/bin/sh", "3s");
             decoder.args(["-c", script]);
@@ -572,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_archive_must_be_safe_to_import_before_any_power_control() -> Res<()> {
+    fn cleanroom_and_replication_refuse_incompatible_historical_archives() -> Res<()> {
         let nc = "net0: virtio=BC:24:11:01:02:03,bridge=vmbr1,firewall=1\n";
         check_archive_config(nc)?;
         check_archive_config(&format!("onboot: 0\n{nc}"))?;

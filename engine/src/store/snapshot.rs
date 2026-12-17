@@ -108,10 +108,13 @@ impl Snapshot {
         let mut rest = &b[4 + hl..];
         let mut files = Vec::new();
         for hf in h.files {
+            if hf.chunks > (rest.len() / 36) as u64 {
+                return Err("manifest chunk list truncated".into());
+            }
             let mut chunks = Vec::with_capacity(hf.chunks as usize);
             let mut total = 0u64;
             for _ in 0..hf.chunks {
-                let rec = rest.get(..36).ok_or("manifest chunk list truncated")?;
+                let rec = &rest[..36];
                 let id: Id = rec[..32].try_into().expect("32 bytes");
                 let len = u32::from_le_bytes(rec[32..36].try_into().expect("4 bytes"));
                 total += u64::from(len);
@@ -143,6 +146,21 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_chunk_list_is_rejected_before_allocating() {
+        let header = serde_json::to_vec(&serde_json::json!({
+            "schema":1, "vm":"wiki","run":"20261217-000000","time":"","meta":{},
+            "files":[{"name":"disk","size":1,"chunks":u64::MAX}]
+        }))
+        .unwrap();
+        let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(header);
+        assert_eq!(
+            Snapshot::decode(&bytes).unwrap_err(),
+            "manifest chunk list truncated"
+        );
+    }
 
     #[test]
     fn manifest_round_trip() {

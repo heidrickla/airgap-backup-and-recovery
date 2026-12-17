@@ -1080,16 +1080,20 @@ function renderVcenter(d) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function runAndWait(action, {active, onStart, location="Archive activity"} = {}) {
+async function runAndWait(action, options = {}) {
   const r = await api("/api/actions", { method: "POST", headers: { "content-type": "application/json", "x-airgap-request": "1" }, body: JSON.stringify({ action }) });
-  onStart?.(r.id);
+  options.onStart?.(r.id);
+  return waitForAction(r.id, options);
+}
+
+async function waitForAction(id, {active, onStart, location="Archive activity"} = {}) {
   for (let i = 0; i < 300; i++) {
     await sleep(i < 5 ? 800 : 1500);
     if (active && !active()) return null;
-    const res = await api(`/api/actions/${encodeURIComponent(r.id)}`);
+    const res = await api(`/api/actions/${encodeURIComponent(id)}`);
     if (["ok", "failed", "pending-approval"].includes(res.state)) return res;
   }
-  throw new Error(onStart ? `Still running. Follow request ${r.id} in ${location}.` : "Still running. See the action log.");
+  throw new Error(onStart ? `Still running. Follow request ${id} in ${location}.` : "Still running. See the action log.");
 }
 
 function engineClick(t) {

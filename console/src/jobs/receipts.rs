@@ -168,49 +168,120 @@ pub(super) fn correct_legacy_observation(row: &mut Entry) -> bool {
     }
 }
 
-fn read_json(path: &str) -> Option<Value> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
-}
+// A request is checked immediately after the engine exits. Keep receipt lookup bounded
+// even when the inventory or the append-only run history has grown for years.
+const RECEIPT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The engine exits nonzero when even one VM failed. Its published run record
-/// identifies which individual members committed before that happened.
-pub(super) fn engine(id: &str, names: &[&str], primary: Option<&str>) -> Option<Value> {
-    let state = read_json(&format!("{ENGINE_STATE}/backups.json"))?;
-    let primary_receipt =
-        primary.and_then(|_| read_json(&format!("{STATE_DIR}/primary-receipt.json")));
-    verified(
-        &state["last_run"],
-        id,
-        names,
-        primary,
-        primary_receipt.as_ref(),
-    )
-    .then(|| state["last_run"].clone())
-}
-
-fn verified(
-    run: &Value,
-    id: &str,
-    names: &[&str],
-    primary: Option<&str>,
-    receipt: Option<&Value>,
-) -> bool {
-    run["job_request"] == id
-        && run["requested"] == json!(names)
-        && run["vms"].is_array()
-        && primary.is_none_or(|profile| {
-            receipt.is_some_and(|doc| {
-                doc["committed"] == true && doc["profile"] == profile && doc["job_request"] == id
-            })
-        })
-}
-
-pub(super) fn snapshot<'a>(run: &'a Value, name: &str) -> Option<&'a str> {
-    let row = run["vms"].as_array()?.iter().find(|v| v["vm"] == name)?;
-    if row["ok"] != true {
+fn read_json(path: &Path) -> Option<Value> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > RECEIPT_BYTES {
         return None;
     }
-    row["snapshot"].as_str().filter(|s| !s.is_empty())
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn local_run(dir: &Path, id: &str, names: &[&str]) -> Option<Value> {
+    use std::io::{Seek, SeekFrom};
+    let requested = json!(names);
+    let matches = |run: &Value| {
+        run["job_request"] == id && run["requested"] == requested && run["vms"].is_array()
+    };
+    if let Some(state) = read_json(&dir.join("backups.json"))
+        && let Some(run) = state.get("last_run").filter(|run| matches(run))
+    {
+        return Some(run.clone());
+    }
+
+    // A second job can replace last_run before the first worker reads it.
+    let mut file = fs::File::open(dir.join("runs.jsonl")).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(RECEIPT_BYTES + 1);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut tail = Vec::new();
+    file.take(len - offset).read_to_end(&mut tail).ok()?;
+    let start = if offset == 0 {
+        0
+    } else {
+        tail.iter().position(|b| *b == b'\n')? + 1
+    };
+    tail[start..]
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .find(matches)
+}
+
+pub(super) struct EngineReceipt {
+    run: Value,
+    primary_confirmed: bool,
+}
+
+impl EngineReceipt {
+    pub(super) fn read(id: &str, names: &[&str], primary: Option<&str>) -> Self {
+        Self::read_from(
+            Path::new(ENGINE_STATE),
+            Path::new(STATE_DIR),
+            id,
+            names,
+            primary,
+        )
+    }
+
+    fn read_from(
+        engine: &Path,
+        console: &Path,
+        id: &str,
+        names: &[&str],
+        primary: Option<&str>,
+    ) -> Self {
+        let primary_confirmed = primary.is_none_or(|profile| {
+            read_json(&console.join("primary-receipt.json")).is_some_and(|doc| {
+                doc["committed"] == true && doc["profile"] == profile && doc["job_request"] == id
+            })
+        });
+        Self {
+            run: local_run(engine, id, names).unwrap_or(Value::Null),
+            primary_confirmed,
+        }
+    }
+
+    pub(super) fn record(&self, entry: &mut Entry) {
+        let name = &entry.member.name;
+        let mut rows = self.run["vms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|vm| vm["vm"] == *name);
+        if let Some(vm) = rows.next().filter(|_| rows.next().is_none()) {
+            if vm["ok"] == false && vm["snapshot"].is_null() {
+                entry.update(
+                    State::Failed,
+                    "The engine reported this VM failed. See the engine log.",
+                );
+                return;
+            }
+            if vm["ok"] == true
+                && let Some(point) = vm["snapshot"].as_str()
+                && let Some((stamp, slot)) = crate::engine::split_snapshot(point)
+                && self.run["run"] == stamp
+                && slot == name
+                && crate::validate::snapshot_slot_ok(slot)
+            {
+                if self.primary_confirmed {
+                    entry.point = Some(Point::Engine { id: point.into() });
+                    entry.update(State::Done, format!("Committed {point}"));
+                } else {
+                    entry.update(State::Unconfirmed, format!("The engine committed {point} locally. No matching receipt confirms the selected primary destination."));
+                }
+                return;
+            }
+        }
+        entry.update(State::Unconfirmed, "No matching receipt confirms this VM backup. Check the engine log and recovery points.");
+    }
 }
 
 #[cfg(test)]
@@ -308,28 +379,118 @@ mod tests {
         );
     }
     #[test]
+    fn engine_run_survives_replacement_of_the_latest_result() {
+        let dir = crate::testdir::TempDir::new("job-engine-receipt");
+        let run = json!({"job_request":"mine","requested":["vm"],"run":"20261217-010000",
+            "vms":[{"vm":"vm","ok":true,"snapshot":"20261217-010000_vm"}]});
+        let mut later = run.clone();
+        later["job_request"] = json!("other");
+        let mut older = run.clone();
+        older["run"] = json!("20261216-010000");
+        let mut wrong_members = run.clone();
+        wrong_members["requested"] = json!(["other"]);
+        fs::write(
+            dir.join("backups.json"),
+            json!({"last_run":later}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("runs.jsonl"),
+            format!("{older}\n{run}\n{later}\n{wrong_members}\n{{"),
+        )
+        .unwrap();
+        assert_eq!(local_run(&dir, "mine", &["vm"]), Some(run));
+        assert_eq!(local_run(&dir, "unrelated", &["vm"]), None);
+    }
+
+    #[test]
+    fn engine_history_checks_only_complete_rows_in_the_recent_tail() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = crate::testdir::TempDir::new("job-engine-tail");
+        let mut history = fs::File::create(dir.join("runs.jsonl")).unwrap();
+        let old = json!({"job_request":"old","requested":["vm"],"vms":[]});
+        let mut recent = old.clone();
+        recent["job_request"] = json!("recent");
+        writeln!(history, "{old}").unwrap();
+        history.seek(SeekFrom::Start(RECEIPT_BYTES + 200)).unwrap();
+        writeln!(history, "\n{recent}").unwrap();
+        assert_eq!(local_run(&dir, "old", &["vm"]), None);
+        assert_eq!(local_run(&dir, "recent", &["vm"]), Some(recent));
+    }
+
+    fn engine_entry(receipt: &EngineReceipt, name: &str) -> Entry {
+        let mut row: Entry = serde_json::from_value(json!({
+            "member":{"source":"fixture","object":name,"selection":"pinned","name":name},
+            "state":"running","missed":false,"message":"","attempt":1
+        }))
+        .unwrap();
+        receipt.record(&mut row);
+        row
+    }
+
+    #[test]
+    fn successful_vm_receipt_requires_its_own_snapshot_and_run() {
+        let mut receipt = EngineReceipt {
+            run: json!({"run":"20261217-010000","vms":[{"vm":"_vm_a","ok":true}]}),
+            primary_confirmed: true,
+        };
+        for bad in [
+            "20261217-010000_vm_b",
+            "20261217-020000__vm_a",
+            "snap-a",
+            "",
+        ] {
+            receipt.run["vms"][0]["snapshot"] = json!(bad);
+            let row = engine_entry(&receipt, "_vm_a");
+            assert_eq!((row.state, row.point), (State::Unconfirmed, None), "{bad}");
+        }
+        let point = "20261217-010000__vm_a";
+        receipt.run["vms"][0]["snapshot"] = json!(point);
+        let row = engine_entry(&receipt, "_vm_a");
+        assert_eq!(
+            (row.state, row.point),
+            (State::Done, Some(Point::Engine { id: point.into() }))
+        );
+        receipt.run["vms"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"vm":"_vm_a","ok":false}));
+        assert_eq!(engine_entry(&receipt, "_vm_a").state, State::Unconfirmed);
+    }
+
+    #[test]
     fn partial_vm_results_require_the_exact_run_and_remote_when_selected() {
-        let run = json!({"job_request":"req","requested":["a","b"],"vms":[{"vm":"a","ok":true,"snapshot":"snap-a"},{"vm":"b","ok":false}]});
-        assert_eq!(snapshot(&run, "a"), Some("snap-a"));
-        assert!(snapshot(&run, "b").is_none());
-        assert!(!verified(&run, "stale", &["a", "b"], None, None));
-        assert!(!verified(&run, "req", &["a"], None, None));
-        assert!(!verified(&run, "req", &["a", "b"], Some("remote"), None));
-        let mut receipt = json!({"profile":"remote","committed":true,"job_request":"req"});
-        assert!(verified(
-            &run,
-            "req",
-            &["a", "b"],
-            Some("remote"),
-            Some(&receipt)
-        ));
-        receipt["job_request"] = json!("older");
-        assert!(!verified(
-            &run,
-            "req",
-            &["a", "b"],
-            Some("remote"),
-            Some(&receipt)
-        ));
+        let dir = crate::testdir::TempDir::new("job-engine-primary");
+        let names = ["a", "b", "c"];
+        let run = json!({"run":"20261217-010000","job_request":"mine","requested":names,"ok":false,
+            "vms":[{"vm":"a","ok":true,"snapshot":"20261217-010000_a"},{"vm":"b","ok":false}]});
+        let states = |profile: Option<&str>| {
+            let receipt = EngineReceipt::read_from(&dir, &dir, "mine", &names, profile);
+            names.map(|name| engine_entry(&receipt, name).state)
+        };
+        use State::{Done, Failed, Unconfirmed};
+        assert_eq!(states(None), [Unconfirmed; 3]);
+        fs::write(
+            dir.join("backups.json"),
+            json!({"last_run":run}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(states(None), [Done, Failed, Unconfirmed]);
+        assert_eq!(states(Some("primary")), [Unconfirmed, Failed, Unconfirmed]);
+        for (job, profile, committed, expected) in [
+            ("mine", "primary", true, Done),
+            ("later", "primary", true, Unconfirmed),
+            ("mine", "other", true, Unconfirmed),
+            ("mine", "primary", false, Unconfirmed),
+        ] {
+            fs::write(
+                dir.join("primary-receipt.json"),
+                json!({"job_request":job,"profile":profile,
+                "committed":committed,"ok":false})
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(states(Some("primary")), [expected, Failed, Unconfirmed]);
+        }
     }
 }

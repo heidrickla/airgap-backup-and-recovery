@@ -87,6 +87,33 @@ export async function testReports({check, expect, evaluate, sleep, s, posted}, f
     await evaluate('go("reports")');
     await until('document.getElementById("report-result-title")?.textContent==="Backup operations overview"');
     expect(await evaluate('document.querySelector("#report-document [data-report-section=issues]")?.textContent.includes("Web-host <img src=x>") && !document.querySelector("#report-document img")'), "A workload label was not escaped");
+    try {
+      for (const width of [1680, 768, 375]) {
+        await s("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:width<600});
+        const layout = await evaluate(`(() => {
+          const rows = document.querySelectorAll("#report-document [data-report-section=issues] th[scope=row]");
+          const cell = [...rows].find(th => th.textContent.endsWith("builder.vmx"));
+          if (!cell) return null;
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          const box = cell.getBoundingClientRect();
+          const source = cell.nextElementSibling.getBoundingClientRect();
+          const inside = [...range.getClientRects()].every(r => r.left >= box.left && r.right <= Math.min(box.right, source.left));
+          const status = cell.parentElement.querySelector(".report-badge");
+          range.selectNodeContents(status);
+          const link = cell.parentElement.querySelector("[data-report-link]");
+          const word = link.firstChild;
+          const statusFits = range.getClientRects().length===1;
+          range.setStart(word, 0);
+          range.setEnd(word, word.textContent.indexOf(" "));
+          const legible = statusFits && range.getClientRects().length===1 && box.width<innerWidth/2;
+          return {inside, legible, fits:document.documentElement.scrollWidth<=innerWidth, width:box.width};
+        })()`);
+        expect(layout?.inside && layout.legible && layout.fits, `Report cell layout at ${width}px: ${JSON.stringify(layout)}`);
+      }
+    } finally {
+      await s("Emulation.clearDeviceMetricsOverride");
+    }
     await evaluate('document.querySelector("#report-document [data-report-section=issues] [data-report-link]").click()');
     await until('document.getElementById("report-result-title")?.textContent.includes("protection detail")');
     expect(await evaluate('document.activeElement.id === "report-result-title" && Boolean(document.querySelector("#report-document [data-report-section=point_evidence] th[scope=col]"))'), "Drilldown focus or accessible table headers are missing");

@@ -592,6 +592,7 @@ pub fn leftovers_json(j: &Journal) -> Value {
 pub struct JobGuard {
     _lock: fs::File,
     pub id: String,
+    pub started: u64,
     ended: bool,
 }
 
@@ -608,10 +609,16 @@ pub fn job(cmd: &str, run: Option<&str>) -> Res<JobGuard> {
         ));
     }
     let pid = std::process::id();
-    let id = format!("{cmd}-{}-{pid}", crate::util::stamp(unix_now()));
-    let mut row = Row::new("started", &id);
+    // A queued backup starts when it owns the engine. Use that same instant for
+    // its journal, snapshot names and retention clock.
+    let mut row = Row::new("started", "");
+    let stamp = crate::util::stamp(row.ts);
+    let id = format!("{cmd}-{stamp}-{pid}");
+    row.job = id.clone();
     row.cmd = Some(cmd.into());
-    row.run = run.map(str::to_string);
+    row.run = run
+        .map(str::to_string)
+        .or_else(|| (cmd == "backup").then_some(stamp));
     row.pid = Some(pid);
     row.pid_start = pid_start(pid);
     row.boot = Some(boot_id());
@@ -626,6 +633,7 @@ pub fn job(cmd: &str, run: Option<&str>) -> Res<JobGuard> {
     Ok(JobGuard {
         _lock: lock,
         id,
+        started: row.ts,
         ended: false,
     })
 }

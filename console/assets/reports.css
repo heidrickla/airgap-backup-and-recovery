@@ -107,6 +107,8 @@
   overflow-wrap: anywhere;
 }
 .report-link {
+  min-inline-size: min-content;
+  overflow-wrap: normal;
   border: 0;
   background: none;
   padding: .35rem 0;
@@ -145,12 +147,14 @@
   border-block-end: 1px solid var(--report-rule);
   text-align: start;
   vertical-align: top;
-  min-width: 5rem;
+  min-width: 6.5rem;
   max-width: 22rem;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 .report-table-region th { color: var(--text); }
 .report-table-region th[scope="row"] {
+  min-width: min(11rem, 38vw);
   font-weight: 620;
   position: sticky;
   inset-inline-start: 0;
@@ -206,6 +210,7 @@
   .report-switch, .report-filter > label:first-child, .report-filter > label:has(input), .report-filter > button { grid-column: 1 / -1; }
   .report-pager { justify-content: start; }
   .report-table-region th, .report-table-region td { max-width: 15rem; }
+  .report-table-region th:first-child { max-width: 38vw; }
 }
 @media screen {
   #report-print-sheet { display: none; }

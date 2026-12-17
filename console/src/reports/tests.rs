@@ -102,7 +102,8 @@ fn gathered(t: i64) -> Gathered {
             "profiles":[{"id":"archive-p","name":"Archive","provider":"azure","account":PRIVATE,"prefix":PRIVATE,"last_copy":{"time":t-1,"ok":true}}]}),
         workload_protection: json!({
             "repository_available":true,
-            "rows":[{"name":"Web-host","source":"vmware","object":"vm","platform":"vcenter","source_label":"Estate",
+             "rows":[{"name":"Web-host","source":"vmware","object":"vm","platform":"vcenter","source_label":"Estate",
+                 "scope":PRIVATE,"identity":PRIVATE,
                 "status":"current","retained_points":4,"retention_met":true,
                 "policy":{"max_age_hours":24,"retention_days":7},
                 "latest":{"id":"exact-point","time":t-1,"boot_check":"pass"},
@@ -423,6 +424,76 @@ fn coverage_report_keeps_configuration_age_and_volume_retention_distinct() {
     assert!(evidence["rows"][0]["cells"][3].is_null());
 }
 
+#[test]
+fn a_stale_controller_pin_keeps_its_own_coverage_detail_and_csv() {
+    let mut gathered = gathered(NOW);
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &gathered, vec![]);
+    let current_id = source::key(&["workload", "vcenter", "vmware", PRIVATE, "vm", PRIVATE]);
+    assert_eq!(ledger.latest.workloads.len(), 1);
+    assert_eq!(ledger.latest.workloads[0].id, current_id);
+
+    gathered.workload_protection["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "source":"vmware", "source_label":"vmware", "object":"vm", "platform":"vcenter",
+            "scope":PRIVATE, "identity":"original-controller-uuid", "name":"Former DC",
+            "status":"not_observed", "domain_controller":true
+        }));
+    observe(&mut ledger, &gathered, vec![]);
+    assert!(ledger.latest.workload_evidence);
+    assert_eq!(ledger.latest.workloads.len(), 2);
+    assert_eq!(ledger.latest.workloads[0].id, current_id);
+    let stale_id = &ledger.latest.workloads[1].id;
+    assert_eq!(
+        stale_id,
+        &source::key(&[
+            "workload",
+            "vcenter",
+            "vmware",
+            PRIVATE,
+            "vm",
+            "original-controller-uuid"
+        ])
+    );
+
+    let coverage = report(&ledger, json!({"kind":"coverage"}), NOW);
+    assert_eq!(coverage["cards"][0]["value"], 1);
+    assert_eq!(coverage["cards"][2]["value"], 1);
+    assert_eq!(table(&coverage, "workloads")["total"], 2);
+    let detail_filter = json!({"kind":"coverage","detail":stale_id});
+    let detail = report(&ledger, detail_filter.clone(), NOW);
+    assert_eq!(detail["title"], "Former DC protection detail");
+    let workloads = table(&detail, "workloads");
+    assert_eq!(workloads["total"], 1);
+    assert_eq!(workloads["rows"][0]["cells"][3], "not_observed");
+    let evidence = &table(&detail, "point_evidence")["rows"][0]["cells"];
+    assert!(evidence[1].is_null());
+    assert_eq!(evidence[4], true);
+    let csv = Report::build(&ledger, serde_json::from_value(detail_filter).unwrap(), NOW)
+        .csv("workloads")
+        .unwrap();
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.contains("\"Former DC\""));
+    assert!(csv.contains("\"not_observed\""));
+    assert!(!csv.contains("Web-host"));
+}
+
+#[test]
+fn duplicate_workload_lineage_is_counted_once_and_marks_scope_incomplete() {
+    let mut gathered = gathered(NOW);
+    let rows = gathered.workload_protection["rows"].as_array_mut().unwrap();
+    rows.push(rows[0].clone());
+    let mut ledger = Ledger::default();
+    observe(&mut ledger, &gathered, vec![]);
+    assert!(!ledger.latest.workload_evidence);
+    assert_eq!(ledger.latest.workloads.len(), 1);
+    let coverage = report(&ledger, json!({"kind":"coverage"}), NOW);
+    assert_eq!(coverage["cards"][0]["value"], 1);
+    assert_eq!(table(&coverage, "workloads")["total"], 1);
+}
+
 fn replica_fixture(source: &mut Gathered) {
     let t = source.t;
     source.infrastructure["sources"][0]["valid_until"] = json!(t + 100);
@@ -550,6 +621,11 @@ fn ui_fixture() {
         source.ev.points[0].run = source.ev.runs[0].run.clone();
         source.workload_protection["rows"][0]["name"] = json!("Web-host <img src=x>");
         source.workload_protection["rows"][0]["status"] = json!("overdue");
+        source.workload_protection["rows"].as_array_mut().unwrap().push(json!({
+            "name":"%2fvmfs%2fvolumes%2f12345678-90abcdef-1234-567890abcdef%2fbuilder%2fbuilder.vmx",
+            "source":"vmware", "source_label":"vCenter", "object":"vm-builder",
+            "platform":"vcenter", "status":"unknown"
+        }));
         replica_fixture(&mut source);
         for n in 0..6 {
             source.inv.runs[0].runs.push(model::Run {

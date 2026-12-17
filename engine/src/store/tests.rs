@@ -609,16 +609,16 @@ fn retention_authenticates_shared_payloads_in_unchanged_and_pinned_packs() {
         let id = kept.files[0].chunks[0].0;
         let loc = repo.index[&id];
         assert!(!repo.copies.contains_key(&id));
-        let live: HashSet<_> = kept.files[0].chunks.iter().map(|(id, _)| *id).collect();
-        let held_chunks = if pinned { live.clone() } else { HashSet::new() };
+        let mut live = HashMap::<_, retention_guard::References>::new();
+        for (id, _) in &kept.files[0].chunks {
+            live.entry(*id).or_default().pinned = pinned;
+        }
         let mounted = if pinned {
             vec![kept.name()]
         } else {
             Vec::new()
         };
-        let candidate = repo
-            .plan_gc(&live, &held_chunks, &mut GcReport::default())
-            .unwrap();
+        let candidate = repo.plan_gc(&live, &mut GcReport::default()).unwrap();
         assert!(!candidate.rewrite.iter().any(|(pack, _)| *pack == loc.pack));
         assert!(!candidate.dead.is_empty());
 
@@ -689,6 +689,113 @@ fn retention_authenticates_shared_payloads_in_unchanged_and_pinned_packs() {
         assert!(fresh.verify().errors.is_empty());
         assert!(path.is_file());
     }
+}
+
+#[test]
+fn retention_checks_new_data_before_expiring_the_last_good_point() {
+    use std::os::unix::fs::FileExt;
+
+    let t = TempDir::new("retention-changed");
+    let mut repo = small_repo(&t);
+    let original = pseudo_random(114, 24 * 1024);
+    let changed = pseudo_random(115, 24 * 1024);
+    let old = backup(
+        &mut repo,
+        "vm",
+        "20261116-010000",
+        &[("disk.raw", &original)],
+    );
+    let new = backup(
+        &mut repo,
+        "vm",
+        "20261116-020000",
+        &[("disk.raw", &changed)],
+    );
+    let loc = repo.index[&new.files[0].chunks[0].0];
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&repo.packs[loc.pack].path)
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, loc.offset).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], loc.offset).unwrap();
+    let held = repo.retain_and_collect(&[], &[]).unwrap();
+    assert_eq!(held.gc.blocked.unwrap().snapshot, new.name());
+    assert_eq!(
+        restore(&reopen(&t), &old.name(), "disk.raw").unwrap(),
+        original
+    );
+
+    file.write_all_at(&byte, loc.offset).unwrap();
+    let report = serde_json::to_value(repo.retain_and_collect(&[], &[]).unwrap()).unwrap();
+    assert_eq!(report["deleted"], serde_json::json!([old.name()]));
+    assert_eq!(report["rollup"]["shared_chunks_kept"], 0);
+    assert_eq!(
+        restore(&reopen(&t), &new.name(), "disk.raw").unwrap(),
+        changed
+    );
+}
+
+#[test]
+fn a_faulty_hash_must_not_alias_different_source_data_to_existing_bytes() {
+    struct Aliasing;
+    impl HashBackend for Aliasing {
+        fn name(&self) -> String {
+            "test-worker".to_owned()
+        }
+        fn hash_batch(&self, chunks: &[&[u8]]) -> Res<Vec<Id>> {
+            Ok(vec![cpu_hash(b"aaaa"); chunks.len()])
+        }
+    }
+    let t = TempDir::new("aliased-hash");
+    let mut repo = small_repo(&t);
+    let old = backup(&mut repo, "vm", "20261212-112300", &[("disk", b"aaaa")]);
+    let mut st = IngestStats::default();
+    let mut w = repo.writer();
+    assert!(
+        w.put_blocks(&[b"bbbb".to_vec()], &Aliasing, &mut st)
+            .is_err()
+    );
+    w.abandon();
+    assert_eq!(restore(&repo, &old.name(), "disk").unwrap(), b"aaaa");
+
+    let other = TempDir::new("alias-in-one-batch");
+    let mut fresh = small_repo(&other);
+    let mut w = fresh.writer();
+    assert!(
+        w.put_blocks(&[b"aaaa".to_vec(), b"bbbb".to_vec()], &Aliasing, &mut st)
+            .is_err()
+    );
+    w.abandon();
+}
+
+#[test]
+fn snapshot_name_collision_preserves_the_first_committed_map() {
+    let t = TempDir::new("commit-collision");
+    let mut repo = small_repo(&t);
+    let original = backup(
+        &mut repo,
+        "vm",
+        "20261116-010000",
+        &[("disk.raw", b"first")],
+    );
+    let mut conflicting = original.clone();
+    let mut writer = repo.writer();
+    conflicting.files[0] = writer
+        .ingest(
+            "disk.raw",
+            &b"second"[..],
+            &Cpu,
+            &mut IngestStats::default(),
+        )
+        .unwrap();
+    assert!(writer.commit(&conflicting).is_err());
+    assert_eq!(
+        restore(&reopen(&t), &original.name(), "disk.raw").unwrap(),
+        b"first"
+    );
+    assert_eq!(fs::read_dir(repo.root.join("tmp")).unwrap().count(), 0);
 }
 
 #[test]

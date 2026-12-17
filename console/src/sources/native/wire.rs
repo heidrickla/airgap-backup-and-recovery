@@ -142,6 +142,7 @@ pub(super) enum Reply {
     Replica {
         guest: Option<proxmox::replica::State>,
     },
+    ReplicaImportChecked,
     ReplicaRejected {
         message: String,
     },
@@ -299,6 +300,7 @@ pub(super) fn replica(
     command: proxmox::replica::Command,
     bundle: Option<&Path>,
 ) -> Res<Option<proxmox::replica::State>> {
+    let check_import = matches!(command, proxmox::replica::Command::CheckImport { .. });
     let upload = bundle
         .map(File::open)
         .transpose()
@@ -311,7 +313,7 @@ pub(super) fn replica(
         .restore_storage
         .clone()
         .ok_or("Missing Proxmox replica storage")?;
-    match call(
+    let reply = call(
         alias,
         Operation::Replica {
             subject,
@@ -321,9 +323,26 @@ pub(super) fn replica(
         },
         upload,
         None,
-    )? {
-        Some(Reply::Replica { guest }) => Ok(guest),
+    )
+    .map_err(|error| {
+        if check_import {
+            format!("{error} Confirm the recovery node runs the current Airgap Console helper.")
+        } else {
+            error
+        }
+    })?;
+    replica_receipt(reply, check_import)
+}
+
+fn replica_receipt(
+    reply: Option<Reply>,
+    check_import: bool,
+) -> Res<Option<proxmox::replica::State>> {
+    match reply {
+        Some(Reply::ReplicaImportChecked) if check_import => Ok(None),
+        Some(Reply::Replica { guest }) if !check_import => Ok(guest),
         Some(Reply::ReplicaRejected { message }) => Err(message),
+        _ if check_import => Err("The Proxmox node did not confirm the archive check. Install the current Airgap Console helper on the recovery node.".into()),
         _ => Err("The Proxmox site did not return a replica receipt".into()),
     }
 }
@@ -565,6 +584,56 @@ mod tests {
                     isolated: true,
                 }),
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanroom_proxmox_dry_run_has_a_distinct_read_only_bundle_check() -> Res<()> {
+        let stage = crate::testdir::TempDir::new("cleanroom-import-wire");
+        let path = stage.join("historical.vma.zst");
+        let payload = b"fixture VMA";
+        fs::write(&path, payload).unwrap();
+        let command = serde_json::from_value::<proxmox::replica::Command>(serde_json::json!({
+            "action": "check_import",
+            "owner": "20261214T030000-aaaaaa",
+            "bytes": payload.len(),
+        }))
+        .map_err(|e| format!("Dry run cannot request the historical archive check: {e}"))?;
+        let mut process = Command::new("/bin/sh");
+        process.args([
+            "-c",
+            r#"read -r header && case "$header" in
+               *'"bridge":"vmbr7","storage":"fast","command":{"action":"check_import","owner":"20261214T030000-aaaaaa","bytes":11}'*) ;;
+               *) exit 42;;
+             esac
+             cmp - "$1" && printf '%s\n' '{"status":"replica_import_checked"}'"#,
+            "fixture",
+        ]).arg(&path);
+        let receipt = exchange(
+            process,
+            Operation::Replica {
+                subject: subject(),
+                bridge: "vmbr7".into(),
+                storage: "fast".into(),
+                command,
+            },
+            Some(File::open(path).unwrap()),
+            None,
+        )?;
+        assert_eq!(receipt, Some(Reply::ReplicaImportChecked));
+        assert!(replica_receipt(receipt, true)?.is_none());
+        assert!(replica_receipt(Some(Reply::Replica { guest: None }), true).is_err());
+        assert!(replica_receipt(Some(Reply::ReplicaImportChecked), false).is_err());
+        let rejected = "The recovery point contains autostart or external cloud-init configuration";
+        assert_eq!(
+            replica_receipt(
+                Some(Reply::ReplicaRejected {
+                    message: rejected.into()
+                }),
+                true
+            ),
+            Err(rejected.into())
         );
         Ok(())
     }

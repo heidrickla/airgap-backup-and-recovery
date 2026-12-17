@@ -1,4 +1,5 @@
 use super::*;
+use membership::Scope;
 
 #[test]
 fn weekly_progress_requires_fresh_matching_worker_or_unlisted_publication() {
@@ -150,11 +151,41 @@ fn sample_job() -> Job {
 }
 
 #[test]
+fn a_coverage_batch_for_another_member_preserves_unknown_outcomes() {
+    use batch::{Batch, State};
+    let job = sample_job();
+    let mut prior = Batch::start(&job, true, 1000, None);
+    prior.results[0].update(State::Unconfirmed, "Outcome unknown");
+    prior.results[1].update(State::Done, "Verified");
+    prior.results[2].update(State::Done, "Verified");
+
+    let coverage = Batch::with_members(
+        &job,
+        Scope::exact(&job.members[1..2]),
+        true,
+        true,
+        5000,
+        Some(&prior),
+    );
+    assert_eq!(coverage.results[0].member, job.members[1]);
+    assert_eq!(coverage.outstanding.len(), 1);
+    assert_eq!(coverage.outstanding[0].member, job.members[0]);
+    assert_eq!(coverage.outstanding[0].state, State::Unconfirmed);
+    assert_eq!(
+        Batch::start(&job, true, 6000, Some(&coverage)).results[0].state,
+        State::Waiting
+    );
+}
+
+#[test]
 fn only_misses_can_retry_and_only_a_completed_backup_clears_a_flag() {
     use batch::{Batch, Receipt, State};
     let j = sample_job();
     let mut b = Batch::start(&j, true, 1000, None);
-    assert_eq!(b.eligible(&j.members, false, 1000), vec![0, 1, 2]);
+    assert_eq!(
+        b.eligible(Scope::exact(&j.members), false, 1000),
+        vec![0, 1, 2]
+    );
     b.results[0].complete(Ok("snapshot 1".into()));
     b.results[1].update(State::Missing, "disconnected");
     b.results[2].complete(Ok("snapshot 3".into()));
@@ -163,17 +194,23 @@ fn only_misses_can_retry_and_only_a_completed_backup_clears_a_flag() {
     assert_eq!(partial["completed"], 2);
     assert_eq!(partial["partial"], true);
     let mut b: Batch = serde_json::from_value(partial).unwrap();
-    assert_eq!(b.alerts("job", &j, &j.members).len(), 1);
+    assert_eq!(b.alerts("job", &j, Scope::exact(&j.members)).len(), 1);
     assert!(!b.due(999));
     assert!(b.due(1299));
     assert!(!b.due(1300));
-    assert_eq!(b.eligible(&j.members, true, 1299), vec![1]);
-    assert!(b.eligible(&j.members, true, 1300).is_empty());
+    assert_eq!(b.eligible(Scope::exact(&j.members), true, 1299), vec![1]);
+    assert!(b.eligible(Scope::exact(&j.members), true, 1300).is_empty());
     let mut edited = j.clone();
     edited.members[1].selection = "b".repeat(64);
-    assert!(b.eligible(&edited.members, true, 1200).is_empty());
+    assert!(
+        b.eligible(Scope::exact(&edited.members), true, 1200)
+            .is_empty()
+    );
     edited.members.remove(1);
-    assert!(b.eligible(&edited.members, true, 1200).is_empty());
+    assert!(
+        b.eligible(Scope::exact(&edited.members), true, 1200)
+            .is_empty()
+    );
     b.results[1].begin(1290, None);
     b.results[1].queued(Receipt::Workstation {
         host: "pc".into(),
@@ -181,14 +218,14 @@ fn only_misses_can_retry_and_only_a_completed_backup_clears_a_flag() {
         request: None,
     });
     assert!(b.due(1301));
-    assert!(b.eligible(&j.members, true, 1299).is_empty());
-    assert_eq!(b.alerts("job", &j, &j.members).len(), 1);
+    assert!(b.eligible(Scope::exact(&j.members), true, 1299).is_empty());
+    assert_eq!(b.alerts("job", &j, Scope::exact(&j.members)).len(), 1);
     assert!(!b.ok());
     assert!(Batch::start(&j, true, 2100, Some(&b)).results[1].missed);
     b.results[1].complete(Ok("committed".into()));
     assert!(b.ok());
     assert!(!b.due(1350));
-    assert!(b.alerts("job", &j, &j.members).is_empty());
+    assert!(b.alerts("job", &j, Scope::exact(&j.members)).is_empty());
     assert_eq!(b.document(1350).unwrap()["missing"], json!([]));
 }
 
@@ -201,9 +238,9 @@ fn failed_retry_keeps_evidence_and_missed_alert() {
     b.results[1].begin(1010, None);
     b.results[1].complete(Err("storage failed".into()));
     assert_eq!(b.document(1050).unwrap()["missing"], json!(["guest-1"]));
-    assert_eq!(b.alerts("job", &j, &j.members).len(), 1);
+    assert_eq!(b.alerts("job", &j, Scope::exact(&j.members)).len(), 1);
     assert!(!b.ok());
-    assert!(b.eligible(&j.members, true, 1050).is_empty());
+    assert!(b.eligible(Scope::exact(&j.members), true, 1050).is_empty());
 }
 
 #[test]
@@ -216,22 +253,28 @@ fn manual_retry_requires_the_reviewed_generation_and_exact_eligible_members() {
     b.results[1].update(State::Missing, "Disconnected");
     b.results[2].begin(1030, None);
     let run = b.retry_token();
-    assert_eq!(b.retry_members(&j.members), vec![0, 1]);
-    assert!(b.reviewed(&j.members, &run, &[0, 1]).is_ok());
-    assert!(b.eligible(&j.members, true, 1300).is_empty());
+    assert_eq!(b.retry_members(Scope::exact(&j.members)), vec![0, 1]);
+    assert!(b.reviewed(Scope::exact(&j.members), &run, &[0, 1]).is_ok());
+    assert!(b.eligible(Scope::exact(&j.members), true, 1300).is_empty());
     for selection in [&[][..], &[0, 0], &[0, 2], &[3], &[usize::MAX]] {
-        assert!(b.reviewed(&j.members, &run, selection).is_err());
+        assert!(
+            b.reviewed(Scope::exact(&j.members), &run, selection)
+                .is_err()
+        );
     }
 
     b.results[0].retry_action = Some("20261213T051500-123abc".into());
-    assert!(b.reviewed(&j.members, &run, &[0]).is_err());
-    assert!(b.reviewed(&j.members, &b.retry_token(), &[0]).is_ok());
-    assert_eq!(b.eligible(&j.members, true, 1299), vec![1]);
+    assert!(b.reviewed(Scope::exact(&j.members), &run, &[0]).is_err());
+    assert!(
+        b.reviewed(Scope::exact(&j.members), &b.retry_token(), &[0])
+            .is_ok()
+    );
+    assert_eq!(b.eligible(Scope::exact(&j.members), true, 1299), vec![1]);
     let mut same_second = b.clone();
     same_second.run_id = "generation-b".into();
     assert!(
         same_second
-            .reviewed(&j.members, &b.retry_token(), &[0])
+            .reviewed(Scope::exact(&j.members), &b.retry_token(), &[0])
             .is_err()
     );
 
@@ -240,22 +283,28 @@ fn manual_retry_requires_the_reviewed_generation_and_exact_eligible_members() {
         previous: vec![],
         request: None,
     });
-    assert!(b.reviewed(&j.members, &b.retry_token(), &[1]).is_err());
+    assert!(
+        b.reviewed(Scope::exact(&j.members), &b.retry_token(), &[1])
+            .is_err()
+    );
     b.results[1].update(State::Failed, "Awaiting evidence");
     assert!(b.results[1].receipt.is_some());
-    assert!(b.reviewed(&j.members, &b.retry_token(), &[1]).is_err());
+    assert!(
+        b.reviewed(Scope::exact(&j.members), &b.retry_token(), &[1])
+            .is_err()
+    );
     assert_eq!(
         Batch::start(&j, true, 2200, Some(&b)).results[1].receipt,
         b.results[1].receipt
     );
     b.results[0].complete(Ok("Verified".into()));
-    assert!(b.retry_members(&j.members).is_empty());
+    assert!(b.retry_members(Scope::exact(&j.members)).is_empty());
 
     let mut modified = j.clone();
     modified.members[0].selection = "b".repeat(64);
     b.results[0].update(State::Failed, "Backup failed");
     assert!(
-        b.reviewed(&modified.members, &b.retry_token(), &[0])
+        b.reviewed(Scope::exact(&modified.members), &b.retry_token(), &[0])
             .is_err()
     );
 }
@@ -279,12 +328,12 @@ fn legacy_batch_can_be_reviewed_and_retains_unselected_rows() {
     assert!(legacy.run_id.is_empty());
     assert!(
         legacy
-            .reviewed(&j.members, &legacy.retry_token(), &[0])
+            .reviewed(Scope::exact(&j.members), &legacy.retry_token(), &[0])
             .is_ok()
     );
     assert!(
         legacy
-            .reviewed(&j.members, &legacy.retry_token(), &[1])
+            .reviewed(Scope::exact(&j.members), &legacy.retry_token(), &[1])
             .is_err()
     );
     assert_eq!(
@@ -319,19 +368,31 @@ fn interrupted_schedule_offers_only_members_it_never_started() {
     assert_eq!(b.results[0].state, State::Done);
     assert_eq!(b.results[1].state, State::Unconfirmed);
     assert_eq!(b.results[2].state, State::Failed);
-    assert!(b.reviewed(&job.members, &b.retry_token(), &[2]).is_ok());
-    assert!(b.reviewed(&job.members, &b.retry_token(), &[1]).is_err());
-    assert!(b.eligible(&job.members, true, 1100).is_empty());
+    assert!(
+        b.reviewed(Scope::exact(&job.members), &b.retry_token(), &[2])
+            .is_ok()
+    );
+    assert!(
+        b.reviewed(Scope::exact(&job.members), &b.retry_token(), &[1])
+            .is_err()
+    );
+    assert!(
+        b.eligible(Scope::exact(&job.members), true, 1100)
+            .is_empty()
+    );
     assert_eq!(b.document(1100).unwrap()["unconfirmed"], 1);
-    assert_eq!(b.alerts("job", &job, &job.members).len(), 2);
+    assert_eq!(b.alerts("job", &job, Scope::exact(&job.members)).len(), 2);
     assert!(!b.settle_workers(|_| true));
 
     let overlapping = Batch::start(&job, true, 1200, Some(&b));
     assert_eq!(overlapping.results[1].state, State::Unconfirmed);
-    assert_eq!(overlapping.eligible(&job.members, false, 1200), vec![0, 2]);
+    assert_eq!(
+        overlapping.eligible(Scope::exact(&job.members), false, 1200),
+        vec![0, 2]
+    );
     let new = Batch::start(&job, true, b.until + 1, Some(&b));
     assert_eq!(
-        new.eligible(&job.members, false, new.started),
+        new.eligible(Scope::exact(&job.members), false, new.started),
         vec![0, 1, 2]
     );
 }
@@ -359,14 +420,15 @@ fn interrupted_manual_retry_preserves_other_receipts_and_unknown_members() {
     assert_eq!(b.results[0].retry_action.as_deref(), Some(request));
     assert_eq!(b.results[1].state, State::Queued);
     assert_eq!(b.results[1].receipt, queued);
-    assert_eq!(b.retry_members(&job.members), vec![2]);
-    assert_eq!(b.eligible(&job.members, true, 1200), vec![2]);
+    assert_eq!(b.retry_members(Scope::exact(&job.members)), vec![2]);
+    assert_eq!(b.eligible(Scope::exact(&job.members), true, 1200), vec![2]);
     assert_eq!(b.started, 1000);
     assert_eq!(b.until, 1300);
 }
 
 #[test]
 fn window_is_bounded_and_revision_covers_changes() {
+    use batch::{Batch, Receipt, State};
     assert!(check_window(0).is_err());
     assert!(check_window(1441).is_err());
     assert!(check_window(1).is_ok());
@@ -381,6 +443,34 @@ fn window_is_bounded_and_revision_covers_changes() {
         serde_json::from_value::<Job>(doc).unwrap().window_minutes,
         240
     );
+
+    let mut batch = Batch::start(&j, true, 1000, None);
+    batch.results[0].update(State::Missing, "Offline");
+    assert!(batch.due(1060));
+    assert_eq!(batch.effective_until(10), 1360);
+    batch.until = batch.effective_until(1);
+    assert!(batch.due(1059));
+    assert!(!batch.due(1060));
+    batch.results[1].queued(Receipt::Workstation {
+        host: "pc".into(),
+        previous: vec![],
+        request: None,
+    });
+    assert!(batch.due(1060));
+}
+
+#[test]
+fn an_active_catchup_worker_keeps_a_job_running_until_its_result() {
+    use batch::{Batch, State, Worker};
+    let job = sample_job();
+    let mut batch = Batch::start(&job, true, 1000, None);
+    batch.results[0].update(State::Missing, "Offline");
+    assert!(!batch.running());
+    let catchup_worker = Worker::current().unwrap();
+    batch.results[0].begin(1060, Some(&catchup_worker));
+    assert!(batch.running());
+    batch.results[0].complete(Ok("Verified".into()));
+    assert!(!batch.running());
 }
 
 #[test]

@@ -151,10 +151,10 @@ impl Entry {
         }
     }
 
-    fn retryable(&self, members: &[Member]) -> bool {
+    fn retryable(&self, scope: membership::Scope<'_>) -> bool {
         matches!(self.state, State::Missing | State::Failed)
             && self.receipt.is_none()
-            && members.contains(&self.member)
+            && scope.current(&self.member).is_some()
     }
 }
 
@@ -183,34 +183,43 @@ pub(super) struct Batch {
 
 impl Batch {
     pub fn start(job: &Job, scheduled: bool, started: i64, previous: Option<&Self>) -> Self {
-        Self::with_members(job, &job.members, scheduled, started, previous)
+        Self::with_members(
+            job,
+            membership::Scope::exact(&job.members),
+            scheduled,
+            false,
+            started,
+            previous,
+        )
     }
 
     pub fn with_members(
         job: &Job,
-        members: &[Member],
+        scope: membership::Scope<'_>,
         scheduled: bool,
+        coverage: bool,
         started: i64,
         previous: Option<&Self>,
     ) -> Self {
-        let same_window = scheduled && previous.is_some_and(|b| b.in_window(started));
+        let retain_unknown =
+            coverage || (scheduled && previous.is_some_and(|b| b.in_window(started)));
         let outstanding = |r: &&Entry| {
             (r.receipt.is_some() && matches!(r.state, State::Queued | State::Failed))
-                || (same_window && r.state == State::Unconfirmed)
+                || (retain_unknown && r.state == State::Unconfirmed)
         };
-        let previous_rows = || {
-            previous
-                .into_iter()
-                .flat_map(|b| b.results.iter().chain(&b.outstanding))
-        };
-        let results = members
+        let previous_rows = || previous.into_iter().flat_map(Self::entries);
+        let results = scope
+            .members
             .iter()
             .map(|m| {
-                let previous = previous_rows().find(|r| r.member == *m);
+                let previous = previous_rows().find(|r| scope.matches(&r.member, m));
                 if let Some(row) = previous.filter(outstanding) {
-                    return row.clone();
+                    return Entry {
+                        member: m.clone(),
+                        ..row.clone()
+                    };
                 }
-                Entry {
+                let mut row = Entry {
                     member: m.clone(),
                     missed: previous.is_some_and(|r| r.missed),
                     state: State::Waiting,
@@ -220,7 +229,14 @@ impl Batch {
                     point: None,
                     retry_action: None,
                     worker: None,
+                };
+                if m.selection.is_empty() {
+                    row.update(
+                        State::Missing,
+                        "VM identity is unavailable. Start a new run after inventory verifies this system.",
+                    );
                 }
+                row
             })
             .collect();
         Self {
@@ -228,19 +244,39 @@ impl Batch {
             started,
             until: started + i64::from(job.window_minutes) * 60,
             scheduled,
-            coverage: false,
+            coverage,
             results,
             issue: None,
             pending_membership: None,
             outstanding: previous_rows()
                 .filter(outstanding)
-                .filter(|row| !members.contains(&row.member))
+                .filter(|row| !scope.members.iter().any(|m| scope.matches(&row.member, m)))
                 .cloned()
                 .collect(),
             manual_retry: None,
             manual_worker: None,
             worker: None,
         }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.results.iter().chain(&self.outstanding)
+    }
+
+    pub fn running(&self) -> bool {
+        self.results.iter().any(|row| {
+            match row.state {
+                State::Waiting => self.worker.as_ref(),
+                State::Running => row.worker.as_ref(),
+                _ => None,
+            }
+            .is_some_and(|worker| !worker.has_stopped())
+        })
+    }
+
+    pub fn effective_until(&self, minutes: u16) -> i64 {
+        self.until
+            .min(self.started.saturating_add(i64::from(minutes) * 60))
     }
 
     pub fn settle_stopped(&mut self) -> bool {
@@ -290,23 +326,23 @@ impl Batch {
     }
 
     pub fn queued(&self) -> bool {
-        self.results
-            .iter()
-            .chain(&self.outstanding)
-            .any(|e| e.state == State::Queued)
+        self.entries().any(|e| e.state == State::Queued)
     }
 
     pub fn awaiting_membership(&self, t: i64) -> bool {
         self.in_window(t)
             && (self.pending_membership.is_some()
-                || self.results.iter().any(|e| e.state == State::Missing))
+                || self
+                    .results
+                    .iter()
+                    .any(|e| e.state == State::Missing && !e.member.selection.is_empty()))
     }
 
     pub fn due(&self, t: i64) -> bool {
         self.queued() || (!self.coverage && self.awaiting_membership(t))
     }
 
-    pub fn eligible(&self, members: &[Member], retry: bool, t: i64) -> Vec<usize> {
+    pub fn eligible(&self, scope: membership::Scope<'_>, retry: bool, t: i64) -> Vec<usize> {
         if self.pending_membership.is_some() || (retry && (self.coverage || !self.in_window(t))) {
             return vec![];
         }
@@ -315,7 +351,7 @@ impl Batch {
             .enumerate()
             .filter(|(_, e)| {
                 if retry {
-                    e.state == State::Missing && e.retryable(members)
+                    e.state == State::Missing && e.retryable(scope)
                 } else {
                     e.state == State::Waiting
                 }
@@ -324,14 +360,14 @@ impl Batch {
             .collect()
     }
 
-    pub fn retry_members(&self, members: &[Member]) -> Vec<usize> {
+    pub fn retry_members(&self, scope: membership::Scope<'_>) -> Vec<usize> {
         if self.pending_membership.is_some() {
             return vec![];
         }
         self.results
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| e.retryable(members).then_some(i))
+            .filter_map(|(i, e)| e.retryable(scope).then_some(i))
             .collect()
     }
 
@@ -339,7 +375,7 @@ impl Batch {
         digest(&json!(self))
     }
 
-    pub fn reviewed(&self, scope: &[Member], run: &str, members: &[usize]) -> Res<()> {
+    pub fn reviewed(&self, scope: membership::Scope<'_>, run: &str, members: &[usize]) -> Res<()> {
         if run != self.retry_token() {
             return Err("The backup run changed. Review the latest result before retrying.".into());
         }
@@ -402,11 +438,19 @@ impl Batch {
         Ok(doc)
     }
 
-    pub fn alerts(&self, id: &str, job: &Job, members: &[Member]) -> Vec<crate::model::Alert> {
+    pub fn alerts(
+        &self,
+        id: &str,
+        job: &Job,
+        scope: membership::Scope<'_>,
+    ) -> Vec<crate::model::Alert> {
         let mut alerts = Vec::new();
-        for e in self.results.iter().filter(|e| {
+        for e in self.entries().filter(|e| {
             (e.missed || matches!(e.state, State::Failed | State::Unconfirmed))
-                && members.contains(&e.member)
+                && scope
+                    .members
+                    .iter()
+                    .any(|member| scope.matches(&e.member, member))
         }) {
             let name = &e.member.name;
             let title = if e.state == State::Unconfirmed {
@@ -416,7 +460,7 @@ impl Batch {
             } else {
                 format!("Backup failed for {name} · {}", job.name)
             };
-            let detail = if e.state == State::Missing {
+            let detail = if e.state == State::Missing && !e.member.selection.is_empty() {
                 format!(
                     "{} · Backup window ends {}",
                     e.message,

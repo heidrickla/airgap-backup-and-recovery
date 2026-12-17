@@ -131,14 +131,24 @@ impl<'a> Access<'a> {
     pub(crate) fn dry_run(&mut self, pin: &Pin, owner: &str) -> Res<()> {
         self.check_pin(pin)?;
         let guest = new_guest(pin, owner);
-        if self
-            .backend()
-            .existing(&pin.recovery, &guest, owner)?
-            .is_some()
-        {
+        let provider = &mut self.backend();
+        if provider.existing(&pin.recovery, &guest, owner)?.is_some() {
             return Err("The dry run requires an unused recovery slot".into());
         }
-        native::verify_point(&pin.point)
+        let target = provider.target_for(&pin.recovery, &guest, None)?;
+        if is_vmware(pin.recovery.platform) {
+            native::with_verified_bundle(&pin.point, |bundle| {
+                vmware_replica::check_import(
+                    &target,
+                    pin.recovery.replica_site()?,
+                    &pin.point,
+                    bundle,
+                    &guest.vmid,
+                )
+            })
+        } else {
+            target.check_replica_import(&pin.point, owner)
+        }
     }
 
     pub(crate) fn materialize(&mut self, pin: &Pin, owner: &str, boot: bool) -> Res<OwnedCopy> {

@@ -791,20 +791,36 @@ impl Target {
         point: &Point,
         owner: &str,
     ) -> Res<proxmox::replica::State> {
+        self.replica_with_bundle(
+            point,
+            proxmox::replica::Command::Import {
+                owner: owner.into(),
+                bytes: point.bytes,
+            },
+        )?
+        .ok_or("Proxmox did not return a replica identity".into())
+    }
+
+    pub(super) fn check_replica_import(&self, point: &Point, owner: &str) -> Res<()> {
+        self.replica_with_bundle(
+            point,
+            proxmox::replica::Command::CheckImport {
+                owner: owner.into(),
+                bytes: point.bytes,
+            },
+        )
+        .map(drop)
+    }
+
+    fn replica_with_bundle(
+        &self,
+        point: &Point,
+        command: proxmox::replica::Command,
+    ) -> Res<Option<proxmox::replica::State>> {
         let (alias, subject) = proxmox::source(self)?;
         let settings = self.replica_settings()?;
         with_verified_bundle(point, |bundle| {
-            wire::replica(
-                alias,
-                subject,
-                settings,
-                proxmox::replica::Command::Import {
-                    owner: owner.into(),
-                    bytes: point.bytes,
-                },
-                Some(bundle),
-            )?
-            .ok_or("Proxmox did not return a replica identity".into())
+            wire::replica(alias, subject, settings, command, Some(bundle))
         })
     }
 }

@@ -90,18 +90,33 @@ fn workload_status(value: &Value) -> String {
     }
 }
 
-fn workload(
-    row: &Value,
-    t: i64,
-    identities: &BTreeMap<(&str, &str), String>,
-    policy_evidence: bool,
-) -> Option<Workload> {
+fn workload_id(
+    platform: &Value,
+    source: &str,
+    instance: &Value,
+    object: &str,
+    identity: &Value,
+) -> String {
+    key(&[
+        "workload",
+        text(platform).unwrap_or_default(),
+        source,
+        text(instance).unwrap_or_default(),
+        object,
+        text(identity).unwrap_or_default(),
+    ])
+}
+
+fn workload(row: &Value, t: i64, policy_evidence: bool) -> Option<Workload> {
     let source = text(&row["source"])?;
     let object = text(&row["object"])?;
-    let id = identities
-        .get(&(source, object))
-        .cloned()
-        .unwrap_or_else(|| key(&["workload", source, object]));
+    let id = workload_id(
+        &row["platform"],
+        source,
+        &row["scope"],
+        object,
+        &row["identity"],
+    );
     let point = &row["latest"];
     let status = match row["status"].as_str() {
         Some("current" | "overdue") if !policy_evidence => "unknown".into(),
@@ -708,7 +723,6 @@ fn job(row: &Value) -> Option<Job> {
 fn replica(
     row: &Value,
     sources: &Value,
-    identities: &BTreeMap<(&str, &str), String>,
     policies: &BTreeMap<&str, Option<u64>>,
     t: i64,
 ) -> Option<Replica> {
@@ -738,28 +752,33 @@ fn replica(
     } else {
         text(&active_guest["vmware"]["object"]).map(str::to_owned)
     };
-    let exact_live = object.as_deref().is_some_and(|id| {
-        values(sources).any(|source| {
-            source["id"] == origin["source"]
-                && source["instance"] == origin["instance"]
-                && source["current"] == true
-                && values(&source["objects"])
-                    .any(|row| row["id"] == id && row["identity"] == active_guest["uid"])
-        })
-    });
-    let workload = if serving == "origin" && exact_live {
-        text(&origin["source"])
-            .zip(object.as_deref())
-            .and_then(|pair| identities.get(&pair))
-            .cloned()
-    } else {
-        None
-    };
+    let workload = object
+        .as_deref()
+        .filter(|_| serving == "origin")
+        .and_then(|id| {
+            let origin_id = text(&origin["source"])?;
+            values(sources)
+                .filter(|source| {
+                    source["id"] == origin_id
+                        && source["instance"] == origin["instance"]
+                        && source["current"] == true
+                })
+                .find_map(|source| {
+                    let guest = values(&source["objects"])
+                        .find(|row| row["id"] == id && row["identity"] == active_guest["uid"])?;
+                    Some(workload_id(
+                        &source["platform"],
+                        origin_id,
+                        &source["instance"],
+                        id,
+                        &guest["identity"],
+                    ))
+                })
+        });
     let latest = row["copies"].as_array().and_then(|copies| copies.last());
     let copy = latest.filter(|copy| {
         let lineage = &copy["point"]["workload"]["lineage"];
-        serving == "origin"
-            && exact_live
+        workload.is_some()
             && copy["location"]["side"] == "recovery"
             && lineage["platform"] == platform
             && lineage["source"] == origin["source"]
@@ -995,21 +1014,7 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         .map(|d| values(&d["controllers"]).count())
         .sum::<usize>();
     let mut controller_budget = MAX_SCOPE_ROWS;
-    let identities: BTreeMap<_, _> = values(&g.infrastructure["sources"])
-        .flat_map(|s| {
-            values(&s["objects"]).filter_map(move |row| {
-                let source = text(&s["id"])?;
-                let object = text(&row["id"])?;
-                let platform = text(&s["platform"]).unwrap_or_default();
-                let instance = text(&s["instance"]).unwrap_or_default();
-                let identity = text(&row["identity"]).unwrap_or_default();
-                Some((
-                    (source, object),
-                    key(&["workload", platform, source, instance, object, identity]),
-                ))
-            })
-        })
-        .collect();
+    let mut workload_ids = BTreeSet::new();
     let forest_evidence =
         coverage["forest_error"].is_null() && coverage["forests"].is_array() && forest_count <= 64;
     let mut observation = Observation {
@@ -1038,7 +1043,8 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
             .filter_map(job)
             .collect(),
         workloads: values_on(&coverage["rows"], MAX_SCOPE_ROWS)
-            .filter_map(|row| workload(row, t, &identities, policy_evidence))
+            .filter_map(|row| workload(row, t, policy_evidence))
+            .filter(|row| workload_ids.insert(row.id.clone()))
             .collect(),
         forests: values_on(&coverage["forests"], 64)
             .filter_map(|row| forest(row, t, &mut controller_budget))
@@ -1047,14 +1053,7 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
         replicas: vec![],
         replica_evidence: false,
     };
-    observation.workload_evidence &= observation.workloads.len() == scope_count
-        && observation
-            .workloads
-            .iter()
-            .map(|row| &row.id)
-            .collect::<BTreeSet<_>>()
-            .len()
-            == scope_count;
+    observation.workload_evidence &= observation.workloads.len() == scope_count;
     let newest_policies = observation
         .workloads
         .iter()
@@ -1063,15 +1062,7 @@ pub(super) fn project(g: &Gathered, actions: Vec<Change>) -> Inputs {
     let replication = &g.infrastructure["replication"];
     let total_replicas = values(&replication["plans"]).count();
     observation.replicas = values_on(&replication["plans"], MAX_SCOPE_ROWS)
-        .filter_map(|row| {
-            replica(
-                row,
-                &g.infrastructure["sources"],
-                &identities,
-                &newest_policies,
-                t,
-            )
-        })
+        .filter_map(|row| replica(row, &g.infrastructure["sources"], &newest_policies, t))
         .collect();
     observation.replica_evidence = g.infrastructure["error"].is_null()
         && replication["error"].is_null()
@@ -1119,7 +1110,7 @@ mod tests {
             job_view,
             destinations: Value::Null,
             workload_protection: json!({"repository_available":true,"jobs_error":jobs_error,
-                "rows":[{"source":"site","object":"disk","status":"current","retained_points":1,
+                 "rows":[{"source":"site","object":"disk","identity":"disk-pinned","status":"current","retained_points":1,
                     "policy":{"max_age_hours":24,"retention_days":0},
                     "latest":{"id":"point","time":t-20*3600}}]}),
             assets: vec![],

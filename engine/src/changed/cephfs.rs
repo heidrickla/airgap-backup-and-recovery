@@ -205,13 +205,15 @@ pub(super) fn capture(
     if snapshot.encode()?.len() > 1 << 30 {
         return Err("file snapshot manifest exceeds the decoder limit".into());
     }
-    writer.commit(&snapshot)?;
+    writer.commit_checked(&snapshot, |repo, point| {
+        for file in &point.files {
+            repo.restore_file(file, &mut io::sink())?;
+        }
+        Ok(())
+    })?;
     let saved = repo.load_snapshot(&snapshot.name())?;
     if saved != snapshot {
         return Err("file snapshot manifest readback mismatch".into());
-    }
-    for file in &saved.files {
-        repo.restore_file(file, &mut io::sink())?;
     }
     Ok(saved)
 }
@@ -278,6 +280,32 @@ mod tests {
         fs::write(source.join("iso/os.iso"), b"replacement").unwrap();
         assert!(capture(&mut repo, snapshot(), open).is_err());
         assert_eq!(repo.load_snapshot(&saved.name()).unwrap(), saved);
+    }
+
+    #[test]
+    fn corrupt_reused_data_never_publishes_a_new_cephfs_map() {
+        use std::os::unix::fs::FileExt;
+        let t = TempDir::new("cephfs-reuse");
+        let mut repo = small_repo(&t);
+        let src = TempDir::new("cephfs-snapshot");
+        fs::write(src.join("os.iso"), b"image").unwrap();
+        let open = || File::open(&src.0).map_err(error);
+        let first = capture(&mut repo, snapshot(), open).unwrap();
+        let loc = repo.index[&first.files[0].chunks[0].0];
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&repo.packs[loc.pack].path)
+            .unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, loc.offset).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], loc.offset).unwrap();
+        let mut next = snapshot();
+        next.run = "20261212-130000".into();
+        assert!(capture(&mut repo, next.clone(), open).is_err());
+        assert_eq!(repo.list_snapshots().unwrap(), [first.name()]);
+        file.write_all_at(&byte, loc.offset).unwrap();
+        capture(&mut repo, next, open).unwrap();
     }
 
     #[test]

@@ -207,10 +207,6 @@ impl Sqlite<'_> {
         if columns.is_empty() || columns.len() > MAX_COLUMNS {
             return Err("The table must have between 1 and 48 ordinary columns.".into());
         }
-        let output_rowid = ["_rowid_", "rowid", "oid"]
-            .into_iter()
-            .find(|name| !seen.contains(*name))
-            .ok_or("The table shadows every SQLite row identifier.")?;
         let keys = if without_rowid {
             primary.sort_unstable();
             primary
@@ -218,16 +214,16 @@ impl Sqlite<'_> {
                 .map(|(_, name)| name)
                 .collect::<Vec<_>>()
         } else {
-            vec![output_rowid.to_owned()]
+            let rowid = ["_rowid_", "rowid", "oid"]
+                .into_iter()
+                .find(|name| !seen.contains(*name))
+                .ok_or("The table shadows every SQLite row identifier.")?;
+            vec![rowid.to_owned()]
         };
         if keys.is_empty() {
             return Err("The table has no supported stable row identifier.".into());
         }
-        Ok(Schema {
-            columns,
-            keys,
-            output_rowid,
-        })
+        Ok(Schema { columns, keys })
     }
 
     pub fn page(
@@ -374,12 +370,11 @@ impl Sqlite<'_> {
             self.call(output, true, &sql)?;
             self.check(output)?;
             let verify = format!(
-                "SELECT {} FROM {table} ORDER BY {};",
-                schema.fields("c", &schema.columns, MAX_CELL),
-                identifier(schema.output_rowid)
+                "SELECT {} FROM {table};",
+                schema.fields("c", &schema.columns, MAX_CELL)
             );
             let checked = self.call(output, false, &verify)?;
-            let restored = checked
+            let mut restored = checked
                 .iter()
                 .map(|row| {
                     (0..schema.columns.len())
@@ -387,6 +382,9 @@ impl Sqlite<'_> {
                         .collect::<Res<Vec<_>>>()
                 })
                 .collect::<Res<Vec<_>>>()?;
+            // Record order is unspecified. Compare every typed value and duplicate count.
+            restored.sort_unstable();
+            selected.sort_unstable();
             if restored != selected {
                 return Err(
                     "The new database did not read back the selected values and storage types."
@@ -453,7 +451,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     content = "value",
@@ -570,7 +568,6 @@ pub fn selection_ok(tokens: &[String]) -> bool {
 struct Schema {
     columns: Vec<String>,
     keys: Vec<String>,
-    output_rowid: &'static str,
 }
 
 impl Schema {

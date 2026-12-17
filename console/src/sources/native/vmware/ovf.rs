@@ -379,6 +379,14 @@ pub(super) fn extract(bundle: &Path, root: &Path, lineage: &Lineage) -> Res<Shap
     Ok(shape)
 }
 
+pub(super) fn extract_replica(bundle: &Path, root: &Path, lineage: &Lineage) -> Res<Shape> {
+    let shape = extract(bundle, root, lineage)?;
+    if shape.network != 1 {
+        return Err("VMware replication requires a recovery point with one virtual NIC".into());
+    }
+    Ok(shape)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,19 +427,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vmware_bundle_round_trip_preserves_both_virtual_disks_and_checks_manifest() -> Res<()> {
-        let temp = crate::testdir::TempDir::new("ovf-wire");
-        let source = temp.join("source");
-        let target = temp.join("target");
-        let bundle = temp.join("workload.bundle");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&target).unwrap();
-        let files: [(&str, &[u8]); 3] = [
-            (DESCRIPTOR, XML.as_bytes()),
-            ("workload-disk1.vmdk", b"KDMV\0sector 1"),
-            ("workload-disk2.vmdk", b"KDMV\0sector 2"),
-        ];
+    fn write_fixture(source: &Path, files: &[(&str, &[u8])]) {
         let hashes = files
             .iter()
             .map(|(name, content)| format!("SHA256({name})= {}\n", sha(content)))
@@ -440,6 +436,22 @@ mod tests {
             fs::write(source.join(name), content).unwrap();
         }
         fs::write(source.join(MANIFEST), hashes).unwrap();
+    }
+
+    #[test]
+    fn cleanroom_vmware_archive_keeps_all_disks_and_requires_one_nic() -> Res<()> {
+        let temp = crate::testdir::TempDir::new("ovf-wire");
+        let source = temp.join("source");
+        let target = temp.join("target");
+        let bundle = temp.join("workload.bundle");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let mut files: [(&str, &[u8]); 3] = [
+            (DESCRIPTOR, XML.as_bytes()),
+            ("workload-disk1.vmdk", b"KDMV\0sector 1"),
+            ("workload-disk2.vmdk", b"KDMV\0sector 2"),
+        ];
+        write_fixture(&source, &files);
         let lineage = test_lineage();
         assert!(build(&source, &bundle, &lineage, 3, 1).is_err());
         build(&source, &bundle, &lineage, 2, 1)?;
@@ -449,7 +461,7 @@ mod tests {
         };
         assert!(extract(&bundle, &target, &wrong).is_err());
         assert_eq!(
-            extract(&bundle, &target, &lineage)?,
+            extract_replica(&bundle, &target, &lineage)?,
             Shape {
                 disks: 2,
                 network: 1
@@ -460,6 +472,22 @@ mod tests {
         }
         fs::write(source.join("workload-disk2.vmdk"), b"KDMV\0sector A").unwrap();
         assert!(build(&source, &temp.join("wrong.bundle"), &lineage, 2, 1).is_err());
+        let nic = "<Item><rasd:ResourceType>10</rasd:ResourceType><rasd:Connection>isolated</rasd:Connection></Item>";
+        let two_nics = XML.replace(nic, &nic.repeat(2));
+        files[0].1 = two_nics.as_bytes();
+        write_fixture(&source, &files);
+        let historical = temp.join("two-nic.bundle");
+        build(&source, &historical, &lineage, 2, 2)?;
+        let generic = temp.join("generic");
+        let replica = temp.join("replica");
+        fs::create_dir(&generic).unwrap();
+        fs::create_dir(&replica).unwrap();
+        assert_eq!(extract(&historical, &generic, &lineage)?.network, 2);
+        assert!(
+            extract_replica(&historical, &replica, &lineage)
+                .unwrap_err()
+                .contains("one virtual NIC")
+        );
         Ok(())
     }
 

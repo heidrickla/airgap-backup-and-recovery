@@ -3,7 +3,7 @@
 use crate::store::{
     Repo,
     crypto::{load_key, random, to_hex},
-    snapshot::{Snapshot, split_name},
+    snapshot::{FileEntry, Snapshot, split_name},
 };
 use crate::util::Res;
 use serde_json::{Value, json};
@@ -199,6 +199,25 @@ fn check_name(name: &str) -> Res<()> {
     Ok(())
 }
 
+pub(crate) fn restore_local(
+    repo: &Repo,
+    snapshot: &Snapshot,
+    file: &FileEntry,
+    dest: &Path,
+) -> Res<u64> {
+    // Local CLI paths may be relative and outside the managed recovery tree.
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)
+        .map_err(|e| format!("open restore directory {}: {e}", parent.display()))?;
+    publish(repo, snapshot, file, dest, &dir).map(|result| result.bytes)
+}
+
 fn restore(repo: &Repo, snapshot: &Snapshot, index: usize, dest: &Path) -> Res<Value> {
     let file = snapshot
         .files
@@ -208,11 +227,22 @@ fn restore(repo: &Repo, snapshot: &Snapshot, index: usize, dest: &Path) -> Res<V
     if dest.starts_with(ROOT) {
         return Err("Restore output must be outside the archive staging directory".into());
     }
+    let parent_fd = trusted_path(dest.parent().ok_or("A restore directory is required")?)?;
+    let checked = publish(repo, snapshot, file, dest, &parent_fd)?;
+    Ok(json!({"bytes":checked.bytes,"name":checked.file}))
+}
+
+fn publish(
+    repo: &Repo,
+    snapshot: &Snapshot,
+    file: &FileEntry,
+    dest: &Path,
+    parent_fd: &File,
+) -> Res<crate::backup::Checked> {
     let leaf = dest
         .file_name()
         .ok_or("A new restore filename is required")?;
-    let parent_fd = trusted_path(dest.parent().ok_or("A restore directory is required")?)?;
-    let parent = fd_path(&parent_fd);
+    let parent = fd_path(parent_fd);
     let target = parent.join(leaf);
     if !matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Err("The recovery output path already exists or is unavailable".into());
@@ -224,23 +254,33 @@ fn restore(repo: &Repo, snapshot: &Snapshot, index: usize, dest: &Path) -> Res<V
         0,
     )?;
     let (out, temp) = open_output(&parent, dest.parent() == Some(Path::new(DOWNLOADS)))?;
-    let result = (|| {
-        let mut writer = BufWriter::new(&out);
+    let result: Res<_> = (|| {
+        let mut writer = BufWriter::with_capacity(8 << 20, &out);
         let checked = crate::backup::restore_checked(repo, snapshot, file, &mut writer)?;
         writer
             .flush()
             .and_then(|()| out.sync_all())
             .map_err(|e| e.to_string())?;
-        match &temp {
-            Some(temp) => fs::hard_link(temp, &target),
-            None => link_anonymous(&out, &parent_fd, leaf),
+        if let Some(temp) = &temp {
+            let staged = temp.file_name().ok_or("Missing staged restore filename")?;
+            crate::store::rename_new(parent_fd, Path::new(staged), parent_fd, Path::new(leaf))
+                .map_err(|e| format!("Cannot publish new recovery output: {e}"))?;
+        } else {
+            link_anonymous(&out, parent_fd, leaf)
+                .map_err(|e| format!("Cannot publish new recovery output: {e}"))?;
+            parent_fd
+                .sync_all()
+                .map_err(|e| format!("Cannot sync recovery directory: {e}"))?;
         }
-        .map_err(|e| format!("Cannot publish new recovery output: {e}"))?;
-        Ok(json!({"bytes":checked.bytes,"name":checked.file}))
+        Ok(checked)
     })();
-    if let Some(temp) = temp {
-        fs::remove_file(temp)
-            .map_err(|e| format!("Cannot remove temporary recovery output: {e}"))?;
+    if let (Some(temp), Err(error)) = (temp, &result)
+        && let Err(e) = fs::remove_file(temp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "{error}. Cannot remove temporary recovery output: {e}"
+        ));
     }
     result
 }
@@ -298,6 +338,50 @@ fn link_anonymous(file: &File, parent: &File, leaf: &OsStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_restore_never_publishes_failed_or_partial_data_and_can_retry() {
+        use crate::store::tests::{backup, small_repo};
+        use crate::testdir::TempDir;
+        use std::os::unix::fs::FileExt;
+
+        let t = TempDir::new("restore-target");
+        let mut repo = small_repo(&t);
+        let bytes = crate::hash::pseudo_random(49, 513 * 1024);
+        let mut point = backup(&mut repo, "vm", "20261214-080000", &[("disk", &bytes)]);
+        let out = TempDir::new("restore-output");
+        let dest = out.join("disk.raw");
+        let file = &point.files[0];
+        assert!(file.chunks.len() > 1);
+        let loc = repo.index[&file.chunks.last().unwrap().0];
+        let pack = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&repo.packs[loc.pack].path)
+            .unwrap();
+        let mut byte = [0];
+        pack.read_exact_at(&mut byte, loc.offset).unwrap();
+        pack.write_all_at(&[byte[0] ^ 1], loc.offset).unwrap();
+        assert!(restore_local(&repo, &point, file, &dest).is_err());
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 0);
+        pack.write_all_at(&byte, loc.offset).unwrap();
+        point.meta["blake3"] = json!({"disk":"wrong"});
+        assert!(
+            restore_local(&repo, &point, file, &dest)
+                .unwrap_err()
+                .contains("BLAKE3")
+        );
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 0);
+        point.meta["blake3"]["disk"] = json!(blake3::hash(&bytes).to_hex().as_str());
+        assert_eq!(
+            restore_local(&repo, &point, file, &dest).unwrap(),
+            bytes.len() as u64
+        );
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        fs::write(&dest, b"already here").unwrap();
+        assert!(restore_local(&repo, &point, file, &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"already here");
+    }
 
     #[test]
     fn anonymous_output_publishes_verified_bytes_without_replacement() {

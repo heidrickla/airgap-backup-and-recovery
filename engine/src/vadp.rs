@@ -869,10 +869,71 @@ pub fn cbt_enable(vm: &str) -> Res<bool> {
     Ok(true)
 }
 
-/// Each disk of a snapshot by device key: its changeId and the file holding the disk as it was
-/// at the snapshot (the parent the running VM now writes past).
-pub fn snapshot_disks(g: &Govc, moref: &str) -> Res<BTreeMap<i64, (String, String)>> {
-    let v = g.json(
+struct FrozenDisk {
+    disk: crate::govc::Disk,
+    change_id: String,
+}
+
+fn disks_by_key<'a>(devices: &'a Value, inventory: &str) -> Res<BTreeMap<i64, &'a Value>> {
+    let devices = devices
+        .as_array()
+        .ok_or_else(|| format!("cannot read {inventory} devices"))?;
+    let mut disks = BTreeMap::new();
+    for device in devices.iter().filter(|d| {
+        d["_typeName"] == "VirtualDisk"
+            || !d["capacityInBytes"].is_null()
+            || !d["capacityInKB"].is_null()
+            || !d["backing"]["changeId"].is_null()
+            || d["backing"]["fileName"]
+                .as_str()
+                .is_some_and(|file| file.ends_with(".vmdk"))
+    }) {
+        let key = device["key"]
+            .as_i64()
+            .ok_or_else(|| format!("a disk in {inventory} has no device key"))?;
+        if disks.insert(key, device).is_some() {
+            return Err(format!("duplicate disk key {key} in {inventory}"));
+        }
+    }
+    Ok(disks)
+}
+
+fn same_disk_binding(disk: &crate::govc::Disk, before: &Value, frozen: &Value) -> bool {
+    let matches_hardware = |row: &Value| {
+        let capacity = if row["capacityInBytes"].is_null() {
+            row["capacityInKB"]
+                .as_u64()
+                .and_then(|kb| kb.checked_mul(1024))
+        } else {
+            row["capacityInBytes"].as_u64()
+        };
+        capacity == Some(disk.capacity)
+            && row["backing"]["fileName"].as_str() == Some(disk.file.as_str())
+            && row["controllerKey"].as_i64() == Some(disk.controller_key)
+            && row["unitNumber"].as_i64() == Some(disk.unit)
+    };
+    let identity = |old: &Value, new: &Value| {
+        old.as_str()
+            .filter(|id| !id.is_empty())
+            .zip(new.as_str().filter(|id| !id.is_empty()))
+            .is_none_or(|(old, new)| old == new)
+    };
+    disk.capacity > 0
+        && !disk.file.trim().is_empty()
+        && matches_hardware(before)
+        && matches_hardware(frozen)
+        && identity(&before["backing"]["uuid"], &frozen["backing"]["uuid"])
+        && identity(&before["diskObjectId"], &frozen["diskObjectId"])
+        && identity(&before["vDiskId"]["id"], &frozen["vDiskId"]["id"])
+}
+
+fn snapshot_disks(
+    g: &Govc,
+    moref: &str,
+    before: &Value,
+    expected: &[crate::govc::Disk],
+) -> Res<Vec<FrozenDisk>> {
+    let reply = g.json(
         &[
             "object.collect",
             "-json",
@@ -881,24 +942,79 @@ pub fn snapshot_disks(g: &Govc, moref: &str) -> Res<BTreeMap<i64, (String, Strin
         ],
         "snapshot devices",
     )?;
-    let mut out = BTreeMap::new();
-    for p in v.as_array().into_iter().flatten() {
-        let list = if p["val"]["_value"].is_array() {
-            &p["val"]["_value"]
-        } else {
-            &p["val"]
-        };
-        for d in list.as_array().into_iter().flatten() {
-            if let (Some(k), Some(c), Some(f)) = (
-                d["key"].as_i64(),
-                d["backing"]["changeId"].as_str(),
-                d["backing"]["fileName"].as_str(),
-            ) {
-                out.insert(k, (c.to_string(), f.to_string()));
-            }
-        }
+    // An unchanged VM without CBT can use the ordinary full-clone path. Never
+    // decide this from the first disk before checking the rest of the snapshot.
+    match_snapshot_disks(&reply, before, expected)
+        .map_err(|e| exec::tag(FINAL, e))?
+        .into_iter()
+        .map(|(disk, snapshot)| {
+            let change_id = snapshot["backing"]["changeId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && *id != "*")
+                .ok_or_else(|| format!("snapshot has no changeId for disk {}", disk.key))?;
+            Ok(FrozenDisk {
+                disk: disk.clone(),
+                change_id: change_id.into(),
+            })
+        })
+        .collect()
+}
+
+fn match_snapshot_disks<'a>(
+    reply: &'a Value,
+    before: &Value,
+    expected: &'a [crate::govc::Disk],
+) -> Res<Vec<(&'a crate::govc::Disk, &'a Value)>> {
+    let Some([property]) = reply.as_array().map(Vec::as_slice) else {
+        return Err("expected one hardware device listing from the snapshot".into());
+    };
+    if !property["name"].is_null() && property["name"] != "config.hardware.device" {
+        return Err("snapshot returned a different property than its hardware devices".into());
     }
-    Ok(out)
+    let value = &property["val"];
+    let listed = if value.is_array() {
+        value
+    } else {
+        &value["_value"]
+    };
+    let mut before = disks_by_key(
+        &before["config"]["hardware"]["device"],
+        "pre-snapshot inventory",
+    )?;
+    let mut frozen = disks_by_key(listed, "snapshot inventory")?;
+    if expected.is_empty() {
+        return Err("no disks in the pre-snapshot hardware record".into());
+    }
+    let mut matched = Vec::with_capacity(expected.len());
+    for disk in expected {
+        let live = before.remove(&disk.key).ok_or_else(|| {
+            format!(
+                "disk {} is missing from the pre-snapshot inventory",
+                disk.key
+            )
+        })?;
+        let snapshot = frozen
+            .remove(&disk.key)
+            .ok_or_else(|| format!("disk {} is missing from the snapshot inventory", disk.key))?;
+        if !same_disk_binding(disk, live, snapshot) {
+            return Err(format!(
+                "disk {} changed size, backing or controller slot during capture",
+                disk.key
+            ));
+        }
+        matched.push((disk, snapshot));
+    }
+    if let Some(key) = before.keys().next() {
+        return Err(format!(
+            "disk {key} is missing from the pre-snapshot hardware record"
+        ));
+    }
+    if let Some(key) = frozen.keys().next() {
+        return Err(format!(
+            "snapshot contains disk {key} outside the pre-snapshot inventory"
+        ));
+    }
+    Ok(matched)
 }
 
 /// How the changed blocks are read.
@@ -1024,6 +1140,8 @@ pub fn backup_vm(
                 quiesce: quiesce.with_confirmation(s.quiesced),
             };
             let vmx_path = now["config"]["files"]["vmPathName"].as_str().unwrap_or("");
+            let frozen =
+                snapshot_disks(g, &s.moref, &info, &hw.disks).map_err(|e| format!("{vm}: {e}"))?;
             let mut out = with_snapshot(
                 g,
                 &vc,
@@ -1035,6 +1153,7 @@ pub fn backup_vm(
                 &s,
                 &place,
                 &hw,
+                frozen,
                 prev,
                 cx,
             )?;
@@ -1172,7 +1291,6 @@ struct DiskPlan {
     disk: crate::govc::Disk,
     name: String,
     change_id: String,
-    snap_file: String,
     base: String,
     areas: Vec<(u64, u64)>,
     blocks: Vec<u64>,
@@ -1190,20 +1308,17 @@ fn with_snapshot(
     s: &VmSnap,
     place: &VmPlace,
     hw: &Hardware,
+    frozen: Vec<FrozenDisk>,
     prev: Option<&Snapshot>,
     cx: &mut Ctx<'_>,
 ) -> Res<VadpOut> {
     let vm = source.name;
     let target = source.selector.as_str();
     let snap = s.name.as_str();
-    let sdisks = snapshot_disks(g, &s.moref)?;
     let mut plans = Vec::new();
-    for d in &hw.disks {
+    for FrozenDisk { disk: d, change_id } in frozen {
         let name = format!("{}.raw", d.part);
-        let (cid, sfile) = sdisks
-            .get(&d.key)
-            .ok_or_else(|| format!("{vm}: snapshot has no changeId for {}", d.label))?;
-        let prev_cid = match disk_base(prev, d, cid) {
+        let prev_cid = match disk_base(prev, &d, &change_id) {
             Ok((_, c)) => Some(c),
             Err(why) => {
                 if prev.is_some() {
@@ -1240,10 +1355,9 @@ fn with_snapshot(
             blocks.len()
         ));
         plans.push(DiskPlan {
-            disk: d.clone(),
+            disk: d,
             name,
-            change_id: cid.clone(),
-            snap_file: sfile.clone(),
+            change_id,
             base,
             areas,
             blocks,
@@ -1530,7 +1644,7 @@ fn read_hotadd(
     crate::proxy::guarded(&ops, &p.name, || {
         let mut out = Vec::new();
         for d in plans {
-            let a = crate::proxy::attach(g, &p, &d.snap_file, true)?;
+            let a = crate::proxy::attach(g, &p, &d.disk.file, true)?;
             log(&format!(
                 "{vm}: {} hot-added to {} read-only (delta {})",
                 d.disk.part, p.name, a.file
@@ -1583,7 +1697,7 @@ fn read_nbdssl(
         // A ticket per disk: each is good for one NFC session.
         let t = vc.nfc_ticket(moref)?;
         let mut n = crate::nfc::Nfc::connect(&t, &host_ip)?;
-        let h = n.open(&d.snap_file)?;
+        let h = n.open(&d.disk.file)?;
         log(&format!(
             "{vm}: {} opened over NBDSSL on {} (NFC version {})",
             d.disk.part,
@@ -1723,6 +1837,173 @@ mod tests {
     use crate::hash::{Cpu, pseudo_random};
     use crate::store::tests::small_repo;
     use crate::testdir::TempDir;
+
+    fn fixture_device(key: i64, unit: i64) -> Value {
+        json!({
+            "key": key,
+            "controllerKey": 1000,
+            "unitNumber": unit,
+            "deviceInfo": {"label": format!("Hard disk {unit}")},
+            "capacityInBytes": 4 * BLOCK,
+            "capacityInKB": 4 * BLOCK / 1024,
+            "diskObjectId": format!("disk-object-{key}"),
+            "backing": {
+                "fileName": format!("[VMFS] vm/disk{unit}-000003.vmdk"),
+                "uuid": format!("backing-{key}"),
+                "changeId": format!("tracking-{key}/5"),
+            }
+        })
+    }
+
+    fn fixture_frozen_disks(
+        before: &[Value],
+        frozen: Value,
+        wrapped: bool,
+    ) -> Res<BTreeMap<i64, (String, String)>> {
+        let work = TempDir::new("vadp-frozen-inventory");
+        let bin = work.join("govc");
+        crate::testdir::stub(
+            &bin,
+            r#"#!/bin/sh
+test "$#" = 4 && test "$1:$2:$3:$4" = 'object.collect:-json:VirtualMachineSnapshot:snapshot-8:config.hardware.device' || exit 2
+cat "$FROZEN_RESPONSE"
+"#,
+        );
+        let value = if wrapped {
+            json!({"_value": frozen})
+        } else {
+            frozen
+        };
+        let reply = work.join("frozen.json");
+        std::fs::write(
+            &reply,
+            json!([{"name":"config.hardware.device","val":value}]).to_string(),
+        )
+        .unwrap();
+        let fake = Govc::fake(
+            bin.to_str().unwrap(),
+            BTreeMap::from([(
+                "FROZEN_RESPONSE".into(),
+                reply.to_string_lossy().into_owned(),
+            )]),
+        );
+        let info = json!({"config":{"hardware":{"device":before}}});
+        let hw = Hardware::of(&info, "pvscsi-1000 ParaVirtualSCSIController");
+        snapshot_disks(&fake, "snapshot-8", &info, &hw.disks).map(|disks| {
+            disks
+                .into_iter()
+                .map(|entry| (entry.disk.key, (entry.change_id, entry.disk.file)))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn frozen_vadp_matches_both_govc_formats_and_keeps_the_frozen_change_id() {
+        let first = fixture_device(2000, 0);
+        let mut frozen_first = first.clone();
+        frozen_first["backing"]["changeId"] = json!("tracking-2000/6");
+        let second = fixture_device(2001, 1);
+        let cd = json!({"key":3000,"backing":{"fileName":"[ISO] install.iso"}});
+        let before = [first, second.clone(), cd.clone()];
+        for wrapped in [false, true] {
+            let frozen = json!([cd, second, frozen_first]);
+            let out = fixture_frozen_disks(&before, frozen, wrapped).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                out[&2000],
+                (
+                    "tracking-2000/6".into(),
+                    "[VMFS] vm/disk0-000003.vmdk".into()
+                )
+            );
+            assert_eq!(out[&2001].0, "tracking-2001/5");
+        }
+        let mut legacy = second;
+        legacy["capacityInBytes"] = Value::Null;
+        legacy["backing"]["uuid"] = Value::Null;
+        legacy["diskObjectId"] = Value::Null;
+        let compatible = fixture_frozen_disks(&before, json!([frozen_first, legacy]), true);
+        assert!(
+            compatible.is_ok(),
+            "govc may omit optional disk IDs or return capacity in KiB"
+        );
+    }
+
+    #[test]
+    fn missing_cbt_allows_a_full_clone_only_after_matching_every_disk() {
+        let first = fixture_device(2000, 0);
+        let second = fixture_device(2001, 1);
+        let before = [first.clone(), second.clone()];
+        let mut no_cbt = first;
+        no_cbt["backing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changeId");
+        let failure = |devices| fixture_frozen_disks(&before, devices, true).unwrap_err();
+        for missing in [Value::Null, json!(""), json!("*")] {
+            no_cbt["backing"]["changeId"] = missing;
+            let unavailable = failure(json!([no_cbt, second]));
+            assert!(exec::may_fall_back(&unavailable), "{unavailable}");
+        }
+        assert!(!exec::may_fall_back(&failure(json!([no_cbt]))));
+        assert!(!exec::may_fall_back(&failure(json!([
+            no_cbt,
+            second,
+            fixture_device(2002, 2)
+        ]))));
+        let mut moved = second;
+        moved["controllerKey"] = json!(1001);
+        assert!(!exec::may_fall_back(&failure(json!([no_cbt, moved]))));
+    }
+
+    #[test]
+    fn frozen_vadp_rejects_inventory_changes_before_falling_back() {
+        let first = fixture_device(2000, 0);
+        let second = fixture_device(2001, 1);
+        let mut resized = second.clone();
+        resized["capacityInBytes"] = json!(5 * BLOCK);
+        let mut rebound = second.clone();
+        rebound["backing"]["fileName"] = json!("[VMFS] vm/wrong-disk.vmdk");
+        let mut moved = second.clone();
+        moved["unitNumber"] = json!(2);
+        let mut other_uuid = second.clone();
+        other_uuid["backing"]["uuid"] = json!("replacement-backing");
+        let mut other_object = second.clone();
+        other_object["diskObjectId"] = json!("replacement-object");
+        let mut size_missing = second.clone();
+        size_missing["capacityInBytes"] = Value::Null;
+        size_missing["capacityInKB"] = Value::Null;
+        let incomplete_new = json!({"_typeName":"VirtualDisk","key":2002});
+        let cases = [
+            ("missing", json!([first])),
+            ("duplicate", json!([first, second, second])),
+            ("new", json!([first, second, fixture_device(2002, 2)])),
+            (
+                "unreadable new disk",
+                json!([first, second, incomplete_new]),
+            ),
+            ("resize", json!([first, resized])),
+            ("unknown size", json!([first, size_missing])),
+            ("different backing", json!([first, rebound])),
+            ("different slot", json!([first, moved])),
+            ("different backing UUID", json!([first, other_uuid])),
+            ("different disk object", json!([first, other_object])),
+        ];
+        let before = [first, second];
+        let unprotected: Vec<_> = cases
+            .into_iter()
+            .filter_map(
+                |(case, devices)| match fixture_frozen_disks(&before, devices, true) {
+                    Err(error) if !exec::may_fall_back(&error) => None,
+                    _ => Some(case),
+                },
+            )
+            .collect();
+        assert!(
+            unprotected.is_empty(),
+            "VADP accepted or could retry as a clone: {unprotected:?}"
+        );
+    }
 
     #[test]
     fn changed_windows_require_complete_coverage() {

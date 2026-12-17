@@ -321,7 +321,11 @@ pub fn read_index_from(
         })
         .collect::<Vec<_>>();
     for e in &entries {
-        if e.offset < MAGIC.len() as u64 || e.offset + u64::from(e.sealed_len) > off {
+        if e.offset < MAGIC.len() as u64
+            || e.offset
+                .checked_add(u64::from(e.sealed_len))
+                .is_none_or(|end| end > off)
+        {
             return Err(bad(format!(
                 "pack {name}: an entry points outside the data"
             )));

@@ -17,6 +17,7 @@
 pub mod crypto;
 pub mod pack;
 mod pool;
+pub(crate) use pool::rename_new;
 pub mod retention;
 pub(crate) mod retention_guard;
 pub(crate) mod rollup;
@@ -178,7 +179,9 @@ impl Repo {
             hash: "blake3".into(),
         };
         let body = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
-        write_synced(&root.join("config.json"), &body, &root.join("tmp"))
+        let dir = pool::directory(root)?;
+        let tmp = pool::child_directory(&dir, Path::new("tmp"))?;
+        publish_new(&tmp, &dir, "config.json", &body)
     }
 
     /// Opens a repository: the key must open the key check, then every pack's index is loaded.
@@ -355,11 +358,7 @@ impl Repo {
                 "error": bad.error, "time": rfc3339(unix_now())
             });
             let body = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
-            write_synced(
-                &pool::fd_path(&quarantined).join(format!("{}.json", bad.name)),
-                &body,
-                &pool::fd_path(&tmp),
-            )?;
+            publish_new(&tmp, &quarantined, &format!("{}.json", bad.name), &body)?;
             log(&format!(
                 "store: pack {} quarantined: {}",
                 bad.name, bad.error
@@ -589,11 +588,16 @@ impl Repo {
         self.space.require(&self.root, sealed.len() as u64, 0)?;
         let dir = self.snapshot_dir()?;
         let tmp = pool::child_directory(&pool::directory(&self.root)?, Path::new("tmp"))?;
-        write_synced(
-            &pool::fd_path(&dir).join(format!("{name}.snap")),
-            &sealed,
-            &pool::fd_path(&tmp),
-        )
+        publish_new(&tmp, &dir, &format!("{name}.snap"), &sealed)
+    }
+
+    /// Tests deliberately alter a sealed fixture to exercise later validation.
+    #[cfg(test)]
+    pub(crate) fn replace_fixture_snapshot(&self, s: &Snapshot) -> Res<()> {
+        let dir = self.snapshot_dir()?;
+        fs::remove_file(pool::fd_path(&dir).join(format!("{}.snap", s.name())))
+            .map_err(|e| e.to_string())?;
+        self.save_snapshot(s)
     }
 
     pub fn delete_snapshot(&self, name: &str) -> Res<()> {
@@ -602,7 +606,10 @@ impl Repo {
         pool::regular(&dir, Path::new(&filename))?;
         self.check_rollup_deletion(&dir, name, unix_now())?;
         fs::remove_file(pool::fd_path(&dir).join(filename))
-            .map_err(|e| format!("delete {name}: {e}"))
+            .map_err(|e| format!("delete {name}: {e}"))?;
+        // GC can reclaim the last pack only after the map removal is durable.
+        dir.sync_all()
+            .map_err(|e| format!("sync deletion of {name}: {e}"))
     }
 
     /// Streams one file of a snapshot to `out`, every chunk authenticated and re-hashed.
@@ -792,15 +799,17 @@ impl Repo {
 
     fn plan_gc(
         &mut self,
-        live: &HashSet<Id>,
-        pinned: &HashSet<Id>,
+        live: &HashMap<Id, retention_guard::References>,
         report: &mut GcReport,
     ) -> Result<GcPacks, (Id, String)> {
         let purge = self.settle_copies(live, report)?;
         let mut dead: Vec<usize> = Vec::new();
         let mut rewrite: Vec<(usize, Vec<Id>)> = Vec::new();
         for (pi, p) in self.packs.iter().enumerate() {
-            if p.entries.iter().any(|e| pinned.contains(&e.id)) {
+            if p.entries
+                .iter()
+                .any(|e| live.get(&e.id).is_some_and(|refs| refs.pinned))
+            {
                 report.pinned_packs += 1;
                 continue;
             }
@@ -808,7 +817,7 @@ impl Repo {
             let mut live_ids = Vec::new();
             for e in &p.entries {
                 let resolves_here = self.index.get(&e.id).map(|l| l.pack) == Some(pi);
-                if resolves_here && live.contains(&e.id) {
+                if resolves_here && live.contains_key(&e.id) {
                     live_bytes += u64::from(e.sealed_len);
                     live_ids.push(e.id);
                 }
@@ -846,12 +855,12 @@ impl Repo {
     /// A damaged indexed copy is replaced by a readable one and its pack is marked for rewrite.
     fn settle_copies(
         &mut self,
-        live: &HashSet<Id>,
+        live: &HashMap<Id, retention_guard::References>,
         report: &mut GcReport,
     ) -> Result<HashSet<usize>, (Id, String)> {
         let mut purge = HashSet::new();
         let mut moves = Vec::new();
-        for (id, others) in self.copies.iter().filter(|(id, _)| live.contains(*id)) {
+        for (id, others) in self.copies.iter().filter(|(id, _)| live.contains_key(*id)) {
             let Some(first) = self.index.get(id).copied() else {
                 continue;
             };
@@ -1195,6 +1204,7 @@ impl Writer<'_> {
             ));
         }
         let mut fresh: Vec<(usize, Id)> = Vec::new();
+        let mut reused = Vec::new();
         for (i, id) in ids.iter().enumerate() {
             stats.chunks += 1;
             stats.bytes += batch[i].len() as u64;
@@ -1202,7 +1212,16 @@ impl Writer<'_> {
             entry.chunks.push((*id, batch[i].len() as u32));
             if !self.knows(id) && !fresh.iter().any(|(_, f)| f == id) {
                 fresh.push((i, *id));
+            } else if hasher.verify_reuse() {
+                reused.push(i);
             }
+        }
+        // A restore of an aliased block would only prove that the old bytes still read.
+        if !reused.is_empty() && reused.par_iter().any(|&i| cpu_hash(&batch[i]) != ids[i]) {
+            return Err(format!(
+                "{} returned a mismatched hash for a reused block",
+                hasher.name()
+            ));
         }
         let keys = &self.repo.keys;
         let sealed: Vec<(Id, u32, Vec<u8>)> = fresh
@@ -1313,31 +1332,30 @@ fn read_repository_file(root: &Path, file: &Path) -> Res<Vec<u8>> {
     read_from_dir(&pool::directory(root)?, file)
 }
 
-/// Writes through a file in `tmp`, syncs it, renames it into place and syncs the directory.
-pub fn write_synced(path: &Path, body: &[u8], tmp_dir: &Path) -> Res<()> {
+/// Stage durable bytes, then publish once without replacing another writer's data.
+fn publish_new(tmp: &fs::File, dir: &fs::File, name: &str, body: &[u8]) -> Res<()> {
     use std::io::Write;
-    fs::create_dir_all(tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
-    let tmp = tmp_dir.join(format!(
-        "{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
-        to_hex(&crypto::random::<8>())
-    ));
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    f.write_all(body)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-    drop(f);
-    if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    if Path::new(name).file_name() != Some(name.as_ref()) {
+        return Err("invalid repository file name".into());
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    if let Some(d) = path.parent()
-        && let Ok(dir) = fs::File::open(d)
-    {
-        let _ = dir.sync_all();
+    let stage = to_hex(&crypto::random::<16>());
+    let path = pool::fd_path(tmp).join(&stage);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("stage {name}: {e}"))?;
+    let result = f
+        .write_all(body)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("sync {name}: {e}"))
+        .and_then(|()| pool::rename_new(tmp, Path::new(&stage), dir, Path::new(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(path);
     }
-    Ok(())
+    result.map_err(|e| format!("publish {name}: {e}"))
 }
 
 #[cfg(test)]

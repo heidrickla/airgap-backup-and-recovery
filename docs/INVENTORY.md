@@ -220,10 +220,12 @@ On the backup server, provision the driver's tools and access to the live source
 
 | Storage API | Live target example | Requirement and capture |
 |---|---|---|
-| Ceph RBD | `vm-rbd/vm-101-disk-0` | Pool and image accessible to the Ceph client. Airgap creates a temporary snapshot and reads its read-only kernel RBD mapping. |
+| Ceph RBD | `vm-rbd/vm-101-disk-0` | The dedicated `client.airgap` identity can read the cluster and pool IDs and manage temporary snapshots in the source pool. Airgap reads the snapshot through a read-only kernel RBD mapping. |
 | CephFS | `/mnt/cephfs/projects` | Subtree on a read-write kernel CephFS mount with snapshot access. Airgap captures regular files from the temporary subtree snapshot. |
 | LVM thin | `vg01/guest-101` | Active thin logical volume with room for a temporary snapshot. Airgap captures a crash-consistent volume image. |
 | ZFS filesystem | `tank/documents` | Mounted filesystem dataset. Airgap captures regular files from a temporary snapshot. |
+
+For RBD, install the Ceph tools on the backup server and configure `client.airgap` with `/etc/ceph/ceph.conf`. Keep the keyring private to the backup service. An administrator's shell can reach a cluster that the backup service cannot. Check the service identity with `ceph --conf /etc/ceph/ceph.conf --name client.airgap fsid --format json`, then use `airgap-engine storage-probe rbd vm-rbd/vm-101-disk-0` with your pool and image. Neither check creates a snapshot.
 
 Use `Replace source` when moving the same backup name and job memberships to a different logical volume. Review the replacement identity and type the existing label to confirm. The replacement gets a full first backup. Earlier points remain available. A physical drive replacement within the same logical volume needs no change in Airgap.
 

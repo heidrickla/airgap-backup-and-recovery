@@ -61,6 +61,12 @@ impl Target {
             .output()
             .map_err(|_| "Storage adapter could not start")?;
         if !out.status.success() {
+            if self.driver == "rbd" {
+                return Err(format!(
+                    "Cannot open {}. Check the Ceph tools, /etc/ceph/ceph.conf and client.airgap access to the cluster, pool and image.",
+                    self.target
+                ));
+            }
             return Err(format!(
                 "Cannot open {}. Check that the storage tools are installed, the target is present and the backup service has access.",
                 self.target

@@ -136,7 +136,7 @@ fn run(tool: &str, args: &[&str]) -> Res<Vec<u8>> {
         }
         Ok(output)
     })
-    .map_err(|_| format!("{tool} {operation} failed or its result could not be confirmed"))
+    .map_err(|_| format!("{tool} {operation} failed or its result could not be confirmed for client.airgap using /etc/ceph/ceph.conf"))
 }
 
 fn json(run: &mut Runner<'_>, tool: &str, args: &[&str]) -> Res<Value> {

@@ -235,7 +235,14 @@ fn retries_keep_the_frozen_set_and_hold_unconfirmed_receipts_across_discovery() 
         members: vec![],
         rules: vec![rule(&snapshot, PRIMARY, Kind::Cluster, "Compute", false)],
     };
-    let mut batch = Batch::with_members(&job, &[first.clone(), second.clone()], true, 1000, None);
+    let mut batch = Batch::with_members(
+        &job,
+        Scope::exact(&[first.clone(), second.clone()]),
+        true,
+        false,
+        1000,
+        None,
+    );
     batch.results[0].update(State::Missing, "Offline");
     batch.results[1].queued(Receipt::Workstation {
         host: "test-client".into(),
@@ -243,34 +250,143 @@ fn retries_keep_the_frozen_set_and_hold_unconfirmed_receipts_across_discovery() 
         request: None,
     });
     assert_eq!(
-        batch.eligible(&[first.clone(), newly_matched.clone()], true, 1010),
+        batch.eligible(
+            Scope::exact(&[first.clone(), newly_matched.clone()]),
+            true,
+            1010
+        ),
         vec![0]
     );
     assert!(
         batch
-            .eligible(std::slice::from_ref(&newly_matched), true, 1010)
+            .eligible(
+                Scope::exact(std::slice::from_ref(&newly_matched)),
+                true,
+                1010
+            )
             .is_empty()
     );
     assert!(
         batch
-            .eligible(std::slice::from_ref(&first), true, 1300)
+            .eligible(Scope::exact(std::slice::from_ref(&first)), true, 1300)
             .is_empty()
     );
 
-    let mut pending = Batch::with_members(&job, &[], true, 1500, Some(&batch));
+    let mut pending = Batch::with_members(&job, Scope::exact(&[]), true, false, 1500, Some(&batch));
     pending.pending_membership = Some(generation(&job));
     assert!(pending.due(1501));
-    assert!(pending.retry_members(&[first, second.clone()]).is_empty());
+    assert!(
+        pending
+            .retry_members(Scope::exact(&[first, second.clone()]))
+            .is_empty()
+    );
     assert!(pending.queued());
     assert_eq!(pending.outstanding.len(), 1);
     let resumed = Batch::with_members(
         &job,
-        &[second, newly_matched],
+        Scope::exact(&[second, newly_matched]),
         true,
+        false,
         pending.started,
         Some(&pending),
     );
     assert_eq!(resumed.results[0].state, State::Queued);
     assert!(resumed.outstanding.is_empty());
-    assert_eq!(resumed.eligible(&[], false, 1501), vec![1]);
+    assert_eq!(resumed.eligible(Scope::exact(&[]), false, 1501), vec![1]);
+}
+
+#[test]
+fn a_missing_rule_member_can_retry_after_a_verified_rename() {
+    let mut doc = fixture();
+    let before = Snapshot::membership_fixture(doc.clone());
+    let job = Job {
+        name: "Daily".into(),
+        window_minutes: 5,
+        options: Default::default(),
+        coverage: Default::default(),
+        members: vec![],
+        rules: vec![rule(&before, PRIMARY, Kind::Cluster, "Compute", false)],
+    };
+    let prior = expand(&before, &[], &job.rules).unwrap();
+    let mut batch =
+        Batch::with_members(&job, Scope::exact(&prior.members), true, false, 1000, None);
+    batch.results[0].update(State::Done, "Verified");
+    batch.results[1].update(State::Missing, "Disconnected");
+    assert_eq!(
+        batch.eligible(Scope::exact(&prior.members), true, 1001),
+        vec![1]
+    );
+
+    let mut offline = doc.clone();
+    offline["sources"][0]["objects"][1]["identity"] = Value::Null;
+    let offline = Snapshot::membership_fixture(offline);
+    let offline_plan = expand(&offline, &[], &job.rules).unwrap();
+    assert!(offline_plan.members[1].selection.is_empty());
+    assert_eq!(
+        offline_plan.run_members(Some(&batch))[1],
+        batch.results[1].member
+    );
+
+    doc["sources"][0]["objects"][1]["state"] = json!("poweredOn");
+    doc["sources"][0]["objects"][1]["name"] = json!("db-renamed");
+    doc["sources"][0]["rule_inventory"]["clusters"]["group-1"]["vms"] =
+        json!(["vm-1", "vm-2", "vm-3"]);
+    let renamed = Snapshot::membership_fixture(doc.clone());
+    let current = cached(&renamed, &job).unwrap();
+    assert!(renamed.same_identity(&batch.results[1].member, &current[1]));
+    let scope = Scope {
+        members: &current,
+        snapshot: Some(&renamed),
+    };
+    assert_eq!(batch.eligible(scope, true, 1001), vec![1]);
+    assert_eq!(batch.retry_members(scope), vec![1]);
+    assert_eq!(
+        scope.current(&batch.results[1].member).unwrap().name,
+        "db-renamed"
+    );
+
+    doc["sources"][0]["objects"][1]["identity"] = json!("replacement");
+    let replaced = Snapshot::membership_fixture(doc);
+    let current = cached(&replaced, &job).unwrap();
+    let scope = Scope {
+        members: &current,
+        snapshot: Some(&replaced),
+    };
+    assert!(batch.eligible(scope, true, 1001).is_empty());
+    assert!(batch.retry_members(scope).is_empty());
+}
+
+#[test]
+fn a_rule_match_without_an_identity_keeps_its_row_and_does_not_block_other_members() {
+    let snapshot = Snapshot::membership_fixture(fixture());
+    let job = Job {
+        name: "Daily".into(),
+        window_minutes: 5,
+        options: Default::default(),
+        coverage: Default::default(),
+        members: vec![],
+        rules: vec![rule(&snapshot, PRIMARY, Kind::Tag, "Backup / Daily", false)],
+    };
+    let plan = expand(&snapshot, &[], &job.rules).unwrap();
+    let members = plan.run_members(None);
+    let batch = Batch::with_members(&job, Scope::exact(&members), true, false, 1000, None);
+    assert_eq!(
+        batch.eligible(Scope::exact(&plan.members), false, 1000),
+        vec![0]
+    );
+    assert_eq!(batch.results.len(), 2);
+    assert_eq!(batch.results[1].member.object, "vm-5");
+    assert_eq!(batch.results[1].state, State::Missing);
+    assert!(!batch.due(1001));
+
+    let mut doc = fixture();
+    doc["sources"][0]["objects"][4]["identity"] = json!("previously-unverified");
+    let verified = Snapshot::membership_fixture(doc);
+    let current = cached(&verified, &job).unwrap();
+    let scope = Scope {
+        members: &current,
+        snapshot: Some(&verified),
+    };
+    assert!(scope.current(&batch.results[1].member).is_none());
+    assert!(batch.retry_members(scope).is_empty());
 }

@@ -15,7 +15,7 @@ const cleanroom = (() => {
   };
   const stepLabels = {
     waiting: "Waiting", intent: "Ownership recorded", materialized: "Copy identified",
-    verified: "Verified", contained: "Contained"
+    rechecking: "Awaiting recheck", verified: "Verified", contained: "Contained"
   };
   const requests = {
     execute: ["Request execution", "Restore the pinned VM points in plan order at the isolated recovery site.", "START"],
@@ -132,8 +132,10 @@ const cleanroom = (() => {
     $("cleanroom-record").hidden = !record;
     $("cleanroom-edit").hidden = !record || !editable.has(record.phase);
     if (!record) return;
+    const legacyProof = record.phase === "dry-run" && !record.dry_run?.import_checked;
     $("cleanroom-record-title").textContent = record.label;
-    $("cleanroom-progress").textContent = `${phaseLabels[record.phase]} · ${record.id}`;
+    const phase = legacyProof ? "Run a new dry run" : phaseLabels[record.phase];
+    $("cleanroom-progress").textContent = `${phase} · ${record.id}`;
     $("cleanroom-outcomes").replaceChildren(...record.rows.map(row => {
       const item = document.createElement("li");
       const step = row.step;
@@ -149,7 +151,7 @@ const cleanroom = (() => {
     const enabled = {
       validate: editable.has(record.phase),
       "dry-run": ["validated", "dry-run"].includes(record.phase),
-      execute: record.phase === "dry-run",
+      execute: record.phase === "dry-run" && !legacyProof,
       resume: ["running", "blocked"].includes(record.phase),
       contain: record.phase !== "contained" && record.rows.some(row => row.owner)
     };

@@ -8,7 +8,8 @@ An Airgap administrator can extract selected SQLite records from a particular gu
 2. Open Restore and select Single files. Choose a local engine snapshot or a completed staged VM export, select the disk, then browse to the database. For Home Assistant Recorder's default SQLite backend, look for `home-assistant_v2.db` in Home Assistant's configuration directory. [Home Assistant Recorder](https://www.home-assistant.io/integrations/recorder/#supported-databases).
 3. Choose Recover records beside a file ending in `.db`, `.sqlite` or `.sqlite3`. Check the recovery point, disk, file path and WAL status above the results. The console stages a private copy and verifies it before offering its tables.
 4. Choose one table. Use Text contains to search its text columns, then select the records to keep. You can page through matches and keep your selection while changing the search. Changing tables clears the selection.
-5. Choose Export selected records. Download the verified `selected-records.sqlite3` file from the result. Open it with SQLite or your application's supported import process as a separate database. Close the workspace when done. Staging copies expire after one hour, and prepared downloads follow the console's two-hour download lifetime.
+5. Choose Export selected records. Download the verified `selected-records.sqlite3` file from the result. Open it with SQLite or your application's supported import process as a separate database.
+6. Close the workspace when done. Choosing another disk or recovery point also closes it once the current request finishes. If closing fails, choose Close again. Staging copies expire after one hour, and prepared downloads follow the console's two-hour download lifetime.
 
 ![SQLite workspace with two expense records selected for export to a separate database](images/sqlite-selection.png)
 

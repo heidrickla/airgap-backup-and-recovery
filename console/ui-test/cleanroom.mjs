@@ -29,7 +29,7 @@ export function cleanroomFixture() {
         return respond(id,"ok","Cleanroom plan validated");
       }
       if (task.op === "dry-run") {
-        record = { ...record, revision:id, phase:"dry-run", dry_run:{digest:PROOF,evidence:[{slot_available:true}]} };
+        record = { ...record, revision:id, phase:"dry-run", dry_run:{digest:PROOF,import_checked:true,evidence:[{slot_available:true}]} };
         return respond(id,"ok","Dry run verified and ready for separate approval");
       }
       pending = { id, action, digest:"c".repeat(64), summary:"Cleanroom action", status:"pending",

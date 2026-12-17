@@ -60,6 +60,9 @@ impl Plan {
 }
 
 impl HashBackend for Plan {
+    fn verify_reuse(&self) -> bool {
+        self.backend.verify_reuse()
+    }
     fn name(&self) -> String {
         match &self.remote {
             Some(r) if r.is_bad() => format!("{} then cpu", r.name()),

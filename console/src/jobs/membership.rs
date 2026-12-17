@@ -1,4 +1,4 @@
-use super::{Job, Member, Res, digest};
+use super::{Job, Member, Res, batch::Batch, digest};
 use crate::sources::{
     access::{Resolution, Route, Snapshot},
     membership::{Kind, Target, valid_target},
@@ -66,6 +66,34 @@ pub(super) fn refresh(job: &Job) -> Res<Snapshot> {
     Snapshot::refresh(&ids)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    pub members: &'a [Member],
+    pub snapshot: Option<&'a Snapshot>,
+}
+
+impl<'a> Scope<'a> {
+    pub fn exact(members: &'a [Member]) -> Self {
+        Self {
+            members,
+            snapshot: None,
+        }
+    }
+
+    pub fn matches(self, frozen: &Member, current: &Member) -> bool {
+        frozen == current
+            || self
+                .snapshot
+                .is_some_and(|snapshot| snapshot.same_identity(frozen, current))
+    }
+
+    pub fn current(self, frozen: &Member) -> Option<&'a Member> {
+        self.members
+            .iter()
+            .find(|member| !member.selection.is_empty() && self.matches(frozen, member))
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct System {
     source: String,
@@ -95,21 +123,38 @@ impl System {
 pub(super) struct Effective {
     pub members: Vec<Member>,
     excluded: Vec<System>,
-    unidentified: Vec<Unavailable>,
 }
 
 impl Effective {
     pub(super) fn issue(&self) -> Option<String> {
-        if self.members.is_empty() {
-            Some("Membership selected zero backup systems. No backup was started.".into())
-        } else if !self.unidentified.is_empty() {
-            Some(format!(
-                "{} matching VMs had no verified identity. Review job membership.",
-                self.unidentified.len()
-            ))
-        } else {
-            None
-        }
+        self.members
+            .is_empty()
+            .then(|| "Membership selected zero backup systems. No backup was started.".into())
+    }
+
+    fn identified(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().filter(|m| !m.selection.is_empty())
+    }
+
+    pub fn run_members(&self, previous: Option<&Batch>) -> Vec<Member> {
+        self.members
+            .iter()
+            .map(|member| {
+                if member.selection.is_empty()
+                    && let Some(prior) = previous.into_iter().flat_map(Batch::entries).find(|row| {
+                        let old = &row.member;
+                        old.source == member.source
+                            && old.object == member.object
+                            && !old.selection.is_empty()
+                    })
+                {
+                    // Keep the old identity proof while the source cannot provide a UUID.
+                    // Dispatch still requires a current identity match.
+                    return prior.member.clone();
+                }
+                member.clone()
+            })
+            .collect()
     }
 }
 
@@ -137,19 +182,10 @@ pub(super) fn expand(snapshot: &Snapshot, members: &[Member], rules: &[Rule]) ->
         .map(|m| ((m.source.clone(), m.object.clone()), m))
         .collect();
     for (source, ids) in added {
-        for (m, verified) in snapshot.rule_members(source, &ids)? {
-            let key = (m.source.clone(), m.object.clone());
-            if members.contains_key(&key) {
-                continue;
-            }
-            if verified || denied(&m) {
-                members.insert(key, m);
-            } else {
-                effective.unidentified.push(Unavailable {
-                    system: System::new(snapshot, &m),
-                    reason: "VM identity is unavailable".into(),
-                });
-            }
+        for (m, _) in snapshot.rule_members(source, &ids)? {
+            members
+                .entry((m.source.clone(), m.object.clone()))
+                .or_insert(m);
         }
     }
     for (_, m) in members {
@@ -165,7 +201,7 @@ pub(super) fn expand(snapshot: &Snapshot, members: &[Member], rules: &[Rule]) ->
         ));
     }
     let mut services = BTreeMap::<String, &str>::new();
-    for m in &effective.members {
+    for m in effective.identified() {
         if let Ok(Route::Service(unit)) =
             snapshot.route(m, &Resolution::Save(std::slice::from_ref(m)))
             && let Some(other) = services.insert(unit, &m.name)
@@ -183,7 +219,22 @@ pub(super) fn cached(snapshot: &Snapshot, job: &Job) -> Res<Vec<Member>> {
     if job.rules.is_empty() {
         return Ok(job.members.clone());
     }
-    Ok(expand(snapshot, &job.members, &job.rules)?.members)
+    Ok(expand(snapshot, &job.members, &job.rules)?
+        .identified()
+        .cloned()
+        .collect())
+}
+
+pub(super) fn with_cached_scope<T>(job: &Job, use_scope: impl FnOnce(Scope<'_>) -> T) -> Res<T> {
+    if job.rules.is_empty() {
+        return Ok(use_scope(Scope::exact(&job.members)));
+    }
+    let snapshot = Snapshot::read()?;
+    let plan = expand(&snapshot, &job.members, &job.rules)?;
+    Ok(use_scope(Scope {
+        members: &plan.members,
+        snapshot: Some(&snapshot),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -260,20 +311,22 @@ fn compare(
     baseline: &str,
 ) -> Res<Value> {
     let id = draft.id.as_str();
-    let mut planned = expand(snapshot, &draft.members, &draft.rules)?;
+    let planned = expand(snapshot, &draft.members, &draft.rules)?;
     let added: Vec<_> = planned
-        .members
-        .iter()
+        .identified()
         .filter(|m| !before.iter().any(|b| snapshot.same_identity(b, m)))
         .map(|m| System::new(snapshot, m))
         .collect();
     let removed: Vec<_> = before
         .iter()
-        .filter(|m| !planned.members.iter().any(|a| snapshot.same_identity(m, a)))
+        .filter(|m| !m.selection.is_empty())
+        .filter(|m| !planned.identified().any(|a| snapshot.same_identity(m, a)))
         .map(|m| System::new(snapshot, m))
         .collect();
+    let mut unavailable = Vec::new();
     for member in &planned.members {
         let reason = match snapshot.route(member, &Resolution::Run) {
+            _ if member.selection.is_empty() => "VM identity is unavailable".into(),
             Ok(Route::Engine) => continue,
             Ok(_) if id == super::IMAGE => {
                 "VM image exports require the primary VMware engine".into()
@@ -281,18 +334,18 @@ fn compare(
             Ok(_) => continue,
             Err(error) => error,
         };
-        planned.unidentified.push(Unavailable {
+        unavailable.push(Unavailable {
             system: System::new(snapshot, member),
             reason,
         });
     }
     let mut review = json!({
         "baseline": baseline,
-        "members": planned.members.iter().map(|m| System::new(snapshot, m)).collect::<Vec<_>>(),
+        "members": planned.identified().map(|m| System::new(snapshot, m)).collect::<Vec<_>>(),
         "added": added,
         "removed": removed,
         "excluded": planned.excluded,
-        "unavailable": planned.unidentified,
+        "unavailable": unavailable,
     });
     review["token"] = json!(digest(&json!([
         id,

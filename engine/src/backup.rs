@@ -21,7 +21,7 @@ use crate::store::crypto::to_hex;
 use crate::store::retention::POLICY;
 use crate::store::snapshot::{FileEntry, Snapshot, split_name};
 use crate::store::{IngestStats, Repo};
-use crate::util::{Res, append_jsonl, gb, log, rfc3339, stamp, unix_now};
+use crate::util::{Res, gb, log, rfc3339, stamp, unix_now};
 use crate::vmware_identity::VmwareIdentity;
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,16 +114,20 @@ pub fn run(vms: &[String], opts: &Options) -> Res<bool> {
             return Err(format!("bad VM name {v:?}"));
         }
     }
-    let started = unix_now();
+    let job = journal::job("backup", None)?;
+    let started = job.started;
     let run = stamp(started);
-    // The engine lock, reconcile of whatever a dead job left, and this run's `started` row.
-    let job = journal::job("backup", Some(&run))?;
-    // Every VM asked for, so a run that dies still names what it did not back up.
-    journal::note(json!({"requested": vms}));
+    // A killed batch still belongs to its originating console request.
+    journal::note(json!({"requested": vms, "job_request": crate::destinations::job_request()}));
+    let history = Path::new(STATE_DIR).join("runs.jsonl");
     match run_locked(&job, vms, opts, &run, started) {
-        Ok(ok) => {
-            job.end(ok, None);
-            Ok(ok)
+        Ok((repo, summary, ok)) => {
+            let result = publish_run(&history, summary, |row| write_state(&repo, Some(row)));
+            job.end(
+                ok && result.is_ok(),
+                result.as_ref().err().map(String::as_str),
+            );
+            result.map(|()| ok)
         }
         Err(e) => {
             // An early error still leaves a record and nothing of ours behind.
@@ -149,11 +153,11 @@ pub fn run(vms: &[String], opts: &Options) -> Res<bool> {
             };
             let row = json!({
                 "run": run, "started": rfc3339(started), "finished": rfc3339(finished),
-                "seconds": finished - started, "ok": false, "error": e, "requested": vms_asked, "vms": vms, "job_request":crate::destinations::job_request(),
+                "seconds": finished.saturating_sub(started), "ok": false, "error": e, "requested": vms_asked, "vms": vms, "job_request":crate::destinations::job_request(),
                 "cleanup": {"errors": journal::take_cleanup_errors(),
                             "leftovers": journal::leftovers_json(&Journal::default_path())},
             });
-            if let Err(x) = append_jsonl(&Path::new(STATE_DIR).join("runs.jsonl"), &row) {
+            if let Err(x) = append_run(&history, &row) {
                 log(&format!("runs.jsonl: {x}"));
             }
             update_backups_json(|v| v["last_run"] = row.clone());
@@ -163,13 +167,25 @@ pub fn run(vms: &[String], opts: &Options) -> Res<bool> {
     }
 }
 
+fn append_run(history: &Path, row: &Value) -> Res<()> {
+    let bytes = serde_json::to_vec(row).map_err(|e| e.to_string())?;
+    crate::util::append_line(history, &bytes, true)
+}
+
+// A failed dashboard refresh cannot replace the durable per-VM outcomes with
+// an early-failure row. The job still reports that publication failed.
+fn publish_run(history: &Path, row: Value, refresh: impl FnOnce(Value) -> Res<()>) -> Res<()> {
+    append_run(history, &row)?;
+    refresh(row)
+}
+
 fn run_locked(
     job: &journal::JobGuard,
     vms: &[String],
     opts: &Options,
     run: &str,
     started: u64,
-) -> Res<bool> {
+) -> Res<(Repo, Value, bool)> {
     // Packs being written live in the store's tmp/ until they are renamed into place.
     let mut repo = crate::store::open_default()?;
     let temporary: Vec<_> = repo
@@ -229,21 +245,10 @@ fn run_locked(
         let plan = workers.plan_for(vm);
         log(&format!("{vm}: hashing on {} ({})", plan.name(), plan.why));
         step("preflight");
-        let mut r = g
+        let r = g
             .backup_source(vm, instance.as_deref(), expected.get(vm))
             .and_then(|source| backup_vm(&g, &mut repo, &source, run, &plan, opts, &mut proxies));
         workers.absorb(&plan);
-        // Remote hashes are sample-checked per batch; a snapshot any worker hashed is also
-        // restored on the CPU against the whole-file hashes taken while reading, before it counts.
-        if plan.remote_chunks() > 0
-            && let Ok((snap, _, _)) = &r
-            && let Err(e) = {
-                step("restore check of remote hashes");
-                check_restore(&repo, snap)
-            }
-        {
-            r = Err(discard_snapshot(&repo, snap, &e));
-        }
         let secs = t0.elapsed().as_secs();
         let res = match r {
             Ok((snap, st, rate)) => {
@@ -341,7 +346,7 @@ fn run_locked(
         "run": run,
         "started": rfc3339(started),
         "finished": rfc3339(finished),
-        "seconds": finished - started,
+        "seconds": finished.saturating_sub(started),
         "ok": ok,
         "requested": vms,
         "job_request":crate::destinations::job_request(),
@@ -354,8 +359,6 @@ fn run_locked(
         "vms": results,
         "cleanup": {"errors": cleanup_errors, "leftovers": journal::leftovers_json(&Journal::default_path())},
     });
-    append_jsonl(&Path::new(STATE_DIR).join("runs.jsonl"), &summary)?;
-    write_state(&repo, Some(summary))?;
     log(&format!(
         "run {run}: {} of {} VMs ok, {} GB read, {} GB stored, repository {} GB",
         results.iter().filter(|r| r.ok).count(),
@@ -364,7 +367,7 @@ fn run_locked(
         gb(stored),
         gb(repo.bytes())
     ));
-    Ok(ok)
+    Ok((repo, summary, ok))
 }
 
 /// Deletes the snapshots GFS retention no longer keeps, per VM, then collects garbage. A mounted
@@ -745,7 +748,7 @@ pub fn record_dead_run(s: &journal::JobState, rep: &journal::Report) {
     let Some(row) = dead_run_row(s, rep, unix_now(), leftovers) else {
         return;
     };
-    if let Err(e) = append_jsonl(&Path::new(STATE_DIR).join("runs.jsonl"), &row) {
+    if let Err(e) = append_run(&Path::new(STATE_DIR).join("runs.jsonl"), &row) {
         log(&format!("runs.jsonl: {e}"));
     }
     update_backups_json(|v| v["last_run"] = row);
@@ -779,6 +782,7 @@ fn dead_run_row(
         "error": "the run died before it finished (killed at its time limit, crashed, or the VM restarted); reconcile recorded it",
         "logical_bytes": logical, "stored_bytes": stored, "dedup_ratio": ratio(logical, stored),
         "requested": s.notes.iter().find_map(|n| n.get("requested").cloned()),
+        "job_request": s.notes.iter().find_map(|n| n.get("job_request").cloned()),
         "vms": vms,
         "cleanup": {
             "removed": mine(&rep.removed),
@@ -787,35 +791,6 @@ fn dead_run_row(
         },
     });
     Some(row)
-}
-
-/// Deletes a remote-hashed snapshot that failed its restore check. It is journaled first, so a
-/// deletion that fails is retried by reconcile and the snapshot never serves as a CBT base.
-fn discard_snapshot(repo: &Repo, snap: &str, why: &str) -> String {
-    let res = Resource::StoreSnapshot {
-        name: snap.to_string(),
-    };
-    let journaled = journal::acquire(res.clone());
-    match repo
-        .delete_snapshot(snap)
-        .or_else(|_| repo.delete_snapshot(snap))
-    {
-        Ok(()) => {
-            journal::release(&res, "deleted");
-            format!("remote-hashed snapshot failed its restore check and was deleted: {why}")
-        }
-        Err(d) => {
-            journal::failed(&res, &d);
-            format!(
-                "remote-hashed snapshot {snap} failed its restore check ({why}); deleting it FAILED ({d}); {}",
-                match journaled {
-                    Ok(()) =>
-                        "it is journaled, is not used as a CBT base, and reconcile deletes it",
-                    Err(_) => "the journal could not record it either: delete it by hand",
-                }
-            )
-        }
-    }
 }
 
 /// Whether a snapshot can be used as a CBT base.
@@ -1017,7 +992,7 @@ fn backup_vadp(
     };
     let name = snap.name();
     step("commit to the store");
-    w.commit(&snap).map_err(|e| exec::tag(LOCAL, e))?;
+    commit_vm(w, &snap, plan.remote_chunks() > 0)?;
     // The logical size is the disks' capacity; `bytes` counted only the blocks handled.
     st.bytes = logical;
     Ok((name, st, rate))
@@ -1161,8 +1136,24 @@ fn snapshot_clone(
         }
     };
     let name = snap.name();
-    w.commit(&snap).map_err(|e| exec::tag(LOCAL, e))?;
+    commit_vm(w, &snap, plan.remote_chunks() > 0)?;
     Ok((name, st, rate))
+}
+
+/// An interrupted or failed worker verification must never publish a CBT base.
+fn commit_vm(writer: crate::store::Writer<'_>, snapshot: &Snapshot, remote: bool) -> Res<()> {
+    let result = if remote {
+        step("restore check of remote hashes");
+        writer.commit_checked(snapshot, |repo, point| {
+            for file in &point.files {
+                restore_checked(repo, point, file, &mut std::io::sink())?;
+            }
+            Ok(())
+        })
+    } else {
+        writer.commit(snapshot)
+    };
+    result.map_err(|e| exec::tag(LOCAL, e))
 }
 
 /// One file of a `check-restore`.
@@ -1620,7 +1611,7 @@ mod tests {
                 "length" => {
                     other_vm.files[1].size += 1;
                     other_vm.files[1].chunks[0].1 += 1;
-                    repo.save_snapshot(&other_vm).unwrap();
+                    repo.replace_fixture_snapshot(&other_vm).unwrap();
                 }
                 "payload" => {
                     let loc = repo.index[&other_vm.files[0].chunks[0].0];
@@ -1693,15 +1684,52 @@ mod tests {
         let s = journal::JobState {
             started: Some(started),
             notes: vec![
-                json!({"requested": ["CertStore", "Wiki", "monitor"]}),
+                json!({"requested": ["CertStore", "Wiki", "monitor"],"job_request":"20261217-032521-123456"}),
                 json!({"vm_result": {"vm": "Wiki", "ok": true, "logical_bytes": 5, "stored_bytes": 1}}),
             ],
             ..Default::default()
         };
         let row = dead_run_row(&s, &journal::Report::default(), 1_794_830_400, json!([])).unwrap();
         assert_eq!(row["ended"], "killed");
+        assert_eq!(row["job_request"], "20261217-032521-123456");
         assert_eq!(row["vms"][0]["vm"], "Wiki");
         assert_eq!(row["requested"], json!(["CertStore", "Wiki", "monitor"]));
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_one_complete_backup_receipt() {
+        let dir = crate::testdir::TempDir::new("publish-run");
+        let path = dir.join("runs.jsonl");
+        let row = json!({"run":"20261217-032521","job_request":"20261217-032521-123456",
+            "requested":["A","B"], "ok":false, "vms":[
+                {"vm":"A","ok":true,"snapshot":"20261217-032521_A"},
+                {"vm":"B","ok":false,"error":"unavailable"}]});
+        let result = publish_run(&path, row.clone(), |_| Err("state write failed".into()));
+        assert_eq!(result.unwrap_err(), "state write failed");
+        assert_eq!(crate::util::read_lines::<Value>(&path).unwrap(), vec![row]);
+    }
+
+    #[test]
+    fn worker_verification_fails_before_the_map_is_visible() {
+        let t = crate::testdir::TempDir::new("commit-worker");
+        let mut repo = crate::store::tests::small_repo(&t);
+        let original = crate::store::tests::backup(
+            &mut repo,
+            "vm",
+            "20261116-070000",
+            &[("disk", b"known bytes")],
+        );
+        let mut point = original.clone();
+        point.run = "20261116-080000".into();
+        point.meta["blake3"] = json!({"disk":"mismatch"});
+        assert!(commit_vm(repo.writer(), &point, true).is_err());
+        assert_eq!(
+            crate::store::tests::reopen(&t).list_snapshots().unwrap(),
+            [original.name()]
+        );
+        point.meta["blake3"]["disk"] = json!(blake3::hash(b"known bytes").to_hex().as_str());
+        commit_vm(repo.writer(), &point, true).unwrap();
+        assert!(check_restore(&repo, &point.name()).unwrap()[0].compared);
     }
 
     #[test]

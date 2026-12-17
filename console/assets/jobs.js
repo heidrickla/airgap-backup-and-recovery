@@ -81,9 +81,9 @@ function jobLatest(job) {
   if (!last) return job.running ? "<p>Run in progress.</p>" : "<p>No recorded run.</p>";
   const badge = jobResultState(job) || JOB_RUNNING;
   const time = D?.now ?? Math.floor(Date.now()/1000);
-  const note = last.until && last.results?.some(r=>r.state==="missing")
+  const note = last.until && !last.coverage && last.results?.some(r=>r.state==="missing" && r.member?.selection)
     ? time >= last.until ? "The backup window has ended."
-      : last.scheduled && !job.timer?.enabled ? "Automatic retry is paused."
+      : last.scheduled && (!job.timer?.enabled || job.timer?.active === false) ? "Automatic retry is paused."
       : "Automatic retry until " + jobDate(last.until) + "."
     : "";
   return `<p>${jobStatus(...badge)} <small>${esc(jobDate(last.time))}</small></p>
@@ -125,6 +125,7 @@ function jbJobDetail(job, admin, systems) {
   });
   const earlier = (job.last?.results || []).filter(row => !current.some(m =>
     jobKey(m.source,m.object) === jobKey(row.member.source,row.member.object) && m.selection === row.member.selection));
+  const outstanding = job.last?.outstanding || [];
   const schedule = timer.schedule
     ? `<p>${esc(jobScheduleLabel(timer.schedule))}</p>${jobDays(timer.schedule.days || [])}`
     : `<p>${esc(timer.calendar || "No schedule")}</p>`;
@@ -152,6 +153,7 @@ function jbJobDetail(job, admin, systems) {
     <section class="jb-section"><h3>Latest result</h3>
       ${job.last?.coverage ? "<p>Automatic coverage run</p>" : ""}
       ${jobLatest(job)}
+      ${outstanding.length ? `<details><summary>Earlier attempts awaiting confirmation (${outstanding.length})</summary><ul class="jb-members">${outstanding.map(r => renderedMember(r.member,r)).join("")}</ul></details>` : ""}
       ${earlier.length ? `<details><summary>Systems outside current membership (${earlier.length})</summary><ul class="jb-members">${earlier.map(r => renderedMember(r.member,r)).join("")}</ul></details>` : ""}
       ${admin && job.retry?.members?.length && !job.running ? jobAction("retry","Retry unsuccessful systems") : ""}
     </section>`;

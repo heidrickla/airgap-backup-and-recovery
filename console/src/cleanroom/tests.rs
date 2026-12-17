@@ -49,11 +49,16 @@ struct Fixture {
     stopped: Vec<String>,
     reviewed: bool,
     unreadable_point: bool,
+    unavailable: bool,
 }
 
 impl Backend for Fixture {
     fn pin(&mut self, selection: &Selection) -> Res<Pin> {
-        Ok(fixture_pin(selection))
+        if self.unavailable {
+            Err("The provider is unavailable".into())
+        } else {
+            Ok(fixture_pin(selection))
+        }
     }
 
     fn dry_run(&mut self, pin: &Pin, _: &str) -> Res<()> {
@@ -76,6 +81,9 @@ impl Backend for Fixture {
     }
 
     fn find_owned(&mut self, pin: &Pin, owner: &str, _: bool) -> Res<Option<OwnedCopy>> {
+        if self.unavailable {
+            return Err("The provider is unavailable".into());
+        }
         match self.copies.get(&pin.selection.destination) {
             None => Ok(None),
             Some((actual, copy, _)) if actual == owner => Ok(Some(copy.clone())),
@@ -84,6 +92,9 @@ impl Backend for Fixture {
     }
 
     fn observe(&mut self, pin: &Pin, copy: &OwnedCopy, _: bool) -> Res<bool> {
+        if self.unavailable {
+            return Err("The provider is unavailable".into());
+        }
         self.copies
             .get(&pin.selection.destination)
             .filter(|(_, current, _)| current.identity() == copy.identity())
@@ -160,6 +171,7 @@ fn cleanroom_dry_run_reports_the_exact_pin_without_importing_and_approval_expire
     record.dry_run = Some(DryRun {
         digest: proof.clone(),
         checked_at: 10_000,
+        import_checked: true,
         evidence,
     });
     assert!(authorize_run(&record, &proof, false, 10_001).is_ok());
@@ -167,6 +179,85 @@ fn cleanroom_dry_run_reports_the_exact_pin_without_importing_and_approval_expire
     assert!(authorize_run(&record, &proof, true, 10_001).is_err());
     assert!(authorize_run(&record, &proof, false, 10_000 + DRY_RUN_SECONDS).is_err());
     assert!(backend.imported.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cleanroom_legacy_proof_requires_new_checks_for_execution_but_can_resume() -> Res<()> {
+    let mut record = draft(vec![restore("seed", &[], "300", true)]);
+    let proof = "b".repeat(64);
+    record.dry_run = Some(
+        serde_json::from_value(json!({
+            "digest": proof,
+            "checked_at": 10_000,
+            "evidence": [],
+        }))
+        .map_err(|error| error.to_string())?,
+    );
+    record.phase = Phase::DryRun;
+    assert!(authorize_run(&record, &proof, false, 10_001).is_err());
+    record.phase = Phase::Blocked;
+    assert!(authorize_run(&record, &proof, true, 10_001).is_ok());
+    Ok(())
+}
+
+#[test]
+fn cleanroom_failed_rechecks_withdraw_persisted_approval_before_provider_access() -> Res<()> {
+    for op in ["validation", "dry run", "provider open"] {
+        let temp = TempDir::new("cleanroom-failed-recheck");
+        let store = Store::fixture(temp.join("state"));
+        let _guard = store.lock()?;
+        let mut record = draft(vec![restore("seed", &[], "300", true)]);
+        validate_record(&mut record, &mut Fixture::default())?;
+        let original = Task::DryRun {
+            plan: PLAN.into(),
+            revision: PLAN.into(),
+        };
+        original.execute_checkpoint(
+            &mut record,
+            REVISION,
+            "operator",
+            || Ok(Fixture::default()),
+            &mut |state| store.write(state),
+        )?;
+        let old = store.read(PLAN)?.unwrap();
+        let proof = old.dry_run.as_ref().unwrap().digest.clone();
+        assert!(authorize_run(&old, &proof, false, now()).is_ok());
+        let retry = if op == "validation" {
+            Task::Validate {
+                plan: PLAN.into(),
+                revision: REVISION.into(),
+            }
+        } else {
+            Task::DryRun {
+                plan: PLAN.into(),
+                revision: REVISION.into(),
+            }
+        };
+        let action = "20261215T170200-001abe";
+        let result = retry.execute_checkpoint(
+            &mut record,
+            action,
+            "operator",
+            || {
+                if op == "provider open" {
+                    Err("The provider cannot be opened".into())
+                } else {
+                    Ok(Fixture {
+                        unavailable: true,
+                        unreadable_point: true,
+                        ..Default::default()
+                    })
+                }
+            },
+            &mut |state| store.write(state),
+        );
+        assert!(result.is_err(), "{op}");
+        let saved = store.read(PLAN)?.unwrap();
+        assert!(authorize_run(&saved, &proof, false, now()).is_err(), "{op}");
+        assert!(saved.dry_run.is_none(), "{op}");
+        assert_eq!(saved.revision, action, "{op}");
+    }
     Ok(())
 }
 
@@ -184,6 +275,7 @@ fn cleanroom_interruption_resumes_only_the_persisted_owned_copy() -> Res<()> {
     record.dry_run = Some(DryRun {
         digest: proof.clone(),
         checked_at: 10_000,
+        import_checked: true,
         evidence: vec![],
     });
     let interrupted = run(&mut record, &mut backend, &mut |state| {
@@ -264,6 +356,84 @@ fn cleanroom_directory_gate_blocks_later_recovery_until_receipts_verify() -> Res
     containment(&mut record, &mut backend, &mut |_| Ok(()))?;
     assert_eq!(backend.stopped, ["301", "300"]);
     assert_eq!(record.phase, Phase::Contained);
+    Ok(())
+}
+
+#[test]
+fn cleanroom_interrupted_recheck_withdraws_prior_observations_without_restarting_copies() -> Res<()>
+{
+    let temp = TempDir::new("cleanroom-rechecks");
+    let store = Store::fixture(temp.join("state"));
+    let _guard = store.lock()?;
+    let mut record = draft(vec![
+        restore("seed", &[], "300", true),
+        restore("app", &["seed"], "301", false),
+        gate(&["app"]),
+    ]);
+    let mut backend = Fixture::default();
+    validate_record(&mut record, &mut backend)?;
+    let persist = &mut |state: &Record| store.write(state);
+    assert!(run(&mut record, &mut backend, persist).is_err());
+    assert_eq!(record.rows[1].state, StepState::Verified);
+    let identity = record.rows[0].copy.as_ref().unwrap().identity().to_owned();
+    backend.copies.get_mut("300").unwrap().2 = false;
+    assert!(run(&mut record, &mut backend, persist).is_err());
+    let mut saved = store.read(PLAN)?.unwrap();
+    for row in &saved.rows[..2] {
+        assert_ne!(row.state, StepState::Verified);
+        assert!(row.evidence.is_none());
+        assert!(row.owner.is_some());
+    }
+    assert_eq!(saved.rows[0].copy.as_ref().unwrap().identity(), identity);
+    assert!(run(&mut saved, &mut backend, persist).is_err());
+    assert_eq!(backend.booted, ["300"]);
+    backend.copies.get_mut("300").unwrap().2 = true;
+    backend.reviewed = true;
+    run(&mut saved, &mut backend, persist)?;
+    assert_eq!(saved.phase, Phase::Verified);
+    assert_eq!(backend.booted, ["300"]);
+    assert_eq!(backend.imported, ["300", "301"]);
+    assert!(
+        saved
+            .rows
+            .iter()
+            .all(|row| row.state == StepState::Verified && row.evidence.is_some())
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanroom_saved_copy_is_contained_only_after_definitive_absence_or_confirmed_stop() -> Res<()> {
+    let mut record = draft(vec![restore("seed", &[], "300", true)]);
+    let mut backend = Fixture::default();
+    validate_record(&mut record, &mut backend)?;
+    let persist = &mut |_: &Record| Ok(());
+    run(&mut record, &mut backend, persist)?;
+    let identity = record.rows[0].copy.as_ref().unwrap().identity().to_owned();
+    backend.copies.remove("300");
+    backend.unavailable = true;
+    assert!(containment(&mut record, &mut backend, persist).is_err());
+    assert_eq!(record.phase, Phase::ContainmentBlocked);
+    backend.unavailable = false;
+    let other = restore("foreign", &[], "301", true);
+    let Step::Recover { selection, .. } = other else {
+        unreachable!()
+    };
+    let foreign = fixture_copy(&fixture_pin(&selection), REVISION);
+    backend
+        .copies
+        .insert("300".into(), (REVISION.into(), foreign, true));
+    assert!(containment(&mut record, &mut backend, persist).is_err());
+    assert!(backend.copies["300"].2);
+    backend.copies.remove("300");
+    containment(&mut record, &mut backend, persist)?;
+    assert_eq!(record.phase, Phase::Contained);
+    assert_eq!(
+        record.rows[0].evidence.as_ref().unwrap()["proof"]["copy_present"],
+        false
+    );
+    assert_eq!(record.rows[0].copy.as_ref().unwrap().identity(), identity);
+    assert!(backend.stopped.is_empty());
     Ok(())
 }
 

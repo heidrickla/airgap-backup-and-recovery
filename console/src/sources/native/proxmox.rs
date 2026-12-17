@@ -540,7 +540,7 @@ pub(super) fn receive(
                 },
                 input,
             ) {
-                Ok(guest) => Reply::Replica { guest },
+                Ok(reply) => reply,
                 Err(message) => Reply::ReplicaRejected { message },
             };
             Ok(Some(reply))

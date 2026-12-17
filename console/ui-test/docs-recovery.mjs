@@ -41,7 +41,7 @@ function preparedReplica() {
 
 // Executed by Chromium. Provide local read responses for the record browser only.
 // Nothing opens a real file, initiates an export, or calls a worker.
-async function recordsExample() {
+async function recordsExample(close = false) {
   const snapshot="20261117-010000_ledger",stage="20261117T015600-000019";
   const rows=[
     ["4126","Project materials","320.00","Approved"],
@@ -53,13 +53,18 @@ async function recordsExample() {
   try {
     D={...D,engine:{...D.engine,points:[{vm:"Ledger",run:"20261117-010000",time:D.now-3600,
       in_store:true,disks:["disk0"],snapshot}]}};
-    runAndWait=async action=>{
+    runAndWait=async (action,options)=>{
       if (action.kind!=="application-recovery") throw new Error("Unexpected gallery action");
-      if (action.task.op==="stage") return {state:"ok",id:stage,recovery_point:{kind:"engine",key:snapshot},
-        application:{stage,tables:["expenses","vendors"],has_wal:true,wal_commits:3}};
+      if (action.task.op==="close" && action.task.stage===stage) return {state:"ok"};
+      if (action.task.op==="stage") {
+        options.onStart(stage);
+        return {state:"ok",id:stage,recovery_point:{kind:"engine",key:snapshot},
+          application:{stage,tables:["expenses","vendors"],has_wal:true,wal_commits:3}};
+      }
       if (action.task.op!=="page") throw new Error("Only record previews are available");
       return {state:"ok",application:{stage,table:"expenses",page:{offset:0,more:false,columns:["id","description","amount","status"],rows}}};
     };
+    if (close) return await closeApplicationRecovery();
     openGuestFiles(snapshot);
     await openApplicationRecovery("/data/ledger.sqlite");
     const choices=$("application-rows").querySelectorAll("input");
@@ -114,7 +119,8 @@ export async function recoveryViews({evaluate,sleep,paint,save,size}) {
   await evaluate("("+recordsExample.toString()+")()");
   await panel("sqlite-selection","#application-recovery",
     '$("application-selection").innerText==="2 selected" && !$("application-export").disabled');
-  await evaluate('clearApplicationRecovery();go("inventory");scrollTo(0,0)');
+  await evaluate("("+recordsExample.toString()+")(true)");
+  await evaluate('go("inventory");scrollTo(0,0)');
   await evaluate(`ivNativeRecovery([{key:"table",platform:"cloud",name:"orders",source_label:"AWS · Retail",
     instance:"aws:111122223333:us-east-1",object:"cloud:01db247cd6f5836082bb3b810751846d",time:D.now-7200,bytes:1812,
     consistency:"provider-snapshot",origin:{format:"Provider snapshot receipt"},

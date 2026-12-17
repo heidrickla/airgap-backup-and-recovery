@@ -10,6 +10,10 @@ use crate::util::Res;
 pub type Id = [u8; 32];
 
 pub trait HashBackend: Send + Sync {
+    /// Only the reference hasher can discard input based solely on a matching ID.
+    fn verify_reuse(&self) -> bool {
+        true
+    }
     fn name(&self) -> String;
     fn hash_batch(&self, chunks: &[&[u8]]) -> Res<Vec<Id>>;
 }
@@ -17,6 +21,9 @@ pub trait HashBackend: Send + Sync {
 pub struct Cpu;
 
 impl HashBackend for Cpu {
+    fn verify_reuse(&self) -> bool {
+        false
+    }
     fn name(&self) -> String {
         "cpu".into()
     }

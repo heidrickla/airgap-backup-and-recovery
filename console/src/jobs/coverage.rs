@@ -967,6 +967,7 @@ fn document(
         row["object"] = object["id"].clone();
         row["selection"] = object["selection"].clone();
         row["scope"] = source["instance"].clone();
+        row["identity"] = object["identity"].clone();
         row["kind"] = object["kind"].clone();
         row["name"] = object["name"].clone();
         row["domain_controller"] = json!(role.is_some());
@@ -977,6 +978,7 @@ fn document(
     rows.extend(all_roles.iter().enumerate().filter(|(i, _)| !seen_roles.contains(i)).map(|(_, role)| json!({
         "source":role.lineage.source, "source_label":role.lineage.source,
         "object":role.lineage.object, "name":role.name, "platform":role.lineage.platform,
+        "scope":role.lineage.instance, "identity":role.lineage.identity,
         "domain_controller":true, "status":Status::NotObserved, "jobs":[],
         "reason":"The configured domain controller identity is absent from the inventory.",
         "policy":Policy::default(),
@@ -1321,7 +1323,7 @@ mod tests {
 
     #[test]
     fn missing_configured_controller_and_absent_repository_are_visible() {
-        let role = DomainController {
+        let role = || DomainController {
             name: "Expected DC".into(),
             lineage: native_point::Lineage {
                 source: SOURCE.into(),
@@ -1331,17 +1333,30 @@ mod tests {
                 identity: BIOS.into(),
             },
         };
+        let observed = document(
+            &inventory(vec![vm("vm-2", BIOS, "original", "Expected DC")]),
+            &Value::Null,
+            &Evidence::default(),
+            Ok(vec![role()]),
+            clock(),
+        );
+        assert_eq!(observed["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(observed["rows"][0]["domain_controller"], true);
         let infra = inventory(vec![vm("vm-2", REUSED, "replacement", "Expected DC")]);
         let doc = document(
             &infra,
             &Value::Null,
             &Evidence::default(),
-            Ok(vec![role]),
+            Ok(vec![role()]),
             clock(),
         );
         assert_eq!(doc["counts"], json!({"not_observed":1,"unknown":1}));
         assert_eq!(doc["rows"][0]["domain_controller"], false);
         assert_eq!(doc["rows"][1]["domain_controller"], true);
+        assert_eq!(doc["rows"][0]["identity"], REUSED);
+        assert_eq!(doc["rows"][1]["identity"], BIOS);
+        assert_eq!(doc["rows"][1]["scope"], INSTANCE);
+        assert_eq!(doc["rows"][1]["identity"], observed["rows"][0]["identity"]);
     }
 
     #[test]

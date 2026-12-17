@@ -23,7 +23,9 @@ A longer hold always wins. Extending a compliance lock may increase charges and 
 
 ## When cleanup can proceed
 
-The VM store keeps weekly, monthly and annual points alongside the daily ones. Mounted points and unexpired local holds survive ordinary expiration. A local hold is an authenticated record tied to the sealed map. Before deleting older maps the engine checks every survivor, pins mounted packs, authenticates the shared data that would outlive an expiring map and validates data that must be rewritten. A failed check leaves cleanup on hold with the affected point or cause. Repair the missing data from a known sound copy, then retry garbage collection.
+The VM store keeps weekly, monthly and annual points alongside the daily ones. Mounted points and unexpired local holds survive ordinary expiration. A local hold is an authenticated record tied to the sealed map. When a VM was captured later than the start of its batch, a new hold records the actual capture time in version 2 of the hold file. The engine still reads version 1. An older engine that cannot read a version 2 hold pauses cleanup. Upgrade the engine before retrying.
+
+Before deleting older maps, the engine checks every surviving map and pins mounted packs. It authenticates the data in the replacement points, including changed blocks, shared blocks that another VM still needs and any live blocks it must rewrite. A failed check leaves cleanup on hold with the affected point or cause. Repair the missing data from a known sound copy, then retry garbage collection.
 
 For a managed Object Lock mirror the copy verifies retention of the configuration and every required pack version before publishing or renewing the corresponding manifest. Each shared dependency gets the latest deadline required by any of its maps. A manifest's standard lock is renewed to 14 days when fewer than 13 remain. Longer local roll-ups raise that minimum. The engine checks the provider's returned version and deadline. A missing version, short readback or unavailable lock cannot count as verified.
 

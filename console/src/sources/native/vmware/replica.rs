@@ -578,6 +578,35 @@ fn mutate(target: &Target, args: &[&str]) -> Res<()> {
     wire::run(&mut super::command(target, "2m", args)?)
 }
 
+fn stage_import(
+    point: &crate::native_point::Point,
+    bundle: &Path,
+) -> Res<(wire::Stage, ovf::Shape)> {
+    let stage = wire::Stage::new(bundle.parent().ok_or("Missing VMware replica stage")?)?;
+    stage.require(point.bytes)?;
+    let shape = ovf::extract_replica(bundle, stage.path(), &point.workload.lineage)?;
+    Ok((stage, shape))
+}
+
+fn require_empty_name(target: &Target, site: &SitePin, destination: &str) -> Res<()> {
+    verify_site(target, site)?;
+    if lookup(target, destination)?.is_some() {
+        return Err("The VMware replica name was taken during staging".into());
+    }
+    Ok(())
+}
+
+pub(in crate::sources) fn check_import(
+    target: &Target,
+    site: &SitePin,
+    point: &crate::native_point::Point,
+    bundle: &Path,
+    destination: &str,
+) -> Res<()> {
+    let (_stage, _) = stage_import(point, bundle)?;
+    require_empty_name(target, site, destination)
+}
+
 pub(in crate::sources) fn import(
     target: &Target,
     site: &SitePin,
@@ -589,22 +618,14 @@ pub(in crate::sources) fn import(
     if !crate::validate::id_ok(owner) || !valid_destination(destination) {
         return Err("Invalid VMware replica import operation or destination name".into());
     }
-    let stage = wire::Stage::new(bundle.parent().ok_or("Missing VMware replica stage")?)?;
-    stage.require(point.bytes)?;
-    let shape = ovf::extract(bundle, stage.path(), &point.workload.lineage)?;
-    if shape.network != 1 {
-        return Err("VMware replication requires a recovery point with one virtual NIC".into());
-    }
+    let (stage, shape) = stage_import(point, bundle)?;
     let initial = format!("{IMPORTING}{owner}");
     let mut config = import_options();
     config["Annotation"] = json!(initial);
     let options = stage.path().join("import-options.json");
     fs::write(&options, config.to_string())
         .map_err(|_| "Cannot stage VMware replica import options")?;
-    verify_site(target, site)?;
-    if lookup(target, destination)?.is_some() {
-        return Err("The VMware replica name was taken during staging".into());
-    }
+    require_empty_name(target, site, destination)?;
     let placement = Placement {
         datacenter: site.dc.clone(),
         datastore: site.datastore.clone(),

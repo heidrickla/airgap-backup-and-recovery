@@ -52,6 +52,55 @@ fn new_workspace_grants_group_access_and_keeps_lock_private() {
 }
 
 #[test]
+fn failed_stage_report_does_not_publish_an_unreachable_workspace() {
+    let root = TempDir::new("sqlite-stage-report");
+    let store = storage(&root.0);
+    let stage = Pending::new(
+        root.join(format!(".pending-{ID}")),
+        store.owner,
+        None,
+        0o750,
+    )
+    .unwrap();
+    let oversized = json!({"stage":ID,"message":"a".repeat(REPORT_MAX as usize)});
+    assert!(store.publish(&stage, ID, &oversized).is_err());
+    drop(stage);
+    assert!(!root.join(ID).exists());
+    assert!(!root.join(format!(".pending-{ID}")).exists());
+
+    let stage = Pending::new(
+        root.join(format!(".pending-{ID}")),
+        store.owner,
+        None,
+        0o750,
+    )
+    .unwrap();
+    fs::write(stage.0.join(DB), b"fixture").unwrap();
+    let record = Workspace {
+        point: RecoveryPoint::Engine("fixture".into()),
+        created: 10,
+        db: FileStamp::read(&stage.0.join(DB)).unwrap(),
+    };
+    store
+        .save(&stage.0.join("workspace.json"), &record)
+        .unwrap();
+    let report = json!({"stage":ID,"tables":["states"]});
+    store.publish(&stage, ID, &report).unwrap();
+    assert_eq!(store.report(ID, 10), Some(report.clone()));
+    // A stage created by an older Console still has its flat report.
+    fs::rename(
+        root.join(ID).join("stage.json"),
+        root.join(format!("{ID}.json")),
+    )
+    .unwrap();
+    assert_eq!(store.report(ID, 10), Some(report));
+    assert!(store.report(ID, 10 + TTL).is_none());
+    store.close(ID).unwrap();
+    store.close(ID).unwrap();
+    assert!(store.report(ID, 10).is_none());
+}
+
+#[test]
 fn workspace_refuses_a_link_and_leaves_existing_permissions_alone() {
     let root = TempDir::new("sqlite-private");
     let workspace = root.join("workspace");
@@ -67,6 +116,39 @@ fn workspace_refuses_a_link_and_leaves_existing_permissions_alone() {
 
 fn rows(page: &Value) -> &[Value] {
     page["rows"].as_array().unwrap()
+}
+
+#[test]
+fn without_rowid_exports_typed_rows_that_use_every_rowid_alias() {
+    let work = TempDir::new("sqlite-shadowed-rowids");
+    let db = work.join("source.db");
+    fixture(&db, "CREATE TABLE entries (entry TEXT COLLATE NOCASE PRIMARY KEY, _rowid_, rowid, oid) WITHOUT ROWID;
+        INSERT INTO entries VALUES ('Z', NULL, X'FF', 1.25), ('a', 3, '3', ''), ('unused', 0, 0, 0);");
+    let executable = executable();
+    let sqlite = sqlite::Sqlite {
+        executable: &executable,
+        account: None,
+    };
+    assert_eq!(sqlite.tables(&db).unwrap(), ["entries"]);
+    let page = serde_json::to_value(sqlite.page(&db, SCOPE, "entries", "", 0).unwrap()).unwrap();
+    let keys = [2, 0].map(|i| rows(&page)[i]["key"].as_str().unwrap().to_owned());
+    let output = work.join("selection.sqlite3");
+    assert_eq!(
+        sqlite
+            .export(&db, SCOPE, "entries", &keys, &output)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        fixture(
+            &output,
+            "SELECT entry, typeof(_rowid_) AS a, typeof(rowid) AS b, typeof(oid) AS c FROM entries ORDER BY entry;"
+        ),
+        [
+            json!({"entry":"Z","a":"null","b":"blob","c":"real"}),
+            json!({"entry":"a","a":"integer","b":"text","c":"text"})
+        ]
+    );
 }
 
 #[test]

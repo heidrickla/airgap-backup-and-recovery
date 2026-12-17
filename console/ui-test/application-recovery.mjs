@@ -3,14 +3,27 @@ import fs from "node:fs";
 export const applicationFixtureDownload = "20261214T031300-abcdef";
 
 async function applicationScenario(fixture, exported) {
-  const saved = { D, route: currentRoute(), W: { ...W, sel: { ...W.sel } }, GB: { ...GB }, runAndWait, load };
+  const saved = { D, route: currentRoute(), W: { ...W, sel: { ...W.sel } }, GB: { ...GB }, runAndWait, waitForAction, load };
   const snapshot = "20261214-010000_recorder";
   const disk = "disk0";
   const file = "/home-assistant_v2.db";
   const queued = "20261214T031200-abcdef";
   const calls = [];
   let release;
-  let delayPage = false;
+  let delay;
+  let failClose = false;
+  let loseStagePoll = false;
+  let failStage = false;
+  let resumed;
+  let inFlight;
+  const lifecycleErrors = [];
+  const pause = async (op, options) => {
+    if (delay !== op) return true;
+    inFlight = op;
+    await new Promise(resolve => { release = resolve; });
+    inFlight = undefined;
+    return !options.active || options.active();
+  };
   const until = async (predicate, message) => {
     for (let attempt = 0; attempt < 30; attempt++) {
       if (predicate()) return;
@@ -25,10 +38,15 @@ async function applicationScenario(fixture, exported) {
     D.engine.points = [{ vm: "recorder", run: "20261214-010000", time: D.now - 1, in_store: true, disks: [disk,"disk1"], snapshot }];
     W.sel = {};
     load = () => {};
+    waitForAction = async id => {
+      expect(id === fixture.stage, "The accepted stage receipt was lost after a polling failure");
+      resumed = id;
+      return {state:"ok", id};
+    };
     runAndWait = async (action, options) => {
       calls.push(action);
       const ok = { state: "ok", id: queued, kind: action.kind };
-      options.onStart?.(queued);
+      options.onStart?.(action.task?.op === "stage" ? fixture.stage : queued);
       if (action.kind === "engine-browse") {
         return {
           ...ok, recovery_point: { kind: "engine", key: snapshot },
@@ -38,6 +56,9 @@ async function applicationScenario(fixture, exported) {
       expect(action.kind === "application-recovery", "Unexpected action");
       const task = action.task;
       if (task.op === "stage") {
+        if (!await pause("stage", options)) return null;
+        if (loseStagePoll) throw new Error("Temporary polling failure");
+        if (failStage) return {...ok, state:"failed", message:"Stage interrupted"};
         expect(task.guest.origin === "engine" && task.guest.snapshot === snapshot &&
           task.guest.disk === disk && task.guest.path === file, "Stage lost the selected guest recovery point");
         return {
@@ -48,7 +69,7 @@ async function applicationScenario(fixture, exported) {
       expect(task.stage === fixture.stage, "The workspace ID did not carry through");
       if (task.op === "page") {
         expect(task.table === "states", "The table selection did not carry through");
-        if (delayPage) await new Promise(resolve => { release = resolve; });
+        if (!await pause("page", options)) return null;
         const page = task.search === "sample 31" ? fixture.search : task.offset === 25 ? fixture.second : fixture.first;
         return { ...ok, application: { stage: fixture.stage, table: task.table, page } };
       }
@@ -59,6 +80,11 @@ async function applicationScenario(fixture, exported) {
         return { ...ok, id: exported, download: exported + ".file", message: "Two records verified." };
       }
       expect(task.op === "close", "Unexpected recovery request");
+      expect(!inFlight, "A workspace was closed while another action was using it");
+      if (failClose) {
+        failClose = false;
+        return { ...ok, state: "failed", message: "Workspace busy; retry close." };
+      }
       return ok;
     };
 
@@ -85,21 +111,52 @@ async function applicationScenario(fixture, exported) {
     const download = await fetch(href);
     const header = new TextDecoder().decode((await download.arrayBuffer()).slice(0, 16));
     expect(download.ok && header === "SQLite format 3\0", "The download did not return a SQLite database");
+    failClose = true;
+    $("application-close").click();
+    await until(() => !$("application-recovery").hidden && $("application-status").textContent.includes("retry close") && !$("application-close").disabled, "Failed close lost its retry control")
+      .catch(error => lifecycleErrors.push(error.message));
     $("application-close").click();
     await until(() => $("application-recovery").hidden, "Close did not remove the workspace from the page");
     expect(calls.at(-1).task.op === "close", "Close did not send a request");
 
-    delayPage = true;
+    for (const op of ["page", "stage"]) {
+      delay = op;
+      release = undefined;
+      const before = calls.filter(action => action.task?.op === "close").length;
+      $("gb-list").querySelector("[data-gb-records]").click();
+      await until(() => release, "The delayed " + op + " was not requested");
+      $("gb-disk").value = "disk1";
+      $("gb-disk").dispatchEvent(new Event("change"));
+      release();
+      await until(() => calls.filter(action => action.task?.op === "close").length === before + 1 && $("application-recovery").hidden, "Changing disks lost the workspace during " + op)
+        .catch(error => lifecycleErrors.push(error.message));
+      expect(!boxes().length, "An older work page repainted the newly selected disk");
+      $("gb-disk").value = disk;
+      $("gb-disk").dispatchEvent(new Event("change"));
+      await readGuest("/");
+    }
+    expect(!lifecycleErrors.length, lifecycleErrors.join(". "));
+    delay = undefined;
+    loseStagePoll = true;
     $("gb-list").querySelector("[data-gb-records]").click();
-    await until(() => release, "The delayed page was not requested");
+    await until(() => $("application-status").textContent.includes("Temporary polling failure"), "The polling failure was not reported");
+    const beforeRetry = calls.filter(action => action.task?.op === "close").length;
     $("gb-disk").value = "disk1";
     $("gb-disk").dispatchEvent(new Event("change"));
-    release();
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect($("application-recovery").hidden && !boxes().length, "An older work page repainted the newly selected disk");
+    await until(() => resumed === fixture.stage && calls.filter(action => action.task?.op === "close").length === beforeRetry + 1 && $("application-recovery").hidden, "The accepted workspace was not closed after interrupted polling");
+    $("gb-disk").value = disk;
+    $("gb-disk").dispatchEvent(new Event("change"));
+    await readGuest("/");
+    loseStagePoll = false;
+    failStage = true;
+    $("gb-list").querySelector("[data-gb-records]").click();
+    await until(() => $("application-status").textContent.includes("Stage interrupted"), "The interrupted Stage was not reported");
+    $("application-close").click();
+    await until(() => calls.filter(action => action.task?.op === "close").length === beforeRetry + 2 && $("application-recovery").hidden, "The interrupted Stage lost its accepted workspace ID");
   } finally {
     load = saved.load;
     runAndWait = saved.runAndWait;
+    waitForAction = saved.waitForAction;
     D = saved.D;
     Object.assign(W, saved.W);
     clearGuestFiles();

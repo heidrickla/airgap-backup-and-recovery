@@ -379,7 +379,7 @@ mod tests {
                 "source_host":"fixture-host", "source_datastore":"fixture-storage",
                 "hardware":{"disks":[{"part":"disk0","capacity":disk.len()}]},
             });
-            repo.save_snapshot(&point).unwrap();
+            repo.replace_fixture_snapshot(&point).unwrap();
             point.name()
         };
 

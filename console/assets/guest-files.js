@@ -28,7 +28,7 @@ function currentSource(d,key) {
 }
 
 function clearGuestFiles() {
-  clearApplicationRecovery();
+  closeApplicationRecovery();
   GB.listing=null;
   GB.sequence++;
   for (const id of ["gb-crumb","gb-list","gb-status"]) $(id).replaceChildren();

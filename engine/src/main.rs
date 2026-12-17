@@ -379,15 +379,23 @@ impl Args<'_> {
 }
 
 fn vm_list(a: &Args) -> Result<Vec<String>, String> {
-    match a.opt("--vms") {
-        Some(v) => Ok(v
+    let names: Vec<String> = match a.opt("--vms") {
+        Some(v) => v
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .collect()),
-        None => paths::default_vms(),
+            .collect(),
+        None => paths::default_vms()?,
+    };
+    if names.is_empty() {
+        return Err("Select at least one VM".into());
     }
+    let mut unique = std::collections::HashSet::new();
+    if let Some(duplicate) = names.iter().find(|name| !unique.insert(*name)) {
+        return Err(format!("VM selected more than once: {duplicate}"));
+    }
+    Ok(names)
 }
 
 fn dispatch(args: &[String]) -> Res<bool> {
@@ -595,14 +603,7 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
             let f = s
                 .file(file)
                 .ok_or_else(|| format!("{name} has no {file}"))?;
-            let out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest)
-                .map_err(|e| format!("{dest}: {e}"))?;
-            let mut w = std::io::BufWriter::with_capacity(8 << 20, out);
-            let n = repo.restore_file(f, &mut w)?;
-            std::io::Write::flush(&mut w).map_err(|e| e.to_string())?;
+            let n = recovery::restore_local(&repo, &s, f, std::path::Path::new(dest))?;
             println!("{dest}: {n} bytes");
             Ok(true)
         }
@@ -1042,6 +1043,10 @@ mod tests {
             vm_list(&split("backup", &w).unwrap()).unwrap(),
             ["app-b", "app-c"]
         );
+        for bad in [",  ,", "app-b, app-c, app-b"] {
+            let args = ["--vms".to_owned(), bad.to_owned()];
+            assert!(vm_list(&split("backup", &args).unwrap()).is_err(), "{bad}");
+        }
         let site = r#"{"vms": ["app-a", "app-b", "app-c"]}"#;
         let all = crate::site::tests::with_site("vm-list", Some(site), || {
             vm_list(&split("backup", &[]).unwrap())
