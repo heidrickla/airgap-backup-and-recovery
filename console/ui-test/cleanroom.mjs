@@ -4,6 +4,11 @@ const POINT = "20261215-120003_demo";
 const PROOF = "d".repeat(64);
 const revision = number => `20261215T170100-${String(number).padStart(6,"0")}`;
 
+// Both the interactive test and the guide use the current server receipt.
+export function checkedDryRun(checked_at) {
+  return {digest:PROOF, checked_at, import_checked:true, evidence:[{slot_available:true}]};
+}
+
 export function cleanroomFixture() {
   let record;
   let pending;
@@ -29,7 +34,7 @@ export function cleanroomFixture() {
         return respond(id,"ok","Cleanroom plan validated");
       }
       if (task.op === "dry-run") {
-        record = { ...record, revision:id, phase:"dry-run", dry_run:{digest:PROOF,import_checked:true,evidence:[{slot_available:true}]} };
+        record = { ...record, revision:id, phase:"dry-run", dry_run:checkedDryRun(Math.floor(Date.now()/1000)) };
         return respond(id,"ok","Dry run verified and ready for separate approval");
       }
       pending = { id, action, digest:"c".repeat(64), summary:"Cleanroom action", status:"pending",
@@ -111,6 +116,13 @@ export async function testCleanroom({check,expect,evaluate,s,sleep,posted,pageEr
         await action("validate");
         await until(visible("dry-run"));
         expect(await evaluate('document.querySelector(\'[data-cleanroom="execute"]\').hidden'), "execution available before dry run");
+        await action("dry-run");
+        await until(visible("execute"));
+        const receipt = fixture.list()[0].dry_run;
+        delete receipt.import_checked;
+        await evaluate('$("cleanroom-refresh").click()');
+        await until('$("cleanroom-progress").textContent.includes("Run a new dry run")');
+        expect(await evaluate('document.querySelector(\'[data-cleanroom="execute"]\').hidden'), "old receipt allowed execution");
         await action("dry-run");
         await until(visible("execute"));
         await action("execute");

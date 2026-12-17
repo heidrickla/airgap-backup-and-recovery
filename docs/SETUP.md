@@ -4,10 +4,10 @@ The Debian and [Arch Linux](ARCH.md) packages install `airgap-engine`, `airgap-c
 
 ## Debian and Ubuntu
 
-For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb.sha256) from the same release in an empty directory. Release downloads are ready to use. If you use a CI artifact instead, extract the ZIP first. Run these commands from the directory containing both files.
+For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb.sha256) from the same release in an empty directory. Release downloads are ready to use. If you use a CI artifact instead, extract the ZIP first. Run these commands from the directory containing both files.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-15_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-16_amd64.deb
 sha256sum --strict --check "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 

@@ -1,8 +1,11 @@
 // Recovery examples for the guide. Only the gallery server supplies these receipts.
-export function recoveryExamples() {
+import { checkedDryRun } from "./cleanroom.mjs";
+
+export function recoveryExamples(now) {
   const plan="20261117T013000-000017",revision="20261117T014000-000018";
   return {
     cleanroom:{id:plan,revision,label:"Finance recovery drill",phase:"dry-run",
+      dry_run:checkedDryRun(now),
       rows:[
         {state:"waiting",step:{id:"ledger",kind:"recover",after:[],selection:{destination:"410"}}},
         {state:"waiting",step:{id:"directory",kind:"directory",after:[],directory:{domain:"corp.example.test"}}},

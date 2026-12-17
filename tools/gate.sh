@@ -67,7 +67,9 @@ case "${1:-}" in
     for fixture in "$tmp/overview.json" "$tmp/application.json" "$tmp/reporting.json"; do
       [ -s "$fixture" ] || { echo "ui-test: the console wrote no fixture for $fixture" >&2; exit 1; }
     done
-    AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
+    # Exercise the guide examples locally as well as in both CI workflows.
+    AIRGAP_UI_DOCS="${AIRGAP_UI_DOCS:-$tmp/guide}" \
+      AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
       node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
     echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory|postgres-matrix|dependencies" >&2

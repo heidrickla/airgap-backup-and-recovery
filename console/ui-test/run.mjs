@@ -1007,10 +1007,11 @@ async function main() {
   }
 
   if (process.env.AIRGAP_UI_DOCS) {
-    guideRecovery=recoveryExamples();
+    const sample=fs.readFileSync(fixture,"utf8");
+    guideRecovery=recoveryExamples(JSON.parse(sample).now);
     await captureDocs(controls, {
       reports:reportFixture,origin,
-      fixture:fs.readFileSync(fixture,"utf8"), output:process.env.AIRGAP_UI_DOCS,
+      fixture:sample, output:process.env.AIRGAP_UI_DOCS,
       serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
     });
   }

@@ -1,9 +1,9 @@
 # Install Airgap on Arch Linux
 
-For a new x86-64 server, save the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst.sha256) in an empty directory. You can also [build the package](#build-the-package). For an upgrade, read the rollback steps below first. Run these commands in Bash from the download directory.
+For a new x86-64 server, save the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst.sha256) in an empty directory. You can also [build the package](#build-the-package). For an upgrade, read the rollback steps below first. Run these commands in Bash from the download directory.
 
 ```bash
-pkg=airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst
+pkg=airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst
 sha256sum --strict --check "$pkg.sha256" && sudo pacman -U "./$pkg" && pacman -Qkk airgap-backup-and-recovery
 ```
 

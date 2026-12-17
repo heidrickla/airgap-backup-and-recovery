@@ -10,16 +10,16 @@ To preview the console offline, open `dashboard/mockup.html` in a source checkou
 
 ### Install a package
 
-[Airgap 0.2.0-15](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-15) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
+[Airgap 0.2.0-16](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-16) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
 
-On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery_0.2.0-15_amd64.deb.sha256) in the same empty folder. Run these commands there.
+On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb.sha256) in the same empty folder. Run these commands there.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-15_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-16_amd64.deb
 sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-15/airgap-backup-and-recovery-0.2.0-15-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
+On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
 
 If the checksum fails, stop and download both files again from the same release.
 
@@ -46,12 +46,12 @@ AIRGAP_STATE_DIR="$demo" AIRGAP_WORKERS_CONF="$demo/workers.json" RAYON_NUM_THRE
 
 ## From inventory to recovery
 
-Select a VM, server or container, test its backup access and add it to a job. When a member is offline, the other members can finish. Airgap retries missing members during the backup window. Screenshots use sample data.
+Select a VM, server or container, check backup access and add it to a job. If one member goes offline, the others can finish. Within the backup window Airgap retries only missed systems that still belong to the job. Screenshots use sample data.
 
 ![Inventory with seven sources, a selected VMware guest, its backup jobs, access checks and recovery options](docs/images/inventory.png)
 
 - [Manage jobs](docs/INVENTORY.md#schedule-and-run-a-backup-job) across vCenter, standalone ESXi, Proxmox, Hyper-V, Docker and workstations. [Membership rules](docs/MEMBERSHIP.md) can enroll new VMs.
-- [Keep incremental backups](docs/SYNTHETIC-FULLS.md) with verified synthetic fulls. Choose an [independent workstation backup](docs/WORKSTATION-INDEPENDENT-BACKUP.md) when you need a new generation.
+- [Keep incremental backups](docs/SYNTHETIC-FULLS.md) with verified synthetic fulls. Before retiring older points, Airgap checks the replacement data and [holds cleanup](docs/SYNTHETIC-FULLS.md#when-cleanup-can-proceed) if it cannot verify a block. You can also start an [independent workstation backup](docs/WORKSTATION-INDEPENDENT-BACKUP.md).
 - [Choose storage](docs/INVENTORY.md#primary-storage-and-archive-copies) and schedule archive copies separately. Review [B2 objects and retention locks](docs/INVENTORY.md#review-old-backups-in-b2) before cleanup.
 - [Preserve VMware tenant identity](docs/TENANT-BACKUPS.md), [capture changed volumes](docs/OPENSTACK.md) and [review the workload catalog](docs/WORKLOAD-CATALOG.md).
 - [Manage AWS, Azure and Google Cloud](docs/CLOUD.md). Protect RDS, DynamoDB, Redshift, EFS and supported FSx file systems. Track Azure SQL, Cosmos DB, Cloud SQL and Spanner recovery points. Each guide shows which restores run in Airgap and which finish in the provider console.
@@ -62,7 +62,7 @@ Select a VM, server or container, test its backup access and add it to a job. Wh
 
 ## See what needs attention
 
-[Reports](docs/REPORTS.md) separates overdue backups from systems with incomplete evidence. Review protection trends, job outcomes, repository capacity and recovery history. Schedule reports or export results for review.
+[Reports](docs/REPORTS.md) separates overdue backups from systems with incomplete evidence. Open a workload to see the policy, job and recovery point behind its status. Schedule reports or export results for review.
 
 ![Protection report for a sample retail site showing the overdue Accounts backup, latest points and daily coverage](docs/images/reports.png)
 
