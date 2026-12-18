@@ -29,7 +29,7 @@ The [Jobs view](INVENTORY.md#schedule-and-run-a-backup-job) records a result for
 
 ## Platforms and storage
 
-Inventory can discover an object before Airgap has access to back it up. [Backup access](INVENTORY.md#access-and-discovery-checks) tests the service assigned to that object. Administrators sign in separately through OpenID Connect.
+Inventory can discover an object before Airgap has access to back it up. [Backup access](INVENTORY.md#access-and-discovery-checks) tests the service assigned to that object. Administrators sign in separately with a local account or through OpenID Connect.
 
 | Source | What Airgap can capture and recover today |
 |---|---|

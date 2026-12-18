@@ -1,12 +1,14 @@
-//! `airgap-console serve`, as user airgap: HTTPS on 8443, sign-in through authentik, the page,
+//! `airgap-console serve`, as user airgap: HTTPS, local or OpenID Connect sign-in, the page,
 //! the read API and action requests. It holds no backup credential; root units do the work.
 
 pub mod api;
 mod auth;
 mod directory;
+mod local;
 mod portable;
 mod protection;
 mod reporting;
+pub(crate) mod setup;
 mod tls;
 
 use crate::paths::*;
@@ -63,46 +65,94 @@ pub const SCRIPT: &str = concat!(
 );
 
 pub struct Config {
-    pub client_id: String,
+    listen: Vec<String>,
+    sign_in: SignIn,
+}
+
+enum SignIn {
+    Provider(Provider),
+    Local(local::Administrator),
+}
+
+struct Provider {
+    client_id: String,
     /// None for a public client (PKCE only), which is how the console is registered.
-    pub client_secret: Option<String>,
-    pub issuer: String,
-    pub allowed_groups: Vec<String>,
-    /// Addresses to serve on: 443 for the name on the local network, 8443 for a tunnel origin.
-    pub listen: Vec<String>,
+    client_secret: Option<String>,
+    issuer: String,
+    allowed_groups: Vec<String>,
     /// The redirect URIs registered with the identity provider, by the Host each serves
     /// (`console.callbacks` in the site file).
-    pub callbacks: Vec<(String, String)>,
+    callbacks: Vec<(String, String)>,
     /// The CA bundle the identity provider's certificate is checked against
     /// (`console.ca_bundle` in the site file).
-    pub ca_bundle: String,
+    ca_bundle: String,
 }
 
 pub struct AppState {
-    pub cfg: Config,
-    pub sessions: Mutex<HashMap<String, auth::Session>>,
-    pub pending: Mutex<HashMap<String, auth::Pending>>,
-    pub discovery: Mutex<Option<auth::Endpoints>>,
+    cfg: Config,
+    sessions: Mutex<HashMap<String, auth::Session>>,
+    pending: Mutex<HashMap<String, auth::Pending>>,
+    discovery: Mutex<Option<auth::Endpoints>>,
 }
 
 pub type Shared = Arc<AppState>;
 
-fn read_env_file(path: &str) -> Result<HashMap<String, String>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect())
+impl AppState {
+    fn new(cfg: Config) -> Shared {
+        Arc::new(Self {
+            cfg,
+            sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            discovery: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    fn fixture(id: &str, user: &str, actor: &str) -> Shared {
+        let state = Self::new(Config {
+            listen: vec![],
+            sign_in: SignIn::Provider(Provider {
+                client_id: String::new(),
+                client_secret: None,
+                issuer: String::new(),
+                allowed_groups: vec![],
+                callbacks: vec![],
+                ca_bundle: String::new(),
+            }),
+        });
+        state.sessions.lock().unwrap().insert(
+            id.into(),
+            auth::Session {
+                user: user.into(),
+                actor: actor.into(),
+                expires: crate::timefmt::now() + 300,
+            },
+        );
+        state
+    }
 }
 
 fn config() -> Result<Config, String> {
-    config_from(&read_env_file(OIDC_ENV)?)
+    let text = std::fs::read_to_string(OIDC_ENV).map_err(|e| format!("{OIDC_ENV}: {e}"))?;
+    config_from(&settings(&text))
 }
 
-/// The settings from the OIDC environment file and the site file; sign-in cannot be set up
-/// without the site file's callbacks, so `serve` stops with the reason.
+fn settings(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+fn list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn config_from(env: &HashMap<String, String>) -> Result<Config, String> {
     let get = |k: &str| {
         env.get(k)
@@ -110,26 +160,42 @@ fn config_from(env: &HashMap<String, String>) -> Result<Config, String> {
             .filter(|v| !v.is_empty())
             .ok_or(format!("{k} missing from {OIDC_ENV}"))
     };
-    Ok(Config {
-        client_id: get("AIRGAP_OIDC_CLIENT_ID")?,
-        client_secret: get("AIRGAP_OIDC_CLIENT_SECRET").ok(),
-        issuer: get("AIRGAP_OIDC_ISSUER")?,
-        allowed_groups: get("AIRGAP_ALLOWED_GROUPS")?
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        listen: env
-            .get("AIRGAP_LISTEN")
-            .cloned()
-            .unwrap_or_else(|| "0.0.0.0:443,0.0.0.0:8443".into())
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        callbacks: crate::site::string_map("console.callbacks")?,
-        ca_bundle: crate::site::string("console.ca_bundle")?,
-    })
+    let listen = list(
+        env.get("AIRGAP_LISTEN")
+            .map_or("0.0.0.0:443,0.0.0.0:8443", String::as_str),
+    );
+    if listen.is_empty() {
+        return Err(format!(
+            "AIRGAP_LISTEN needs at least one address in {OIDC_ENV}"
+        ));
+    }
+    // A missing mode means a pre-wizard OIDC installation. A provider failure
+    // can never select another way to sign in.
+    let sign_in = match env.get("AIRGAP_SIGN_IN").map(String::as_str) {
+        Some("local") => SignIn::Local(local::Administrator::load(
+            get("AIRGAP_LOCAL_USER")?,
+            get("AIRGAP_LOCAL_HASH")?,
+            crate::site::string("console.url")?,
+        )?),
+        None | Some("oidc") => {
+            let allowed_groups = list(&get("AIRGAP_ALLOWED_GROUPS")?);
+            if allowed_groups.is_empty() {
+                return Err(
+                    "Supply at least one administrator group in AIRGAP_ALLOWED_GROUPS".into(),
+                );
+            }
+            SignIn::Provider(Provider {
+                client_id: get("AIRGAP_OIDC_CLIENT_ID")?,
+                client_secret: get("AIRGAP_OIDC_CLIENT_SECRET").ok(),
+                issuer: get("AIRGAP_OIDC_ISSUER")?,
+                allowed_groups,
+                callbacks: crate::site::string_map("console.callbacks")?,
+                ca_bundle: crate::site::string("console.ca_bundle")?,
+            })
+        }
+        Some(_) => return Err(format!("Unknown AIRGAP_SIGN_IN in {OIDC_ENV}")),
+    };
+    Ok(Config { listen, sign_in })
 }
 
 fn write_overview(mut out: impl Write, data: &serde_json::Value) -> io::Result<()> {
@@ -173,8 +239,10 @@ pub fn main() -> ExitCode {
     let cfg = match config() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("serve: {e}");
-            return ExitCode::FAILURE;
+            eprintln!(
+                "serve: {e}\nRun sudo airgap-console setup on the server to finish setup or check the current settings."
+            );
+            return ExitCode::from(78);
         }
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -188,7 +256,16 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(serve(cfg)) {
+    let tls = match tls::installed() {
+        Ok(tls) => tls,
+        Err(e) => {
+            eprintln!(
+                "serve: {e}\nRun sudo airgap-console setup to check your certificate and key."
+            );
+            return ExitCode::from(78);
+        }
+    };
+    match rt.block_on(serve(cfg, tls)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("serve: {e}");
@@ -197,15 +274,14 @@ pub fn main() -> ExitCode {
     }
 }
 
-async fn serve(cfg: Config) -> Result<(), String> {
-    let listen = cfg.listen.clone();
-    let state: Shared = Arc::new(AppState {
-        cfg,
-        sessions: Mutex::new(HashMap::new()),
-        pending: Mutex::new(HashMap::new()),
-        discovery: Mutex::new(None),
-    });
-    let app = Router::new()
+fn router(state: Shared) -> Router {
+    let sign_in = match state.cfg.sign_in {
+        SignIn::Local(_) => local::router(),
+        SignIn::Provider(_) => Router::new()
+            .route("/auth/login", get(auth::login))
+            .route("/auth/callback", get(auth::callback)),
+    };
+    sign_in
         .route("/", get(api::page))
         .route("/app.js", get(script))
         .route(
@@ -247,8 +323,6 @@ async fn serve(cfg: Config) -> Result<(), String> {
             }),
         )
         .route("/healthz", get(|| async { "ok" }))
-        .route("/auth/login", get(auth::login))
-        .route("/auth/callback", get(auth::callback))
         .route("/auth/logout", get(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/status", get(api::status))
@@ -270,10 +344,15 @@ async fn serve(cfg: Config) -> Result<(), String> {
         .route("/api/portable/{operation}", post(portable::run))
         .route("/api/portable/prepare/{id}", post(portable::prepare))
         .layer(axum::middleware::map_response(security_headers))
-        .with_state(state);
+        .with_state(state)
+}
+
+async fn serve(cfg: Config, tls: tokio_rustls::TlsAcceptor) -> Result<(), String> {
+    let listen = cfg.listen.clone();
+    let app = router(AppState::new(cfg));
     let mut servers = tokio::task::JoinSet::new();
     for addr in &listen {
-        let listener = tls::TlsListener::bind(addr, TLS_CERT, TLS_KEY).await?;
+        let listener = tls::TlsListener::bind(addr, tls.clone()).await?;
         println!("airgap-console serving https on {addr}");
         let app = app.clone();
         servers.spawn(async move { axum::serve(listener, app).await });
@@ -306,7 +385,8 @@ async fn security_headers(mut r: Response) -> Response {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     );
     set(h, "x-content-type-options", "nosniff");
-    set(h, "referrer-policy", "no-referrer");
+    h.entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
     set(h, "x-frame-options", "DENY");
     set(h, "cache-control", "no-store");
     r

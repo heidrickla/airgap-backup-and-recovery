@@ -1,9 +1,9 @@
-//! Sign-in through authentik: OpenID Connect authorization code flow with PKCE, as a public
+//! OpenID Connect authorization code flow with PKCE, as a public
 //! client (no client secret). The code is exchanged at the token endpoint over TLS checked against
 //! the CA bundle the site file names (`console.ca_bundle`); the ID token's RS256 signature is checked against the issuer's JWKS, with
 //! its issuer, audience, nonce and expiry; the groups come from the userinfo endpoint.
 
-use super::Shared;
+use super::{Provider, Shared, SignIn};
 use crate::timefmt::now;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -44,7 +44,8 @@ pub struct Endpoints {
 pub fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     // ring's SystemRandom reads the kernel's getrandom.
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b)
+        .expect("system randomness unavailable");
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -136,10 +137,21 @@ pub(super) fn session(state: &Shared, headers: &HeaderMap) -> Option<Session> {
     s.get(&id).cloned()
 }
 
+pub(super) fn trust_available(ca: &str) -> bool {
+    std::fs::metadata(ca).is_ok_and(|m| m.is_file() && m.len() > 0)
+        && std::fs::File::open(ca).is_ok()
+}
+
 /// curl to the identity provider, its certificate checked against the CA bundle `ca`.
 async fn curl(ca: &str, args: &[&str], stdin: &str) -> Result<String, String> {
+    if !trust_available(ca) {
+        return Err("Airgap cannot read the trusted certificates for your sign-in service. Ask the server administrator to run sudo airgap-console setup. If you have no provider, choose Local administrator.".into());
+    }
     let mut child = crate::sys::tokio_cmd("curl")?
         .args([
+            "--disable",
+            "--proto",
+            "=https",
             "-sS",
             "--fail-with-body",
             "--max-time",
@@ -162,10 +174,17 @@ async fn curl(ca: &str, args: &[&str], stdin: &str) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        Err(format!(
-            "identity provider answered an error (curl exit {})",
-            out.status.code().unwrap_or(-1)
-        ))
+        let code = out.status.code().unwrap_or(-1);
+        let reason = match code {
+            2 => {
+                "The sign-in request could not start. Check the provider address and curl installation."
+            }
+            6 => "The sign-in server name could not be resolved.",
+            7 | 28 => "The sign-in server is unreachable.",
+            60 | 77 => "Check the trusted certificates for the sign-in server.",
+            _ => "The organization sign-in request failed.",
+        };
+        Err(format!("{reason} (curl exit {code})"))
     }
 }
 
@@ -178,14 +197,14 @@ fn discovery_url(issuer: &str) -> String {
     )
 }
 
-async fn endpoints(state: &Shared) -> Result<Endpoints, String> {
+async fn endpoints(state: &Shared, cfg: &Provider) -> Result<Endpoints, String> {
     if let Some(e) = state.discovery.lock().map_err(|e| e.to_string())?.clone() {
         return Ok(e);
     }
-    let url = discovery_url(&state.cfg.issuer);
-    let text = curl(&state.cfg.ca_bundle, &[&url], "").await?;
+    let url = discovery_url(&cfg.issuer);
+    let text = curl(&cfg.ca_bundle, &[&url], "").await?;
     let e: Endpoints = serde_json::from_str(&text).map_err(|e| format!("discovery: {e}"))?;
-    if e.issuer != state.cfg.issuer {
+    if e.issuer != cfg.issuer {
         return Err("discovery names a different issuer".into());
     }
     *state.discovery.lock().map_err(|e| e.to_string())? = Some(e.clone());
@@ -202,14 +221,17 @@ fn fail(code: StatusCode, msg: &str) -> Response {
 }
 
 pub async fn login(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let ep = match endpoints(&state).await {
+    let SignIn::Provider(cfg) = &state.cfg.sign_in else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ep = match endpoints(&state, cfg).await {
         Ok(e) => e,
         Err(e) => return fail(StatusCode::BAD_GATEWAY, &e),
     };
     let st = random_hex(16);
     let verifier = random_hex(32);
     let nonce = random_hex(16);
-    let Some(redirect_uri) = callback_for(&state.cfg.callbacks, &headers).map(String::from) else {
+    let Some(redirect_uri) = callback_for(&cfg.callbacks, &headers).map(String::from) else {
         return fail(
             StatusCode::BAD_REQUEST,
             "this address is not a registered sign-in address of the console",
@@ -231,7 +253,7 @@ pub async fn login(State(state): State<Shared>, headers: HeaderMap) -> Response 
     let url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         ep.authorization_endpoint,
-        urlencode(&state.cfg.client_id),
+        urlencode(&cfg.client_id),
         urlencode(&redirect_uri),
         urlencode("openid profile email"),
         st,
@@ -437,6 +459,9 @@ pub async fn callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
+    let SignIn::Provider(cfg) = &state.cfg.sign_in else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     if let Some(e) = q.error {
         return fail(
             StatusCode::FORBIDDEN,
@@ -462,15 +487,15 @@ pub async fn callback(
     let Some(p) = pending.filter(|p| p.expires > now()) else {
         return fail(StatusCode::BAD_REQUEST, "sign-in expired; start again at /");
     };
-    let ep = match endpoints(&state).await {
+    let ep = match endpoints(&state, cfg).await {
         Ok(e) => e,
         Err(e) => return fail(StatusCode::BAD_GATEWAY, &e),
     };
     let (access_token, sub) = match exchange(
-        &state.cfg.ca_bundle,
+        &cfg.ca_bundle,
         &ep,
-        &state.cfg.client_id,
-        state.cfg.client_secret.as_deref(),
+        &cfg.client_id,
+        cfg.client_secret.as_deref(),
         &code,
         &p,
     )
@@ -482,7 +507,7 @@ pub async fn callback(
         }
     };
     let info = match curl(
-        &state.cfg.ca_bundle,
+        &cfg.ca_bundle,
         &["-H", "@-", &ep.userinfo_endpoint],
         &format!("Authorization: Bearer {access_token}\n"),
     )
@@ -499,11 +524,7 @@ pub async fn callback(
             "userinfo names a different subject than the ID token",
         );
     }
-    if !info
-        .groups
-        .iter()
-        .any(|g| state.cfg.allowed_groups.contains(g))
-    {
+    if !info.groups.iter().any(|g| cfg.allowed_groups.contains(g)) {
         return fail(
             StatusCode::FORBIDDEN,
             "your account is not in a group allowed to use this console",
@@ -520,21 +541,30 @@ pub async fn callback(
         })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "unknown".into());
+    signed_in(&state, user, &cfg.issuer, &sub)
+}
+
+/// Both sign-in methods issue a fresh session. Approvals use the stable principal,
+/// never the changeable display name or password.
+pub(super) fn signed_in(state: &Shared, user: String, issuer: &str, subject: &str) -> Response {
     let sid = random_hex(32);
-    if let Ok(mut s) = state.sessions.lock() {
-        s.insert(
-            sid.clone(),
-            Session {
-                user: user.clone(),
-                actor: crate::repository::checksum(
-                    &serde_json::to_vec(&(&state.cfg.issuer, &sub))
-                        .expect("issuer and subject serialize"),
-                ),
-                expires: now() + SESSION_S,
-            },
-        );
-    }
+    let actor = crate::repository::checksum(
+        &serde_json::to_vec(&(issuer, subject)).expect("issuer and subject serialize"),
+    );
+    let Ok(mut sessions) = state.sessions.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let t = now();
+    sessions.retain(|_, s| s.expires > t);
     println!("sign-in: {user}");
+    sessions.insert(
+        sid.clone(),
+        Session {
+            user,
+            actor,
+            expires: t + SESSION_S,
+        },
+    );
     let mut h = HeaderMap::new();
     for c in [
         format!(
@@ -553,11 +583,14 @@ pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> Response
     if let (Some(id), Ok(mut s)) = (cookie(&headers, SESSION_COOKIE), state.sessions.lock()) {
         s.remove(&id);
     }
-    let target = endpoints(&state)
-        .await
-        .ok()
-        .and_then(|e| e.end_session_endpoint)
-        .unwrap_or_else(|| "/".into());
+    let target = match &state.cfg.sign_in {
+        SignIn::Local(_) => None,
+        SignIn::Provider(cfg) => endpoints(&state, cfg)
+            .await
+            .ok()
+            .and_then(|e| e.end_session_endpoint),
+    }
+    .unwrap_or_else(|| "/".into());
     (
         [(
             header::SET_COOKIE,
@@ -672,11 +705,23 @@ mod tests {
     /// The token exchange against a stand-in token endpoint that, like authentik for a public
     /// client, refuses any request carrying a client_secret and requires the PKCE verifier.
     #[tokio::test]
+    async fn missing_provider_trust_explains_how_to_finish_setup() {
+        let reason = curl("/etc/ssl/certs/airgap-test-no-such-ca.pem", &[], "")
+            .await
+            .unwrap_err();
+        assert!(reason.contains("sudo airgap-console setup"));
+        assert!(reason.contains("Local administrator"));
+        assert!(!reason.contains("curl exit"));
+    }
+
+    #[tokio::test]
     async fn token_exchange_as_public_client() {
-        // The stand-in provider speaks plain HTTP; curl only needs the CA bundle to exist.
+        let address = super::super::setup::Address::parse("https://127.0.0.1").unwrap();
+        let (cert, key) = super::super::setup::https::generate(&address).unwrap();
+        let (tls, _) = super::super::tls::load(cert.as_bytes(), key.as_bytes()).unwrap();
         let d = crate::testdir::TempDir::new("ca");
         let ca = d.join("ca.pem");
-        std::fs::write(&ca, "").unwrap();
+        std::fs::write(&ca, cert).unwrap();
         let ca = ca.to_str().unwrap();
         use axum::Router;
         use axum::routing::{get, post};
@@ -707,14 +752,16 @@ mod tests {
                 }),
             )
             .route("/jwks", get(|| async { jwks() }));
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
+        let l = super::super::tls::TlsListener::bind("127.0.0.1:0", tls)
+            .await
+            .unwrap();
+        let addr = axum::serve::Listener::local_addr(&l).unwrap();
         let server = tokio::spawn(async move { axum::serve(l, app).await });
         let ep = Endpoints {
             issuer: ISS.into(),
-            jwks_uri: format!("http://{addr}/jwks"),
+            jwks_uri: format!("https://{addr}/jwks"),
             authorization_endpoint: String::new(),
-            token_endpoint: format!("http://{addr}/token"),
+            token_endpoint: format!("https://{addr}/token"),
             userinfo_endpoint: String::new(),
             end_session_endpoint: None,
         };

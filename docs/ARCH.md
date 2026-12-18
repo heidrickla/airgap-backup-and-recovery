@@ -1,15 +1,25 @@
 # Install Airgap on Arch Linux
 
-For a new x86-64 server, save the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst.sha256) in an empty directory. You can also [build the package](#build-the-package). For an upgrade, read the rollback steps below first. Run these commands in Bash from the download directory.
+For a new x86-64 server, save the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst.sha256) in an empty directory. You can also [build the package](#build-the-package). For an upgrade, read the rollback steps below first. Run these commands in Bash from the download directory.
 
 ```bash
-pkg=airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst
+pkg=airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst
 sha256sum --strict --check "$pkg.sha256" && sudo pacman -U "./$pkg" && pacman -Qkk airgap-backup-and-recovery
 ```
 
 If the checksum fails, stop and get both files again from the same trusted build.
 
-The package installs `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`, server units in `/usr/lib/systemd/system` and workstation templates in `/usr/share/airgap/workstation`. Install `polkit` for a console server. Follow the [server setup](SETUP.md#connect-the-console), review [service hardening](HARDENING.md) and enable the schedules you configure. [Automatic maintenance](UPDATES.md) is optional.
+On the backup server, start the [setup wizard](SETUP.md#connect-the-console).
+
+```sh
+sudo airgap-console setup
+```
+
+Choose your browser address. For a new installation without a sign-in provider, choose option `1` for the certificate and option `1` for a local administrator. Review the changes. If a tool such as polkit is missing, setup offers to install it with pacman. Open the address the wizard prints, check the certificate fingerprint and sign in. Verify the installation at any time with `sudo airgap-console setup --check`.
+
+If you already copied the sample settings and sign-in fails, [change the sign-in method](SETUP.md#finish-a-setup-started-with-an-older-package). Keep any existing backup keys and data.
+
+The package installs `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`, server units in `/usr/lib/systemd/system` and workstation templates in `/usr/share/airgap/workstation`. Review [service hardening](HARDENING.md) and enable only the backup schedules you configure. [Automatic maintenance](UPDATES.md) is optional.
 
 For updates, pause timers and let active jobs finish. Keep a copy of the configuration and previous package. Install the new package with `pacman -U`, run `systemctl daemon-reload`, and restart the idle console. Confirm the health endpoint and schedules before resuming jobs. To roll back, install the previous package and restore any changed configuration.
 

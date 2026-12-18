@@ -10,18 +10,30 @@ To preview the console offline, open `dashboard/mockup.html` in a source checkou
 
 ### Install a package
 
-[Airgap 0.2.0-16](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-16) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
+[Airgap 0.2.0-17](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-17) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
 
-On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb.sha256) in the same empty folder. Run these commands there.
+On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb.sha256) in the same empty folder. Run these commands there.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-16_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-17_amd64.deb
 sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery-0.2.0-16-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
+On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
 
 If the checksum fails, stop and download both files again from the same release.
+
+### Start the Console
+
+After installing either package on a new backup server, open a terminal on it and run the [setup wizard](docs/SETUP.md#connect-the-console).
+
+```sh
+sudo airgap-console setup
+```
+
+Choose the address you will open in your browser. Airgap can create the HTTPS certificate and a local administrator, or use your existing certificate and OpenID Connect provider. It prepares the service account, folders and permissions, then tests the sign-in page. Open the address it prints and follow the dashboard from Storage to Inventory and Jobs. You can sign in before connecting any backup systems.
+
+Already tried the old setup without an identity provider? [Switch to a local administrator](docs/SETUP.md#finish-a-setup-started-with-an-older-package).
 
 ### Build from source
 

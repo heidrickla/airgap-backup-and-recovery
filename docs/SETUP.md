@@ -1,21 +1,93 @@
 # Set up Airgap
 
-The Debian and [Arch Linux](ARCH.md) packages install `airgap-engine`, `airgap-console` and `airgap-directory` in `/usr/bin`. The [operator guides](README.md) are in `/usr/share/doc/airgap-backup-and-recovery/`. For an existing server, [save the configuration and pause jobs](#move-an-existing-installation) before installing.
+To start, use a Linux server with systemd, administrator access and a web browser on a computer that can reach it. You can choose your first backup source later. You can use Airgap without VMware, cloud storage or an external sign-in service.
+
+- On Arch Linux, [install the Arch package](ARCH.md), then [connect the Console](#connect-the-console).
+- On Debian or Ubuntu, follow the package instructions below.
+- Already installed package `0.2.0-17` or later? [Start the wizard](#connect-the-console).
+- Upgrading a working server? [Keep your settings and backup data](#move-an-existing-installation). You can continue using your current sign-in method.
 
 ## Debian and Ubuntu
 
-For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-16/airgap-backup-and-recovery_0.2.0-16_amd64.deb.sha256) from the same release in an empty directory. Release downloads are ready to use. If you use a CI artifact instead, extract the ZIP first. Run these commands from the directory containing both files.
+For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb.sha256) in an empty directory. Open a terminal in that directory.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-16_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-17_amd64.deb
 sha256sum --strict --check "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-If the checksum fails, stop and download both files again. On a disconnected server with the required runtime tools already installed, use `sudo dpkg --install "./$pkg"` after a successful checksum check.
+If the checksum fails, stop and get both files again from the same release. On a disconnected server, provide the dependencies from a trusted local package source. The package installs three programs in `/usr/bin` and the [operator guides](README.md) in `/usr/share/doc/airgap-backup-and-recovery/`. On a new installation the services stay off until you run setup.
 
-The package supplies server units in `/usr/lib/systemd/system`, an example site file and a polkit rule in `/usr/share/airgap`, and a setup guide in `/usr/share/doc/airgap-backup-and-recovery`. Installation leaves services stopped and timers disabled on a new server. It never initializes a store or changes administrator files.
+## Connect the console
 
-For [application recovery](APPLICATION-RECOVERY.md), install SQLite 3.37 or later at `/usr/bin/sqlite3` on the console server. This optional feature exports selected records from a guest database to a new file. Other recovery workflows run without SQLite.
+On the backup server, run the wizard in a terminal. You can also use an interactive SSH connection.
+
+```sh
+sudo airgap-console setup
+```
+
+1. Enter the name or IP address you will use in the browser. For example, if this server is at `192.0.2.40`, enter `192.0.2.40`. For a different port, enter a name and port such as `backups.example.com:8443`. Use your own address. `localhost` only works from the server itself.
+2. Choose `1` to create a certificate. This identifies the server and encrypts the browser connection. Choose `2` if you already have a matching certificate and private key on this server. The wizard asks for the file paths.
+3. Choose `1` for a local administrator. Accept the suggested name, `admin`, or enter your own. Choose a unique passphrase of at least 15 characters. The terminal hides it while you type. This login is just for Airgap. If your organization already has a sign-in service, you can [use OpenID Connect](#use-an-organizations-sign-in-service) instead.
+4. Check the proposed address, sign-in method and changes. Confirm to apply them. If required software is missing, review the package manager's request.
+5. Open the exact HTTPS address shown at the end. If you generated a certificate, the browser may warn that it does not recognize the issuer. Compare the server certificate's SHA-256 fingerprint in the browser with the one printed by setup. Stop if they differ. Sign in and look for the first backup instructions on the dashboard.
+
+Setup prepares the service account, folders, permissions, job access and configuration. It starts the Console and sets it to start at boot. On a new server it also collects the initial inventory and refreshes it every 15 minutes. It leaves backup schedules and data alone. You can close the browser here and return when you know what to protect.
+
+### Finish a setup started with an older package
+
+If you copied sample settings and have no sign-in provider, install the current package and run `sudo airgap-console setup`.
+
+1. Answer `yes` if asked whether to change the existing settings.
+2. If setup recognizes the sample systems and asks to remove them, choose `yes` only if they are examples. Setup saves the original file and keeps your edits.
+3. Enter your server address. Keep a matching certificate if offered or choose `1` to create one.
+4. Choose sign-in method `1`, even if the wizard offers to keep the old settings. Set a local administrator password and review the changes.
+
+You can sign in before choosing a backup disk or connecting a system. Leave existing backup keys and data in place.
+
+### Use an organization's sign-in service
+
+Choose sign-in method `2` for OpenID Connect. Register Airgap as a web application with the provider. Select Authorization Code with PKCE, which checks that the browser sign-in belongs to the request Airgap started. Copy the exact return address printed by the wizard into the provider's Redirect URI field, for example `https://backups.example.com/auth/callback`.
+
+| Setting | Where to get it |
+|---|---|
+| Issuer URL | Copy the provider's published issuer, including its path and any final slash. An example is `https://login.example.com/realms/team`. |
+| Client ID | The application identifier assigned by the provider, such as `airgap-console`. |
+| Client secret | Use the value from the application registration. Leave it blank only for a public client. |
+| Administrator groups | List the exact group names sent in the `groups` field, for example `backup-admins,operations`. Membership of any listed group grants administrator access. |
+| Trusted certificates | Press Enter for the system trust store. For a private issuer, supply the readable certificate bundle on this server, for example `/etc/ssl/certs/company-ca.pem`. |
+
+Verify the full return to Airgap with a member of an allowed group. A local administrator is a single identity. For actions requiring [a second administrator](DESIGN.md), use separate provider accounts.
+
+### Choose what to protect
+
+1. In [Storage](INVENTORY.md#primary-storage-and-archive-copies), choose where backups go. For a new local disk, follow the next section. You can also use a configured network destination.
+2. Open [Inventory](INVENTORY.md#discover-a-server), add a server and check backup access. The sign-in you just created lets you manage Airgap. Each source needs its own access to read the systems you select.
+3. In [Jobs](INVENTORY.md#schedule-and-run-a-backup-job), select the systems, schedule and how long to keep backups. Run the job, check the new recovery point and test a restore.
+
+### Initialize an empty local store
+
+A store is where Airgap writes encrypted backup data. Use a dedicated filesystem mounted at `/var/backups/vmimages` on the backup server. Check the device with `findmnt --mountpoint /var/backups/vmimages`. The disk needs space for your backups plus the 15 GB reserve. Airgap does not format the disk.
+
+In Storage, choose Prepare backup disk, check the destination and enter `INITIALIZE STORE` when prompted. To do the same from the server terminal or resume an interrupted initialization, run this command.
+
+```sh
+sudo airgap-console setup --storage
+```
+
+Keep a secure, separate copy of `/etc/airgap-engine/store.key`. Only root should be able to read it. You need the original key to recover your backup data. For an existing store, preserve the original disk, settings and key. For a separate repository on another disk, see [Repository setup](REPOSITORY-SETUP.md).
+
+### Check the setup
+
+```sh
+sudo airgap-console setup --check
+```
+
+This checks the files, permissions, running service, HTTPS certificate, signed-out access protection and sign-in page or provider redirect. It shows the address and certificate fingerprint. Complete a browser sign-in to check your account.
+
+- To change a forgotten local password from the backup server, run `sudo airgap-console setup --reset-password`. This ends existing Console sessions.
+- To renew the generated certificate before its one-year expiry, run `sudo airgap-console setup` again. Keep the same address, create a new certificate and choose to keep the current sign-in settings. Verify the new fingerprint.
+- If setup stops midway, rerun `sudo airgap-console setup`. Follow the recovery prompt before trying again. Setup saves previous Console settings in a private `before-setup-*` folder under `/etc/airgap-console`. Protect these copies as carefully as the live configuration.
 
 ## Move an existing installation
 
@@ -69,9 +141,9 @@ Review custom service arguments before upgrading. The engine rejects unrecognize
 | Component | What to provide |
 |---|---|
 | Build from source only | Linux, Git, Rust and Cargo 1.100.1, and a C toolchain such as GCC with binutils and system headers |
-| Backup server | Linux with systemd, polkit and dedicated repository storage. Ubuntu 24.04 is one supported setup. Install only the services and drivers your sources use. |
-| Console | A DNS name, TLS certificate and key, OpenID Connect provider, trusted CA bundle, administrator group and `curl`. The setup checks use `jq`. |
-| VMware | vCenter, `govc`, `curl`, snapshot and disk access, an account with the required permissions and an isolated port group with no uplinks for test boots. Per-host proxies use an Ubuntu cloud-init template. |
+| Backup server | Linux with systemd. Install only the services and drivers your sources use. Choose dedicated storage before your first backup. |
+| Console | A reachable IP address or DNS name. Setup checks for polkit (job permissions), curl 7.88 or later with certificate reporting, system certificates, iproute2 and util-linux. |
+| VMware only | vCenter, `govc`, `curl`, snapshot and disk access, an account with the required permissions and an isolated port group with no uplinks for test boots. Per-host proxies use an Ubuntu cloud-init template. |
 | Guest recovery | FUSE for read-only mounts, libguestfs for guest files and readiness checks, `virt-v2v-in-place` for marked KVM conversions |
 | Storage | [Driver and snapshot requirements](INVENTORY.md#native-storage-sources) for each Ceph, LVM or ZFS source. Mount NFS or SMB on the backup server before selecting a share. |
 | Offsite | A provisioned cloud connection for each destination. The VM export path uses `rclone`. Workstation backups require a B2 bucket with Object Lock. |
@@ -79,73 +151,7 @@ Review custom service arguments before upgrading. The engine rejects unrecognize
 
 Airgap’s engine and console server are written in Rust. Cargo uses a C compiler to build the Zstandard compression library and the AWS-LC and `ring` cryptography libraries. On x86-64 the toolchain also assembles optimized BLAKE3 routines. Cargo compiles a Rust crate named `cmake`, but the default Linux build works without the CMake program. Neither binary needs a compiler or CMake to run.
 
-## Connect the console
-
-1. Create a dedicated `airgap` service user and group. The packaged [systemd units](../etc/systemd/system) use `/usr/bin/airgap-engine` and `/usr/bin/airgap-console`. On a new server, `sudo useradd --system --user-group --home-dir /var/lib/airgap-console --no-create-home --shell /usr/sbin/nologin airgap` creates both. Use the local path to `nologin`.
-2. Copy [site.example.json](../etc/airgap/site.example.json) from `/usr/share/airgap/` to `/etc/airgap/site.json` as `root:airgap` with mode `0640`. Set the [site and engine fields](ENGINE.md#site-file) and [console fields](DESIGN.md#site-file) for your installation. Register the HTTPS callback URLs with the provider. Set `console.ca_bundle` to a readable PEM file that verifies the provider's certificate.
-3. Place the HTTPS certificate chain and private key in `/etc/airgap-console/tls.crt` and `/etc/airgap-console/tls.key`. Create `/etc/airgap-console/oidc.env` with the settings below. The example uses a public OpenID Connect client with PKCE. Replace the example values and ensure the provider supplies the allowed group. Set the directory to `root:airgap` mode `0750` and the three files to `root:airgap` mode `0640`. Copy the issuer exactly as published by the provider, including any trailing slash.
-4. Prepare the [state directories](../console/src/paths.rs) using the ownership table below. Review and install `/usr/share/airgap/50-airgap-console.rules` under `/etc/polkit-1/rules.d/`. Use systemd drop-ins for local paths and hooks.
-5. The action, inventory, managed job and catch-up services read `/etc/backups/creds.env`. Create it only if absent. Keep it owned by root with mode `0600` in a root-controlled directory. Use shell-compatible variable assignments for the worker integrations you enable. The file can be empty if those services need no credentials. Keep this file separate from the console’s sign-in settings.
-6. [Initialize a new local store](#initialize-an-empty-local-store) only if setting up a fresh repository. For an existing store, confirm the mounted storage and original key are available.
-7. Run `sudo systemctl daemon-reload` and `sudo systemctl enable --now airgap-console.service` to start the web server now and on subsequent boots. [Check the setup](#check-the-setup), [import a system and check backup access](INVENTORY.md#discover-a-server), then [test the destination](INVENTORY.md#primary-storage-and-archive-copies). Enable inventory and the required backup timers. Enable `airgap-job-retry.timer` for catch-up. Review the first recovery point and test its recovery before relying on a schedule.
-
-| Directory | Owner and group | Mode |
-|---|---|---|
-| `/etc/airgap`, `/etc/airgap-console`, `/var/lib/airgap-console` | `root:airgap` | `0750` |
-| `/var/lib/airgap-console/requests` | `airgap:airgap` | `0750` |
-| `/var/lib/airgap-console/results`, `/var/lib/airgap-console/downloads` | `root:airgap` | `0750` |
-| `/var/lib/airgap-console/work`, `/etc/backups`, `/etc/airgap-engine` | `root:root` | `0700` |
-| `/var/backups/vmimages/restore` on the mounted backup disk | `root:root` | `0700` |
-
-Example `oidc.env` for a console listening on HTTPS port 443
-
-```ini
-AIRGAP_OIDC_CLIENT_ID=airgap
-AIRGAP_OIDC_ISSUER=https://id.example.com/
-AIRGAP_ALLOWED_GROUPS=backup-admins
-AIRGAP_LISTEN=0.0.0.0:443
-```
-
-### Initialize an empty local store
-
-Use this first-install example only on a new backup server with a dedicated local filesystem already mounted at `/var/backups/vmimages`. Confirm the device shown by `findmnt` first. For a separate repository on another disk, follow [Repository setup](REPOSITORY-SETUP.md). For an existing installation, follow [Move an existing installation](#move-an-existing-installation) and keep the original key.
-
-```sh
-findmnt --mountpoint /var/backups/vmimages
-```
-
-After checking the device, run this block as one command. It stops if the mount is missing, a store directory already exists, or a local key or primary selection is already present.
-
-```sh
-sudo sh -eu <<'AIRGAP'
-mountpoint -q /var/backups/vmimages
-for file in /etc/airgap-engine/store.key /var/lib/airgap-console/primary.json; do
-    test ! -e "$file" && test ! -L "$file" || exit 1
-done
-store=/var/backups/vmimages/airgap-store
-mkdir -m 0700 "$store"
-chgrp airgap "$store"
-chmod 2750 "$store"
-umask 0027
-/usr/bin/airgap-engine init
-AIRGAP
-```
-
-Back up `/etc/airgap-engine/store.key` separately and verify that only root can read it. The directory's setgid bit passes the `airgap` group to the new subdirectories and configuration. The console can inspect the repository layout and read `config.json`. It cannot write there. The root worker owns the key with mode `0600`. Keep existing permissions on older stores unless you have checked their ownership and access requirements.
-
-### Check the setup
-
-For a new local store, run these checks after configuring the site. The first uses the service account and needs `jq`. Expect `true` for a 256 MiB pack target. An older repository can have a different size. The second checks HTTPS using the console’s real DNS name and your trusted CA.
-
-```sh
-sudo -u airgap /usr/bin/airgap-console overview | jq -e '
-    .destinations.network |
-    .current == "local" and .capacity.pack_bytes == 268435456 and
-    any(.targets[]; .id == "local" and .available)'
-curl --fail --silent --show-error https://backups.example.com/healthz
-```
-
-A healthy console answers `ok`. Check that a signed-out request to `/api/overview` returns HTTP 401. A redirect from `/auth/login` confirms discovery and the callback mapping. Complete sign-in with a member of the configured group and open Inventory to verify the return from the provider.
+For [application recovery](APPLICATION-RECOVERY.md), install SQLite 3.37 or later at `/usr/bin/sqlite3` on the console server. Other recovery workflows run without SQLite.
 
 ## Workstation backups
 
@@ -174,8 +180,9 @@ The optional `pack_target` sets the target in bytes. New workstation backups def
 | Symptom | Next step |
 |---|---|
 | `airgap-engine` is missing or starts an old build | Use `type -a airgap-engine` and `dpkg -S /usr/bin/airgap-engine`. Check for a previous local or Cargo installation earlier in `PATH`. |
-| `serve: /etc/airgap-console/oidc.env: No such file or directory` | Create the OIDC file above, check that `airgap` can read it and restart the console service. |
-| `serve` names `console.callbacks` or `console.ca_bundle` | Set the named field in the site file. Check the exact callback host, port and provider trust chain. |
+| `status=1/FAILURE`, missing `oidc.env`, or the service is skipped | Run `sudo airgap-console setup --check` on the server. On a new install, run [the wizard](#connect-the-console) before starting the service. Check `sudo journalctl -u airgap-console -n 30 --no-pager` for the first error. |
+| `identity provider answered an error (curl exit 2)` or a sample provider address | Without a provider, [switch to local sign-in](#finish-a-setup-started-with-an-older-package). With a provider, check the issuer and trusted certificate file. A sample file path can stop the request before it reaches the provider. |
+| Provider sign-in starts but fails on return | Check the exact address, port and redirect URI. Verify the issuer, clock and group membership with the provider. See [sign-in settings](DESIGN.md#sign-in-and-credentials). |
 | `wrong store key` | Stop and recover the original key from its separate backup. Keep the repository intact. |
 | Initialization refuses an occupied store or a missing original key | Stop. Check the mount, recover the original key and repository configuration from a trusted copy, and verify the existing points. Keep all remaining data in place. |
 | Capacity reports `Permission denied` or a missing pack target | Check the mount and the service account’s read and search access to the store and its `packs`, `snapshots` and `tmp` directories. Check read access to `config.json`. Avoid recursive permission changes and keep the key private. |

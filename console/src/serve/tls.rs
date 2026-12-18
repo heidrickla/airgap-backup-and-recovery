@@ -17,22 +17,41 @@ pub struct TlsListener {
     addr: SocketAddr,
 }
 
+/// The wizard loads the proposed files through the same Rustls checks as the service.
+pub(super) fn load(
+    cert: &[u8],
+    key: &[u8],
+) -> Result<(TlsAcceptor, CertificateDer<'static>), String> {
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("Cannot read the HTTPS certificate chain: {e}"))?;
+    let leaf = certs
+        .first()
+        .ok_or("No HTTPS certificate found. Choose a PEM certificate chain.")?
+        .clone();
+    let key = PrivateKeyDer::from_pem_slice(key)
+        .map_err(|_| "Cannot read the private key. Choose an unencrypted PEM key.")?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("Check that the private key matches the first certificate: {e}"))?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((TlsAcceptor::from(Arc::new(cfg)), leaf))
+}
+
+pub(super) fn installed() -> Result<TlsAcceptor, String> {
+    use crate::paths::{TLS_CERT, TLS_KEY};
+    let cert = std::fs::read(TLS_CERT).map_err(|e| format!("{TLS_CERT}: {e}"))?;
+    let key =
+        zeroize::Zeroizing::new(std::fs::read(TLS_KEY).map_err(|e| format!("{TLS_KEY}: {e}"))?);
+    load(&cert, &key).map(|(acceptor, _)| acceptor)
+}
+
 impl TlsListener {
-    pub async fn bind(listen: &str, cert: &str, key: &str) -> Result<Self, String> {
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
-            .map_err(|e| format!("{cert}: {e}"))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("{cert}: {e}"))?;
-        let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("certificate: {e}"))?;
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    pub async fn bind(listen: &str, acceptor: TlsAcceptor) -> Result<Self, String> {
         let tcp = TcpListener::bind(listen)
             .await
             .map_err(|e| format!("bind {listen}: {e}"))?;

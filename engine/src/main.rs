@@ -74,7 +74,7 @@ use crate::guest::Source;
 use crate::util::{Res, gb, log};
 
 const USAGE: &str = "\
-airgap-engine init                        initialize an empty mounted store or check an existing one
+airgap-engine init [--mount-id ID]        initialize or check local storage, optionally require the reviewed mount
 airgap-engine updates <run|status|recover>  maintain enrolled Airgap software and inspect its last result
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
@@ -296,6 +296,7 @@ struct Args<'a> {
 
 fn options(command: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match command {
+        "init" => (&["--mount-id"], &[]),
         "backup" => (&["--vms", "--transport", "--read"], &["--verify-full"]),
         "tree-backup" => (
             &[
@@ -502,7 +503,7 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
             a.opt("--adapter"),
         )
         .map(|_| true),
-        ("init", []) => init().map(|_| true),
+        ("init", []) => init(a.opt("--mount-id")).map(|_| true),
         ("image-online", [name, lv]) => changed::online(name, lv).map(|_| true),
         ("image-backup", [kind, name, path, rest @ ..]) if rest.len() <= 1 => {
             changed::backup(kind, name, Path::new(path), rest.first().copied()).map(|_| true)
@@ -826,15 +827,69 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
 }
 
 /// Creates the store key on first use (hex, root 600, never printed) and the repository.
-fn init() -> Res<()> {
+fn init(reviewed: Option<&str>) -> Res<()> {
     let _lock = journal::try_engine_lock()?.ok_or("another engine job is running")?;
     if repository::selection()?.is_some() {
+        if reviewed.is_some() {
+            return Err("The primary storage selection changed during setup.".into());
+        }
         store::open_default()?;
         log("repository exists and opens with the key");
         return Ok(());
     }
     let mount = repository::find(repository::LOCAL_ID)?.pin_mount()?;
+    if let Some(id) = reviewed {
+        if Some(id) != mount.mount_id.as_deref() {
+            return Err("The disk changed after review. Run setup again.".into());
+        }
+        return init_reviewed(&mount, Path::new(paths::STORE_KEY));
+    }
     init_local(&mount, Path::new(paths::STORE_KEY))
+}
+
+// Setup reserves a directory on this exact disk. A stopped attempt can
+// leave private staging files, but never a half-created live repository.
+fn init_reviewed(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
+    use std::os::unix::fs::MetadataExt;
+    let stage = mount.directory(repository::SETUP_STAGE)?;
+    // SAFETY: geteuid takes no arguments and has no error return.
+    let owner = unsafe { libc::geteuid() };
+    for directory in [mount, &stage] {
+        let metadata = std::fs::metadata(directory.io_path()).map_err(|e| e.to_string())?;
+        if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+            return Err(
+                "Check the ownership and write permissions on the backup disk and setup folder."
+                    .into(),
+            );
+        }
+    }
+    let dest = mount.io_path().join("airgap-store");
+    if dest.symlink_metadata().is_ok() {
+        let root = mount.directory("airgap-store")?;
+        let key = store::crypto::load_key(key_path)?;
+        store::Repo::open_manifests(&root.io_path(), &key)?;
+        return Ok(());
+    }
+    let name = format!(
+        "setup-{}",
+        store::crypto::to_hex(&store::crypto::random::<12>())
+    );
+    let path = stage.io_path().join(&name);
+    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+    let work = stage.directory(&name)?;
+    if let Err(e) = init_local(&work, key_path) {
+        let _ = std::fs::remove_dir(&path);
+        return Err(e);
+    }
+    let root = work.directory("airgap-store")?;
+    let key = store::crypto::load_key(key_path)?;
+    store::Repo::open_manifests(&root.io_path(), &key)?;
+    let dir = std::fs::File::open(work.io_path()).map_err(|e| e.to_string())?;
+    let dest = std::fs::File::open(mount.io_path()).map_err(|e| e.to_string())?;
+    let name = Path::new("airgap-store");
+    store::rename_new(&dir, name, &dest, name)?;
+    let _ = std::fs::remove_dir(path);
+    Ok(())
 }
 
 fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
@@ -858,19 +913,13 @@ fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
         let dir = key_path.parent().ok_or("key dir")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let key: [u8; 32] = store::crypto::random();
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(key_path)
-            .map_err(|e| format!("{}: {e}", key_path.display()))?;
-        std::io::Write::write_all(
-            &mut f,
-            format!("{}\n", store::crypto::to_hex(&key)).as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        let dir = std::fs::File::open(dir).map_err(|e| e.to_string())?;
+        let name = key_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid store key name")?;
+        let body = format!("{}\n", store::crypto::to_hex(&key));
+        store::publish_new(&dir, &dir, name, body.as_bytes())?;
         log(&format!(
             "store key created at {} (64 hex digits)",
             key_path.display()
@@ -890,6 +939,38 @@ fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_retries_without_replacing_a_key_or_a_live_repository() -> Res<()> {
+        use std::fs;
+        let d = testdir::TempDir::new("reviewed-init");
+        let disk = repository::pin_test(&d)?;
+        let key = d.join("store.key");
+        let config = d.join("airgap-store/config.json");
+        assert!(init_reviewed(&disk, &key).is_err());
+        assert!(!key.exists());
+        let stage = d.join(repository::SETUP_STAGE);
+        fs::create_dir(&stage).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(init_reviewed(&disk, &key).is_err());
+        assert!(!key.exists());
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(stage.join("setup-interrupted/airgap-store/packs")).unwrap();
+        let original = store::crypto::to_hex(&store::crypto::random::<32>());
+        fs::write(&key, &original).unwrap();
+        init_reviewed(&disk, &key)?;
+        let saved = fs::read(&config).unwrap();
+        init_reviewed(&disk, &key)?;
+        assert_eq!(fs::read(&config).unwrap(), saved);
+        assert!(fs::read_to_string(&key).unwrap() == original);
+        fs::remove_file(&key).unwrap();
+        assert!(init_reviewed(&disk, &key).is_err());
+        assert!(!key.exists());
+        assert_eq!(fs::read(&config).unwrap(), saved);
+        Ok(())
+    }
 
     #[test]
     fn local_init_only_generates_a_key_for_an_empty_store() -> Res<()> {

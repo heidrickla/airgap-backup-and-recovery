@@ -8,8 +8,10 @@ Check the package revision with dpkg-query -W airgap-backup-and-recovery.
 Review options in local overrides before upgrading. The engine rejects
 unsupported or repeated options. See SETUP.md for examples.
 
-For a new server, read SETUP.md and review /usr/share/airgap/site.example.json.
-Use the polkit rule there only after preparing the dedicated airgap account.
+On a new backup server, run sudo airgap-console setup in a terminal.
+The wizard prepares HTTPS, a local administrator or OpenID Connect, the
+service account, folders and permissions. Run sudo airgap-console setup
+--check to verify the installation. See SETUP.md for storage and upgrades.
 Server units are in /usr/lib/systemd/system. Workstation templates are in
 /usr/share/airgap/workstation and must be installed only on the workstation.
 

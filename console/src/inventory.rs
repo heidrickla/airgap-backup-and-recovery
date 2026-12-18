@@ -140,8 +140,76 @@ pub fn ensure_layout() -> Result<Option<u32>, String> {
     sys::ensure_dir(RESULTS, 0o750, 0, gid)?;
     sys::ensure_dir(DOWNLOADS, 0o750, 0, gid)?;
     sys::ensure_dir(WORK, 0o700, 0, None)?;
-    sys::ensure_dir(RESTORE, 0o700, 0, Some(0))?;
+    if !crate::site::auto_inventory()
+        || crate::repository::find(crate::repository::LOCAL_ID).is_ok()
+    {
+        sys::ensure_dir(RESTORE, 0o700, 0, Some(0))?;
+    }
     Ok(gid)
+}
+
+fn detected(path: &str) -> bool {
+    !matches!(fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
+impl Monitored {
+    /// Remember a source once configured. Losing a mount, a unit or all its
+    /// credentials later must still produce an error.
+    fn discover(last: &Inventory, path: impl Fn(&str) -> bool, has: impl Fn(&str) -> bool) -> Self {
+        let unit = |name: &str| {
+            ["/etc", "/usr/lib", "/run"]
+                .iter()
+                .any(|base| path(&format!("{base}/systemd/system/{name}.service")))
+        };
+        let mut known = last.monitored.unwrap_or_default();
+        known.vcenter |= unit("vcsa-offsite") || path(VCSA_OFFSITE) || !last.b2.vcenter.is_empty();
+        known.exports |= known.vcenter
+            || unit("vm-image-backup")
+            || path(VM_IMAGE_BACKUP)
+            || last.b2.listed_at.is_some()
+            || !last.b2.vms.is_empty()
+            || [
+                "B2_VMIMAGES_KEY_ID",
+                "B2_VMIMAGES_APP_KEY",
+                "B2_VMIMAGES_BUCKET",
+                "B2_VMIMAGES_CRYPT_PASS",
+            ]
+            .iter()
+            .any(|k| has(k));
+        known.mirrors |= unit("git-mirror-backup")
+            || path(MIRRORS)
+            || last.mirrors.listed_at.is_some()
+            || !last.mirrors.groups.is_empty();
+        known.ha |=
+            unit("ha-config-sync") || path(HA_REPO) || last.ha.at.is_some() || last.ha.count > 0;
+        known.ca |= unit("ucm-backup-pull")
+            || path(CA_DIR)
+            || last.ca_listed_at.is_some()
+            || !last.ca.is_empty();
+        known.history |=
+            unit("backup-history") || path(RUNS) || last.runs.iter().any(|r| r.source == "history");
+        known.store |= path(crate::repository::DEFAULT_ROOT)
+            || path(crate::repository::SELECTION_PATH)
+            || path("/etc/airgap-engine/store.key")
+            || last.engine.listed
+            || !last.engine.snapshots.is_empty();
+        let mounted = |p: &str| {
+            last.disk
+                .filesystems
+                .iter()
+                .any(|disk| disk.mount == p && disk.mounted == Some(true))
+        };
+        known.local_disk |= mounted(BACKUP_DISK)
+            || path(crate::repository::DEFAULT_ROOT)
+            || (path("/etc/airgap-engine/store.key") && !path(crate::repository::SELECTION_PATH));
+        known.scratch |= mounted(ENGINE_SCRATCH);
+        known
+    }
+
+    pub(crate) fn installed(last: &Inventory) -> Option<Self> {
+        crate::site::auto_inventory()
+            .then(|| Self::discover(last, detected, |name| std::env::var_os(name).is_some()))
+    }
 }
 
 pub fn run() -> Result<Inventory, String> {
@@ -150,50 +218,64 @@ pub fn run() -> Result<Inventory, String> {
         generated: now(),
         ..Default::default()
     };
-    let previous: Option<Inventory> = std::fs::read_to_string(INVENTORY)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
+    let last: Inventory = match fs::read(INVENTORY) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Cannot read the prior inventory. Kept it for recovery.")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Inventory::default(),
+        Err(e) => return Err(format!("Cannot read the prior inventory: {e}")),
+    };
+    let sources = Monitored::installed(&last);
+    inv.monitored = sources;
     let mut state: PointsState = std::fs::read_to_string(POINTS_STATE)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
 
     // A source that cannot be read keeps the last list it gave, with the time it was read.
-    match b2(&mut state) {
-        Ok(b) => {
-            inv.b2 = b;
-            inv.b2.listed_at = Some(inv.generated);
-        }
-        Err(e) => {
-            inv.errors.push(format!("B2: {e}"));
-            if let Some(p) = &previous {
-                inv.b2 = p.b2.clone();
+    if sources.is_none_or(|s| s.exports) {
+        match b2(&mut state) {
+            Ok(b) => {
+                inv.b2 = b;
+                inv.b2.listed_at = Some(inv.generated);
             }
-            inv.b2.listed = false;
+            Err(e) => {
+                inv.errors.push(format!("B2: {e}"));
+                inv.b2 = last.b2;
+                inv.b2.listed = false;
+            }
+        }
+        if !inv.b2.vcenter.is_empty()
+            && let Some(s) = &mut inv.monitored
+        {
+            s.vcenter = true;
+        }
+        sys::write_atomic(
+            POINTS_STATE,
+            &serde_json::to_vec_pretty(&state).unwrap_or_default(),
+            0o600,
+            None,
+        )?;
+    }
+    let t = inv.generated;
+    if sources.is_none_or(|s| s.mirrors) {
+        inv.mirrors = mirrors(&mut inv.errors, t).unwrap_or(last.mirrors);
+    }
+    if sources.is_none_or(|s| s.ha) {
+        inv.ha = ha_config(&mut inv.errors, t).unwrap_or(last.ha);
+    }
+    if sources.is_none_or(|s| s.ca) {
+        match ca_backups(&mut inv.errors) {
+            Some(c) => (inv.ca, inv.ca_listed_at) = (c, Some(t)),
+            None => (inv.ca, inv.ca_listed_at) = (last.ca, last.ca_listed_at),
         }
     }
-    sys::write_atomic(
-        POINTS_STATE,
-        &serde_json::to_vec_pretty(&state).unwrap_or_default(),
-        0o600,
-        None,
-    )?;
-
-    let t = inv.generated;
-    let last = previous.unwrap_or_default();
-    inv.mirrors = mirrors(&mut inv.errors, t).unwrap_or(last.mirrors);
-    inv.ha = ha_config(&mut inv.errors, t).unwrap_or(last.ha);
-    match ca_backups(&mut inv.errors) {
-        Some(c) => (inv.ca, inv.ca_listed_at) = (c, Some(t)),
-        None => (inv.ca, inv.ca_listed_at) = (last.ca, last.ca_listed_at),
-    }
-    inv.disk = disk(&mut inv.errors);
-    let (runs, vm_runs) = runs(&mut inv.errors);
+    inv.disk = disk(&mut inv.errors, sources);
+    let (runs, vm_runs) = runs(&mut inv.errors, sources.is_none_or(|s| s.history));
     inv.runs = runs;
     inv.vm_runs = vm_runs;
     inv.run_logs = run_logs();
     inv.failed_tail = failed_tails(&inv.run_logs);
-    inv.engine = engine_inv(&mut inv.errors);
+    inv.engine = engine_inv(&mut inv.errors, sources.is_none_or(|s| s.store));
     inv.forge_write_token = std::env::var("FORGE_TOKEN_RW").is_ok_and(|v| !v.trim().is_empty());
     prune();
 
@@ -662,12 +744,19 @@ fn ca_backups(errors: &mut Vec<String>) -> Option<Vec<CaBackup>> {
     Some(out)
 }
 
-fn disk(errors: &mut Vec<String>) -> Disk {
+fn disk(errors: &mut Vec<String>, sources: Option<Monitored>) -> Disk {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut filesystems = Vec::new();
     for m in ["/", BACKUP_DISK, ENGINE_SCRATCH] {
         // Without its own mount the store or scratch path is a folder on /, whose df would mislead.
         if m != "/" && !mountinfo.is_empty() && !crate::engine::is_mount_point(&mountinfo, m) {
+            if sources.is_some_and(|s| match m {
+                BACKUP_DISK => !s.local_disk,
+                ENGINE_SCRATCH => !s.scratch,
+                _ => false,
+            }) {
+                continue;
+            }
             filesystems.push(Filesystem {
                 mount: m.into(),
                 mounted: Some(false),
@@ -712,11 +801,15 @@ fn disk(errors: &mut Vec<String>) -> Disk {
 
 const KEEP_RUNS: usize = 40;
 
-fn runs(errors: &mut Vec<String>) -> (Vec<JobRuns>, Vec<VmRun>) {
-    let text = std::fs::read_to_string(RUNS).unwrap_or_else(|e| {
-        errors.push(format!("{RUNS}: {e}"));
+fn runs(errors: &mut Vec<String>, history: bool) -> (Vec<JobRuns>, Vec<VmRun>) {
+    let text = if history {
+        std::fs::read_to_string(RUNS).unwrap_or_else(|e| {
+            errors.push(format!("{RUNS}: {e}"));
+            String::new()
+        })
+    } else {
         String::new()
-    });
+    };
     let (rows, vm_rows) = parse::runs_jsonl(&text);
     let mut out = Vec::new();
     for job in crate::validate::RUNNABLE_JOBS {
@@ -885,17 +978,19 @@ fn snapshot_names(rd: std::fs::ReadDir) -> std::io::Result<Vec<String>> {
 
 /// The engine's snapshots as the store holds them (the file names are plain; the contents are
 /// sealed), with each snapshot's disks, the remote workers and the mounts from its state files.
-fn engine_inv(errors: &mut Vec<String>) -> EngineInv {
+fn engine_inv(errors: &mut Vec<String>, store: bool) -> EngineInv {
     let mut e = EngineInv::default();
-    match snapshot_dir().and_then(snapshot_names) {
-        Ok(names) => {
-            e.listed = true;
-            e.snapshots = names;
+    if store {
+        match snapshot_dir().and_then(snapshot_names) {
+            Ok(names) => {
+                e.listed = true;
+                e.snapshots = names;
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !std::path::Path::new(ENGINE_BIN).exists() => {}
+            Err(err) => errors.push(format!("engine repository: {err}")),
         }
-        Err(err)
-            if err.kind() == std::io::ErrorKind::NotFound
-                && !std::path::Path::new(ENGINE_BIN).exists() => {}
-        Err(err) => errors.push(format!("engine repository: {err}")),
     }
     let files = crate::engine::load(std::path::Path::new(ENGINE_STATE));
     let v = crate::engine::view(&files, &Inventory::default(), "", vec![]);
@@ -1058,6 +1153,33 @@ fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_does_not_forget_a_disconnected_source() {
+        let mut last = Inventory::default();
+        let missing = |_: &str| false;
+        assert_eq!(
+            Monitored::discover(&last, missing, missing),
+            Monitored::default()
+        );
+        let known = Monitored::discover(
+            &last,
+            |p| p == CA_DIR || p == HA_REPO || p == crate::repository::SELECTION_PATH,
+            |k| k == "B2_VMIMAGES_BUCKET",
+        );
+        assert!(known.exports && known.ca && known.ha && known.store);
+        assert!(!known.mirrors && !known.vcenter && !known.history);
+        last.monitored = Some(known);
+        let recovered: Inventory =
+            serde_json::from_slice(&serde_json::to_vec(&last).unwrap()).unwrap();
+        assert_eq!(Monitored::discover(&recovered, missing, missing), known);
+        let discovered = Monitored::discover(
+            &Inventory::default(),
+            |p| p.ends_with("/vcsa-offsite.service"),
+            missing,
+        );
+        assert!(discovered.vcenter && discovered.exports);
+    }
 
     #[test]
     fn dated_archives_stay_visible_outside_vm_points() {

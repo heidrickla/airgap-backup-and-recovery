@@ -6,6 +6,38 @@ export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
     await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
     await evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))");
   };
+  await check("a new site can choose storage, inventory and jobs before adding any systems",async()=>{
+    const result=await js(()=>{
+      go("home","summary");
+      const inv={...D.inventory,monitored:{store:false,exports:false},b2:{vms:[],vcenter:[]},
+        mirrors:{groups:[]},ha:{count:0,commits:[]},ca:[]};
+      const fresh={...D,inventory:inv,engine:{points:[]},infrastructure:{sources:[]},backup_progress:{},
+        destinations:{...D.destinations,primary:"local",network:{current:"local",targets:[]}},
+        maintenance:[{task:{op:"store-init"},disabled:null}]};
+      const panel=$("first-backup"), disk='[data-st-op="initialize"]';
+      try {
+        renderFirstBackup(fresh);
+        const links=[...panel.querySelectorAll("a")].map(a=>a.hash);
+        const visible=!panel.hidden && $("first-storage").textContent.includes("mounted disk");
+        renderStorage(fresh);
+        const ready=!!$("storage-root").querySelector(disk);
+        fresh.maintenance[0].disabled="Check the repository and its permissions.";
+        renderStorage(fresh);
+        const blocked=!$("storage-root").querySelector(disk) && $("storage-root").textContent.includes(fresh.maintenance[0].disabled);
+        fresh.destinations.network.capacity={pack_bytes:268435456};
+        fresh.maintenance[0].disabled=null;
+        const existing=!firstDisk(fresh);
+        fresh.engine.points=[{in_store:true}];
+        renderFirstBackup(fresh);
+        return {visible,links,ready,blocked,existing,finished:panel.hidden};
+      } finally {
+        renderFirstBackup(D);
+        renderStorage(D);
+      }
+    });
+    expect(result.visible && result.ready && result.blocked && result.existing && result.finished &&
+      result.links.join(",")==="#/storage,#/inventory,#/jobs",JSON.stringify(result));
+  });
   await check("one running backup shows its entire estimate without a nested scroll on phones",async()=>{
     try {
       await evaluate('go("home","summary")');

@@ -14,7 +14,7 @@ The version 1 archive uses ring's ChaCha20-Poly1305 with an HKDF-SHA256 key deri
 
 | Included | Provision separately |
 | --- | --- |
-| Site configuration, console preferences and named connection bindings | TLS certificates and private keys, OIDC client settings and secrets, trusted CA material, SSH configuration and keys |
+| Site configuration, console preferences and named connection bindings | TLS certificates and private keys, local administrator password hashes, OIDC client settings and secrets, trusted CA material, SSH configuration and keys |
 | Source identities and backup-access assignments, VM selections, jobs and cloud destination definitions | Worker credentials, cloud application keys and service principals, and workstation systemd credentials |
 | Primary repository selection and identity, managed backup and archive calendars and persistent boot enablement recorded in the preview | The original repository and its original store key, storage mounts, filesystem and systemd packages, custom units and scripts |
 
@@ -22,7 +22,7 @@ The archive covers the schema supported by this Airgap build. Host-local bootstr
 
 ## Prepare a replacement
 
-Install the Airgap package and restore its prerequisites using [Setup](SETUP.md). Leave jobs and timers inactive. Use the console when the replacement already has working TLS and OIDC. Select the archive and key, choose Verify and preview, review the file list and schedules, then choose Prepare recovery files. The console displays the private directory it prepared. That directory belongs to the web service account and is suitable for inspection.
+Install the Airgap package and restore its prerequisites using [Setup](SETUP.md). Leave jobs and timers inactive. Use the console when the replacement already has working HTTPS and administrator sign-in. Select the archive and key, choose Verify and preview, review the file list and schedules, then choose Prepare recovery files. The console displays the private directory it prepared. That directory belongs to the web service account and is suitable for inspection.
 
 Use the CLI to recover before the web console is configured, or when preparing files for installation by a system administrator. From a private directory on the replacement, verify the archive again and prepare a new directory. The tool creates it only after validation, preserves existing output paths and creates no systemd enablement links.
 

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Inventory {
     pub generated: i64,
+    /// Installed and previously seen sources, even during a read failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitored: Option<Monitored>,
     pub b2: B2,
     pub mirrors: Mirrors,
     pub ha: HaConfig,
@@ -30,6 +33,20 @@ pub struct Inventory {
     /// When the CA backup folder was last read; a failed read keeps the last list and time.
     #[serde(default)]
     pub ca_listed_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Monitored {
+    pub exports: bool,
+    pub vcenter: bool,
+    pub mirrors: bool,
+    pub ha: bool,
+    pub ca: bool,
+    pub history: bool,
+    pub store: bool,
+    pub local_disk: bool,
+    pub scratch: bool,
 }
 
 /// The newest invocation of a job's unit and the last lines it logged.

@@ -326,8 +326,9 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             set_out_of_scope(a);
         }
     }
-    let vc_last = inv.b2.vcenter.iter().map(|a| a.time).max();
-    out.push(Asset {
+    if inv.monitored.is_none_or(|s| s.vcenter) || !inv.b2.vcenter.is_empty() {
+        let vc_last = inv.b2.vcenter.iter().map(|a| a.time).max();
+        out.push(Asset {
         name: "vCenter appliance".into(),
         kind: "VAMI archive".into(),
         last_good: vc_last,
@@ -339,6 +340,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
         compression: "n/a".into(),
         compression_note: "n/a: the VAMI set is already gzip-compressed by vCenter and the job records no uncompressed size; the tar adds no compression".into(),
     });
+    }
     for g in &inv.mirrors.groups {
         let (label, objective) = match g.source.as_str() {
             "forge" => (
@@ -384,47 +386,51 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             set_out_of_scope(a);
         }
     }
-    let sync = units.iter().find(|u| u.job == "ha-config-sync");
-    let ha_last = sync
-        .filter(|u| u.result == "success")
-        .and_then(|u| u.exited)
-        .or(inv.ha.commits.first().map(|c| c.time));
-    out.push(Asset {
-        name: "Home Assistant config".into(),
-        kind: "git history".into(),
-        last_good: ha_last,
-        points: inv.ha.count,
-        target: "GitHub + local".into(),
-        objective_s: Some(RPO_HA),
-        state: age_state(ha_last, RPO_HA, t).into(),
-        note: "last successful ha-config-sync".into(),
-        compression: ratio::label(inv.ha.ratio),
-        compression_note: match (inv.ha.tree_bytes, inv.ha.git_bytes) {
-            (Some(a), Some(b)) if inv.ha.ratio.is_some() => {
-                format!(
-                    "working tree {} against .git {} holding {} versions",
-                    gib(a),
-                    gib(b),
-                    inv.ha.count
-                )
-            }
-            _ => "n/a: sizes unreadable".into(),
-        },
-    });
-    let ca_last = inv.ca.iter().map(|c| c.time).max();
-    out.push(Asset {
-        name: "Root CA".into(),
-        kind: "UCM backup".into(),
-        last_good: ca_last,
-        points: inv.ca.len(),
-        target: "local".into(),
-        objective_s: Some(RPO_CA),
-        state: age_state(ca_last, RPO_CA, t).into(),
-        note: inv.ca.last().map(|c| c.file.clone()).unwrap_or_default(),
-        compression: "n/a".into(),
-        compression_note:
-            "n/a: UCM writes an encrypted archive and no uncompressed size is recorded".into(),
-    });
+    if inv.monitored.is_none_or(|s| s.ha) || inv.ha.count > 0 {
+        let sync = units.iter().find(|u| u.job == "ha-config-sync");
+        let ha_last = sync
+            .filter(|u| u.result == "success")
+            .and_then(|u| u.exited)
+            .or(inv.ha.commits.first().map(|c| c.time));
+        out.push(Asset {
+            name: "Home Assistant config".into(),
+            kind: "git history".into(),
+            last_good: ha_last,
+            points: inv.ha.count,
+            target: "GitHub + local".into(),
+            objective_s: Some(RPO_HA),
+            state: age_state(ha_last, RPO_HA, t).into(),
+            note: "last successful ha-config-sync".into(),
+            compression: ratio::label(inv.ha.ratio),
+            compression_note: match (inv.ha.tree_bytes, inv.ha.git_bytes) {
+                (Some(a), Some(b)) if inv.ha.ratio.is_some() => {
+                    format!(
+                        "working tree {} against .git {} holding {} versions",
+                        gib(a),
+                        gib(b),
+                        inv.ha.count
+                    )
+                }
+                _ => "n/a: sizes unreadable".into(),
+            },
+        });
+    }
+    if inv.monitored.is_none_or(|s| s.ca) || !inv.ca.is_empty() {
+        let ca_last = inv.ca.iter().map(|c| c.time).max();
+        out.push(Asset {
+            name: "Root CA".into(),
+            kind: "UCM backup".into(),
+            last_good: ca_last,
+            points: inv.ca.len(),
+            target: "local".into(),
+            objective_s: Some(RPO_CA),
+            state: age_state(ca_last, RPO_CA, t).into(),
+            note: inv.ca.last().map(|c| c.file.clone()).unwrap_or_default(),
+            compression: "n/a".into(),
+            compression_note:
+                "n/a: UCM writes an encrypted archive and no uncompressed size is recorded".into(),
+        });
+    }
     out
 }
 
@@ -517,7 +523,7 @@ pub fn alerts(inv: &Inventory, units: &[UnitInfo], assets: &[Asset], t: i64) -> 
             key: format!("inventory-source:{source}"),
         });
     }
-    if t - inv.generated > INVENTORY_STALE_S {
+    if (inv.generated != 0 || inv.monitored.is_none()) && t - inv.generated > INVENTORY_STALE_S {
         out.push(Alert {
             level: "warn".into(),
             title: "inventory is stale".into(),
@@ -740,7 +746,14 @@ pub(super) async fn gather_inventory(
 
 async fn gather_inner(record_reports: bool) -> (Gathered, Vec<crate::reports::Change>) {
     let network = tokio::task::spawn_blocking(crate::repository::choices);
-    let inv = load_inventory().unwrap_or_default();
+    let inv = load_inventory().unwrap_or_else(|| {
+        let mut initial=Inventory::default();
+        // Never classify a broken snapshot as an empty first run.
+        if crate::site::auto_inventory() && matches!(std::fs::symlink_metadata(INVENTORY),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            initial.monitored=Some(crate::model::Monitored::default());
+        }
+        initial
+    });
     let (units, engine_units, extra_backup_units) = units().await;
     let t = now();
     let mut ev = engine_view(&inv).await;
@@ -1481,6 +1494,24 @@ mod tests {
         i.b2.vms[0].points[0].export_status = None;
         assert_eq!(view(&i).state, "bad");
         assert!(warning(&i));
+    }
+
+    #[test]
+    fn guided_install_only_expects_selected_or_previously_seen_sources() {
+        let t = 2_000_000_000;
+        let mut fresh = Inventory {
+            monitored: Some(crate::model::Monitored::default()),
+            ..Default::default()
+        };
+        let page = |i: &Inventory| alerts(i, &[], &assets(i, &[], t, &[]), t);
+        assert!(page(&fresh).is_empty());
+        fresh.monitored.as_mut().unwrap().ha = true;
+        assert_eq!(page(&fresh).len(), 1);
+        assert!(page(&fresh)[0].title.contains("Home Assistant"));
+        fresh.generated = t - 3600;
+        assert!(page(&fresh).iter().any(|a| a.key == "inventory-stale"));
+        fresh.monitored = None;
+        assert_eq!(page(&fresh).len(), 4);
     }
 
     #[test]

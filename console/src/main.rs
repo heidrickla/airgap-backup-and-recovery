@@ -61,6 +61,10 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Console and inventory
+airgap-console setup                       Set up HTTPS and administrator sign-in on this server
+airgap-console setup --check               Check the installed Console without changing it
+airgap-console setup --storage             Prepare a new, mounted local backup disk
+airgap-console setup --reset-password      Change the local administrator password
 airgap-console serve
 airgap-console overview                    Print the dashboard data as JSON
 airgap-console inventory [--test-alert] [--alert-state PATH]
@@ -102,6 +106,7 @@ fn main() -> ExitCode {
         return status;
     }
     match args.get(1).map(String::as_str) {
+        Some("setup") => serve::setup::main(&args[2..]),
         Some("serve") if args.len() == 2 => serve::main(),
         Some("register-export") => sources::register_export(&args[2..]),
         Some("archive-job") if args.len() == 3 => destinations::run(&args[2]),

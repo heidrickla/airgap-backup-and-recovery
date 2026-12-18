@@ -498,6 +498,14 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </nav>
   <select id="panel-picker" aria-label="Dashboard panels"></select>
 </section>
+<section class="first-backup" id="first-backup" aria-labelledby="first-title" hidden>
+  <h2 id="first-title">Set up your first backup</h2>
+  <ol>
+    <li><a href="#/storage">Choose storage</a><p id="first-storage">Choose where to keep your backups.</p></li>
+    <li><a href="#/inventory">Add a system</a><p id="first-inventory">Connect a computer or server and check that Airgap can read it.</p></li>
+    <li><a href="#/jobs">Create a job</a><p id="first-job">Choose what to back up, when to run and how long to keep each copy.</p></li>
+  </ol>
+</section>
 <div class="grid" id="dashboard">
   <div class="card s3 kpi" data-card="kpi-points" data-goto="points" tabindex="0" role="link" title="Browse recovery points"><h2>Recovery points</h2><div class="v" id="k-points">–</div><div class="l" id="k-points-l"></div></div>
   <div class="card s3 kpi" data-card="kpi-vm" data-goto="protect" tabindex="0" role="link" title="Review current protection"><h2>Latest VM image</h2><div class="v" id="k-vm">–</div><div class="l" id="k-vm-l"></div><div class="bar"><b id="k-vm-bar"></b></div></div>
@@ -755,7 +763,10 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <section class="ir-panel iv-detail" id="iv-detail" aria-label="Selected object" tabindex="-1"></section>
   </div>
 </section>
-<section id="v-storage" class="infra" aria-label="Storage and archives" hidden><div id="storage-root"></div></section>
+<section id="v-storage" class="infra" aria-label="Storage and archives" hidden>
+  <p id="st-setup-result" role="status" hidden></p>
+  <div id="storage-root"></div>
+</section>
 <section id="v-jobs" class="infra" aria-label="Backup jobs" hidden><div id="jobs-root"></div></section>
 <section id="v-reports" class="infra" aria-labelledby="reports-heading" hidden>
   <div class="infra-top reports-top">

@@ -7,7 +7,9 @@ optdepends=(
   'systemd: service and timer management'
   'polkit: console access to systemd jobs'
   'ca-certificates: HTTPS trust store'
-  'curl: native provider adapters'
+  'curl: Console setup checks and native provider adapters'
+  'iproute2: detect the server address during setup'
+  'util-linux: identify and check the backup disk'
   'sqlite: application record recovery'
 )
 options=('!debug' '!strip')

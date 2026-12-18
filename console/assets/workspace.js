@@ -168,6 +168,7 @@ const vmInfo = (d, name) => (((d.engine && d.engine.vcenter) || {}).vms || []).f
 const vmNames = (d) => [...new Set([...((d.engine && d.engine.vms) || []), ...d.inventory.b2.vms.map((v) => v.name)])].sort((a, b) => a.localeCompare(b));
 
 function renderWorkspace(d) {
+  renderFirstBackup(d);
   if (W.view === "inventory") renderInventory(d);
   else if (W.view === "operations") renderOperations(d);
   else if (W.view === "jobs") renderJobs(d);

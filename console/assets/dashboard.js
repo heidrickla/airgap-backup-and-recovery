@@ -54,6 +54,30 @@ function timerSeconds(value) {
   return stamp ? Date.parse(stamp[1]+"T"+stamp[2]+"Z")/1000 : null;
 }
 
+function renderFirstBackup(d) {
+  const panel=$("first-backup");
+  const visible=W.view==="home" && lastPanel==="summary" && d.inventory.monitored && !recoveryPointCounts(d).total;
+  panel.hidden=!visible;
+  if (!visible) return;
+  const storage=d.destinations?.network;
+  const capacity=storage?.capacity;
+  const hint=$("first-storage");
+  if (capacity?.pack_bytes || d.inventory.monitored.store || (storage?.current && storage.current!=="local")) {
+    hint.textContent=capacity?.usable_bytes>0 ? "Review the selected location and check free space." :
+      "Check the backup location and available space before running a job.";
+  } else {
+    hint.textContent=firstDisk(d)?.disabled===null ?
+      "Review the mounted disk and prepare it for encrypted backups." :
+      "Choose where to store backups and check the space available.";
+  }
+  $("first-inventory").textContent=d.infrastructure?.sources?.length ?
+    "Select a connected system and check its backup access." :
+    "Connect a computer or server and check that Airgap can read it.";
+  $("first-job").textContent=d.protection?.jobs?.some(j=>j.members?.length) ?
+    "Run the job, then check that you can restore a file." :
+    "Choose what to back up, when to run and how long to keep each copy.";
+}
+
 function renderKpis(d) {
   const {inventory:inv,now}=d;
   const {engine,workstations,complete,mirrors,versions,other,total}=recoveryPointCounts(d);
@@ -67,7 +91,7 @@ function renderKpis(d) {
   const freshVms=vms.filter(v=>v.points.some(p=>p.complete && now-p.time<=8*DAY)).length;
   const [n,u]=newest ? ago(newest.time,now) : ["—",""];
   $("k-vm").innerHTML=esc(n)+"<small>"+esc(u)+"</small>";
-  $("k-vm-l").textContent=!inv.b2.listed ? "Last known · listing unavailable" :
+  $("k-vm-l").textContent=inv.monitored?.exports===false ? "No exports configured" : !inv.b2.listed ? "Last known · listing unavailable" :
     vms.length ? freshVms+" of "+vms.length+" exported in 8 days" : "No VM exports listed";
   $("k-vm-bar").style.width=(vms.length ? 100*freshVms/vms.length : 0)+"%";
 
@@ -77,7 +101,33 @@ function renderKpis(d) {
   const current=known.length===buckets.length && known.every(b=>!b.error && !b.usage.why && fresh(b.usage,now));
   const [size,unit]=known.length?arSize(bytes).split(" "):["—",""];
   $("k-b2").innerHTML=esc(size)+"<small>"+esc(unit)+"</small>";
-  $("k-b2-l").textContent=known.length ? known.length+" of "+buckets.length+" buckets · "+(current?"All versions":"Partial or stale") : "Awaiting bucket listing";
+  $("k-b2-l").textContent=known.length ? known.length+" of "+buckets.length+" buckets · "+(current?"All versions":"Partial or stale") :
+    !buckets.length && inv.monitored?.exports===false ? "No buckets configured" : "Awaiting bucket listing";
+
+  // Sites without VM exports or cloud storage can use the same space to
+  // track their own sources and backup capacity. Keep saved card positions.
+  const vm=$("k-vm").parentElement, offsite=$("k-b2").parentElement;
+  const systems=inv.monitored?.exports===false && !vms.length;
+  vm.querySelector("h2").textContent=systems?"Inventory sources":"Latest VM image";
+  vm.dataset.goto=systems?"inventory":"protect";
+  vm.title=systems?"Review inventory sources":"Review current protection";
+  if (systems) {
+    const sources=d.infrastructure?.sources || [];
+    $("k-vm").textContent=d.infrastructure?.error?"—":n0(sources.length);
+    $("k-vm-l").textContent=d.infrastructure?.error?"Inventory unavailable":
+      sources.length?"Review systems and access":"Add a system to get started";
+  }
+  const primary=systems && !buckets.length;
+  offsite.querySelector("h2").textContent=primary?"Backup space":"B2 storage";
+  offsite.dataset.goto=primary?"storage":"backblaze";
+  offsite.title=primary?"Review backup storage":"Review archived backups and storage";
+  if (primary) {
+    const capacity=d.destinations?.network?.capacity;
+    const usable=capacity?.pack_bytes && !capacity.error && Number.isFinite(capacity.usable_bytes);
+    $("k-b2").textContent=usable?arSize(capacity.usable_bytes):"—";
+    $("k-b2-l").textContent=usable?"Available above the reserve":
+      inv.monitored.store?"Check storage":"Choose a backup location";
+  }
 
   const next=(d.protection?.jobs||[]).filter(j=>j.timer?.enabled && j.timer.active!==false)
     .map(j=>({name:j.name,next:timerSeconds(j.timer.next)})).filter(j=>j.next>now).sort((a,b)=>a.next-b.next)[0];

@@ -13,6 +13,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const DEFAULT_ROOT: &str = "/var/backups/vmimages/airgap-store";
+pub(crate) const DEFAULT_PACK_BYTES: u64 = 256 << 20;
+pub(crate) const SETUP_STAGE: &str = ".airgap-setup";
 pub(crate) const LOCAL_MOUNT: &str = "/var/backups/vmimages";
 pub(crate) const LOCAL_ID: &str = "local";
 pub(crate) const SELECTION_PATH: &str = "/var/lib/airgap-console/primary.json";

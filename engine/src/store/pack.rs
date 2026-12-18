@@ -33,7 +33,7 @@ pub const fn index_bytes(entries: usize) -> usize {
 
 /// New repositories and workstation plans share a target. Existing plans keep their value.
 pub const fn default_pack_target() -> u64 {
-    256 << 20
+    crate::repository::DEFAULT_PACK_BYTES
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

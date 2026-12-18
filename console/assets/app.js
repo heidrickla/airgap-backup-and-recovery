@@ -535,7 +535,8 @@ async function load() {
   for (const f of parts) {
     try { f(D); } catch (e) { console.error(f.name, e); }
   }
-  $("foot").textContent = `Inventory ${when(D.inventory.generated)} CT · Updated ${when(D.now)} CT · Refreshes every 30 seconds`;
+  const stamp = D.inventory.generated ? `Inventory ${when(D.inventory.generated)} CT` : "Waiting for first inventory";
+  $("foot").textContent = `${stamp} · Updated ${when(D.now)} CT · Refreshes every 30 seconds`;
 }
 
 // The server judged every figure once and said until when that holds; past it without a newer

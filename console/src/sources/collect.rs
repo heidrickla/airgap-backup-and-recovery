@@ -178,7 +178,7 @@ pub(super) fn scan(p: &Profile) -> Res<Scan> {
             let (name, os, state) = if let Some(label) = &p.report {
                 (label.clone(), None, None)
             } else {
-                let response = ssh(p, "hostname && uname -sr")?;
+                let response = ssh(p, "uname -n && uname -sr")?;
                 let mut lines = response.lines();
                 let name = lines.next().ok_or("Missing hostname")?.into();
                 let os = Some(lines.next().ok_or("Missing operating system")?.into());

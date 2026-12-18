@@ -210,8 +210,7 @@ async fn archive_print(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serve::{AppState, Config, auth::Session};
-    use std::sync::{Arc, Mutex};
+    use crate::serve::AppState;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -219,30 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn reporting_routes_require_a_console_session_and_validate_filters() {
-        let state = Arc::new(AppState {
-            cfg: Config {
-                client_id: String::new(),
-                client_secret: None,
-                issuer: String::new(),
-                allowed_groups: vec![],
-                listen: vec![],
-                callbacks: vec![],
-                ca_bundle: String::new(),
-            },
-            sessions: Mutex::new(
-                [(
-                    "test-session".into(),
-                    Session {
-                        user: "reports test".into(),
-                        actor: "test-actor".into(),
-                        expires: now() + 300,
-                    },
-                )]
-                .into(),
-            ),
-            pending: Mutex::new(Default::default()),
-            discovery: Mutex::new(None),
-        });
+        let state = AppState::fixture("test-session", "reports test", "test-actor");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

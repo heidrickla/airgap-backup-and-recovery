@@ -1,16 +1,17 @@
-# Airgap Console web process: HTTPS on 443 (the name at home) and 8443 (the Cloudflare tunnel
-# origin), sign-in through authentik. CAP_NET_BIND_SERVICE is its only capability, for 443. It holds no backup
-# credential and starts only airgap-act@*.service and airgap-inventory.service (polkit rule).
+# On a new server run sudo airgap-console setup before starting this service.
 [Unit]
-Description=Airgap Console, the backup and recovery dashboard (HTTPS 443 and 8443)
+Description=Airgap Console (first run: sudo airgap-console setup)
 Wants=network-online.target
 After=network-online.target
+ConditionPathExists=/etc/airgap-console/oidc.env
+ConditionPathIsDirectory=/var/lib/airgap-console/requests
 
 [Service]
 User=airgap
 Group=airgap
 ExecStart=/usr/bin/airgap-console serve
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict

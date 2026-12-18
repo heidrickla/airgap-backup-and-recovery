@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to Airgap</title>
+<style>
+:root{color-scheme:dark;--cyan:#3fd8ff;--teal:#2ef0c0;--text:#e7f2fa;--muted:#a0b9ca;--line:#294458}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;padding:clamp(16px,5vw,48px);font:1rem/1.5 system-ui,sans-serif;color:var(--text);background:radial-gradient(ellipse at top,#102a3c 0,transparent 65%),#05080d}
+main{width:min(100%,26rem);min-width:0;border:1px solid var(--line);border-radius:18px;background:#0d1722;box-shadow:0 12px 60px #0005;overflow:hidden}
+header{display:flex;gap:12px;align-items:center;color:var(--cyan);padding:24px clamp(18px,5vw,32px);background:#101f2d;border-bottom:1px solid var(--line)}
+b{display:block;font:600 1.15rem/1.3 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.19em;color:var(--text)}
+header span{font-size:.875rem;color:var(--muted)}
+form{padding:clamp(18px,5vw,32px);display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+h1{font-size:1.55rem;line-height:1.25;letter-spacing:-.02em;margin:0 0 6px}
+p{margin:0;color:var(--muted);font-size:.925rem}
+[role=alert]:empty{display:none}
+[role=alert]{color:#ffb3bd}
+label{display:block;font-size:.925rem;font-weight:550}
+input,button{display:block;min-height:46px;width:100%;border-radius:8px;font:inherit}
+input{padding:8px 12px;margin-top:6px;color:var(--text);background:#060e17;border:1px solid #49667b;font-size:1rem}
+button{background:var(--cyan);color:#051923;font-weight:700;border:0;cursor:pointer;margin-top:6px}
+button:hover{background:#80e5ff}
+:focus-visible{outline:3px solid var(--teal);outline-offset:3px}
+summary{cursor:pointer;color:var(--cyan);padding:6px 0}
+details{font-size:.92rem}
+code{overflow-wrap:anywhere;color:var(--text)}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg width="34" height="36" viewBox="0 0 34 36" fill="none" aria-hidden="true">
+      <path d="M3 9 17 2l14 7v9q0 12-14 16Q3 30 3 18Z" stroke="currentColor" stroke-width="2"/>
+      <path d="m10 17 5 5 9-10" stroke="var(--teal)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div><b>Airgap</b><span>Backup &amp; recovery</span></div>
+  </header>
+  <form method="post" action="/auth/login" aria-labelledby="title">
+    <div><h1 id="title">Sign in</h1>
+      <p>Use the administrator account you created when you set up Airgap on this server.</p></div>
+    <p role="alert"><!--message--></p>
+    <label for="username">Username
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+    </label>
+    <label for="password">Password
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button type="submit">Sign in</button>
+    <details><summary>Forgot your password?</summary>
+      <p>A server administrator can run <code>sudo airgap-console setup --reset-password</code> on the backup server.</p>
+    </details>
+  </form>
+</main>
+</body>
+</html>

@@ -424,6 +424,12 @@ function storageFind(view,profile) {
     });
 }
 
+function firstDisk(d) {
+  const view=d?.destinations;
+  if (!d?.inventory?.monitored || d.inventory.monitored.store || storagePrimary(view || {})!=="local" || view?.network?.capacity?.pack_bytes) return null;
+  return d.maintenance?.find(item=>item.task?.op==="store-init");
+}
+
 function renderStorage(d) {
   STORAGE_UI.data = d;
   const root = $("storage-root");
@@ -443,6 +449,7 @@ function renderStorage(d) {
   const primary = storagePrimary(view), cloud = profiles.find(profile => profile.id === primary);
   const network = (view.network?.targets || []).find(target => target.id === primary);
   const label = cloud?.name || network?.label || (primary === "local" ? "Local backup disk" : "Unavailable target");
+  const setup=firstDisk(d);
   const active = document.activeElement;
   const focus = root.contains(active) ? active?.dataset.stFocus : null;
   const help = root.querySelector(".st-help")?.open;
@@ -461,12 +468,16 @@ function renderStorage(d) {
         <section class="ir-panel st-panel st-current" aria-labelledby="st-primary-heading">
           <h2 id="st-primary-heading">Primary backup destination</h2>
           <p class="st-name">${esc(label)}</p>
-          <p>${cloud ? "Engine backups require a verified B2 commit. A complete working copy stays on the backup server's local or network storage."
-            : "Engine backups write to this storage. Cloud archive schedules run separately."}</p>
+          ${setup ?
+            `<p>Choose a dedicated disk for your backups. Airgap leaves 15 GB free and keeps the encryption key on this server.</p>
+            ${setup.disabled ? `<p>${esc(setup.disabled)} Airgap expects the disk at <code>/var/backups/vmimages</code>. Refresh inventory after mounting it.</p>` :
+              '<p>Check that the right disk is mounted at <code>/var/backups/vmimages</code>. Airgap will create its folders and key after confirmation.</p>'+storageButton("initialize","Prepare backup disk","",{primary:true})}` :
+            `<p>${cloud ? "Engine backups require a verified B2 commit. A complete working copy stays on the backup server's local or network storage."
+            : "Engine backups write to this storage. Cloud archive schedules run separately."}</p>`}
           ${cloud ? storageCommit(view.primary_receipt) : ""}
           <p>VM image exports and workstation backup paths are managed separately.</p>
         </section>
-        ${storageCapacityPanel(view,d,capacityOpen)}
+        ${setup ? "" : storageCapacityPanel(view,d,capacityOpen)}
         ${storageNetwork(view,primary)}
       </div>
       <section class="st-archives" aria-labelledby="st-archives-heading">
@@ -589,7 +600,43 @@ function storageSchedule(view, profile) {
   sync();
 }
 
+async function prepareDisk() {
+  const key = storageKey("initialize");
+  if (STORAGE_UI.pending.has(key)) return;
+  const entry = firstDisk(STORAGE_UI.data);
+  if (!entry?.confirm || entry.disabled) return toast(entry?.disabled || "Review the selected disk again.",true);
+  const confirm = await ask(entry.label,entry.detail,entry.confirm,{ok:"Prepare backup disk"});
+  if (!confirm) return;
+  const current = firstDisk(STORAGE_UI.data);
+  if (current?.confirm !== confirm || current.disabled) return toast("Storage changed. Review the selected disk.",true);
+  const status = $("st-setup-result");
+  status.hidden = false;
+  status.className = "";
+  status.textContent = "Preparing the backup disk…";
+  STORAGE_UI.pending.add(key);
+  renderStorage(STORAGE_UI.data);
+  try {
+    const result = await runAndWait({kind:"maintenance",task:current.task,confirm});
+    if (result.state === "pending-approval") {
+      status.textContent = "Waiting for a second administrator to approve disk setup in Configuration.";
+    } else if (result.state === "ok") {
+      status.className = "ir-good";
+      status.textContent = result.message || "Storage is ready. Keep a secure copy of the recovery key before starting a backup.";
+    } else {
+      throw new Error(result.message || "Disk setup failed. Check the action log before retrying.");
+    }
+  } catch (error) {
+    status.className = "ir-warn";
+    status.textContent = error.message;
+  } finally {
+    STORAGE_UI.pending.delete(key);
+    await load();
+    renderStorage(STORAGE_UI.data);
+  }
+}
+
 function storageClick(op, id, setId) {
+  if (op==="initialize") return prepareDisk();
   if (op==="open" || op==="discard") {
     const stage=STORAGE_UI.data?.inventory?.disk?.stages?.find(s=>s.id===id && s.archive);
     if (!stage) return toast("The selected stage is unavailable.",true);

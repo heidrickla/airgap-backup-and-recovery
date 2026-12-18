@@ -103,8 +103,9 @@ function inventoryAdd() {
     irField("iv-platform","Platform",Object.entries(PLATFORMS).filter(([id])=>id!=="storage")) +
     irField("iv-connection","Connection",[]) +
     '<div id="iv-new"><label>Hostname or IP address<input required id="iv-address" type="text" maxlength="255" placeholder="server.example.org"></label>' +
-    '<label>Site connection ID<input required id="iv-id" type="text" maxlength="64" placeholder="east-office"></label></div>' +
-    '<label>Display name<input required id="iv-label" type="text" maxlength="96"></label><p id="iv-help"></p>' +
+    '<label>Connection ID<input required id="iv-id" type="text" maxlength="64" placeholder="east-office" aria-describedby="iv-id-help"></label>' +
+    '<small id="iv-id-help">A short name for this connection on the backup server, such as east-office. Airgap suggests one from the address.</small></div>' +
+    '<label>Display name<input required id="iv-label" type="text" maxlength="96" placeholder="Office desktop"></label><p id="iv-help"></p>' +
     '<div><button id="iv-probe" class="g" type="button" hidden>Check connection</button><p id="iv-probe-status" role="status" hidden></p></div>',
     "Import inventory", () => {
       const label = $("iv-label").value.trim(), choice=$("iv-connection").value;
@@ -143,7 +144,7 @@ function inventoryAdd() {
   };
   $("iv-platform").onchange=change;
   $("iv-connection").onchange=update;
-  $("iv-platform").value=choices[0]?.platform || "vcenter";
+  $("iv-platform").value=choices[0]?.platform || "server";
   $("iv-address").onchange=()=>{
     const host=$("iv-address").value.trim();
     if (!$("iv-id").value) $("iv-id").value=(host.replace(/[^a-z0-9.-]+/gi,"-").replace(/^[^a-z0-9]+/i,"")).slice(0,64);
@@ -314,7 +315,7 @@ function ivConnectionHelp(s) {
   if (managedPlatform(s.platform)) return "<p>Check the account, tenant and workload IDs under console.inventory_connections on the backup server. Then rescan.</p>";
   const vmware=s.platform==="vcenter"||s.platform==="esxi";
   const example={platform:s.platform,address:s.address,...(vmware?{credential:"VCENTER_SITE",ca_bundle:"/etc/airgap/site-ca.pem"}:{ssh:s.connection})};
-  return `<details><summary>Connection setup</summary><p>Bind this entry in console.inventory_connections on the backup server. Use the existing credential delivery for a dedicated VMware account or a pinned alias in inventory_ssh_config. Then rescan.</p><pre>${esc(JSON.stringify({[s.connection]:example},null,2))}</pre></details>`;
+  return `<details><summary>Connection setup</summary><p>On the backup server, add this example under <code>console.inventory_connections</code> in <code>/etc/airgap/site.json</code>. ${vmware?"Use a dedicated VMware account and trusted certificates.":"Set the SSH name to a host entry in <code>/etc/airgap/inventory_ssh_config</code> with a verified host key."} Then choose Rescan.</p><pre>${esc(JSON.stringify({[s.connection]:example},null,2))}</pre></details>`;
 }
 
 function ivSource(scope, sources) {
@@ -510,7 +511,7 @@ function ivRefreshTable(onPage=false) {
     ? `<div class="iv-table"><div class="iv-col"><span>Object</span><span>Location</span><span>State</span><span>Latest point</span></div>${page.map(ivTableRow).join("")}</div>`
     : `<div class="ir-empty"><h3>${IV.tree.size?"No matching objects":"Import your first server"}</h3>
       ${IV.tree.size?'<p>Change the source, search, or filter.</p><button data-iv="clear">Show all workloads</button>'
-        :'<p>Import a vCenter, ESXi, Docker, Proxmox or Hyper-V inventory, or add an individual server.</p><button data-iv="add">Add server</button>'}</div>`;
+        :'<p>Add a computer or server, or import systems from Docker, Proxmox, Hyper-V, vCenter or ESXi.</p><button data-iv="add">Add server</button>'}</div>`;
   const range=page.length===1 ? start+1 : `${start+1}–${start+page.length}`;
   const count=rows.length ? `${range} of ${rows.length} ${rows.length===1?"object":"objects"}` : "0 objects";
   if ($("iv-count").textContent!==count) $("iv-count").textContent=count;

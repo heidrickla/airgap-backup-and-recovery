@@ -15,7 +15,7 @@ out := $(CARGO_TARGET_DIR)/debian
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 16
+revision := 17
 name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
@@ -69,6 +69,12 @@ deb:
 		while IFS= read -r manifest; do
 			dep=$$(dirname "$$manifest")
 			licenses=("$$dep"/{LICENSE,COPYING,NOTICE,UNLICENSE}*)
+			# The impl crate omits its workspace licenses. Both files in the
+			# locked parent match rusticata/asn1-rs at the impl crate's a20e5f7.
+			if [[ $${dep##*/} == asn1-rs-impl-0.2.0 ]]; then
+				parent=$$(jq -er '.packages[] | select(.name == "asn1-rs" and .version == "0.7.2") | .manifest_path' "$$dir/console.json")
+				licenses=("$${parent%/*}"/LICENSE-{APACHE,MIT})
+			fi
 			if (( !$${#licenses[@]} )); then echo "No license for $$(basename "$$dep")" >&2; exit 1; fi
 			printf '\n\n%s\n' "$$(basename "$$dep")"
 			cat "$${licenses[@]}"
@@ -123,6 +129,7 @@ check: deb
 	done
 	"$$dir/usr/bin/airgap-directory" preview --help | grep -F 'airgap-directory preview PLAN'
 	"$$dir/usr/bin/airgap-console" portable --help | grep -F 'airgap-console portable preview'
+	"$$dir/usr/bin/airgap-console" setup --help | grep -F 'airgap-console setup --check'
 	export AIRGAP_STATE_DIR="$$dir" AIRGAP_WORKERS_CONF="$$dir/workers.json" RAYON_NUM_THREADS=2
 	"$$dir/usr/bin/airgap-engine" bench-hash --help | grep -F 'airgap-engine bench-hash'
 	test ! -e "$$dir/workers.json"

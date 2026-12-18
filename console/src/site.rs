@@ -32,6 +32,12 @@ pub(crate) fn value(key: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("site file {file} has no {key}"))
 }
 
+/// Fresh installations discover optional inventory sources. Older sites keep
+/// their configured monitoring expectations, including sources that disappear.
+pub(crate) fn auto_inventory() -> bool {
+    value("console.inventory").is_ok_and(|v| v == "auto")
+}
+
 /// A nonempty string at `key`.
 pub fn string(key: &str) -> Result<String, String> {
     match value(key)? {

@@ -1333,7 +1333,7 @@ fn read_repository_file(root: &Path, file: &Path) -> Res<Vec<u8>> {
 }
 
 /// Stage durable bytes, then publish once without replacing another writer's data.
-fn publish_new(tmp: &fs::File, dir: &fs::File, name: &str, body: &[u8]) -> Res<()> {
+pub(crate) fn publish_new(tmp: &fs::File, dir: &fs::File, name: &str, body: &[u8]) -> Res<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if Path::new(name).file_name() != Some(name.as_ref()) {

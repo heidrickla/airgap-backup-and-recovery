@@ -78,7 +78,7 @@ impl Task {
             Self::StoreInit {} => (
                 "Store",
                 "Initialize store",
-                "Create the repository and its encryption key on the backup disk.",
+                "Prepare the local disk mounted at /var/backups/vmimages. Airgap will create an encrypted backup folder there and a separate recovery key on the server. Keep a secure copy of the key. No formatting or deletion.",
             ),
             Self::StoreList {} => (
                 "Store",
@@ -195,7 +195,6 @@ impl Task {
 
     fn engine_args(&self) -> Option<Vec<&str>> {
         Some(match self {
-            Self::StoreInit {} => vec!["init"],
             Self::StoreList {} => vec!["list"],
             Self::StoreVerify {} => vec!["verify"],
             Self::StoreGc {} => vec!["gc"],
@@ -211,6 +210,7 @@ impl Task {
             Self::ReconcileSweep {} => vec!["reconcile", "--sweep"],
             Self::RestoreGuardCheck { vm } => vec!["restore-guard-check", vm],
             Self::RunJob { .. }
+            | Self::StoreInit {}
             | Self::TestAlertDelivery {}
             | Self::UpdateNow {}
             | Self::UpdateSchedule { .. } => return None,
@@ -272,12 +272,8 @@ impl Task {
         if let Self::RunJob { job } = self {
             return start_job(job);
         }
-        // The engine repeats the checks under its lock for both CLI and Console callers.
-        if matches!(self, Self::StoreInit {}) && (!backup_disk_mounted() || store_in_use()) {
-            return Err(
-                "Store initialization requires a mounted backup disk and an unused store path."
-                    .into(),
-            );
+        if matches!(self, Self::StoreInit {}) {
+            return crate::serve::setup::initialize_store();
         }
         let args = self
             .engine_args()

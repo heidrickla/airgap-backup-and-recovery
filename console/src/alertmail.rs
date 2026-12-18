@@ -413,6 +413,14 @@ pub fn pass(
     opts: &Options,
     t: i64,
 ) -> Result<String, String> {
+    if !opts.test_alert
+        && crate::site::auto_inventory()
+        && std::env::var_os("ALERT_TO").is_none()
+        && crate::site::value("console.alert_to").is_err()
+        && !std::path::Path::new(&opts.state).exists()
+    {
+        return Ok("email notifications are not configured".into());
+    }
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())
         .unwrap_or_else(|_| "backups".into());

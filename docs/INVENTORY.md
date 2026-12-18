@@ -1,6 +1,6 @@
 # Airgap Console operator guide
 
-Sign in with an account in the configured administrator group. See [Console setup](SETUP.md#connect-the-console) for TLS, OpenID Connect and repository prerequisites. The screenshots use synthetic systems.
+Sign in with your local Airgap administrator or an account in an allowed group. [Console setup](SETUP.md#connect-the-console) walks through both options. The screenshots use synthetic systems.
 
 ## Console navigation
 
@@ -73,7 +73,11 @@ Open Inventory and select Add server. Pick a platform and a configured connectio
 
 Inventory displays source and workload state, backup routes and known recovery points. Use Backup access on the selected workload to test its binding. Use Manage jobs to assign it to a backup job. Check the [workload catalog](WORKLOAD-CATALOG.md) and the prerequisites for [native capture](NATIVE.md), [cloud workloads](CLOUD.md) or [export-based workloads](EXPORTS.md) before selecting a protection route.
 
+For a Linux server, choose Physical server or workstation, then New address. For example, register `files.example.org` with the connection ID `files`. Open Connection setup on the saved source for an example that uses your address and ID. Configure [SSH inventory](#ssh-inventory) and select Rescan. Registration saves the address. A successful rescan confirms discovery. Choose a backup route and test access before scheduling a job.
+
 ### Site connections
+
+Use only the entries you need from this example. For a Linux server over SSH, keep your existing settings and add its entry under `console.inventory_connections`. Skip the VMware settings.
 
 Merge the example keys into `/etc/airgap/site.json`. Change the sample addresses, connection IDs, credential names, and service mappings to match the backup server's configuration. The top-level `vcenter_fqdn` defines the built-in `primary` connection. Save additional connections under `console.inventory_connections`.
 
@@ -149,7 +153,7 @@ Host inventory-docker
 | Docker | The Docker CLI lists running and stopped containers. The collection account needs access to the Docker daemon. | Full container ID in lowercase |
 | Proxmox VE | Perl with `JSON::PP` and `/usr/bin/pvesh` read `/cluster/status` and `/cluster/resources` for nodes, QEMU VMs, and LXC containers. | `qemu:100` or `lxc:101`. Backup also requires a reported guest UID. Proxmox VE 9.3 assigns one when a guest is created or when an upgraded node first writes an existing guest's configuration. |
 | Hyper-V | Windows PowerShell runs `Get-VM` on a Windows host with the Hyper-V module. [Native backup and recovery](HYPERV.md) uses the enrolled host and VM GUIDs. | VM GUID in lowercase |
-| Physical server | A shell runs `hostname` and `uname -sr`. | `server` |
+| Physical server | A shell runs `uname -n` and `uname -sr`. | `server` |
 
 On the backup server, the read-only CLI probe prints counts by object kind for a configured connection. Run it in the backup service context when the connection requires service credentials.
 

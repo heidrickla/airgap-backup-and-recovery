@@ -116,38 +116,11 @@ pub(super) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        serve::{AppState, Config, auth::Session},
-        timefmt::now,
-    };
+    use crate::serve::AppState;
     use axum::body::Body;
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
 
     fn state() -> Shared {
-        Arc::new(AppState {
-            cfg: Config {
-                client_id: String::new(),
-                client_secret: None,
-                issuer: String::new(),
-                allowed_groups: vec![],
-                listen: vec![],
-                callbacks: vec![],
-                ca_bundle: String::new(),
-            },
-            sessions: Mutex::new(HashMap::from([(
-                "fixture".into(),
-                Session {
-                    user: "operator".into(),
-                    actor: "a".repeat(64),
-                    expires: now() + 100,
-                },
-            )])),
-            pending: Mutex::new(HashMap::new()),
-            discovery: Mutex::new(None),
-        })
+        AppState::fixture("fixture", "operator", &"a".repeat(64))
     }
 
     fn request(cookie: bool, browser_header: bool, origin: &str, contents: Body) -> Request {

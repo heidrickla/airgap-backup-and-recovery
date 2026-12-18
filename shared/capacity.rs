@@ -141,7 +141,7 @@ fn config(primary: &Pinned) -> Result<(String, u64)> {
     Ok((checksum(&bytes), pack))
 }
 
-fn space(root: &Pinned) -> Result<(u64, u64)> {
+pub(crate) fn space(root: &Pinned) -> Result<(u64, u64)> {
     let fd = descriptor(root)?.as_raw_fd();
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the file remains open during the call. On success fstatvfs
