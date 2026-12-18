@@ -15,6 +15,11 @@ install -d "$root/var/lib/pacman" "$root/var/log" "$work/debian"
 
 (cd "$(dirname "$archive")" && sha256sum --strict --check "${archive##*/}.sha256")
 bsdtar -xOf "$deb" data.tar.xz | bsdtar -xf - -C "$work/debian"
+# Files under /usr must belong to root even when a local user built the package.
+bsdtar --numeric-owner -tvf "$archive" | awk '
+    $3 != 0 || $4 != 0 { print "Unexpected owner:", $0 > "/dev/stderr"; bad=1 }
+    END { exit bad }
+'
 bsdtar -tf "$archive" > "$work/files"
 if grep -Eq '^([.]INSTALL$|etc/|var/|usr/local/|usr/share/libalpm/hooks/)' "$work/files"; then
     echo "Unexpected install script or host configuration in Arch package" >&2
@@ -33,6 +38,8 @@ done
 cmp "$work/debian/usr/share/doc/$name/copyright" "$root/usr/share/licenses/$name/LICENSE"
 cmp "$recipe/../../docs/ARCH.md" "$root/usr/share/doc/$name/ARCH.md"
 diff -r --exclude=README.Debian --exclude=copyright "$work/debian/usr/share/doc/$name" "$root/usr/share/doc/$name"
+test ! -e "$root/usr/share/doc/$name/README.Debian"
+test ! -e "$root/usr/share/doc/$name/copyright"
 test ! -e "$root/etc"
 "$root/usr/bin/airgap-engine" --help > "$work/engine-help"
 "$root/usr/bin/airgap-console" --help > "$work/console-help"

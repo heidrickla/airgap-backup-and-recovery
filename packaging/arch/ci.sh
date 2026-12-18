@@ -11,9 +11,8 @@ out=$(realpath -m -- "$2")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-install -d "$work/packaging/arch" "$work/docs" "$work/out"
+install -d "$work/packaging/arch" "$work/out"
 install -m644 "$repo"/packaging/arch/{build.sh,PKGBUILD} "$work/packaging/arch/"
-install -m644 "$repo/docs/ARCH.md" "$work/docs/"
 install -m644 "$deb" "$deb.sha256" "$work/"
 chown -R nobody: "$work"
 runuser -u nobody -- env HOME="$work" TMPDIR="$work" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-}" \

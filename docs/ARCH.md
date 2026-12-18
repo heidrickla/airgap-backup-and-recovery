@@ -40,10 +40,17 @@ Use a trusted clock inside the cleanroom if it has no external route. Confirm ti
 
 ## Build the package
 
-Build the [Debian package](SETUP.md#build-from-source) from the same revision first. Copy the resulting `.deb` and adjacent `.deb.sha256` to the Arch build host. Install `base-devel` and `git` there. From the matching checkout, set `deb` to the exact path of that package. The recipe verifies it, then reuses all three static binaries, units, guides and license notices.
+You only need these tools to build from source on x86-64 Arch Linux. If you already use `rustup`, omit it from the pacman command.
 
 ```bash
-bash packaging/arch/build.sh "${deb:?Set deb to your .deb path}" target/arch
+sudo pacman -S --needed base-devel git jq musl rustup
 ```
 
-The command runs `makepkg` as the invoking user and writes the pacman package and SHA-256 file to `target/arch`.
+From the root of the Airgap checkout, run these commands as your regular user. The first build downloads the Rust toolchain and the dependencies pinned by Airgap.
+
+```bash
+rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+RUSTUP_TOOLCHAIN=1.100.1 make -f packaging/arch.mk arch
+```
+
+The build uses `makepkg` to bundle the three programs, systemd units, offline guides and licenses. Find the `.pkg.tar.zst` and its `.sha256` file in `target/arch/` or `$CARGO_TARGET_DIR/arch/` if you set a target directory. To install, use the [verification and installation commands above](#install-airgap-on-arch-linux) from that directory with `pkg` set to the file you built.

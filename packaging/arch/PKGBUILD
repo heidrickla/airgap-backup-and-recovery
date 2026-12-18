@@ -13,14 +13,12 @@ optdepends=(
   'sqlite: application record recovery'
 )
 options=('!debug' '!strip')
-source=('airgap.deb' 'ARCH.md')
-noextract=('airgap.deb')
+source=('airgap.tar')
+noextract=('airgap.tar')
 
 package() {
-  bsdtar -xOf "$srcdir/airgap.deb" data.tar.xz |
-    bsdtar -xpf - -C "$pkgdir" ./usr
+  bsdtar -xpf "$srcdir/airgap.tar" -C "$pkgdir" ./usr
   local doc="$pkgdir/usr/share/doc/$pkgname"
   install -Dm644 "$doc/copyright" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  rm -- "$doc/copyright" "$doc/README.Debian"
-  install -m644 "$srcdir/ARCH.md" "$doc/"
+  rm -- "$doc/copyright"
 }
