@@ -546,6 +546,10 @@ function staleCheck() {
   const s = D && D.valid_until != null && D.now + (performance.now() - D.sent) / 1000 > D.valid_until;
   if (D && document.body.dataset.view==="backblaze" && ArchiveView.expires!=null &&
       D.now+(performance.now()-D.sent)/1000>ArchiveView.expires) renderArchive(D);
+  if (D && document.body.dataset.view==="inventory" && IV.overview===D && ivOverviewTime(D)>IV.expires) {
+    IV.expires=Infinity;
+    renderInventory(D);
+  }
   const progressStale = D && performance.now() - D.sent > 90000;
   $("backup-progress-stale").hidden = !progressStale;
   $("backup-progress-data").hidden = !!progressStale;

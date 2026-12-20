@@ -718,7 +718,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </div>
   <p id="iv-notice" role="status" hidden></p>
   <details class="ir-panel iv-coverage" id="iv-coverage" hidden>
-    <summary id="iv-coverage-toggle"><span>Workload protection</span><small id="iv-coverage-count"></small></summary>
+    <summary id="iv-coverage-toggle"><span>Protection objectives</span><small id="iv-coverage-count"></small></summary>
     <div class="iv-coverage-body">
       <p id="iv-coverage-note" role="status"></p>
       <div class="iv-toolbar">
@@ -744,6 +744,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       </section>
     </div>
   </details>
+  <section id="iv-other-backups" class="ir-panel" aria-label="Unlinked service backups" hidden></section>
   <div class="iv-shell">
     <nav class="ir-panel iv-left" aria-label="Inventory sources">
       <label class="ir-cap" for="iv-scope-select">Sources</label><div id="iv-tree"></div><select id="iv-scope-select"></select>
@@ -751,11 +752,14 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <div class="ir-panel iv-main">
       <div id="iv-source"></div>
       <div class="iv-toolbar">
-        <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search inventory" autocomplete="off">
+        <input id="iv-search" type="search" aria-label="Search inventory" placeholder="Search system or backup method" autocomplete="off">
         <select id="iv-filter" aria-label="Filter inventory">
-          <option value="all">All workloads</option><option value="vm">Virtual machines</option><option value="server">Servers</option>
+          <option value="all">All systems</option><option value="vm">Virtual machines</option><option value="server">Servers</option>
           <option value="volume">Storage volumes</option><option value="container">Containers</option><option value="template">Templates</option><option value="objects">All objects</option>
-          <option value="with">With recovery points</option><option value="without">No known point</option>
+          <option value="with">With backup evidence</option><option value="without">No confirmed point</option>
+          <option value="limited">Service or configuration only</option>
+          <option value="assigned">Assigned without a confirmed point</option>
+          <option value="check">Needs review</option>
         </select>
       </div>
       <div id="iv-list"></div><div id="iv-page" class="ir-row"></div>

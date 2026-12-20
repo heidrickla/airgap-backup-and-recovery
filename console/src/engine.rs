@@ -1137,6 +1137,7 @@ fn map_protection(point: &Value, mirror: &Value, snapshot: &str) -> Option<Value
 
 fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
     // Every snapshot named anywhere: the store listing, backups.json and the run history.
+    let now = timefmt::now();
     let mut by_name: BTreeMap<String, PointView> = BTreeMap::new();
     let backup = backup_rows(files.get("backups.json"));
     let mut deleted: BTreeSet<String> = BTreeSet::new();
@@ -1226,8 +1227,14 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
             run: run.to_string(),
             vmware_identity: brow
                 .and_then(|r| serde_json::from_value(r["vmware_identity"].clone()).ok()),
+            // A VM may take hours to copy. Show its snapshot time, as Inventory
+            // does. Older manifests only recorded when the copy finished.
             time: brow
-                .and_then(|r| time(r, "time"))
+                .and_then(|r| r["captured_at"].as_i64())
+                .filter(|at| {
+                    timefmt::parse_stamp(run).is_some_and(|start| (start..=now).contains(at))
+                })
+                .or_else(|| brow.and_then(|r| time(r, "time")))
                 .or_else(|| rrow.and_then(|(l, _)| time(l, "finished")))
                 .or_else(|| timefmt::parse_stamp(run)),
             in_store,
@@ -2197,6 +2204,30 @@ mod tests {
             "",
             vec![],
         )
+    }
+
+    #[test]
+    fn vm_picker_preserves_capture_time_and_falls_back_for_legacy_or_invalid_rows() {
+        let dir = crate::testdir::TempDir::new("capture-time");
+        let start = timefmt::parse_stamp("20251011-020000").unwrap();
+        let finish = start + 3600;
+        for (capture, expected) in [
+            (Some(start + 43), start + 43),
+            (Some(start - 1), finish),
+            (Some(i64::MAX), finish),
+            (None, finish),
+        ] {
+            let row = serde_json::json!({
+                "snapshot":"20251011-020000_example", "time":timefmt::iso(finish),
+                "captured_at":capture
+            });
+            let index = serde_json::json!({
+                "vms":{"example":[row]}, "store":{"bytes_at":timefmt::iso(finish)}
+            });
+            std::fs::write(dir.join("backups.json"), index.to_string()).unwrap();
+            let p = points(&load(&dir), &Inventory::default()).remove(0);
+            assert_eq!(p.time, Some(expected));
+        }
     }
 
     #[test]

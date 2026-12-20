@@ -123,6 +123,7 @@ struct Point {
 pub(super) struct Evidence {
     available: bool,
     vmware_dispatch: bool,
+    media: media_evidence::MediaEvidence,
     points: BTreeMap<EvidenceKey, Vec<Point>>,
 }
 
@@ -154,6 +155,10 @@ fn canonical_vmware(raw: &Value) -> Option<VmwareIdentity> {
 
 impl Evidence {
     pub(super) fn read(inv: Option<&Inventory>, t: i64) -> Self {
+        Self::read_with_media(inv, t, false)
+    }
+
+    fn read_with_media(inv: Option<&Inventory>, t: i64, include_media: bool) -> Self {
         let Some(inv) = inv else {
             return Self::default();
         };
@@ -165,7 +170,12 @@ impl Evidence {
             .as_deref()
             .and_then(Path::to_str)
             .is_some_and(|path| doc["store"]["path"] == path);
-        Self::from_index(inv, doc, &boot, same_repository, t)
+        let mut evidence = Self::from_index(inv, doc, &boot, same_repository, t);
+        if include_media && evidence.available {
+            evidence.media =
+                media_evidence::MediaEvidence::from_repository(inv, &files, &boot, true, t);
+        }
+        evidence
     }
 
     fn from_index(
@@ -317,6 +327,7 @@ struct Assessment<'a> {
     status: Status,
     reason: &'static str,
     configuration_only: bool,
+    configuration_recorded: bool,
     latest: Option<&'a Point>,
     oldest: Option<i64>,
     retained_points: usize,
@@ -387,6 +398,7 @@ impl Target<'_> {
         let points = &points[..points.partition_point(|point| point.time >= from)];
         let latest = points.first();
         let oldest = points.last().map(|point| point.time);
+        let recent = latest.is_some_and(|point| point.time >= policy.earliest_capture(t));
         let (status, reason) = if self.source["current"] != true {
             (
                 Status::Unknown,
@@ -407,7 +419,7 @@ impl Target<'_> {
                 Status::Unknown,
                 "The provider snapshot needs a fresh check. Verify the point in Recovery.",
             )
-        } else if latest.is_some_and(|point| point.time >= policy.earliest_capture(t)) {
+        } else if recent {
             if configuration_only {
                 (
                     Status::Unknown,
@@ -458,6 +470,9 @@ impl Target<'_> {
             status,
             reason,
             configuration_only,
+            configuration_recorded: configuration_only
+                && self.source["current"] == true
+                && (recent || status == Status::Overdue),
             latest,
             oldest,
             retained_points: points.len(),
@@ -591,7 +606,8 @@ pub(super) fn declared_controllers(infra: &Value) -> Res<BTreeSet<(String, Strin
 }
 
 pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64) -> Value {
-    let evidence = Evidence::read(inv, t);
+    let include_media = values(&infra["sources"]).any(|s| s["platform"] == "storage");
+    let evidence = Evidence::read_with_media(inv, t, include_media);
     let roles = role_settings();
     let roles_known = roles.is_ok();
     let mut doc = document(infra, jobs, &evidence, roles, t);
@@ -614,6 +630,10 @@ pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64)
         }
     };
     if let Some(rows) = doc["rows"].as_array_mut() {
+        if let Some(inv) = inv.filter(|inv| !inv.b2.vms.is_empty()) {
+            let batch = runner::load(IMAGE).ok().flatten();
+            super::image_evidence::annotate(infra, rows, inv, batch.as_ref(), t);
+        }
         for row in rows {
             let member = Member {
                 source: row["source"].as_str().unwrap_or_default().into(),
@@ -641,6 +661,10 @@ pub(crate) fn view(infra: &Value, jobs: &Value, inv: Option<&Inventory>, t: i64)
             }
         }
     }
+    if include_media {
+        media_evidence::append(infra, &mut doc, &evidence.media, t);
+    }
+    crate::progress::inventory::append(infra, &mut doc, t);
     doc
 }
 
@@ -730,17 +754,6 @@ fn forest_coverage(
     }).collect()
 }
 
-fn known_members(job: &Value) -> Option<&Vec<Value>> {
-    if !job["membership_error"].is_null() {
-        return None;
-    }
-    job["effective_members"].as_array().or_else(|| {
-        let static_job =
-            job["rules"].is_null() || job["rules"].as_array().is_some_and(Vec::is_empty);
-        static_job.then(|| job["members"].as_array()).flatten()
-    })
-}
-
 fn forest_enrollment(
     forest: &forest::Forest,
     scope: &forest::Scope,
@@ -774,7 +787,7 @@ fn forest_enrollment(
     {
         return "job_inactive";
     }
-    let Some(members) = known_members(job) else {
+    let Some(members) = workload_members(job) else {
         return "membership_unknown";
     };
     if !members.iter().any(|row| {
@@ -916,18 +929,19 @@ fn document(
     let all_roles = roles.as_deref().unwrap_or(&[]);
     let mut seen_roles = BTreeSet::new();
     let mut counts = BTreeMap::<String, usize>::new();
-    let mut assignments = BTreeMap::<(&str, &str, &str), Vec<(&Value, Policy)>>::new();
+    let mut assignments = BTreeMap::<(&str, &str, &str, &str), Vec<(&Value, Policy)>>::new();
     for job in values(&jobs["jobs"]) {
         let policy = serde_json::from_value(job["coverage"].clone()).unwrap_or_default();
-        let scope = known_members(job);
+        let scope = workload_members(job);
         for member in scope.into_iter().flatten() {
-            if let (Some(source), Some(object), Some(selection)) = (
+            if let (Some(source), Some(object), Some(selection), Some(name)) = (
                 nonempty(&member["source"]),
                 nonempty(&member["object"]),
                 nonempty(&member["selection"]),
+                nonempty(&member["name"]),
             ) {
                 assignments
-                    .entry((source, object, selection))
+                    .entry((source, object, selection, name))
                     .or_default()
                     .push((job, policy));
             }
@@ -942,7 +956,7 @@ fn document(
         }
         let assigned = assignments.get(&(
             source["id"].as_str().unwrap_or_default(), object["id"].as_str().unwrap_or_default(),
-            object["selection"].as_str().unwrap_or_default(),
+            object["selection"].as_str().unwrap_or_default(), object["name"].as_str().unwrap_or_default(),
         )).map_or(&[][..], Vec::as_slice);
         let applicable = || assigned.iter().filter(|(job, _)| {
             matches!(job["kind"].as_str(), Some("engine" | "managed"))
@@ -1198,6 +1212,7 @@ mod tests {
             let row = &assessment["rows"][0];
             assert_eq!(row["status"], status);
             assert_eq!(row["configuration_only"], true);
+            assert_eq!(row["configuration_recorded"], age.is_some());
             assert_eq!(assessment["counts"][status], 1);
             assert!(row["retention_met"].is_null());
             assert_eq!(row["latest"]["time"], json!(age.map(|age| t - age)));
@@ -1227,6 +1242,51 @@ mod tests {
             selection: selection.into(),
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn service_jobs_do_not_assign_workload_protection_or_change_vm_points() {
+        let t = clock();
+        let guest = member("vm-2", "current-selection", "Guest");
+        let missing = member("vm-3", "missing-selection", "Unprotected guest");
+        let infra = inventory(vec![
+            vm(&guest.object, BIOS, &guest.selection, &guest.name),
+            vm(&missing.object, REUSED, &missing.selection, &missing.name),
+        ]);
+        let capture = point(
+            t - HOUR,
+            &guest.name,
+            VmwareIdentity::new(INSTANCE, &guest.object, BIOS),
+        );
+        let evidence = evidence(std::slice::from_ref(&capture), BTreeMap::new());
+        let jobs = json!({"jobs":[
+            {"id":"vcsa-offsite","kind":"service","name":"Offsite vCenter backup","members":[guest]},
+            {"id":"ha-config-sync","kind":"service","name":"Home Assistant configuration",
+             "effective_members":[missing],"coverage":{"automatic":true}},
+            {"id":"airgap-engine-backup","kind":"engine","members":[guest]},
+            {"id":"vm-image-backup","kind":"image","members":[guest]},
+            {"id":"managed","kind":"managed","members":[guest]},
+            {"id":"stale","kind":"managed","members":[member("vm-2","old-selection","Guest")]}
+        ]});
+
+        let doc = document(&infra, &jobs, &evidence, Ok(vec![]), t);
+        let protected = &doc["rows"][0];
+        let unprotected = &doc["rows"][1];
+        assert_eq!(
+            protected["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|job| job["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["airgap-engine-backup", "vm-image-backup", "managed"]
+        );
+        assert_eq!(protected["latest"]["id"], capture["snapshot"]);
+        assert_eq!(protected["status"], "current");
+        assert_eq!(unprotected["jobs"], json!([]));
+        assert!(unprotected["latest"].is_null());
+        assert_eq!(unprotected["status"], "missing");
+        assert_eq!(doc["counts"], json!({"current":1,"missing":1}));
     }
 
     #[test]

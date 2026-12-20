@@ -58,9 +58,11 @@ AIRGAP_STATE_DIR="$demo" AIRGAP_WORKERS_CONF="$demo/workers.json" RAYON_NUM_THRE
 
 ## From inventory to recovery
 
+[Check which systems are backed up](docs/INVENTORY.md#check-which-systems-are-backed-up) in one list. See how each system is protected, when its latest point was captured and where only application or configuration data is available.
+
 Select a VM, server or container, check backup access and add it to a job. If one member goes offline, the others can finish. Within the backup window Airgap retries only missed systems that still belong to the job. Screenshots use sample data.
 
-![Inventory with seven sources, a selected VMware guest, its backup jobs, access checks and recovery options](docs/images/inventory.png)
+![Inventory showing backup methods, capture times, service-only coverage and recovery options for a VMware guest](docs/images/inventory.png)
 
 - [Manage jobs](docs/INVENTORY.md#schedule-and-run-a-backup-job) across vCenter, standalone ESXi, Proxmox, Hyper-V, Docker and workstations. [Membership rules](docs/MEMBERSHIP.md) can enroll new VMs.
 - [Keep incremental backups](docs/SYNTHETIC-FULLS.md) with verified synthetic fulls. Before retiring older points, Airgap checks the replacement data and [holds cleanup](docs/SYNTHETIC-FULLS.md#when-cleanup-can-proceed) if it cannot verify a block. You can also start an [independent workstation backup](docs/WORKSTATION-INDEPENDENT-BACKUP.md).

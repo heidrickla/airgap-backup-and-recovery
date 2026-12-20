@@ -1,6 +1,6 @@
 # Workload protection
 
-Open Inventory, then expand Workload protection. Filter by status or source, or select Domain controllers. The report shows the most recent qualifying point in the working repository, assigned jobs, and whether the workload meets its recovery age and history objectives. Select a point to open Restore. Select a job to review its settings.
+Open [Inventory](INVENTORY.md#check-which-systems-are-backed-up) for the list of systems, methods and latest points. Expand Protection objectives to check each workload’s policy. Filter by status or source, or select Domain controllers. The report shows the most recent qualifying point in the working repository, assigned jobs, and whether the workload meets its recovery age and history objectives. Select a point to open Restore. Select a job to review its settings.
 
 | State | Meaning |
 |---|---|
@@ -12,7 +12,13 @@ Open Inventory, then expand Workload protection. Filter by status or source, or 
 
 VMware points carry the vCenter instance identifier, VM managed object reference, and BIOS UUID obtained at capture. Native points carry their provider lineage. A VM rename leaves the point linked to its identity. Historical VMware points and name-only exports stay available in Restore. A point omitted from the current repository, marked damaged or unreadable, or failed by an isolated boot check does not qualify. A committed point can qualify before an isolated boot check runs. A boot check tests its selected snapshot.
 
-Coverage measures the working repository. Storage reports archive copies, remote primary commits and their verification. Workstations, storage volumes, and mapped services use their own recovery and receipt views until their evidence includes a workload identity supported by this report.
+Protection objectives measure qualifying points in the working repository. The system list also shows evidence from workstation reports, storage snapshots, VM exports and linked service jobs. Storage reports archive copies, remote primary commits and their verification.
+
+A confirmed image export requires a matching successful job receipt for the current guest and a complete image in a fresh archive listing. A matching folder name alone cannot establish which guest it belongs to. When another batch replaces the saved receipt, an older archive may remain visible in Recovery points with an unconfirmed identity in Inventory. A stale workstation report keeps its last known capture date visible. Refresh the source to confirm its current state.
+
+The Offsite vCenter backup protects the vCenter appliance with VAMI archives. The Home Assistant configuration job stores configuration history in Git. Use Recovery points to find these records under their own backup types. VMware guest protection uses exact workload assignments and recovery point identities.
+
+An administrator can link a service recovery record to its VMware guest from Inventory. Verify the service runs on the selected guest and review the link before saving. The link records the guest identity and leaves backup schedules and VM image membership unchanged. A guest rename keeps its link. If a guest is replaced or the linked identity is no longer visible, explicitly relink or remove the old link. Service recovery evidence shows its archive or configuration version separately from guest image coverage. For Home Assistant, the last successful sync can be newer than the latest configuration change.
 
 For [Kubernetes and OpenShift projections](KUBERNETES.md), missing and overdue refer to configuration bundles with CSI snapshot references. Inventory and Reports preserve the original capture time. Reports count the retained bundles. A current bundle leaves full workload coverage and volume retention unknown because the CSI provider holds the persistent volume data. Check availability and retention with that provider.
 
@@ -63,7 +69,7 @@ sudo airgap-console import-forest example-forest < example-forest.json
 
 The collector queries every domain and includes writable and read-only controllers. Its report carries domain topology, controller object GUIDs, and discovery completeness. Kerberos CIM checks the guest's AD domain and controller role before comparing VMware firmware identifiers. A verified BIOS UUID has to match one VM in the authorized inventory. Import pins that controller's AD GUID to the source, vCenter instance, managed object reference, and BIOS UUID. Duplicate BIOS UUIDs, a changed pin, a failed CIM check, and missing discovery remain visible for investigation. A controller can be visible even when VMware mapping is unavailable. A new import can fill a missing pin when verified inventory becomes available.
 
-In Inventory, expand Workload protection and open the forest under Active Directory forests. Backup compliance requires fresh complete directory discovery with domain GUIDs, at least one writable controller per domain, every controller's exact mapping and qualifying point within the age objective, and enough retained history for every controller. Points taken before the AD computer and NTDS Settings objects existed do not count. Coverage gaps and discovery problems use the normal alert feed and alert mail.
+In Inventory, expand Protection objectives and open the forest under Active Directory forests. Backup compliance requires fresh complete directory discovery with domain GUIDs, at least one writable controller per domain, every controller's exact mapping and qualifying point within the age objective, and enough retained history for every controller. Points taken before the AD computer and NTDS Settings objects existed do not count. Coverage gaps and discovery problems use the normal alert feed and alert mail.
 
 ![A forest with one controller below its history objective and one unmapped read-only controller](images/forest-coverage.png)
 

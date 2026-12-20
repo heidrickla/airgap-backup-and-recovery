@@ -788,8 +788,16 @@ async fn gather_inner(record_reports: bool) -> (Gathered, Vec<crate::reports::Ch
     alerts.extend(crate::jobs::alerts());
     alerts.extend(mail_alert(ALERT_STATE));
     let (infrastructure, job_view, destinations) = super::protection::views(network).await;
-    let workload_protection =
+    let mut workload_protection =
         crate::jobs::coverage::view(&infrastructure, &job_view, Some(&inv), t);
+    crate::sources::service_recovery::annotate(
+        &infrastructure,
+        &mut workload_protection,
+        &inv,
+        &units,
+        t,
+        job_view["admin"] == true,
+    );
     alerts.extend(crate::jobs::coverage::forest_alerts(&workload_protection));
     (
         Gathered {
@@ -943,6 +951,13 @@ pub fn overview_doc(g: &Gathered, who: &str) -> serde_json::Value {
         .iter()
         .flat_map(|x| [x.count.expires(g.t), x.bytes.expires(g.t)])
         .chain([crate::b2meta::expires(&g.b2, g.t), backblaze.valid_until])
+        .chain(
+            g.workload_protection["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["workstation_recovery"]["valid_until"].as_i64()),
+        )
         .flatten()
         .min();
     json!({

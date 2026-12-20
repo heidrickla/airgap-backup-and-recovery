@@ -34,9 +34,7 @@ pub(super) fn summary(jobs: &Value, storage: &Value) -> Value {
             json!({
                 "id":row["id"].as_str(),"kind":row["kind"].as_str(),
                 "running":row["running"].as_bool(),"enabled":row["timer"]["enabled"].as_bool(),
-                "members":if row["membership_error"].is_string() { None } else {
-                    row["effective_members"].as_array().or_else(|| row["members"].as_array()).map(Vec::len)
-                },
+                "members":crate::jobs::workload_members(row).map(<[_]>::len),
                 "last":last["time"].as_u64().map(|time| json!({
                     "time":time, "ok":last["ok"].as_bool(), "completed":last["completed"].as_u64(),
                     "missing":last["missing"].as_array().map(Vec::len),
@@ -90,7 +88,10 @@ mod tests {
             "network":{"current":"share","targets":[{"id":"share","kind":"nfs","available":true,"path":"PRIVATE"}]},
             "profiles":[{"provider":"b2","id":"b2-target","account":"PRIVATE","prefix":"PRIVATE","last_copy":{"time":42,"ok":false,"message":"PRIVATE"},"last":{"ok":true,"time":50}}]
         });
-        let jobs = json!({"jobs":[{"id":"backup","kind":"managed","running":true,"members":["PRIVATE"],"last":{"time":39,"missing":["PRIVATE"],"message":"PRIVATE","results":[{"state":"failed"},{"state":"queued"},{"state":"unconfirmed"},{"state":"running"}]}}]});
+        let jobs = json!({"jobs":[
+            {"id":"backup","kind":"managed","running":true,"members":["PRIVATE"],"last":{"time":39,"missing":["PRIVATE"],"message":"PRIVATE","results":[{"state":"failed"},{"state":"queued"},{"state":"unconfirmed"},{"state":"running"}]}},
+            {"id":"ha-config-sync","kind":"service","effective_members":["PRIVATE"]}
+        ]});
         let doc = summary(&jobs, &storage);
         assert!(!doc.to_string().contains("PRIVATE"));
         assert_eq!(doc["jobs"][0]["last"]["missing"], 1);
@@ -98,6 +99,8 @@ mod tests {
         assert_eq!(doc["jobs"][0]["last"]["failed"], 1);
         assert_eq!(doc["jobs"][0]["last"]["unconfirmed"], 1);
         assert_eq!(doc["jobs"][0]["last"]["running"], 1);
+        assert_eq!(doc["jobs"][0]["members"], 1);
+        assert_eq!(doc["jobs"][1]["members"], 0);
         assert_eq!(
             doc["primary"]["last_commit"],
             json!({"time":52,"ok":false,"committed":true})

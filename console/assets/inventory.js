@@ -6,6 +6,7 @@ const OBJECTS = {vm:"Virtual machine", template:"Template", datacenter:"Datacent
 const WORKLOADS = new Set(["vm", "server", "container", "template", "volume", "database", "application", "share"]);
 const managedPlatform = platform => ["cloud","export","tenant"].includes(platform);
 const PAGE_SIZE = 8;
+const LIST_LIMIT = 50;
 const KUBERNETES_POINT_FORMAT = "Kubernetes configuration and CSI snapshot references";
 const irOptions = (pairs) => pairs.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 const irField = (id,label,options) => `<label>${esc(label)}<select id="${id}" required>${irOptions(options)}</select></label>`;
@@ -244,6 +245,7 @@ function ivPlaceholderName(object) {
 
 function ivIndex(d) {
   const tree=new Map(), rows=[], points=new Map();
+  const protection=ivProtectionIndex(d);
   const native=new Map();
   for (const p of ivNativePoints(d)) {
     const key=jobKey(p.source,p.object);
@@ -252,7 +254,7 @@ function ivIndex(d) {
   }
   for (const point of pointsOf(d,"engine")) {
     const identity = point.raw.vmware_identity;
-    if (!identity) continue;
+    if (!identity?.instance || !identity.object || !identity.identity) continue;
     const key = JSON.stringify([identity.instance,identity.object,identity.identity]);
     if (!points.has(key)) points.set(key,[]);
     points.get(key).push({...point,kind:"engine"});
@@ -269,14 +271,17 @@ function ivIndex(d) {
       const ordinary = src.report ? (src.status?.points || [])
         .map(pt=>({...pt,key:pt.run,kind:"tree",time:workstationRunTime(pt.run)})).sort(newestPointFirst)
         : o.storage_slot ? media.filter(pt=>pt.title===o.storage_slot || src.previous_slots?.includes(pt.title)).map(pt=>({...pt,kind:"media",prior:pt.title!==o.storage_slot}))
-        : src.platform === "vcenter" && src.primary
-          ? points.get(JSON.stringify([src.instance?.toLowerCase(),o.id,o.identity?.toLowerCase()])) || []
+        : src.platform === "vcenter" && src.primary && src.instance && o.identity
+          ? points.get(JSON.stringify([src.instance.toLowerCase(),o.id,o.identity.toLowerCase()])) || []
           : [];
       const identity=o.identity || (src.platform==="docker" ? o.id : null);
-      const nativeHistory=(native.get(jobKey(src.id,o.id)) || []).filter(p=>p.identity===identity && p.instance===(src.instance ?? null));
+      const nativeHistory=identity
+        ? (native.get(jobKey(src.id,o.id)) || []).filter(p=>p.platform===src.platform && p.identity===identity && p.instance===(src.instance ?? null))
+        : [];
       const history=nativeHistory.length ? ordinary.concat(nativeHistory).sort(newestPointFirst) : ordinary;
       const displayName=(src.platform==="vcenter" && ivPlaceholderName(o)) || o.name;
       const row={key,obj:o,src,kind:o.kind,name:o.name,displayName,history,workload,state:ivState(src,o),children:[],count:0};
+      protection(row);
       tree.set(key,row);
       rows.push(row);
     }
@@ -290,7 +295,7 @@ function ivIndex(d) {
     r.ancestors=[];
     for(let p=r.up;p && r.ancestors.length<10;p=p.up) {
       r.ancestors.unshift(p);
-      if(r.workload) p.count++;
+      if(r.workload && r.kind!=="template") p.count++;
     }
   }
   IV.tree=tree;
@@ -341,10 +346,14 @@ function ivSearchRows() {
   return IV.rows.filter(r=>{
     if (IV.scope && !r.ancestors.some(p=>p.key===IV.scope)) return false;
     if (!r.workload && filter!=="objects") return false;
+    if (r.kind==="template" && !["objects","template"].includes(filter)) return false;
     if (OBJECTS[filter] && r.kind!==filter) return false;
-    if (filter==="with" && !r.history.length || filter==="without" && r.history.length) return false;
+    const b=r.backup;
+    if (filter==="with" && !b.knownPoint || filter==="without" && (b.knownPoint || r.kind==="template")) return false;
+    if (filter==="limited" && !b.limited || filter==="assigned" && (!b.assigned || b.knownPoint)) return false;
+    if (filter==="check" && b.tone!=="ir-amber") return false;
     if (filter==="inaccessible" && r.obj.state!=="inaccessible") return false;
-    return !search || [r.displayName,r.name,r.obj.id,r.obj.address,r.obj.os,r.src.address,r.state,...r.ancestors.map(p=>p.name)].some(v=>v && v.toLowerCase().includes(search));
+    return !search || b.search.includes(search) || [r.displayName,r.name,r.obj.id,r.obj.address,r.obj.os,r.src.address,r.state,...r.ancestors.map(p=>p.name)].some(v=>v && v.toLowerCase().includes(search));
   });
 }
 
@@ -367,10 +376,9 @@ function ivTableRow(r) {
   const menu=rowActionMenu("Actions for "+r.displayName, buttons+ivRecoveryButtons(r,recent,true));
   return `<div data-menu-row="${esc(r.key)}" data-menu-point="${esc(recent?.key)}" data-menu-point-kind="${esc(recent?.kind)}">
     <button class="${current?"current":""}" data-row="${esc(r.key)}" aria-pressed="${current}">
-    <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.displayName)}</b><small>${esc(OBJECTS[r.kind])}</small></span></span>
-    <span>${esc(location)}</span><span class="ir-state ${tone}">${esc(r.state)}</span>
-    <span>${recent?`${esc(ivPointTime(recent))}<small>${r.history.length} point${r.history.length===1?"":"s"}</small>`
-      : !r.workload ? `${r.count} workloads` : '<small class="ir-amber">No known point</small>'}</span>
+    <span class="iv-id">${irIcon(r.kind)}<span><b>${esc(r.displayName)}</b><small>${esc(OBJECTS[r.kind])} · ${esc(location)}</small></span></span>
+    <span class="ir-state ${tone}">${esc(r.state)}</span>
+    ${ivBackupCells(r)}
     </button>${menu}</div>`;
 }
 
@@ -421,13 +429,19 @@ function ivDetails(r) {
   const o=r.obj,s=r.src;
   const data=ivFacts([["Source",s.label],["Account or tenant",managedPlatform(s.platform)?s.instance:null],["Location",r.up?.kind!=="source"?r.up?.name:null],["Address",o.address],["CPU",o.cpu],
     ["Memory",o.memory_bytes? (o.memory_bytes/(2**30)).toFixed(1)+" GiB":null],["Disk",o.disk_bytes?gb(o.disk_bytes):null],[s.platform==="export"?"Export format":"OS",o.os]]);
-  const memberships=(D.protection?.jobs||[]).filter(j=>jobEffective(j).some(m=>m.source===s.id&&m.object===o.id));
+  const memberships=r.jobs;
   const protection=o.selection ? `<div class="ir-cut"><div class="ir-cap">Backup access</div><p>${esc(o.access?.choices?.find(c=>c.id===o.access.assigned)?.label||"No service binding")} · ${esc(JOB_ACCESS_STATES[o.access?.status]||"Not tested")}</p>
-  <div class="ir-cap">Job membership</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${esc(jobState(j)[0])}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
+  <div class="ir-cap">${s.platform==="vcenter"?"VM backup jobs":"Job membership"}</div><div class="infra-tools">${memberships.map(j=>`<button class="g" data-iv="job-open" data-job-id="${esc(j.id)}">${esc(j.name)} · ${esc(jobState(j)[0])}</button>`).join("") || '<small>No assigned job</small>'}</div></div>`:"";
   const points = r.history;
   if (!points.some(p=>p.key===IV.point)) IV.point=points[0]?.key || "";
+  const image=r.coverage?.image_recovery;
+  const imageInfo=!image ? "" : image.status==="confirmed" && image.latest ?
+    `<div class="ir-cut"><div class="ir-cap">VM image export</div>${ivCoveragePoint(image.latest)}</div>` :
+    `<p class="ir-amber">${esc(ivImageNote(image.reason))}. Check the archive in Recovery points.</p>`;
   const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,ivPointTime(p)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
     '<div class="infra-tools" id="iv-recover"></div><div id="iv-point-info"></div>' :
+    image?.status==="confirmed" ? "" :
+    r.services.length ? '<p>No VM disk recovery point is linked to this guest.</p>' :
     r.workload?'<p>Airgap has no recovery point linked to this object.</p>':`<p>${r.count} workloads in this group.</p>`;
   const {buttons,note}=ivActions(r);
   const original=r.displayName===o.name?"":`<p>Original name</p><p><code id="iv-original-name">${esc(o.name)}</code></p>
@@ -435,7 +449,8 @@ function ivDetails(r) {
   return `<button class="g ir-back" data-iv="back">Back to list</button>
     <div class="iv-id">${irIcon(r.kind)}<div><div class="ir-cap">${esc(OBJECTS[r.kind])}</div><h2>${esc(r.displayName)}</h2>
   <p class="ir-state${r.state==="Inaccessible"?" ir-amber":""}">${esc(r.state)}</p></div></div>
-    <div class="infra-tools">${buttons}</div>${note?`<p>${esc(note)}</p>`:""}<div class="ir-cut">${recovery}</div>${protection}<div class="ir-cut">${data}</div>
+    <div class="infra-tools">${buttons}</div>${note?`<p>${esc(note)}</p>`:""}${r.services.map(ivServiceInfo).join("")}
+    ${imageInfo}${recovery ? `<div class="ir-cut">${recovery}</div>` : ""}${protection}<div class="ir-cut">${data}</div>
     <details><summary>Identity and connection</summary>${ivFacts([["Connection",s.connection],["Endpoint",s.address],["Object",o.id],["Identity",o.identity],["Last scan",when(s.scanned)]])}
     ${original}<button class="g" data-iv="source">Open source</button></details>`;
 }
@@ -497,25 +512,30 @@ function ivRefreshTable(onPage=false) {
   const list=$("iv-list");
   dismissRowActionMenu(list);
   const rows=ivSearchRows();
-  IV.page=Math.min(Math.max(0,IV.page),Math.max(0,Math.ceil(rows.length/PAGE_SIZE)-1));
+  const size=$("iv-size").value;
+  const showAll=size==="all" || (size==="auto" && rows.length<=LIST_LIMIT);
+  const pageSize=showAll ? Math.max(rows.length,1) : PAGE_SIZE;
+  IV.page=Math.min(Math.max(0,IV.page),Math.max(0,Math.ceil(rows.length/pageSize)-1));
   const selected=rows.find(r=>r.key===IV.selected);
   const preferred=onPage ? null : selected || ivPreferredRow(rows);
-  if (preferred) IV.page=Math.floor(rows.indexOf(preferred)/PAGE_SIZE);
-  const start=IV.page*PAGE_SIZE, page=rows.slice(start,start+PAGE_SIZE);
+  if (preferred) IV.page=Math.floor(rows.indexOf(preferred)/pageSize);
+  const start=IV.page*pageSize, page=rows.slice(start,start+pageSize);
   const scope=IV.tree.get(IV.scope);
   const details=preferred || (page.includes(selected) ? selected : ivPreferredRow(page)) ||
     (scope?.obj && !rows.length ? scope : null);
   if ((details?.key || "")!==IV.selected) delete $("iv-detail").parentElement.dataset.detail;
   ivPaintDetails(details);
   list.innerHTML=rows.length
-    ? `<div class="iv-table"><div class="iv-col"><span>Object</span><span>Location</span><span>State</span><span>Latest point</span></div>${page.map(ivTableRow).join("")}</div>`
+    ? `<div class="iv-table"><div class="iv-col"><span>System / location</span><span>State</span><span>Backup coverage</span><span>Latest point</span></div>${page.map(ivTableRow).join("")}</div>`
     : `<div class="ir-empty"><h3>${IV.tree.size?"No matching objects":"Import your first server"}</h3>
       ${IV.tree.size?'<p>Change the source, search, or filter.</p><button data-iv="clear">Show all workloads</button>'
         :'<p>Add a computer or server, or import systems from Docker, Proxmox, Hyper-V, vCenter or ESXi.</p><button data-iv="add">Add server</button>'}</div>`;
   const range=page.length===1 ? start+1 : `${start+1}–${start+page.length}`;
-  const count=rows.length ? `${range} of ${rows.length} ${rows.length===1?"object":"objects"}` : "0 objects";
+  const unit=["objects","template"].includes($("iv-filter").value) ? "object" : "system";
+  const count=`${rows.length>pageSize ? range+" of " : ""}${rows.length} ${unit}${rows.length===1?"":"s"}`;
   if ($("iv-count").textContent!==count) $("iv-count").textContent=count;
-  $("iv-paging").hidden=rows.length<=PAGE_SIZE;
+  $("iv-paging").hidden=rows.length<=pageSize;
+  $("iv-size").hidden=rows.length<=PAGE_SIZE;
   $("iv-prev").disabled=start===0;
   $("iv-next").disabled=start+page.length>=rows.length;
 }
@@ -551,6 +571,7 @@ async function ivCopyOriginalName() {
 
 function ivFocusKey(control) {
   const {row,scope,fold,iv,jobId,coverageJob,coveragePoint,coveragePage}=control.dataset;
+  if (control.dataset.linkService) return "link:" + control.dataset.linkService;
   const forest = control.closest("[data-forest]")?.dataset.forest;
   if (coverageJob || coveragePoint || coveragePage) return JSON.stringify([forest,coverageJob,coveragePoint,coveragePage]);
   if (forest && control.tagName === "SUMMARY") return JSON.stringify(["forest",forest]);
@@ -574,12 +595,15 @@ function renderInventory(d) {
 function paintInventory(d) {
   renderWorkloadCoverage(d.workload_protection);
   const sources=ivIndex(d), loads=IV.rows.filter(r=>r.workload);
-  const points=loads.filter(r=>r.history.length).length;
+  const systems=loads.filter(r=>r.kind!=="template");
+  const points=systems.filter(r=>r.backup.knownPoint).length;
+  const limited=systems.filter(r=>r.backup.limited).length;
+  ivOtherBackups(d,systems);
   if (!IV.tree.has(IV.scope)) IV.scope="";
-  $("iv-summary").textContent=`${sources.length} sources · ${loads.length} workloads · ${points} with recovery points · ${loads.length-points} without a known point`;
+  $("iv-summary").textContent=`${systems.length} systems · ${points-limited} backed up · ${limited} service or configuration only · ${systems.length-points} without a confirmed point`;
   if (d.infrastructure?.error) ivNotice(d.infrastructure.error,true);
   const tree=$("iv-tree"),scroll=tree.parentElement.scrollTop;
-  tree.innerHTML=ivBranch({key:"",kind:"all",name:"All sources",count:loads.length,children:[]})+
+  tree.innerHTML=ivBranch({key:"",kind:"all",name:"All sources",count:systems.length,children:[]})+
     Object.entries(PLATFORMS).map(([kind,name])=>{
       const group=sources.filter(s=>s.platform===kind);
       return group.length?`<div class="iv-group"><div class="ir-cap">${esc(name)}</div>${group.map(src=>ivBranch(IV.tree.get(src.id))).join("")}</div>`:"";
@@ -615,7 +639,9 @@ function ivExport() {
   const data=ivSearchRows().map(r=>{
     const {backup_token, ...object}=r.obj;
     return {source:r.src.label,connection:r.src.connection,platform:r.src.platform,server:r.src.address,
-      scanned:r.src.scanned,current:r.src.current,object,latest_point:r.history[0]?.time || null,recovery_points:r.history.length};
+      scanned:r.src.scanned,current:r.src.current,object,latest_point:r.history[0]?.time || null,recovery_points:r.history.length,
+      backup:r.workload ? {status:r.backup.status,latest:r.backup.latest,methods:r.backup.records,
+        jobs:[...r.jobs.map(j=>j.name),...r.services.map(e=>e.job)]} : null};
   });
   const a=document.createElement("a");
   a.href=URL.createObjectURL(new Blob([JSON.stringify({time:D.now,objects:data},null,2)],{type:"application/json"}));
@@ -1145,7 +1171,8 @@ let ivCoveragePage = 0;
 
 function ivCoveragePoint(point) {
   if (!point) return "<span>—</span>";
-  const check = point.boot_check === "pass" ? "Boot check passed" : "Committed point";
+  const check = ({vcenter:"Appliance archive",ha:"Configuration revision",tree:"Committed workstation point",vm:"VM image",media:"Storage snapshot"})[point.kind] ||
+    (point.boot_check === "pass" ? "Boot check passed" : "Committed point");
   const key = JSON.stringify([point.kind, point.id]);
   return `<div><button type="button" class="g" data-coverage-point="${esc(key)}">${esc(jobDate(point.time))}</button><small>${check}</small></div>`;
 }
@@ -1181,18 +1208,22 @@ function renderWorkloadCoverage(doc) {
   const display = rows.slice(ivCoveragePage * IV_COVERAGE_PAGE, (ivCoveragePage+1) * IV_COVERAGE_PAGE);
   const result = display.map(row => {
     const state = IV_COVERAGE_STATES[row.status] || IV_COVERAGE_STATES.unknown;
-    const jobs = row.jobs.map(job => `<button type="button" class="g" data-coverage-job="${esc(job.id)}">${esc(job.name)}</button>`).join("");
+    const serviceJobs = (row.service_recovery || []).filter(e => D.protection?.jobs?.some(j => j.id === e.job))
+      .map(e => ({id:e.job,name:e.name}));
+    const jobs = [...row.jobs,...serviceJobs].map(job => `<button type="button" class="g" data-coverage-job="${esc(job.id)}">${esc(job.name)}</button>`).join("");
+    const extra = ivAdditionalCoverage(row);
+    const scope = row.service_recovery?.length ? "VM disk · " : row.workstation_recovery?.latest ? "Policy · " : "";
     const retention = row.retention_met == null ? "" :
       `<small>History ${row.retention_met ? "meets objective" : "below objective"} (${esc(row.policy.retention_days)} days)</small>`;
     return `<li class="iv-coverage-row">
       <div><strong>${esc(row.name)}</strong><small>${esc(row.source_label || row.source)} · ${esc(PLATFORMS[row.platform] || row.platform)}</small>
         ${row.domain_controller ? "<small>Domain controller · AD recovery evidence unavailable</small>" : ""}</div>
-      <div>${jobStatus(...state)}<small>${esc(row.reason)}</small>${retention}</div>
-      ${ivCoveragePoint(row.latest)}
+      <div>${jobStatus(scope + state[0],state[1])}<small>${esc(row.reason)}</small>${retention}</div>
+      <div>${row.latest || !extra ? ivCoveragePoint(row.latest) : ""}${extra}</div>
       <div class="infra-tools iv-coverage-jobs">${jobs || "<small>No assigned job</small>"}</div>
     </li>`;
   }).join("");
-  const body = result ? `<div class="iv-coverage-head" aria-hidden="true"><span>Workload</span><span>Coverage</span><span>Latest point</span><span>Assigned jobs</span></div><ul class="iv-coverage-list">${result}</ul>`
+  const body = result ? `<div class="iv-coverage-head" aria-hidden="true"><span>Workload</span><span>Objective</span><span>Latest points</span><span>Jobs</span></div><ul class="iv-coverage-list">${result}</ul>`
     : "<p>No workloads match these filters.</p>";
   const list = $("iv-coverage-rows");
   if (list.coverageHTML !== body) {
@@ -1268,7 +1299,7 @@ $("iv-coverage").addEventListener("input", () => {
   ivCoveragePage = 0;
   renderWorkloadCoverage(D?.workload_protection);
 });
-$("iv-coverage").addEventListener("click", event => {
+$("v-inventory").addEventListener("click", event => {
   const control = event.target.closest("button");
   if (!control || control.disabled) return;
   const {coveragePage,coverageJob,coveragePoint} = control.dataset;
@@ -1285,7 +1316,10 @@ $("iv-coverage").addEventListener("click", event => {
       const point = ivNativePoints(D).find(point => point.key === key);
       return point ? ivNativeRecovery([point], key) : toast("The recovery point is unavailable.",true);
     }
-    const point = pointsOf(D,kind).find(point => point.key === key);
+    // A prior Restore visit can leave Home Assistant on an older history page.
+    // Inventory links always point to a revision in the current inventory.
+    const point = kind === "ha" ? D.inventory.ha.commits.find(c => c.rev === key) :
+      pointsOf(D,kind).find(point => point.key === key);
     if (!point) return toast("The recovery point is unavailable.",true);
     pick(kind,key,point.vm);
     go("restore");
@@ -1297,6 +1331,7 @@ $("iv-export").onclick=ivExport;
 $("iv-list").before($("iv-page"));
 $("iv-page").innerHTML=`
   <small id="iv-count" role="status"></small>
+  <select id="iv-size" aria-label="Rows per page" hidden><option value="auto">Auto</option><option value="page">${PAGE_SIZE} rows</option><option value="all">Show all</option></select>
   <nav class="infra-tools" id="iv-paging" aria-label="Inventory pages" hidden>
     <button type="button" class="g" id="iv-prev" data-iv="prev">Previous</button>
     <button type="button" class="g" id="iv-next" data-iv="next">Next</button>
@@ -1304,11 +1339,12 @@ $("iv-page").innerHTML=`
   <button type="button" class="g" id="iv-open-detail" data-iv="show-details" aria-controls="iv-detail" hidden>View details</button>`;
 $("iv-filter").add(new Option("Inaccessible","inaccessible"));
 $("iv-scope-select").onchange=()=>ivNavigate($("iv-scope-select").value);
-$("iv-search").oninput=$("iv-filter").onchange=()=>{IV.page=0;ivRefreshTable(true);};
+$("iv-search").oninput=$("iv-filter").onchange=$("iv-size").onchange=()=>{IV.page=0;ivRefreshTable(true);};
 $("iv-detail").onchange=(e)=>{if(e.target.id==="iv-point"){ IV.point=e.target.value;ivRecovery(); }};
 $("v-inventory").addEventListener("click",ev=>{
   const b=ev.target.closest("button");
   if(!b || b.disabled || !D) return;
+  if(b.dataset.linkService) return ivLinkService(b.dataset.linkService);
   const {fold,scope,row,iv}=b.dataset;
   if(fold) {
     if(IV.folded.has(fold)) IV.folded.delete(fold); else IV.folded.add(fold);

@@ -3,6 +3,8 @@
 mod batch;
 pub(crate) mod coverage;
 pub(crate) mod forest;
+mod image_evidence;
+mod media_evidence;
 pub(crate) mod membership;
 mod receipts;
 mod runner;
@@ -59,6 +61,26 @@ fn kind(id: &str) -> &'static str {
         _ => "managed",
     }
 }
+
+pub(crate) fn workload_members(job: &Value) -> Option<&[Value]> {
+    match job["kind"].as_str() {
+        Some("service") => return Some(&[]),
+        Some("engine" | "image" | "managed") => {}
+        _ => return None,
+    }
+    if !job["membership_error"].is_null() {
+        return None;
+    }
+    job["effective_members"]
+        .as_array()
+        .or_else(|| {
+            let static_job =
+                job["rules"].is_null() || job["rules"].as_array().is_some_and(Vec::is_empty);
+            static_job.then(|| job["members"].as_array()).flatten()
+        })
+        .map(Vec::as_slice)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Job {
@@ -146,6 +168,12 @@ pub enum Task {
         id: String,
         revision: String,
         policy: coverage::Policy,
+    },
+    ServiceRecovery {
+        service: sources::service_recovery::Service,
+        revision: String,
+        #[serde(deserialize_with = "sources::service_recovery::explicit_target")]
+        target: Option<sources::service_recovery::Selection>,
     },
     Access {
         source: String,
@@ -393,9 +421,13 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
             "Engine VM snapshots and assigned systems. Backup options apply to VMware members."
         }
         "image" => "Encrypted full VM exports to the configured offsite bucket.",
-        "service" => {
-            "The installed service defines the systems and destination. The schedule is editable."
-        }
+        "service" => match id {
+            "vcsa-offsite" => "Stores VAMI archives of the vCenter appliance in offsite storage.",
+            "ha-config-sync" => "Stores Home Assistant configuration history in Git.",
+            _ => {
+                "The installed service defines its backup scope and destination. The schedule is editable."
+            }
+        },
         _ => {
             "Each system uses its assigned backup service. VMware members share a single engine run."
         }
@@ -529,6 +561,13 @@ impl Task {
             Self::Run { id, .. } => format!("run backup job {id}"),
             Self::Retry { id, .. } => format!("retry selected systems in backup job {id}"),
             Self::Coverage { id, .. } => format!("set workload protection policy for {id}"),
+            Self::ServiceRecovery {
+                service, target, ..
+            } => format!(
+                "{} service recovery for {}",
+                if target.is_some() { "link" } else { "unlink" },
+                service.name()
+            ),
             Self::Access { object, .. } => format!("assign and test backup access for {object}"),
             Self::TestAccess { object, .. } => format!("test backup access for {object}"),
         }
@@ -536,6 +575,17 @@ impl Task {
 
     pub fn validate(&self) -> Res<()> {
         let (id, rev) = match self {
+            Self::ServiceRecovery {
+                service,
+                revision,
+                target,
+            } => {
+                return sources::service_recovery::validate_link(
+                    *service,
+                    revision,
+                    target.as_ref(),
+                );
+            }
             Self::Access {
                 source,
                 object,
@@ -628,6 +678,13 @@ impl Task {
 
     pub fn execute(&self, request: &str, log: &mut crate::act::Log) -> Res<String> {
         match self {
+            Self::ServiceRecovery {
+                service,
+                revision,
+                target,
+            } => {
+                return sources::service_recovery::set_link(*service, revision, target.as_ref());
+            }
             Self::Access {
                 source,
                 object,

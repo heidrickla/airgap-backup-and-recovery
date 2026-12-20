@@ -11,6 +11,7 @@
 import { spawn } from "node:child_process";
 import { withInfrastructure, testInfrastructure } from "./infrastructure.mjs";
 import { testInventoryUx } from "./inventory-ux.mjs";
+import { testBackupList } from "./inventory-backups.mjs";
 import { testOperationsUx } from "./operations-ux.mjs";
 import { withJobs, testJobs } from "./jobs.mjs";
 import { membershipPreview, testJobRules } from "./job-rules.mjs";
@@ -56,7 +57,7 @@ const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
 const scripts = ["app.js", "guest-files.js", "application-recovery.js", "directory-recovery.js", "cleanroom.js",
-  "layout.js", "inventory.js", "operations.js", "jobs.js", "job-rules.js", "storage.js", "menus.js",
+  "layout.js", "inventory.js", "inventory-backups.js", "service-links.js", "operations.js", "jobs.js", "job-rules.js", "storage.js", "menus.js",
   "metrics.js", "archive.js", "dashboard.js", "repo-setup.js", "portable.js", "reports.js","workspace.js"];
 const optional = new Set(["directory-recovery.js", "cleanroom.js"]);
 const script = scripts.filter(name=>!optional.has(name) || fs.existsSync(path.join(assets,name))).map(read).join("\n");
@@ -933,6 +934,7 @@ async function main() {
     overview=JSON.stringify(extended);
     return ()=>{ overview=previous; };
   };
+  await testBackupList(controls,serve);
   await testJobs(controls,serve);
   await testJobRules(controls,serve);
   await testNative(controls,serve);

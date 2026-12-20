@@ -15,7 +15,22 @@ Sign in with your local Airgap administrator or an account in an allowed group. 
 
 On a phone, open the navigation menu to reach every view. In Inventory, select a workload and choose View details if the detail panel is hidden. Use Back to list to return to the workload list. Use the row menu for actions.
 
-![Inventory with the source tree, workload states and recovery actions for the selected VM](images/inventory.png)
+![Inventory with each system’s backup method, latest point and recovery actions for the selected VM](images/inventory.png)
+
+## Check which systems are backed up
+
+Open Inventory and select All sources. Each row shows the system, its current state, the backup method and the latest recovery point. Search by system, job or method. The default view lists up to 50 systems together. Larger inventories open in pages of eight. Choose Show all for one continuous list or select Templates to view templates separately.
+
+| What you want to check | What to look for |
+|---|---|
+| Which systems have backups? | Select With backup evidence. A VM disk backup, confirmed VM image, workstation backup, storage snapshot or native backup names the recovery method. |
+| Which systems have only application or configuration data? | Select Service or configuration only. The Home Assistant job covers configuration history. The vCenter archive recovers the appliance. Neither provides a guest disk image. |
+| Which jobs have yet to produce a matching point? | Select Assigned without a confirmed point. Open the job to see whether it is scheduled, running, paused or missing a result. |
+| Which systems need attention? | Select No confirmed point to find gaps. Needs review also includes overdue points, stale evidence and uncertain matches. Refresh an unavailable source before deciding a system has no backup. |
+
+To associate an existing service backup, an administrator selects Link to VM under Service backups without a VM link, chooses the exact guest, then reviews and saves the link. Check the source and guest identity, especially when a clone has a similar name. Select Edit VM link in the guest details to change or remove it. Linking changes how Airgap displays existing evidence. The VM backup jobs and their schedules stay as configured.
+
+Latest point uses capture time where recorded. A workstation upload can finish hours later. A successful configuration sync can also leave the same revision in place. Open [Protection objectives](WORKLOAD-PROTECTION.md) to check age and retention separately. For example, a VM may have configuration history while its disk backup is still missing.
 
 ## Find a system and recover a point
 
@@ -269,7 +284,7 @@ The weekly image service receives the UTC attempt stamp in `AIRGAP_IMAGE_STAMP`.
 
 ## Review coverage and reports
 
-In Inventory, expand Workload protection to review the latest matching point, point age, retained history and assigned jobs. Use Needs attention and Domain controllers to narrow the list. Open Active Directory forests to inspect discovery completeness, exact controller mappings, automatic job enrollment and any signed recovery review. Refresh stale discovery or provider checks before treating a row as current. [Workload protection](WORKLOAD-PROTECTION.md).
+In Inventory, expand Protection objectives to review the latest matching point, point age, retained history and assigned jobs. Use Needs attention and Domain controllers to narrow the list. Open Active Directory forests to inspect discovery completeness, exact controller mappings, automatic job enrollment and any signed recovery review. Refresh stale discovery or provider checks before treating a row as current. [Workload protection](WORKLOAD-PROTECTION.md).
 
 In Reports, use Explore reports, choose the report and period, then select Run report. Select a detail link to see the evidence for a job, workload, repository, forest or replica. Job performance separates failed, partial and skipped sessions and shows missed members and pending offsite copies. Replica evidence shows preparation and point age. Check live placement at the recovery provider. Use Download CSV or Print report to share reviewed results, or Recurring reports to schedule a private archive. [Reporting](REPORTS.md).
 

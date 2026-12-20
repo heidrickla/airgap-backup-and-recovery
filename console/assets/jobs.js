@@ -251,6 +251,7 @@ function jobCurrent(job) {
 
 function jobConfirmCurrent(task) {
   if (!jobAdmin()) throw new Error("Backup administration is unavailable. Refresh the page.");
+  if (task.op === "service-recovery") return ivConfirmServiceLink(task);
   if (task.source) {
     const obj = jobSystems().get(jobKey(task.source,task.object))?.object;
     if (task.selection !== obj?.selection || task.revision !== obj?.access?.revision) {

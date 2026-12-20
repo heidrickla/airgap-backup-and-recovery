@@ -11,6 +11,7 @@ mod platforms;
 pub(crate) mod portable;
 mod privileges;
 pub(crate) mod replicas;
+pub(crate) mod service_recovery;
 pub(crate) mod storage;
 mod vmware;
 
@@ -118,6 +119,8 @@ pub(crate) struct Catalog {
     sources: Vec<Source>,
     #[serde(default)]
     storage_owners: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    service_recovery: BTreeMap<service_recovery::Service, service_recovery::Pin>,
 }
 
 fn key(s: &str) -> bool {

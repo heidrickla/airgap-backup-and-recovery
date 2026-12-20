@@ -6,6 +6,7 @@ import { withArchive } from "./archive.mjs";
 import { withDestinations } from "./destinations.mjs";
 import { withInfrastructure } from "./infrastructure.mjs";
 import { withJobs } from "./jobs.mjs";
+import { withBackupList } from "./inventory-backups.mjs";
 import { recoveryViews } from "./docs-recovery.mjs";
 
 const DAY=86400;
@@ -93,7 +94,10 @@ function docsOverview(fixture) {
     power:name===network.vm?"poweredOff":"poweredOn",
     tools:name===network.vm?"guestToolsNotRunning":"guestToolsRunning"
   }));
-  const monitoring={...enginePoint,vm:"zabbix",snapshot:enginePoint.run+"_zabbix",time:now-3300};
+  const source=d.infrastructure.sources.find(s=>s.primary);
+  const guest=source.objects.find(o=>o.engine_vm==="zabbix");
+  const monitoring={...enginePoint,vm:guest.name,snapshot:enginePoint.run+"_"+guest.name,time:now-3300,
+    vmware_identity:{instance:source.instance,object:guest.id,identity:guest.identity}};
   d.engine.points.push(monitoring);
   for (const p of d.engine.points.filter(p=>!p.media)) {
     const size=p.vm===VM?6.7*GB:8.4*GB;
@@ -182,7 +186,6 @@ function docsOverview(fixture) {
     const [point]=image.vms.find(vm=>vm.name===asset.name).points;
     Object.assign(asset,{state:"ok",last_good:point.time,points:1,note:""});
   }
-  const source=d.infrastructure.sources.find(s=>s.primary);
   d.updates={
     installed:true,enrolled:true,revision:"demo",
     timer:{installed:true,enabled:true,active:true,next:now+2*3600,
@@ -216,7 +219,7 @@ function docsOverview(fixture) {
     latest:{id:point.snapshot,kind:"engine",time:point.time},policy:nightly.coverage,
     jobs:[{id:nightly.id,name:nightly.name}]
   }));
-  coverage.counts={current:coverage.rows.length};
+  withBackupList(d);
   nightly.last.time=Math.max(...completed.map(([,point])=>point.time));
   nightly.last.results=completed.map(([member,point])=>({member,state:"done",point:{kind:"engine",id:point.snapshot}}));
   for (const job of jobs.filter(j=>j.id!==nightly.id && j.timer.enabled)) {
@@ -341,11 +344,12 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       'document.querySelector(\'[data-card="timeline"]\')');
     await evaluate("closeRowMenu()");
     await s("Input.dispatchMouseEvent",{type:"mouseMoved",x:0,y:0});
-    await size(desktop,1120);
+    await size(1600,1120);
     const primary=docs.infrastructure.sources.find(s=>s.primary);
     await view("inventory",`go("inventory");ivNavigate("");ivNotice("");
       [...$("iv-list").querySelectorAll("[data-row]")].find(button=>button.dataset.row===${JSON.stringify(primary.id+"|vm-1")}).click();`,
-      '$("iv-detail").querySelector("h2")?.textContent==="CertManager" && $("iv-point").options.length>0 && $("iv-coverage-count").textContent.includes("2 within objective")');
+      '$("iv-detail").querySelector("h2")?.textContent==="CertManager" && $("iv-point").options[0].text.startsWith(when(IV.rows.find(r=>r.key===IV.selected).backup.latest)) && $("iv-coverage-count").textContent.includes("2 within objective") && $("iv-list").innerText.includes("Configuration only") && $("iv-list").innerText.includes("Workstation backup")');
+    await size(desktop,1120);
     await view("jobs",'JOBS_UI.selected="nightly";go("jobs")',
       '$("jb-detail").textContent.includes("Nightly workloads") && $("jb-detail").textContent.includes("Backed up") && $("jb-list").querySelector(\'[data-jb-job="local"] .jb-badges\').innerText==="Running"');
     await view("storage",'STORAGE_UI.selected.clear();go("storage")',

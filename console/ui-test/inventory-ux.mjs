@@ -18,6 +18,7 @@ export async function testInventoryUx({evaluate,check,expect,s,posted}) {
       {id:"unreadable",kind:"vm",name:path,state:"inaccessible"}
     );
     go("inventory");
+    $("iv-size").value="page";
     ivNavigate(source.id);
   });
   try {
@@ -174,6 +175,6 @@ export async function testInventoryUx({evaluate,check,expect,s,posted}) {
   } finally {
     await s("Emulation.setTouchEmulationEnabled",{enabled:false});
     await s("Emulation.clearDeviceMetricsOverride");
-    await evaluate('load().then(()=>{ivNavigate("");go("home");$("toast").style.display="none";})');
+    await evaluate('load().then(()=>{$("iv-size").value="auto";ivNavigate("");go("home");$("toast").style.display="none";})');
   }
 }

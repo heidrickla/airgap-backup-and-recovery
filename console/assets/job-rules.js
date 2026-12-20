@@ -1,5 +1,22 @@
 const JOB_RULE_KINDS = {cluster:"Cluster",folder:"Folder",tag:"Tag",vm:"Virtual machine"};
 const jobEffective = job => job.effective_members ?? job.members ?? [];
+// Match the server's effective assignment, including the current selection after a rescan.
+function jobAssignments(jobs) {
+  const byMember = new Map();
+  const key = (source,object,selection,name) => JSON.stringify([source,object,selection,name]);
+  for (const job of jobs) {
+    if (!["engine","image","managed"].includes(job.kind) || job.membership_error != null) continue;
+    const members = job.effective_members ?? (job.rules?.length ? [] : job.members);
+    if (!Array.isArray(members)) continue;
+    for (const m of members) {
+      if (!m.selection) continue;
+      const id = key(m.source,m.object,m.selection,m.name);
+      if (!byMember.has(id)) byMember.set(id,new Set());
+      byMember.get(id).add(job);
+    }
+  }
+  return (source,object) => [...(byMember.get(key(source.id,object.id,object.selection,object.name)) || [])];
+}
 const jobRuleSources = () => ((D || JOBS_UI.data)?.infrastructure?.sources || []).filter(s => s.platform === "vcenter");
 const jobRuleKey = rule => JSON.stringify([rule.source,rule.kind,rule.id,rule.exclude]);
 

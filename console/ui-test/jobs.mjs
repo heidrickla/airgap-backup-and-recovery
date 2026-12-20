@@ -119,6 +119,201 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
   const inventory = (source,id) => evaluate(`go("inventory"); ivNavigate(${JSON.stringify(source)}); document.querySelector(${JSON.stringify(`[data-row="${source}|${id}"]`)}).click()`);
 
   await evaluate('load().then(()=>go("inventory"))');
+  await check("Inventory presents only current workload assignments and keeps the VMware recovery point", async () => {
+    const n = posted.length;
+    await inventory(PRIMARY,"vm-1");
+    const view = await js(() => {
+      const guest = IV.tree.get(IV.selected);
+      const member = {source:guest.src.id,object:guest.obj.id,name:guest.obj.name,selection:guest.obj.selection};
+      const other = D.infrastructure.sources.find(s => s.platform === "esxi");
+      const timer = {installed:true,enabled:true,active:true};
+      D = structuredClone(D);
+      D.protection.jobs.push(
+        {id:"vcsa-offsite",name:"Offsite vCenter backup",kind:"service",members:[member],timer},
+        {id:"ha-config-sync",name:"Home Assistant configuration",kind:"service",effective_members:[member],timer},
+        {id:"stale-vm",name:"Previous VM identity",kind:"managed",members:[{...member,selection:"replaced"}],timer},
+        {id:"other-vm",name:"VM from a different source",kind:"engine",members:[{...member,source:other.id}],timer},
+        {id:"dynamic-unknown",name:"Unavailable rule expansion",kind:"managed",members:[member],membership_error:"Inventory refresh needed",timer},
+        {id:"current-engine",name:"Engine guest backup",kind:"engine",members:[member],timer}
+      );
+      renderInventory(D);
+      const detail = $("iv-detail");
+      return {
+        jobs:[...detail.querySelectorAll('[data-iv="job-open"]')].map(button => button.dataset.jobId).sort(),
+        enginePoint:[...$("iv-point").options].some(option => option.textContent.includes("Engine")),
+        servicePoints:pointsOf(D,"vcenter").length > 0 && pointsOf(D,"ha").length > 0
+      };
+    });
+    expect(view.enginePoint && view.servicePoints && JSON.stringify(view.jobs) === JSON.stringify(["current-engine","image","nightly"]) &&
+      posted.length === n, JSON.stringify(view));
+    await evaluate("load()");
+  });
+
+  await check("Inventory keeps points without an exact VMware identity outside guest history", async () => {
+    const view = await js(() => {
+      D = structuredClone(D);
+      const source = D.infrastructure.sources.find(s => s.primary);
+      const vm = source.objects.find(o => o.id === "vm-1");
+      const duplicate = {...source,id:"alternate-vcenter",label:"Alternate vCenter",instance:undefined,
+        objects:[{...vm,parent:null,identity:undefined}]};
+      D.infrastructure.sources.push(duplicate);
+      D.engine.points.push({snapshot:"20261117-010002_incomplete",vm:vm.name,time:D.now-5,in_store:true,
+        vmware_identity:{object:vm.id}});
+      const point = D.engine.points.find(p => p.vmware_identity?.object === vm.id);
+      D.engine.points.push({...point,snapshot:"20261117-010003_foreign",
+        vmware_identity:{...point.vmware_identity,instance:"99999999-9999-4999-8999-999999999999"}});
+      renderInventory(D);
+      return {
+        real:IV.tree.get(source.id+"|"+vm.id).history.map(p=>p.key),
+        incomplete:IV.tree.get(duplicate.id+"|"+vm.id).history.map(p=>p.key)
+      };
+    });
+    expect(view.real.length > 0 && view.real.every(key => !key.endsWith("_foreign") && !key.endsWith("_incomplete")) &&
+      view.incomplete.length === 0, JSON.stringify(view));
+    await evaluate("load()");
+  });
+
+  const serviceFixture = (entryChanges = {}, admin = true) => serve(d => {
+    const primary = d.infrastructure.sources.find(source => source.id === PRIMARY);
+    const first = primary.objects.find(guest => guest.id === "vm-1");
+    const second = primary.objects.find(guest => guest.id === "vm-2");
+    const ambiguous = primary.objects.find(guest => guest.id === "vm-4");
+    first.identity = "11111111-1111-4111-8111-111111111111";
+    second.identity = "22222222-2222-4222-8222-222222222222";
+    ambiguous.identity = "44444444-4444-4444-8444-444444444444";
+    primary.objects.push({...first,id:"vm-40",kind:"template",name:"Template",
+      identity:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"});
+    const edge = d.infrastructure.sources.find(source => source.id === EDGE);
+    edge.instance = "99999999-9999-4999-8999-999999999999";
+    edge.objects.find(guest => guest.id === "vm-1").identity = first.identity;
+    d.infrastructure.sources.push(
+      {...primary,id:"20261117T011000-000008",label:"Duplicate observation",primary:false,
+        objects:[{...ambiguous,parent:null,selection:"alternate-selection"}]},
+      {...primary,id:"20261117T011000-000009",label:"Stale vCenter",current:false,primary:false,
+        instance:"99999999-9999-4999-8999-999999999999",objects:[{...second,parent:null}]}
+    );
+    d.workload_protection.service_recovery = {
+      admin,
+      entries:[{
+        service:"home-assistant",name:"Home Assistant configuration",job:"ha-config-sync",
+        revision:"service-ha-review",linked:false,target:null,can_link:true,evidence_status:"current",
+        point:{kind:"ha",id:"config-fixture",time:d.now-60},...entryChanges
+      }]
+    };
+  });
+
+  await check("Service recovery links an explicitly selected current guest after review", async () => {
+    const n = posted.length;
+    const reset = serviceFixture({linked:true,target:{source:PRIMARY,object:"vm-2",selection:"select-vm-2"}});
+    try {
+      await evaluate('load().then(()=>go("inventory"))');
+      const form = await js(() => {
+        ivLinkService("home-assistant");
+        const field = $("iv-service-guest");
+        const view = {
+          current:$("ir-fields").innerText, options:[...field.options].map(option=>option.textContent),
+          unchecked:!field.value && $("ir-ok").disabled
+        };
+        field.value = "unavailable";
+        field.dispatchEvent(new Event("change"));
+        view.invalidDisabled = $("ir-ok").disabled;
+        $("ir-ok").disabled = false;
+        $("ir-ok").click();
+        // Required controls block a native submit. Exercise the handler too.
+        view.nativeRejected = !field.validity.valid && $("ir-dialog").open && !$("dlg").open;
+        $("ir-form").dispatchEvent(new Event("submit",{cancelable:true}));
+        view.invalidRejected = $("ir-dialog").open && !$("dlg").open && $("ir-error").textContent.includes("Choose a current VMware guest");
+        field.value = field.options[1].value;
+        field.dispatchEvent(new Event("change"));
+        $("ir-ok").click();
+        view.review = $("dlg").open && $("dlg-b").textContent;
+        return view;
+      });
+      expect(form.unchecked && form.invalidDisabled && form.nativeRejected && form.invalidRejected &&
+        form.current.includes("Netbox · Main site · vm-2") && form.current.includes("last successful sync") &&
+        JSON.stringify(form.options) === JSON.stringify(["Choose a VMware guest","CertManager · Main site · vm-1"]) &&
+        form.review.includes("CertManager · Main site · vm-1") && posted.length === n, JSON.stringify(form));
+      await confirm();
+      await checkAction(n,{
+        op:"service-recovery",service:"home-assistant",revision:"service-ha-review",
+        target:{source:PRIMARY,object:"vm-1",selection:"select-vm-1"}
+      });
+    } finally {
+      await cancel();
+      reset();
+      await evaluate("load()");
+    }
+  });
+
+  await check("Service recovery lets an administrator remove a stale link without new evidence", async () => {
+    const n = posted.length;
+    const denied = serviceFixture({},false);
+    try {
+      await evaluate('load().then(()=>go("inventory"))');
+      expect(await js(() => { ivLinkService("home-assistant"); return !$("ir-dialog").open; }),
+        "A non-admin service projection opened the dialog");
+    } finally { denied(); }
+    const reset = serviceFixture({linked:true,target:null,can_link:false,evidence_status:"stale"});
+    try {
+      await evaluate("load()");
+      const form = await js(() => {
+        ivLinkService("home-assistant");
+        const view = {text:$("ir-fields").innerText,hasChoices:!!$("iv-service-guest"),linkHidden:$("ir-ok").hidden};
+        $("iv-service-unlink").click();
+        return {...view,review:$("dlg").open && $("dlg-b").textContent};
+      });
+      expect(form.text.includes("linked guest is unavailable") && !form.hasChoices && form.linkHidden &&
+        form.review.includes("Remove the guest link") && posted.length === n, JSON.stringify(form));
+      await confirm();
+      await checkAction(n,{op:"service-recovery",service:"home-assistant",revision:"service-ha-review",target:null});
+    } finally {
+      await cancel();
+      reset();
+      await evaluate("load()");
+    }
+  });
+
+  await check("Service recovery rejects a changed link or a guest replaced during review", async () => {
+    const n = posted.length;
+    const reset = serviceFixture();
+    const select = () => js(() => {
+      ivLinkService("home-assistant");
+      const field = $("iv-service-guest");
+      field.value = field.options[1].value;
+      field.dispatchEvent(new Event("change"));
+    });
+    try {
+      await evaluate('load().then(()=>go("inventory"))');
+      await select();
+      const changed = serve(d => { d.workload_protection.service_recovery.entries[0].revision = "replaced-link"; });
+      try { await evaluate("load()"); } finally { changed(); }
+      await submit();
+      expect(await js(() => $("ir-dialog").open && !$("dlg").open &&
+        $("ir-error").textContent.includes("service recovery link changed")) &&
+        posted.length === n, "A stale link reached review or submission");
+      await cancel();
+
+      await evaluate("load()");
+      await select();
+      await submit();
+      const replaced = serve(d => {
+        const guest = d.infrastructure.sources.find(s=>s.id===PRIMARY).objects.find(o=>o.id==="vm-1");
+        guest.identity = "33333333-3333-4333-8333-333333333333";
+        guest.selection = "replacement-selection";
+      });
+      try {
+        await evaluate("load()");
+        await confirm();
+        expect(await js(() => $("toast").textContent.includes("selected VMware guest changed")) &&
+          posted.length === n, "A replaced guest reached submission");
+      } finally { replaced(); }
+    } finally {
+      await cancel();
+      reset();
+      await evaluate("load()");
+    }
+  });
+
   await check("workload coverage filters controllers and opens the assigned job before an automatic policy can be saved", async () => {
     const n = posted.length;
     await s("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});

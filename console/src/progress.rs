@@ -1,5 +1,7 @@
 //! Live backup status from the system manager and the restricted remote reporter.
 
+pub(crate) mod inventory;
+
 use crate::act::ActResult;
 use crate::model::{JobRuns, Run};
 use crate::serve::api::UnitInfo;
