@@ -740,7 +740,7 @@ mod tests {
     }
 
     struct Server {
-        addr: String,
+        addr: std::net::SocketAddr,
         state: Arc<Mutex<State>>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -748,7 +748,7 @@ mod tests {
     impl Drop for Server {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect(&self.addr);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
             if let Some(thread) = self.thread.take() {
                 thread.join().unwrap();
             }
@@ -1069,7 +1069,7 @@ mod tests {
         fn accept(parallel: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
+            let addr = listener.local_addr().unwrap();
             let state = Arc::new(Mutex::new(State::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let s = Arc::clone(&state);
@@ -1078,12 +1078,32 @@ mod tests {
                 std::thread::scope(|scope| {
                     while !done.load(Ordering::SeqCst) {
                         match listener.accept() {
+                            Ok(_) if done.load(Ordering::SeqCst) => break,
                             Ok((stream, _)) if parallel => {
                                 let state = Arc::clone(&s);
                                 scope.spawn(move || handle(stream, &state));
                             }
                             Ok((stream, _)) => handle(stream, &s),
-                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                // Wake on incoming requests. Recheck stop even if Drop's
+                                // loopback connection failed (for example, out of fds).
+                                let mut event = libc::pollfd {
+                                    fd: listener.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                // SAFETY: one initialized pollfd borrows a live listener.
+                                if unsafe { libc::poll(&mut event, 1, 100) } < 0 {
+                                    let error = std::io::Error::last_os_error();
+                                    assert_eq!(
+                                        error.kind(),
+                                        std::io::ErrorKind::Interrupted,
+                                        "{error}"
+                                    );
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(error) => panic!("fixture listener accept failed: {error}"),
                         }
                     }
                 })
@@ -2517,7 +2537,8 @@ esac
             pack_count: usize,
             unavailable: bool,
         ) -> std::collections::BTreeMap<&'static str, usize> {
-            let t = TempDir::new("boundary-restart");
+            let (kind, ordinal) = target.unwrap_or(("baseline", 0));
+            let t = TempDir::new(&format!("boundary-restart-{kind}-{ordinal}"));
             let mount = t.join("mount");
             std::fs::create_dir(&mount).unwrap();
             std::fs::create_dir(mount.join("data")).unwrap();
@@ -2698,6 +2719,7 @@ esac
         }
 
         let baseline = run_case(None, 1, false);
+        let mut boundaries = Vec::new();
         for kind in [
             "create",
             "checkpoint_write",
@@ -2715,10 +2737,18 @@ esac
         ] {
             let count = baseline.get(kind).copied().unwrap_or(0);
             assert!(count > 0, "boundary not exercised: {kind}");
-            for n in 1..=count {
-                run_case(Some((kind, n)), 1, false);
-            }
+            boundaries.extend((1..=count).map(|n| (kind, n)));
         }
+        // Each replay owns its files, server and thread-local fault context.
+        let replay = |lane| {
+            for &target in boundaries.iter().skip(lane).step_by(2) {
+                run_case(Some(target), 1, false);
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| replay(1));
+            replay(0);
+        });
         run_case(Some(("receipt_after", 1)), 2, false);
         run_case(Some(("cleanup", 1)), 1, false);
         run_case(None, 3, true);
