@@ -310,6 +310,16 @@ async function main() {
     cdp.events
       .filter((e) => e.method === "Runtime.exceptionThrown" || (e.method === "Runtime.consoleAPICalled" && e.params.type === "error"))
       .map((e) => (e.method === "Runtime.exceptionThrown" ? e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text : e.params.args.map((a) => a.value ?? a.description).join(" ")));
+  // The page refreshes itself every 30 s. A refresh that lands inside a check swaps that check's data
+  // and closes what it opened, so the timer is held here and a check that wants a refresh asks for one.
+  await s("Page.addScriptToEvaluateOnNewDocument", { source: `{
+    const start = window.setInterval.bind(window);
+    window.setInterval = (run, every, ...args) => {
+      if (run.name !== "load") return start(run, every, ...args);
+      window.heldRefresh = { run, every };
+      return 0;
+    };
+  }` });
   const navigation = await s("Page.navigate", { url: origin + "/" });
   if (navigation.errorText) throw new Error("the fixture page could not open: " + navigation.errorText);
   const t0 = Date.now();
@@ -319,6 +329,15 @@ async function main() {
   }
   await sleep(300);
   desktopWidth = await evaluate("innerWidth");
+
+  await check("The page refreshes its overview every 30 seconds, and here only when a check asks", async () => {
+    const seen = await evaluate(`(async () => {
+      const before = D;
+      await heldRefresh.run();
+      return { every: heldRefresh.every, replaced: D !== before };
+    })()`);
+    expect(seen.every === 30000 && seen.replaced, JSON.stringify(seen));
+  });
 
   await check("A queued close event cannot cancel the next confirmation", async () => {
     const state = await evaluate(`(async () => {
