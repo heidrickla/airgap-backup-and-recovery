@@ -1,5 +1,6 @@
 mod audit;
 mod b2;
+mod collect;
 mod commit_point;
 mod key;
 mod manifest;
@@ -213,6 +214,7 @@ fn staging_and_b2_requests_have_single_call_sites() {
         include_str!("zfs.rs"),
         include_str!("staging.rs"),
         include_str!("xattrs.rs"),
+        include_str!("collect.rs"),
     ];
     for source in sources {
         let production = source.split("#[cfg(test)]").next().unwrap();

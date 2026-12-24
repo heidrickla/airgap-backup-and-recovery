@@ -13,7 +13,7 @@ fn cpath(path: &Path) -> Res<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())
 }
 
-fn metadata(path: &Path, e: &Entry, symlink_entry: bool) -> Res<()> {
+pub(super) fn metadata(path: &Path, e: &Entry, symlink_entry: bool) -> Res<()> {
     let c = cpath(path)?;
     let rc = unsafe { libc::lchown(c.as_ptr(), e.uid, e.gid) };
     if rc != 0 {

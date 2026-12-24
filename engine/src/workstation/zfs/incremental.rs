@@ -113,7 +113,7 @@ impl Owner {
         let sources = Sources {
             name: name.into(),
             owner: owner.into(),
-            roots: roots.to_vec(),
+            roots: roots.iter().map(Root::mapping).collect(),
             datasets: bindings,
         };
         if expected.is_some_and(|old| old != &sources) {
@@ -401,6 +401,8 @@ mod tests {
             name: "files".into(),
             dataset: "pool/files".into(),
             path: path.clone(),
+            include: vec!["/etc".into()],
+            exclude: vec!["cache".into()],
         };
         let script = t.join("zfs");
         for name in ["airgap-old", "airgap-new"] {
@@ -459,6 +461,8 @@ esac
         let (zfs, root, old, new) = fixture(&t);
         let dir = root.path.join(".zfs/snapshot/airgap-old");
         let anchor = File::open(&dir).unwrap();
+        // The choice of live paths does not change which files a root names.
+        assert!(old.roots.iter().all(|r| *r == root.mapping()));
         let mut reuse = Reuse::between(&zfs, &old, &new).unwrap();
         for name in ["clean", "changed", "replaced", "linked", "recent"] {
             fs::write(dir.join(name), b"abc").unwrap();

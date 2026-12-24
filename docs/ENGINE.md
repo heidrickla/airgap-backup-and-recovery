@@ -37,6 +37,28 @@ A different pending checkpoint blocks this request. If the new backup is interru
 
 Set `zfs_incremental` to true in workstation.json to retain one coordinated ZFS snapshot set after commit. Budget pool space for changed blocks. The first run builds the baseline. Subsequent runs walk the tree and reuse eligible large, single-link files only when the authenticated root mapping, held snapshot GUIDs, ZFS diff and file metadata agree. Missing or ambiguous change evidence causes reads. Turning the option off retires the owned base after the next successful backup.
 
+#### Collect live files from a disk without snapshots
+
+A root can also hold copies of live files from outside ZFS, such as `/etc` and signing keys on an ext4 system disk. Give the root its own `path` on a mounted dataset, outside every other root, and list the live files or directories in `include`:
+
+```json
+{
+  "name": "system",
+  "dataset": "tank/system",
+  "path": "/srv/system/files",
+  "include": ["/etc", "/root/.ssh", "/home/me/.ssh", "/home/me/.gnupg", "/home/me/.config"],
+  "exclude": ["node_modules", "Cache", "/home/me/.config/example-app/logs"]
+}
+```
+
+Each new run updates the copies and then takes its snapshot. `/etc/ssh` is stored as `/srv/system/files/etc/ssh` and restored with `system/etc/ssh`. A resumed run keeps the copies its snapshot already holds. An `exclude` entry is an absolute path or a name that matches at any depth. An included path inside an excluded directory is still collected.
+
+- Copies keep ownership, mode, times, symbolic links, extended attributes, ACLs and hard links within the root. Files that have not changed are left alone, and copies of files that no longer exist are removed. A file counts as unchanged when its size, modification time, ownership, mode and extended attributes all match. Set `acltype=posixacl` on the dataset if any included file has an ACL.
+- The engine creates the directory with mode 0700 if its parent exists. It refuses a directory that others can open, one that already holds other files, or one that overlaps an included path.
+- A file that changes while it is copied is copied again. A SQLite database is copied together with its `-wal`, `-shm` and `-journal` files until all of them hold still, and a database that never does stops the run with its name. For any other file, such as a growing log, the last copy is kept and reported.
+- The run reports included paths that do not exist and continues. An included file that cannot be read stops the run with its name. A failed collection saves no checkpoint, so the next run reads the corrected configuration.
+- Sockets, pipes, devices and other file systems below an included path are skipped and reported. List a path on another file system separately to include it. Airgap's own configuration, keys and staging files are always left out, so keep the store key in its separate backup.
+
 Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for identical pack versions and identical ordered chunk extents. Each pack still requires a fresh retention check, except where the existing same-run verification journal applies. The default checks indexes again. Run `airgap-engine tree-scrub` independently to read every pack in the latest committed workstation tree, compare full digests and authenticate indexes. The optional monthly systemd units in etc/systemd/system use the workstation credentials. Review download costs and bandwidth before enabling the timer.
 
 ## Decisions

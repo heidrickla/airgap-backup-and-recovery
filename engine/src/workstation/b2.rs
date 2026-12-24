@@ -1753,11 +1753,13 @@ esac
                     name: "files".into(),
                     dataset: "pool/files".into(),
                     path: mount.join("data"),
+                    ..Root::default()
                 },
                 Root {
                     name: "app".into(),
                     dataset: "pool/files".into(),
                     path: mount.join("app-copy"),
+                    ..Root::default()
                 },
             ],
             retention_days: 14,
@@ -2262,6 +2264,124 @@ esac
     }
 
     #[test]
+    fn live_paths_are_collected_once_per_run_and_restore_as_ordinary_files() {
+        use crate::workstation::{
+            commit_point, fault,
+            key::StoreKey,
+            restore,
+            txn::{self, Config, Root},
+        };
+        use std::ffi::OsStr;
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let t = TempDir::new("collect-tree");
+        let mount = t.join("mount");
+        fs::create_dir_all(mount.join(".zfs/snapshot")).unwrap();
+        let live = t.join("live");
+        fs::create_dir_all(live.join("etc/ssh")).unwrap();
+        let private = live.join("etc/ssh/ssh_host_key");
+        fs::write(&private, b"first key").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        let zfs = tree_snapshot_stub(&t, &mount);
+        let server = Server::start();
+        let mut cfg = Config {
+            zfs_incremental: false,
+            repository: "fixture".into(),
+            bucket: "bucket".into(),
+            prefix: "prefix/".into(),
+            endpoint: format!("http://{}", server.addr),
+            app_key_file: t.join("unused"),
+            store_key_file: t.join("unused"),
+            staging: t.join("stage"),
+            roots: vec![Root {
+                name: "system".into(),
+                dataset: "pool/files".into(),
+                path: mount.join("system"),
+                include: vec!["/etc".into()],
+                exclude: vec![],
+            }],
+            retention_days: 14,
+            pack_target: 1 << 20,
+        };
+        let publisher = Publisher::new(
+            &cfg.endpoint,
+            &cfg.bucket,
+            &cfg.prefix,
+            "id",
+            "secret",
+            Access::Backup,
+        )
+        .unwrap();
+        let stage = Owner::open(&cfg.staging, &cfg.repository).unwrap();
+        let key = StoreKey::fixture([3; 32]);
+        let mut prep = txn::Preparation::new(Some("2"), "cpu", None).unwrap();
+        prep.live = live.clone();
+        let backup = |cfg: &Config| txn::backup(cfg, &zfs, &publisher, &key, &stage, &prep);
+        let restored = |run: &str, dest: &str| {
+            let (record, _) = commit_point::read(&publisher, "fixture", run).unwrap();
+            let tree =
+                commit_point::read_restore_manifest(&publisher, &record, &key.keys()).unwrap();
+            let dest = t.join(dest);
+            restore::restore(
+                &tree,
+                OsStr::new("system/etc/ssh/ssh_host_key"),
+                &dest,
+                &key.keys(),
+                |chunk, pack| {
+                    publisher.read_range(
+                        &format!("packs/{}.pack", pack.name),
+                        &pack.version,
+                        chunk.offset,
+                        chunk.sealed_len as usize,
+                    )
+                },
+            )
+            .unwrap();
+            dest.join("ssh_host_key")
+        };
+
+        // A failed collection leaves no run to resume, so a corrected configuration applies.
+        cfg.roots[0].include.push("/link/file".into());
+        std::os::unix::fs::symlink("etc", live.join("link")).unwrap();
+        assert!(backup(&cfg).unwrap_err().contains("symbolic link"));
+        assert!(stage.checkpoint_bytes().unwrap().is_none());
+        cfg.roots[0].include.pop();
+
+        fault::arm(Some(("receipt_after", 1)));
+        let interrupted = backup(&cfg);
+        fault::arm(None);
+        assert!(interrupted.unwrap_err().contains("receipt_after"));
+        assert!(stage.checkpoint_bytes().unwrap().is_some());
+        let copy = mount.join("system/etc/ssh/ssh_host_key");
+        assert_eq!(
+            fs::metadata(mount.join("system")).unwrap().mode() & 0o7777,
+            0o700
+        );
+        let first_copy = fs::metadata(&copy).unwrap().ino();
+
+        let original = fs::metadata(&private).unwrap();
+        fs::write(&private, b"second, longer key").unwrap();
+        let (first, _) = backup(&cfg).unwrap();
+        assert_eq!(fs::metadata(&copy).unwrap().ino(), first_copy);
+        assert_eq!(fs::read(&copy).unwrap(), b"first key");
+        let key_file = restored(&first, "restored-first");
+        assert_eq!(fs::read(&key_file).unwrap(), b"first key");
+        let m = fs::metadata(&key_file).unwrap();
+        assert_eq!(
+            (m.mode() & 0o7777, m.uid(), m.gid()),
+            (0o600, original.uid(), original.gid())
+        );
+        assert_eq!(m.modified().unwrap(), original.modified().unwrap());
+
+        std::thread::sleep(Duration::from_secs(1));
+        let (second, _) = backup(&cfg).unwrap();
+        let key_file = restored(&second, "restored-second");
+        assert_eq!(fs::read(&key_file).unwrap(), b"second, longer key");
+        assert_eq!(fs::metadata(&key_file).unwrap().mode() & 0o7777, 0o600);
+    }
+
+    #[test]
     fn latest_tree_restores_with_only_its_exact_pack_versions() {
         use crate::util::stamp;
         use crate::workstation::{
@@ -2302,6 +2422,7 @@ esac
                 name: "files".into(),
                 dataset: "pool/files".into(),
                 path: data.clone(),
+                ..Root::default()
             }],
             retention_days: 14,
             pack_target: 1 << 20,
@@ -2604,6 +2725,7 @@ esac
                     name: "files".into(),
                     dataset: "pool/files".into(),
                     path: mount.join("data"),
+                    ..Root::default()
                 }],
                 retention_days: 30,
                 pack_target: 1,

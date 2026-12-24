@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     b2::{Access, Publisher},
+    collect,
     commit_point::{self, Object},
     key::{self, StoreKey},
     manifest::{Chunk, Entry, Kind, Manifest, PackRef},
@@ -33,12 +34,76 @@ use crate::store::{
 use crate::util::{Res, rfc3339, unix_now};
 use crate::workstation_progress::Phase;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub name: String,
     pub dataset: String,
     pub path: PathBuf,
+    /// Live paths copied under `path` before each new run's snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PathBuf>,
+    /// Absolute paths, or names that match at any depth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<PathBuf>,
+}
+
+impl Root {
+    /// What binds a name to its files, without the choice of live paths copied there.
+    pub fn mapping(&self) -> Self {
+        Self {
+            include: vec![],
+            exclude: vec![],
+            ..self.clone()
+        }
+    }
+
+    fn check_collection(&self, roots: &[Root]) -> Res<()> {
+        let name = &self.name;
+        if self.include.is_empty() && !self.exclude.is_empty() {
+            return Err(format!("workstation root {name}: exclude needs include"));
+        }
+        if let Some(bad) = self.include.iter().find(|path| !plain_absolute(path)) {
+            return Err(format!(
+                "workstation root {name}: include {} is not a plain absolute path",
+                bad.display()
+            ));
+        }
+        if let Some(bad) = self
+            .exclude
+            .iter()
+            .find(|path| !plain_absolute(path) && path.file_name() != Some(path.as_os_str()))
+        {
+            return Err(format!(
+                "workstation root {name}: exclude {} is neither an absolute path nor a name",
+                bad.display()
+            ));
+        }
+        for mirror in roots.iter().filter(|root| !root.include.is_empty()) {
+            if let Some(path) = self
+                .include
+                .iter()
+                .find(|path| path.starts_with(&mirror.path) || mirror.path.starts_with(path))
+            {
+                return Err(format!(
+                    "workstation root {name}: include {} overlaps the copy kept in {}",
+                    path.display(),
+                    mirror.path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -80,13 +145,7 @@ impl Config {
             || c.roots.iter().any(|r| {
                 r.name.is_empty()
                     || r.name.contains('/')
-                    || !r.path.is_absolute()
-                    || r.path.components().any(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::ParentDir | std::path::Component::CurDir
-                        )
-                    })
+                    || !plain_absolute(&r.path)
                     || r.dataset.is_empty()
             })
             || c.roots
@@ -104,6 +163,9 @@ impl Config {
             })
         {
             return Err("invalid workstation configuration".into());
+        }
+        for root in &c.roots {
+            root.check_collection(&c.roots)?;
         }
         Ok(c)
     }
@@ -910,14 +972,14 @@ pub(super) fn pack_deadline(point: &str) -> Res<String> {
 }
 
 #[derive(Debug)]
-struct Protected {
-    name: &'static str,
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
+pub(super) struct Protected {
+    pub(super) name: &'static str,
+    pub(super) path: PathBuf,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
 }
 
-fn protected_sources(cfg: &Config) -> Res<Vec<Protected>> {
+pub(super) fn protected_sources(cfg: &Config) -> Res<Vec<Protected>> {
     let paths = [
         ("store key", cfg.store_key_path()),
         ("B2 key", cfg.app_key_path()),
@@ -953,8 +1015,8 @@ fn protected_sources(cfg: &Config) -> Res<Vec<Protected>> {
     Ok(protected)
 }
 
-fn at(parent: &File, name: &std::ffi::OsStr, flags: i32) -> Res<File> {
-    let c = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+fn at(parent: &File, name: &std::ffi::OsStr, flags: i32) -> std::io::Result<File> {
+    let c = CString::new(name.as_bytes())?;
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -964,12 +1026,12 @@ fn at(parent: &File, name: &std::ffi::OsStr, flags: i32) -> Res<File> {
         )
     };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn children(dir: &File) -> Res<Vec<OsString>> {
+pub(super) fn children(dir: &File) -> Res<Vec<OsString>> {
     let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -1002,7 +1064,7 @@ fn children(dir: &File) -> Res<Vec<OsString>> {
     Ok(names)
 }
 
-fn link_target(parent: &File, name: &std::ffi::OsStr) -> Res<Vec<u8>> {
+pub(super) fn link_target(parent: &File, name: &std::ffi::OsStr) -> Res<Vec<u8>> {
     let c = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 4096];
     let n = unsafe {
@@ -1023,23 +1085,23 @@ fn link_target(parent: &File, name: &std::ffi::OsStr) -> Res<Vec<u8>> {
     Ok(buf)
 }
 
-enum SourceKind {
+pub(super) enum SourceKind {
     Directory,
     Symlink,
     File,
     Hardlink(Vec<u8>),
 }
 
-struct SourceEntry {
-    directory: Arc<File>,
-    name: Option<OsString>,
-    metadata: libc::stat,
-    path: Vec<u8>,
-    kind: SourceKind,
+pub(super) struct SourceEntry {
+    pub(super) directory: Arc<File>,
+    pub(super) name: Option<OsString>,
+    pub(super) metadata: libc::stat,
+    pub(super) path: Vec<u8>,
+    pub(super) kind: SourceKind,
 }
 
 impl SourceEntry {
-    fn child(&self) -> Option<(&File, &OsStr)> {
+    pub(super) fn child(&self) -> Option<(&File, &OsStr)> {
         self.name
             .as_deref()
             .map(|name| (self.directory.as_ref(), name))
@@ -1049,9 +1111,9 @@ impl SourceEntry {
         self.metadata.st_size as u64
     }
 
-    fn open(&self, flags: i32) -> Res<File> {
+    pub(super) fn open(&self, flags: i32) -> Res<File> {
         let file = match self.child() {
-            Some((directory, name)) => at(directory, name, flags)?,
+            Some((directory, name)) => at(directory, name, flags).map_err(|e| e.to_string())?,
             None => self.directory.try_clone().map_err(|e| e.to_string())?,
         };
         let actual = file.metadata().map_err(|e| e.to_string())?;
@@ -1062,12 +1124,12 @@ impl SourceEntry {
     }
 }
 
-pub(super) fn source_stat(directory: &File, name: Option<&OsStr>) -> Res<libc::stat> {
+pub(super) fn source_stat(directory: &File, name: Option<&OsStr>) -> std::io::Result<libc::stat> {
     let mut metadata = std::mem::MaybeUninit::uninit();
     let fd = directory.as_raw_fd();
     let status = match name {
         Some(name) => {
-            let name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+            let name = CString::new(name.as_bytes())?;
             unsafe {
                 libc::fstatat(
                     fd,
@@ -1080,7 +1142,7 @@ pub(super) fn source_stat(directory: &File, name: Option<&OsStr>) -> Res<libc::s
         None => unsafe { libc::fstat(fd, metadata.as_mut_ptr()) },
     };
     if status != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { metadata.assume_init() })
 }
@@ -1213,6 +1275,8 @@ const LARGE_BATCH: usize = 8;
 
 pub(super) struct Preparation {
     pub(super) full_after: Option<String>,
+    /// The directory that included live paths start from.
+    pub(super) live: PathBuf,
     pub(super) workers: rayon::ThreadPool,
     gpu: Option<Box<dyn HashBackend>>,
     cpu_budget: Mutex<CpuBudget>,
@@ -1252,6 +1316,7 @@ impl Preparation {
             cpu_budget: Mutex::new(CpuBudget::new(threads)),
             upload_mode: UploadMode::Auto,
             full_after: None,
+            live: PathBuf::from("/"),
         })
     }
 
@@ -1320,7 +1385,7 @@ impl Preparation {
     }
 }
 
-fn entry_metadata(root: &Root, entry: &SourceEntry) -> Res<Entry> {
+pub(super) fn entry_metadata(root: &Root, entry: &SourceEntry) -> Res<Entry> {
     let m = &entry.metadata;
     Ok(Entry {
         dataset: root.name.clone(),
@@ -1655,6 +1720,9 @@ pub fn backup(
             }
             commit_point::read(publisher, &cfg.repository, expected)?;
         }
+        // The saved run is what a restart resumes, so the copies are complete before it exists.
+        // A failed copy leaves no run, and the next attempt reads the current configuration.
+        collect::refresh(cfg, zfs, &preparation.live)?;
         let cp = Checkpoint {
             schema: if preparation.full_after.is_some() {
                 5
@@ -2220,6 +2288,7 @@ mod tests {
             name: "files".into(),
             dataset: "pool/files".into(),
             path: source.clone(),
+            ..Root::default()
         };
         let mut entries = vec![];
         let root_file = File::open(&source).unwrap();
@@ -2422,6 +2491,7 @@ mod tests {
                 name: "sensitive-root".into(),
                 dataset: "pool/a".into(),
                 path: source,
+                ..Root::default()
             }],
             retention_days: 14,
             pack_target: 1 << 20,
@@ -2459,6 +2529,66 @@ mod tests {
     }
 
     #[test]
+    fn a_configuration_without_live_paths_keeps_its_exact_text() {
+        let t = TempDir::new("collect-old-config");
+        let text = r#"{"repository":"demo","bucket":"b","prefix":"p/","endpoint":"https://s3.example","app_key_file":"","store_key_file":"","staging":"/var/lib/airgap-engine/workstation-staging","zfs_incremental":true,"roots":[{"name":"files","dataset":"tank/files","path":"/srv/files"}],"retention_days":14,"pack_target":268435456}"#;
+        let path = t.join("workstation.json");
+        fs::write(&path, text).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(serde_json::to_string(&cfg).unwrap(), text);
+        let mut collecting = cfg.roots[0].clone();
+        collecting.include = vec!["/etc".into()];
+        collecting.exclude = vec!["cache".into()];
+        assert!(collecting.mapping() == cfg.roots[0]);
+    }
+
+    #[test]
+    fn live_paths_are_checked_against_every_copy_before_a_run() {
+        let t = TempDir::new("collect-config");
+        let path = t.join("workstation.json");
+        let load = |include: &[&str], exclude: &[&str]| {
+            let text = serde_json::json!({
+                "repository": "demo", "bucket": "b", "prefix": "p/", "endpoint": "https://s3.example",
+                "retention_days": 14,
+                "roots": [
+                    {"name": "system", "dataset": "tank", "path": "/tank/system", "include": include, "exclude": exclude},
+                    {"name": "other", "dataset": "tank", "path": "/tank/other", "include": ["/opt/app"]},
+                    {"name": "files", "dataset": "tank", "path": "/tank/files"},
+                ],
+            });
+            fs::write(&path, text.to_string()).unwrap();
+            Config::load(&path).map(|_| ())
+        };
+        load(
+            &["/etc", "/home/me/.ssh"],
+            &["node_modules", "/etc/alternatives"],
+        )
+        .unwrap();
+        for overlap in [
+            "/",
+            "/tank",
+            "/tank/system",
+            "/tank/system/etc",
+            "/tank/other/x",
+        ] {
+            let error = load(&[overlap], &[]).unwrap_err();
+            assert!(error.contains("overlaps"), "{overlap}: {error}");
+        }
+        // Only whole path components count as an overlap.
+        load(&["/tank/system-2"], &[]).unwrap();
+        for bad in ["etc", "/etc/../root", ""] {
+            assert!(load(&[bad], &[]).unwrap_err().contains("absolute"), "{bad}");
+        }
+        for bad in ["a/b", "..", ".", ""] {
+            assert!(
+                load(&["/etc"], &[bad]).unwrap_err().contains("exclude"),
+                "{bad}"
+            );
+        }
+        assert!(load(&[], &["cache"]).unwrap_err().contains("needs include"));
+    }
+
+    #[test]
     fn run_plan_survives_a_configuration_change() {
         let t = TempDir::new("durable-run-plan");
         let stage = Owner::open(&t.join("stage"), "fixture").unwrap();
@@ -2475,6 +2605,7 @@ mod tests {
                 name: "original".into(),
                 dataset: "pool/old".into(),
                 path: t.join("original"),
+                ..Root::default()
             }],
             retention_days: 14,
             pack_target: 1 << 20,
@@ -2653,6 +2784,7 @@ mod tests {
                 name: "files".into(),
                 dataset: "pool/files".into(),
                 path: t.join("source"),
+                ..Root::default()
             }],
             retention_days: 14,
             pack_target: 1 << 20,

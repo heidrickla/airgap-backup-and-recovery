@@ -43,7 +43,9 @@ fn bytes(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>
             return Err(io::Error::last_os_error());
         }
         if got != len {
-            return Err(io::Error::other("extended attribute changed in snapshot"));
+            return Err(io::Error::other(
+                "extended attribute changed while it was read",
+            ));
         }
     }
     Ok(data)
@@ -70,7 +72,7 @@ pub fn read(node: &File, parent: Option<(&File, &OsStr)>) -> Res<Vec<Attribute>>
     }) {
         Ok(names) => names,
         Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(Vec::new()),
-        Err(e) => return Err(format!("list snapshot extended attributes: {e}")),
+        Err(e) => return Err(format!("list extended attributes: {e}")),
     };
     let mut attrs = Vec::new();
     for name in names.split_inclusive(|byte| *byte == 0) {
@@ -82,7 +84,7 @@ pub fn read(node: &File, parent: Option<(&File, &OsStr)>) -> Res<Vec<Attribute>>
                 libc::lgetxattr(path.as_ptr(), name.as_ptr(), out, len)
             }
         })
-        .map_err(|e| format!("read snapshot extended attribute: {e}"))?;
+        .map_err(|e| format!("read extended attribute: {e}"))?;
         attrs.push(Attribute {
             name: name.to_bytes().to_vec(),
             value,
@@ -90,6 +92,25 @@ pub fn read(node: &File, parent: Option<(&File, &OsStr)>) -> Res<Vec<Attribute>>
     }
     attrs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(attrs)
+}
+
+/// Drops the attributes in `have` that `keep` does not name.
+pub fn remove_others(path: &Path, have: &[Attribute], keep: &[Attribute]) -> Res<()> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    for attr in have {
+        if keep.iter().any(|kept| kept.name == attr.name) {
+            continue;
+        }
+        let name = CString::new(attr.name.as_slice()).map_err(|e| e.to_string())?;
+        if unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) } != 0 {
+            return Err(format!(
+                "remove extended attribute {}: {}",
+                String::from_utf8_lossy(&attr.name),
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn write(path: &Path, attrs: &[Attribute]) -> Res<()> {
@@ -107,7 +128,8 @@ pub fn write(path: &Path, attrs: &[Attribute]) -> Res<()> {
         };
         if result != 0 {
             return Err(format!(
-                "restore extended attribute: {}",
+                "write extended attribute {}: {}",
+                String::from_utf8_lossy(&attr.name),
                 io::Error::last_os_error()
             ));
         }
