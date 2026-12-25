@@ -272,7 +272,7 @@ function workstationRecoveryPoints(d) {
     else if (unavailable.has(host) || (source && source.status.fresh !== true)) reason = "Report stale";
     else if (!source?.id || source.control !== true || source.available === false) reason = "Report only";
     else if (source.status.busy !== false) reason = "Waiting for idle";
-    return {host,run,time:workstationRunTime(run),rollup,bytes:rollup?.bytes ?? null,reason,key:reason ? null : source.id + "|" + run};
+    return {host,label:sources.size===1 && source.label || host,run,time:workstationRunTime(run),rollup,bytes:rollup?.bytes ?? null,reason,key:reason ? null : source.id + "|" + run};
   }).sort(newestPointFirst);
 }
 

@@ -81,6 +81,30 @@ fn item(r: &Reference, v: &Value, kind: &str, parent: Option<String>) -> Res<Obj
     })
 }
 
+/// vCenter's own cluster agents (vCLS). vCenter deletes and recreates them as needed, so a
+/// backup of one has no use and an unprotected one is no gap. `managedBy` is what vCenter
+/// records about the owner, so a machine someone only named like an agent stays listed.
+fn cluster_agent(v: &Value) -> bool {
+    let owner = &v["config.managedBy"];
+    match (owner["extensionKey"].as_str(), owner["type"].as_str()) {
+        (Some("VirtualCenter"), Some("vcls-entity")) => true,
+        // Before embedded vCLS, the ESX Agent Manager ran them beside other vendors' agents.
+        (Some("com.vmware.vim.eam"), Some("cluster-agent")) => {
+            v["name"].as_str().is_some_and(|n| n.starts_with("vCLS"))
+        }
+        _ => false,
+    }
+}
+
+/// One of Airgap's own per-host proxies. The engine clones a missing one when a run needs its
+/// host and names it `airgap-proxy-<host IP>`, the same rule as `proxy::is_proxy_name` there.
+fn airgap_proxy(v: &Value) -> bool {
+    v["name"]
+        .as_str()
+        .and_then(|n| n.strip_prefix("airgap-proxy-"))
+        .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
 fn datacenter(mut p: Option<String>, parents: &BTreeMap<String, String>) -> Res<Option<String>> {
     for _ in 0..64 {
         match p.as_ref().and_then(|id| parents.get(id)) {
@@ -199,6 +223,7 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
         "runtime.connectionState",
         "config.uuid",
         "config.template",
+        "config.managedBy",
         "summary.config.numCpu",
         "summary.config.memorySizeMB",
         "summary.config.guestFullName",
@@ -208,7 +233,8 @@ pub(super) fn discover(platform: Platform, run: impl Fn(&[&str]) -> Res<String>)
     if vcenter {
         vm_props.extend(["parent", "parentVApp", "resourcePool"]);
     }
-    let vms = get("VirtualMachine", &vm_props)?;
+    let mut vms = get("VirtualMachine", &vm_props)?;
+    vms.retain(|(_, v)| !cluster_agent(v) && !airgap_proxy(v));
     for (r, v) in &vms {
         let kind = match v["config.template"].as_bool() {
             Some(false) => "vm",

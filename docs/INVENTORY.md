@@ -21,6 +21,8 @@ On a phone, open the navigation menu to reach every view. In Inventory, select a
 
 Open Inventory and select All sources. Each row shows the system, its current state, the backup method and the latest recovery point. Search by system, job or method. The default view lists up to 50 systems together. Larger inventories open in pages of eight. Choose Show all for one continuous list or select Templates to view templates separately.
 
+Inventory leaves out two kinds of machine that need no backup: vCenter's own vCLS machines, which vCenter recreates when a cluster needs them, and Airgap's own `airgap-proxy-<host IP>` machines, which Airgap creates again when a backup needs one. A job rule that selects a whole cluster or folder skips them too.
+
 | What you want to check | What to look for |
 |---|---|
 | Which systems have backups? | Select With backup evidence. A VM disk backup, confirmed VM image, workstation backup, storage snapshot or native backup names the recovery method. |
@@ -80,7 +82,9 @@ In Back up and Inventory, a VM with changed block tracking disabled has an `Enab
 
 Older points keep their original manifests. An administrator with verified vCenter events may add a read-only `snapshot-power.json` beside `runs.jsonl`. Schema 1 has a `points` object keyed by exact snapshot name. Each entry needs `source` set to `vcenter-events`, the matching `vm` and `run`, and UTC epoch seconds for `powered_off_at` and `checked_through`. Check the complete event interval for a later power change before adding evidence. Only successful legacy VM captures fully covered by that interval can display Powered off. Removing the file restores the original display. Current inventory power never changes a point’s label.
 
-![Expanded snapshot history with the recovery menu open, boot status and a 30-day timeline](images/snapshot-history.png)
+The timeline under the snapshot history has one row for each VM, each workstation, the vCenter appliance, the Home Assistant configuration and the root certificate authority. Select a point to open it in Restore. When a workstation is busy or its report is out of date, its points open in Recovery points, which gives the reason.
+
+![Expanded snapshot history with the recovery menu open, boot status and a 30-day timeline with VM and workstation rows](images/snapshot-history.png)
 
 ## Discover a server
 

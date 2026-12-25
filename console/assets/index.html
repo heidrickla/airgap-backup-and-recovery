@@ -86,6 +86,7 @@ td.m{font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap}
 .tl .pt.i{border-color:var(--amber);box-shadow:0 0 10px var(--amber)}
 .tl .pt.pending{border-color:var(--blue);border-style:dashed;box-shadow:0 0 8px var(--blue)}
 .tl .pt.c{border-color:var(--cyan);box-shadow:0 0 8px var(--cyan);width:8px;height:8px;margin-left:-4px}
+.tl .pt.w{border-color:var(--amber);box-shadow:0 0 10px var(--amber);border-radius:3px}
 .tl .pt:hover{transform:scale(1.4)}
 .tl .axis{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--faint);margin-top:6px}
 .ropts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr));gap:12px}
@@ -565,7 +566,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <div class="card s12" data-card="timeline">
     <h2><i></i>Recovery points, last 30 days<span class="r">click a point to verify, stage or restore it</span></h2>
     <div class="tl" id="tl"></div>
-    <div class="tlkey"><span><i style="border-color:var(--violet)"></i>OVF export in B2</span><span><i class="e" style="border-color:var(--cyan)"></i>engine snapshot</span><span><i style="border-color:var(--blue);border-style:dashed"></i>pending</span><span><i style="border-color:var(--amber)"></i>incomplete</span><span><i style="border-color:var(--teal)"></i>vCenter</span><span><i style="border-color:var(--pink)"></i>HA config</span><span><i style="border-color:var(--lime)"></i>Root CA</span></div>
+    <div class="tlkey"><span><i style="border-color:var(--violet)"></i>OVF export in B2</span><span><i class="e" style="border-color:var(--cyan)"></i>engine snapshot</span><span><i style="border-color:var(--amber);border-radius:3px"></i>workstation</span><span><i style="border-color:var(--blue);border-style:dashed"></i>pending</span><span><i style="border-color:var(--amber)"></i>incomplete</span><span><i style="border-color:var(--teal)"></i>vCenter</span><span><i style="border-color:var(--pink)"></i>HA config</span><span><i style="border-color:var(--lime)"></i>Root CA</span></div>
   </div>
 
   <div class="card s7" data-card="hash-backends">

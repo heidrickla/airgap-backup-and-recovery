@@ -87,6 +87,18 @@ export async function testPoints({evaluate,check,expect,s,sleep,posted}) {
           engine.textContent.includes("Point lock expired") && engine.textContent.includes("Packs locked through") &&
           engine.textContent.includes("Oct 16, 2026") && !engine.querySelector("[data-eng],[data-menu-trigger]");
         const gaps = $("rp-total-l").title;
+        renderTimeline(D);
+        const line = name => [...document.querySelectorAll("#tl .row")].find(r=>r.querySelector("label").textContent===name);
+        const dots = name => [...(line(name)?.querySelectorAll(".pt.w") || [])];
+        const recentDots = [recent,unpaired].filter(p=>workstationRunTime(p.run) >= D.now-30*DAY).length;
+        const timeline = {expected:recentDots + (workstationRunTime(older.run) >= D.now-30*DAY ? 1 : 0),
+          drawn:dots(server.label).length, other:dots("Other").length,
+          target:dots(server.label).map(b=>JSON.parse(b.dataset.pt).tree).includes("workstation-1|"+recent.run)};
+        dots("Other")[0]?.click();
+        timeline.unavailable = W.view;
+        renderTimeline({...D,infrastructure:{sources:[]},backup_progress:{workstation_points:[]}});
+        timeline.empty = !line(server.label) && !line("Other");
+        go("points");
         const unavailable = [
           {...server,control:false}, {...server,status:{...server.status,busy:true}},
           {...server,status:{...server.status,fresh:false}}, {...server,available:false}
@@ -102,7 +114,7 @@ export async function testPoints({evaluate,check,expect,s,sleep,posted}) {
         const focused = document.activeElement === links()[1];
         links()[1].click();
         const chosen = document.querySelector("#rs-points .prow.on")?.dataset.rp;
-        return {count,targets,separate,gaps,unavailable,ambiguous,focused,chosen,kind:W.kind,view:W.view,
+        return {timeline,count,targets,separate,gaps,unavailable,ambiguous,focused,chosen,kind:W.kind,view:W.view,
           sharedSize,unchangedTotal,originalTime,compact};
       } finally {
         D = original;
@@ -115,6 +127,8 @@ export async function testPoints({evaluate,check,expect,s,sleep,posted}) {
     expect(result.count===4 && result.separate && result.gaps.includes("Workstations"),JSON.stringify(result));
     expect(JSON.stringify(result.targets)===JSON.stringify(keys) && result.unavailable.every(([n,k]) => n===4 && !k) && !result.ambiguous,JSON.stringify(result));
     expect(result.focused && result.chosen===keys[1] && result.kind==="tree" && result.view==="restore",JSON.stringify(result));
+    expect(result.timeline.drawn>0 && result.timeline.drawn===result.timeline.expected && result.timeline.other===1 &&
+      result.timeline.target && result.timeline.unavailable==="points" && result.timeline.empty,JSON.stringify(result.timeline));
     expect(result.sharedSize && result.unchangedTotal && result.originalTime && result.compact,JSON.stringify(result));
     expect(posted.length===before,"Open in Restore submitted a request");
   });

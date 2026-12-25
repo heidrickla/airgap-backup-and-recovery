@@ -301,6 +301,9 @@ function renderTimeline(d) {
   const engDot = (p) => ({ t: p.time, cls: "e", tip: `${p.vm} ${p.run} engine snapshot, read ${p.read_bytes != null ? gb(p.read_bytes) : "?"} of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}, ${ratio(p.dedup_ratio)}`, snapshot: p.snapshot });
   const rows = inv.b2.vms.map((v) => [v.name, v.points.map((p) => ({ t: p.time, cls: p.export_status ? "pending" : p.complete ? "v" : "i", tip: `${v.name} ${p.stamp} ${gb(p.bytes)}${p.complete ? "" : " " + (vmTransferLabel(p) || (p.complete===false ? "INCOMPLETE" : "UNKNOWN"))} ${ratio(p.ratio)}`, vm: v.name, point: p.stamp })).concat(eng.filter((e) => e.vm === v.name).map(engDot))]);
   for (const vm of [...new Set(eng.map((e) => e.vm))].filter((n) => !inv.b2.vms.some((v) => v.name === n))) rows.push([vm, eng.filter((e) => e.vm === vm).map(engDot)]);
+  const stations = new Map();
+  for (const p of workstationRecoveryPoints(d)) stations.set(p.host, [...(stations.get(p.host) || []), p]);
+  for (const [host, points] of stations) rows.push([points[0].label, points.map((p) => ({ t: p.time, cls: "w", tip: `${host} ${p.run} workstation backup${p.reason ? ", " + p.reason.toLowerCase() : ""}`, tree: p.key, run: p.run }))]);
   rows.push(["vCenter", inv.b2.vcenter.map((a) => ({ t: a.time, cls: "", tip: a.name + " " + gb(a.bytes), archive: a.name }))]);
   rows.push(["HA config", inv.ha.commits.map((c) => ({ t: c.time, cls: "h", tip: c.rev.slice(0, 8) + " " + c.subject, rev: c.rev }))]);
   rows.push(["Root CA", inv.ca.map((c) => ({ t: c.time, cls: "r", tip: c.file, ca: c.file }))]);

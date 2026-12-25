@@ -60,6 +60,8 @@ case "${1:-}" in
     # The page in headless Chromium, with the overview the console composes from its samples.
     command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 \
       || { echo "ui-test: Chromium is not installed (apt install chromium); the gate fails without it" >&2; exit 1; }
+    # Node 20 has the WebSocket client the runner needs, but only behind this flag.
+    node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' || export NODE_OPTIONS="${NODE_OPTIONS:-} --experimental-websocket"
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \

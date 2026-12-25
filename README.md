@@ -86,4 +86,4 @@ Select a VM, server or container, check backup access and add it to a job. If on
 
 Start with the [Airgap, Veeam and NAKIVO comparison](docs/COMPARISON.md) for differences in capture, recovery and reporting. The [operator guides](docs/README.md) cover platform limits and recovery steps.
 
-[Contributing](docs/SETUP.md#contributing) · [MIT license](LICENSE)
+[Changelog](CHANGELOG.md) · [Contributing](docs/SETUP.md#contributing) · [MIT license](LICENSE)

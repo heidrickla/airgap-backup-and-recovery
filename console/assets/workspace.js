@@ -139,6 +139,8 @@ document.addEventListener(
     else if (p.snapshot && enginePoints(D).some(x=>x.media && x.snapshot===p.snapshot)) pick("media",p.snapshot);
     else if (p.snapshot) pick("engine", p.snapshot, (enginePoints(D).find((x) => x.snapshot === p.snapshot) || {}).vm);
     else if (p.tree) pick("tree", p.tree);
+    // A workstation point its report cannot restore right now has no Restore target to open.
+    else if (p.run) return go("points");
     else if (p.archive) pick("vcenter", p.archive);
     else if (p.rev) pick("ha", p.rev);
     else if (p.ca) pick("ca", p.ca);

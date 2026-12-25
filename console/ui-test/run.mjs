@@ -226,7 +226,10 @@ async function main() {
   if (!bin) throw new Error("chromium is not installed: the UI test needs it");
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  profile = fs.mkdtempSync(path.join(os.tmpdir(), "airgap-ui-test-"));
+  // Chromium puts a socket below this directory, and a socket path holds at most 107 bytes. A
+  // build machine's own temporary directory can already be too deep for that.
+  const scratch = os.tmpdir().length > 38 ? "/tmp" : os.tmpdir();
+  profile = fs.mkdtempSync(path.join(scratch, "airgap-ui-test-"));
   if (process.env.AIRGAP_PORTABLE_UI_BIN) configurePortable(path.resolve(process.env.AIRGAP_PORTABLE_UI_BIN), profile);
   const args = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profile}`, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--window-size=1400,1000", "about:blank"];
   // Chromium refuses to run as root with its sandbox; a gate may run as root.
