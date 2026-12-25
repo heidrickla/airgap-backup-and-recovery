@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Build the packages with the release settings (slow, for a package that will be installed)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,7 +17,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
+  # File and line in backtraces, without the rest of the debug information.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_VERSION: 1.100.1
+  AIRGAP_RELEASE: ${{ inputs.release }}
 
 jobs:
   rust:
@@ -36,6 +44,15 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy -c rustfmt
           rustup default "$RUST_VERSION"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ${{ matrix.crate }}/target
+          key: ${{ runner.os }}-${{ matrix.crate }}-${{ env.RUST_VERSION }}-${{ hashFiles(format('{0}/Cargo.*', matrix.crate)) }}
+          restore-keys: ${{ runner.os }}-${{ matrix.crate }}-${{ env.RUST_VERSION }}-
 
       - name: Fetch dependencies
         run: cargo fetch --locked
@@ -76,6 +93,16 @@ jobs:
       - name: Check Windows PowerShell compatibility
         shell: powershell
         run: ./tests/windows-helpers.ps1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/airgap-ntfs/target
+            tools/airgap-directory/target
+          key: ${{ runner.os }}-helpers-${{ env.RUST_VERSION }}-${{ hashFiles('tools/airgap-ntfs/Cargo.*', 'tools/airgap-directory/Cargo.*') }}
+          restore-keys: ${{ runner.os }}-helpers-${{ env.RUST_VERSION }}-
+
       - name: Build Windows helpers
         shell: pwsh
         run: |
@@ -90,25 +117,36 @@ jobs:
     name: Debian package (amd64)
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
-    needs: [rust, ui]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ runner.os }}-package-${{ env.RUST_VERSION }}-${{ hashFiles('engine/Cargo.*', 'console/Cargo.*', 'tools/airgap-directory/Cargo.*') }}
+          restore-keys: ${{ runner.os }}-package-${{ env.RUST_VERSION }}-
+
       - name: Build the static binaries and check the installer
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools jq
           rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
           rustup default "$RUST_VERSION"
+          . packaging/profile.sh
+          # The cached folder also holds the last package; only the new one is uploaded.
+          rm -rf target/debian
           CARGO_TARGET_DIR="$PWD/target" make -f packaging/debian.mk check
           sudo dpkg --install target/debian/*.deb
           dpkg --verify airgap-backup-and-recovery
           sudo dpkg --remove airgap-backup-and-recovery
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: airgap-debian-amd64
+          name: airgap-debian-amd64${{ !inputs.release && '-check' || '' }}
           path: target/debian/*.deb*
           if-no-files-found: error
 
@@ -128,13 +166,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: airgap-debian-amd64
+          name: airgap-debian-amd64${{ !inputs.release && '-check' || '' }}
           path: target/debian
       - name: Build with makepkg and exercise pacman
         run: bash packaging/arch/ci.sh target/debian/*.deb target/arch
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: airgap-arch-x86_64
+          name: airgap-arch-x86_64${{ !inputs.release && '-check' || '' }}
           path: target/arch/*.pkg.tar.zst*
           if-no-files-found: error
 
@@ -144,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      AIRGAP_GATE_TARGET: ${{ github.workspace }}/../gate-target
+      AIRGAP_GATE_TARGET: ${{ github.workspace }}/gate-target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -152,6 +190,15 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            gate-target
+          key: ${{ runner.os }}-ui-${{ env.RUST_VERSION }}-${{ hashFiles('console/Cargo.*') }}
+          restore-keys: ${{ runner.os }}-ui-${{ env.RUST_VERSION }}-
 
       - name: Fetch dependencies
         run: cargo fetch --locked --manifest-path console/Cargo.toml

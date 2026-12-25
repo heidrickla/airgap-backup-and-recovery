@@ -5,6 +5,11 @@ on:
     branches: [main, 'queue/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Build the package with the release settings (slow, for a package that will be installed)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
+  # File and line in backtraces, without the rest of the debug information.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  AIRGAP_RELEASE: ${{ inputs.release }}
   RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
@@ -48,47 +56,21 @@ jobs:
             ~/.cargo/registry/cache
             ~/airgap-gate-target
           key: >-
-            ${{ runner.os }}-airgap-${{ env.RUSTUP_TOOLCHAIN }}-${{
-            hashFiles('engine/Cargo.lock', 'console/Cargo.lock', 'tools/airgap-ntfs/Cargo.lock', 'tools/airgap-directory/Cargo.lock') }}
+            ${{ runner.os }}-airgap-gates-${{ env.RUSTUP_TOOLCHAIN }}-${{
+            hashFiles('engine/Cargo.*', 'console/Cargo.*', 'tools/airgap-ntfs/Cargo.*', 'tools/airgap-directory/Cargo.*') }}
+          restore-keys: ${{ runner.os }}-airgap-gates-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Fetch locked dependencies
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          cargo fetch --locked --manifest-path engine/Cargo.toml
-          cargo fetch --locked --manifest-path console/Cargo.toml
-          cargo fetch --locked --manifest-path tools/airgap-ntfs/Cargo.toml
-          cargo fetch --locked --manifest-path tools/airgap-directory/Cargo.toml
-
-      - name: SQLite for application recovery tests
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          elevate=()
-          if [ "$(id -u)" != 0 ]; then
-            elevate=(sudo)
-          fi
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          "${elevate[@]}" apt-get "${apt_options[@]}" update -qq
-          "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends sqlite3 systemd
-          bash tests/systemd-hardening.sh
-
-      - name: Rust and JavaScript gates
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          cargo fmt --check --manifest-path tools/airgap-ntfs/Cargo.toml
-          cargo clippy --locked --offline --manifest-path tools/airgap-ntfs/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --offline --manifest-path tools/airgap-ntfs/Cargo.toml
-          bash tools/gate.sh directory
-          for gate in fmt clippy clippy-gpu engine-test console-test node-check; do
-            bash tools/gate.sh "$gate"
+          for crate in engine console tools/airgap-ntfs tools/airgap-directory; do
+            cargo fetch --locked --manifest-path "$crate/Cargo.toml"
           done
-          git diff --exit-code -- engine/Cargo.lock console/Cargo.lock tools/airgap-ntfs/Cargo.lock tools/airgap-directory/Cargo.lock
 
-      # Ubuntu's Chromium package delegates to snap. Run the pinned browser in the job container.
-      - name: Console UI in Chrome for Testing
-        timeout-minutes: 20
+      # Ubuntu's Chromium package delegates to snap, so the pinned browser runs in the job container.
+      - name: SQLite, systemd and Chrome for Testing
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           elevate=()
@@ -98,7 +80,7 @@ jobs:
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           "${elevate[@]}" apt-get "${apt_options[@]}" update -qq
           "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends \
-            musl-tools make jq unzip fonts-liberation libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 \
+            sqlite3 systemd unzip fonts-liberation libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 \
             libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
             libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
             libxkbcommon0 libxrandr2
@@ -111,29 +93,117 @@ jobs:
             "$browser_dir/chrome.zip" | sha256sum -c -
           unzip -q "$browser_dir/chrome.zip" -d "$browser_dir"
           ln -s "$browser_dir/chrome-linux64/chrome" "$browser_dir/google-chrome"
-          export PATH="$browser_dir:$PATH"
-          google-chrome --version | grep -F "$version"
-          AIRGAP_UI_DOCS="$RUNNER_TEMP/airgap-docs" bash tools/gate.sh ui-test
+          "$browser_dir/google-chrome" --version | grep -F "$version"
+          echo "$browser_dir" >> "$GITHUB_PATH"
+
+      - name: Small gates and the service policy
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bash tests/systemd-hardening.sh
+          cargo fmt --check --manifest-path tools/airgap-ntfs/Cargo.toml
+          export CARGO_TARGET_DIR="$HOME/airgap-gate-target/ntfs"
+          cargo clippy --locked --offline --manifest-path tools/airgap-ntfs/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --offline --manifest-path tools/airgap-ntfs/Cargo.toml
+          for gate in directory fmt node-check; do bash tools/gate.sh "$gate"; done
+
+      - name: Lint and test the console
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash tools/gate.sh clippy
+          bash tools/gate.sh console-test
+
+      # The page tests mostly wait for the browser, so the engine's gates run beside them.
+      - name: Page in Chrome, and the engine's gates
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          AIRGAP_UI_DOCS="$RUNNER_TEMP/airgap-docs" bash tools/gate.sh ui-test > "$RUNNER_TEMP/ui-test.log" 2>&1 &
+          page=$!
+          engine=0
+          { bash tools/gate.sh clippy-gpu && bash tools/gate.sh engine-test; } || engine=$?
+          status=0
+          wait "$page" || status=$?
+          cat "$RUNNER_TEMP/ui-test.log"
+          echo "page $status, engine $engine"
+          [ "$status" = 0 ] && [ "$engine" = 0 ]
           git diff --exit-code -- engine/Cargo.lock console/Cargo.lock tools/airgap-ntfs/Cargo.lock tools/airgap-directory/Cargo.lock
+
+  debian:
+    name: Debian package (amd64)
+    runs-on: rust-1.98
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+
+      # Use rustup from the existing container image. The override is local to this job.
+      - name: Pinned Rust toolchain
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+              --target x86_64-unknown-linux-musl --no-self-update; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep "$((attempt * 5))"
+          done
+          test "$(rustc --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/airgap-package-target
+          key: >-
+            ${{ runner.os }}-airgap-package-${{ env.RUSTUP_TOOLCHAIN }}-${{
+            hashFiles('engine/Cargo.*', 'console/Cargo.*', 'tools/airgap-ntfs/Cargo.*', 'tools/airgap-directory/Cargo.*') }}
+          restore-keys: ${{ runner.os }}-airgap-package-${{ env.RUSTUP_TOOLCHAIN }}-
+
+      - name: Fetch locked dependencies
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          for crate in engine console tools/airgap-directory; do
+            cargo fetch --locked --manifest-path "$crate/Cargo.toml"
+          done
 
       - name: Build and test the Debian package
         timeout-minutes: 30
         run: |
           set -euo pipefail
-          rustup target add x86_64-unknown-linux-musl
-          CARGO_TARGET_DIR="$PWD/target" make -f packaging/debian.mk check
+          elevate=()
+          if [ "$(id -u)" != 0 ]; then
+            elevate=(sudo)
+          fi
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          "${elevate[@]}" apt-get "${apt_options[@]}" update -qq
+          "${elevate[@]}" apt-get "${apt_options[@]}" install -y -qq --no-install-recommends \
+            musl-tools make jq
+          . packaging/profile.sh
+          rm -rf "$HOME/airgap-package-target/debian"
+          CARGO_TARGET_DIR="$HOME/airgap-package-target" make -f packaging/debian.mk check
+          mkdir -p target
+          mv "$HOME/airgap-package-target/debian" target/debian
 
       - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         timeout-minutes: 5
         with:
-          name: airgap-debian-amd64
+          name: airgap-debian-amd64${{ !inputs.release && '-check' || '' }}
           path: target/debian/*.deb*
           if-no-files-found: error
 
   arch:
     name: Arch package (x86_64)
     runs-on: rust-1.98
-    needs: gates
+    needs: debian
     timeout-minutes: 20
     container:
       image: archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a
@@ -148,7 +218,7 @@ jobs:
       - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
         timeout-minutes: 5
         with:
-          name: airgap-debian-amd64
+          name: airgap-debian-amd64${{ !inputs.release && '-check' || '' }}
           path: target/debian
       - name: Build with makepkg and exercise pacman
         timeout-minutes: 5
@@ -156,6 +226,6 @@ jobs:
       - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         timeout-minutes: 5
         with:
-          name: airgap-arch-x86_64
+          name: airgap-arch-x86_64${{ !inputs.release && '-check' || '' }}
           path: target/arch/*.pkg.tar.zst*
           if-no-files-found: error

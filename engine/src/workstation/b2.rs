@@ -2862,13 +2862,15 @@ esac
             boundaries.extend((1..=count).map(|n| (kind, n)));
         }
         // Each replay owns its files, server and thread-local fault context.
-        let replay = |lane| {
-            for &target in boundaries.iter().skip(lane).step_by(2) {
+        let replay = &|lane| {
+            for &target in boundaries.iter().skip(lane).step_by(4) {
                 run_case(Some(target), 1, false);
             }
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| replay(1));
+            for lane in 1..4 {
+                scope.spawn(move || replay(lane));
+            }
             replay(0);
         });
         run_case(Some(("receipt_after", 1)), 2, false);

@@ -191,7 +191,9 @@ impl Manifest {
                 pending: Cursor::new(Vec::new()),
                 done: false,
             };
-            serde_json::from_reader(reader).map_err(|e| e.to_string())?
+            // The parser asks for one byte at a time.
+            serde_json::from_reader(io::BufReader::with_capacity(64 << 10, reader))
+                .map_err(|e| e.to_string())?
         } else {
             let mut sealed = header.to_vec();
             input
@@ -329,9 +331,12 @@ mod tests {
     use super::*;
 
     fn fixture(count: u64) -> Manifest {
+        fixture_in(count, "af".repeat(16))
+    }
+
+    fn fixture_in(count: u64, pack: String) -> Manifest {
         let len = 4_u32 << 20;
         let sealed_len = len + 40;
-        let pack = "af".repeat(16);
         let root = Entry {
             dataset: "fixture".into(),
             path: Vec::new(),
@@ -379,8 +384,9 @@ mod tests {
     }
 
     #[test]
-    fn workstation_scale_manifest_round_trips() {
-        let manifest = fixture((1311_u64 << 30) / (4 << 20));
+    fn manifests_larger_than_the_single_object_limit_round_trip() {
+        // Long pack names reach the size of a 1.3 TB workstation's manifest with fewer chunks.
+        let manifest = fixture_in(70_000, "af".repeat(512));
         let keys = Keys::new(&[42; 32]);
         let scratch = crate::testdir::TempDir::new("workstation-manifest");
         let mut object = std::fs::OpenOptions::new()
