@@ -6,6 +6,7 @@ Airgap backs up your servers, virtual machines and computers to storage you own.
 
 - Add a Linux server, vCenter, ESXi host or Proxmox server with its address and a login. A Linux server needs no backup program, only a limited login with a small script that Airgap adds.
 - Airgap sets up the destination for you: a disk, a network share or a Backblaze B2 bucket that nobody can delete from before its lock ends.
+- For a laptop or desktop that is often off, Airgap installs, updates and removes its backup program for you. That backup can include live files such as `/etc` and your home folder.
 - Backups are encrypted, and only changed data is stored again. Each one can be copied to a second place.
 - Get back one file, a whole VM or a whole server, and test a VM restore on an isolated network first.
 - Clean up lists old backups no job needs and says what deleting them frees.
