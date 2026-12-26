@@ -139,7 +139,7 @@ For a multi-domain repair, the selected controllers and their observed sources m
 airgap-directory verify-scope plan.json plan.sig /etc/airgap-directory/operator.pub review.json review.sig
 ```
 
-Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/plans/PLAN_ID` under their standard filenames. Give the console service account read access. Open Overview > Engine > Recovery options. Under Active Directory recovery, enter the signed plan ID and select Review plan. Check the selected destinations and verified domains. The console keeps Windows operations in the isolated destination's local workflow.
+Publish the signed plan and review files in `/var/lib/airgap-directory-recovery/plans/PLAN_ID` under their standard filenames. Give the console service account read access. Open Overview > VM backups > Recovery options. Under Active Directory recovery, enter the signed plan ID and select Review plan. Check the selected destinations and verified domains. The console keeps Windows operations in the isolated destination's local workflow.
 
 ![Active Directory plan review showing the restored first controller, the new replica and verified replication](images/directory-review.png)
 

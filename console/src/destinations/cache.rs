@@ -213,7 +213,8 @@ fn apply(
         .find(|set| set.id == id);
     let mut set = parse_set(&reply, expected, previous, time)?;
     let message = match operation {
-        "copy" => {
+        // One job's points are not a copy of the whole store, so only "copy" dates the archive.
+        "copy" | "copy-points" => {
             verify_copy(&reply)?;
             format!("Verified committed archive set {}.", set.id)
         }
@@ -226,10 +227,11 @@ fn apply(
         }
         "stage" => {
             let path = destination.ok_or("Missing local archive stage path.")?;
+            let closed = crate::workspace::Workspace::rules_at(path)?.0;
             if reply["status"] != "staged"
                 || reply["destination"].as_str().map(Path::new) != Some(path)
                 || !fs::symlink_metadata(path)
-                    .is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0)
+                    .is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & closed == 0)
             {
                 return Err(
                     "The provider did not confirm a verified stage at the requested path.".into(),
@@ -245,7 +247,7 @@ fn apply(
         _ => return Err("Unknown archive operation result.".into()),
     };
     // Keep an explicitly located older copy selectable without evicting a recent entry.
-    if operation != "copy"
+    if !matches!(operation, "copy" | "copy-points")
         && !cache.sets.iter().any(|s| s.id == id)
         && (cache.sets.len() >= MAX_SETS || cache.lookup.as_ref().is_some_and(|s| s.id == id))
     {
@@ -389,5 +391,19 @@ mod tests {
         assert_eq!(cache.sets[1].status.as_deref(), Some("rehydrating"));
         assert_eq!(cache.sets[1].objects, Some(3));
         assert_eq!(cache.sets[1].created, 10);
+    }
+
+    #[test]
+    fn a_jobs_copy_can_be_recovered_from_without_a_refresh() {
+        let mut cache = Cache::default();
+        let reply = json!({"id":"20261201-120000-aabbcc","status":"online","created":5,
+            "bytes":9,"objects":3,"points":["20261201-100000_vm"],"missing":[]});
+        apply(&mut cache, "copy-points", None, None, reply.clone(), 10).unwrap();
+        assert_eq!(cache.sets[0].id, "20261201-120000-aabbcc");
+        assert_eq!(cache.sets[0].status.as_deref(), Some("online"));
+        assert!(cache.last_copy.is_none(), "one job is not the whole store");
+        let mut unproven = reply;
+        unproven["objects"] = json!(0);
+        assert!(apply(&mut cache, "copy-points", None, None, unproven, 11).is_err());
     }
 }

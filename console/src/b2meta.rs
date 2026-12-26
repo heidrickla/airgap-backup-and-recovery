@@ -180,7 +180,7 @@ pub struct Sample {
     pub versions: u64,
 }
 
-/// One key family's credentials from the environment. Debug is not derived: it would print them.
+/// One key family's credentials. Debug is not derived: it would print them.
 pub struct KeyCreds {
     pub label: String,
     pub key_id: String,
@@ -188,21 +188,44 @@ pub struct KeyCreds {
     pub bucket: String,
 }
 
-/// The key families the console reads: the image job's, always, and the engine's Object Lock
-/// bucket's when creds.env carries it.
+/// The key families the console reads: the image job's, always, the engine's Object Lock
+/// bucket's when creds.env carries it, and those of the buckets connected in the Console.
 pub fn keys_from_env() -> Vec<KeyCreds> {
-    let get = |n: &str| std::env::var(n).ok().map(|v| v.trim().to_string());
-    ["B2_VMIMAGES", "B2_AIRGAP"]
-        .iter()
-        .filter_map(|f| {
-            Some(KeyCreds {
-                label: f.to_string(),
-                key_id: get(&format!("{f}_KEY_ID")).filter(|v| !v.is_empty())?,
-                app_key: get(&format!("{f}_APP_KEY")).filter(|v| !v.is_empty())?,
-                bucket: get(&format!("{f}_BUCKET")).unwrap_or_default(),
-            })
+    let enrolled = crate::connect::registry::read().unwrap_or_else(|e| {
+        eprintln!("b2-metrics: {e}");
+        Default::default()
+    });
+    keys_from(&enrolled, |n| {
+        sys::credential(n)
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_string())
+    })
+}
+
+fn keys_from(
+    enrolled: &crate::enrolled::Enrolled,
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<KeyCreds> {
+    let read = |label: &str, bucket: &str| {
+        Some(KeyCreds {
+            label: label.into(),
+            key_id: get(&format!("{label}_KEY_ID")).filter(|v| !v.is_empty())?,
+            app_key: get(&format!("{label}_APP_KEY")).filter(|v| !v.is_empty())?,
+            bucket: get(&format!("{bucket}_BUCKET")).unwrap_or_default(),
         })
-        .collect()
+    };
+    let site = ["B2_VMIMAGES", "B2_AIRGAP"]
+        .into_iter()
+        .filter_map(|f| read(f, f));
+    let connected = enrolled.clouds.values().filter_map(|cloud| {
+        let crate::cloud::Connection::B2 { credential: f } = &cloud.binding else {
+            return None;
+        };
+        // The viewing key shows lock dates and holds. A pasted key has none, and shows what it can.
+        read(&format!("{f}{}", crate::connect::b2::VIEW), f).or_else(|| read(f, f))
+    });
+    site.chain(connected).collect()
 }
 
 /// One HTTPS request to the B2 API. `auth` is the Authorization header's value.
@@ -291,7 +314,7 @@ fn pct(s: &str) -> String {
     out
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
@@ -1444,6 +1467,52 @@ mod tests {
 
     fn end() -> Value {
         serde_json::from_str(END).unwrap()
+    }
+
+    #[test]
+    fn a_connected_bucket_is_read_with_its_viewing_key() {
+        let mut enrolled = crate::enrolled::Enrolled::default();
+        for (id, name) in [("dst-00000001", "Made"), ("dst-00000002", "Pasted")] {
+            enrolled.clouds.insert(
+                id.into(),
+                crate::enrolled::Cloud {
+                    name: name.into(),
+                    binding: crate::cloud::Connection::B2 {
+                        credential: crate::credentials::family(id),
+                    },
+                },
+            );
+        }
+        let set = [
+            "B2_AIRGAP_KEY_ID",
+            "B2_AIRGAP_APP_KEY",
+            "DST_00000001_KEY_ID",
+            "DST_00000001_APP_KEY",
+            "DST_00000001_BUCKET",
+            "DST_00000001_VIEW_KEY_ID",
+            "DST_00000001_VIEW_APP_KEY",
+            "DST_00000002_KEY_ID",
+            "DST_00000002_APP_KEY",
+        ];
+        let read = |enrolled: &_| -> Vec<_> {
+            keys_from(enrolled, |n| set.contains(&n).then(|| n.to_lowercase()))
+                .into_iter()
+                .map(|k| (k.label, k.key_id, k.bucket))
+                .collect()
+        };
+        let row = |label: &str, bucket: &str| {
+            let key_id = format!("{label}_KEY_ID").to_lowercase();
+            (label.to_string(), key_id, bucket.to_string())
+        };
+        assert_eq!(read(&Default::default()), [row("B2_AIRGAP", "")]);
+        assert_eq!(
+            read(&enrolled),
+            [
+                row("B2_AIRGAP", ""),
+                row("DST_00000001_VIEW", "dst_00000001_bucket"),
+                row("DST_00000002", ""),
+            ]
+        );
     }
 
     #[test]

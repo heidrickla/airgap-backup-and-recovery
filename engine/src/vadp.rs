@@ -23,7 +23,7 @@ use crate::journal::{self, Resource};
 use crate::paths::{CLONE_PREFIX, CREDS_ENV};
 use crate::store::snapshot::{FileEntry, Snapshot};
 use crate::store::{IngestStats, Writer};
-use crate::util::{Res, gb, log, read_env_file, rfc3339, unix_now};
+use crate::util::{Res, gb, log, read_credentials, rfc3339, unix_now};
 
 pub const BLOCK: u64 = 1 << 20;
 /// Largest single Range request: 32 blocks.
@@ -175,7 +175,7 @@ pub struct Vc {
 
 impl Vc {
     pub fn login() -> Res<Self> {
-        let c = read_env_file(CREDS_ENV)?;
+        let c = read_credentials(CREDS_ENV)?;
         let get = |k: &str| c.get(k).cloned().filter(|v| !v.is_empty());
         let fqdn = match get("VCENTER_FQDN") {
             Some(v) => v,

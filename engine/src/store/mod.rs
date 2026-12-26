@@ -15,6 +15,7 @@
 //! renamed into `snapshots/`, which happens only after every pack it references is synced.
 
 pub mod crypto;
+mod examine;
 pub mod pack;
 mod pool;
 pub(crate) use pool::rename_new;
@@ -92,6 +93,8 @@ pub struct Repo {
     /// the damaged ones.
     pub bad_packs: Vec<BadPack>,
     pub space: Space,
+    /// The copies every new point needs. They are listed before the point exists.
+    pub(crate) owed: Option<crate::destinations::Owed>,
 }
 
 /// A pack the open skipped.
@@ -151,6 +154,14 @@ pub struct IngestStats {
     pub bytes: u64,
     pub new_bytes: u64,
     pub stored_bytes: u64,
+}
+
+fn bad_chunk(id: &Id, pack: &PackInfo, why: &str) -> String {
+    format!(
+        "A block of this backup is damaged or was changed, so it was not used. Choose another recovery point or another copy. (chunk {} in pack {}: {why})",
+        to_hex(id),
+        pack.name
+    )
 }
 
 impl Repo {
@@ -218,6 +229,7 @@ impl Repo {
             packs: Vec::new(),
             bad_packs: Vec::new(),
             space: Space::new(root),
+            owed: None,
         })
     }
 
@@ -274,6 +286,15 @@ impl Repo {
             .open_pack(path)
             .map_err(|e| pack::PackError::Io(format!("pack {name}: {e}")))?;
         pack::read_index_from(&mut file, name, &self.keys)
+    }
+
+    /// The index of a copy of a pack held somewhere else.
+    pub(crate) fn read_copied_index(
+        &self,
+        copy: &mut (impl std::io::Read + std::io::Seek),
+        name: &str,
+    ) -> Res<(Vec<PackEntry>, u64)> {
+        pack::read_index_from(copy, name, &self.keys).map_err(|e| e.text().to_owned())
     }
 
     /// Loads every pack's index. A pack that fails is skipped and listed in `bad_packs`, so one
@@ -367,6 +388,37 @@ impl Repo {
         }
         self.bad_packs.retain(|b| !b.damaged);
         Ok(moved)
+    }
+
+    /// Moves these packs to `quarantine/`, after what can still be read of them and is still in
+    /// use was written to new packs.
+    pub(crate) fn retire_packs(&mut self, packs: &std::collections::BTreeSet<usize>) -> Res<()> {
+        for pack in packs {
+            let used: Vec<Id> = (self.packs[*pack].entries.iter())
+                .map(|entry| entry.id)
+                .filter(|id| self.index.get(id).is_some_and(|loc| loc.pack == *pack))
+                .collect();
+            let frames = (used.iter())
+                .map(|id| {
+                    let (frame, len) = self.read_frame(id)?;
+                    Ok((*id, len, frame))
+                })
+                .collect::<Res<Vec<_>>>()?;
+            self.forget(*pack, &used);
+            let mut writer = self.writer();
+            writer.put_packed(frames, &mut IngestStats::default())?;
+            writer.settle()?;
+            self.bad_packs.push(BadPack {
+                name: self.packs[*pack].name.clone(),
+                path: self.packs[*pack].path.clone(),
+                error: "damaged blocks were found before this copy became the first place".into(),
+                damaged: true,
+            });
+        }
+        if !packs.is_empty() {
+            self.quarantine_bad_packs()?;
+        }
+        Ok(())
     }
 
     /// The records of every quarantined pack.
@@ -505,7 +557,7 @@ impl Repo {
         let file = pool::fd_path(&parent).join(p.path.file_name().ok_or("pack has no name")?);
         let sealed = pack::read_at(&file, loc.offset, loc.sealed_len as usize)?;
         let plain = authenticate_chunk(&self.keys, id, loc.plain_len, &sealed)
-            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))?;
+            .map_err(|e| bad_chunk(id, p, &e))?;
         Ok((plain, sealed))
     }
 
@@ -523,7 +575,7 @@ impl Repo {
         let z = self
             .keys
             .open(&sealed, id)
-            .map_err(|e| format!("chunk {} in pack {}: {e}", to_hex(id), p.name))?;
+            .map_err(|e| bad_chunk(id, p, &e))?;
         Ok((z, loc.plain_len))
     }
 
@@ -572,7 +624,8 @@ impl Repo {
             .map_err(|e| format!("snapshot {name}: {e}"))
     }
 
-    fn open_snapshot(&self, name: &str, sealed: &[u8]) -> Res<Snapshot> {
+    /// A manifest read from anywhere, authenticated under the name it was asked for.
+    pub(crate) fn open_snapshot(&self, name: &str, sealed: &[u8]) -> Res<Snapshot> {
         let plain = self
             .keys
             .open_compressed(sealed, &snapshot::aad(name), 1 << 30)
@@ -588,7 +641,78 @@ impl Repo {
         self.space.require(&self.root, sealed.len() as u64, 0)?;
         let dir = self.snapshot_dir()?;
         let tmp = pool::child_directory(&pool::directory(&self.root)?, Path::new("tmp"))?;
-        publish_new(&tmp, &dir, &format!("{name}.snap"), &sealed)
+        let file = format!("{name}.snap");
+        // The next cleanup may already delete this point, so it must know first that a copy of
+        // it is still to be made.
+        let listed = match &self.owed {
+            Some(owed) => Some((owed, owed.to.list(&owed.dir, &name)?)),
+            None => None,
+        };
+        let published = publish_new(&tmp, &dir, &file, &sealed);
+        if published.is_err()
+            && let Some((owed, added)) = listed
+            // An error after the rename leaves a point, and that one keeps its place.
+            && matches!(fs::symlink_metadata(pool::fd_path(&dir).join(&file)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            owed.to.withdraw(&owed.dir, &name, &added);
+        }
+        published
+    }
+
+    /// The pack and the offset of a stored chunk.
+    #[cfg(test)]
+    pub(crate) fn where_is(&self, id: &Id) -> (String, u64) {
+        let loc = self.index[id];
+        (self.packs[loc.pack].name.clone(), loc.offset)
+    }
+
+    /// Makes an empty folder a repository with this one's identity.
+    pub(crate) fn give_identity(&self, root: &Path) -> Res<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let name = Path::new("config.json");
+        if fs::symlink_metadata(root.join(name)).is_err() {
+            let body = read_repository_file(&self.root, name)?;
+            let dir = pool::directory(root)?;
+            let tmp = pool::child_directory(&dir, Path::new("tmp"))?;
+            publish_new(&tmp, &dir, "config.json", &body)?;
+        }
+        // The Console reads the format settings, which hold no secret.
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Takes over a point of a repository with the same identity, once its chunks are here.
+    pub(crate) fn take_point(&self, from: &Repo, name: &str) -> Res<()> {
+        if self.cfg != from.cfg {
+            return Err("the copy belongs to a different repository".into());
+        }
+        let sealed = Self::read_snapshot(&from.snapshot_dir()?, name)?;
+        let snapshot = self.open_snapshot(name, &sealed)?;
+        for (id, _) in snapshot.files.iter().flat_map(|file| &file.chunks) {
+            if !self.index.contains_key(id) {
+                return Err(format!("copy: chunk {} was never stored", to_hex(id)));
+            }
+        }
+        let dir = self.snapshot_dir()?;
+        let file = format!("{name}.snap");
+        match Self::read_snapshot(&dir, name) {
+            Ok(there) if there == sealed => return Ok(()),
+            // Damaged, or left by an earlier copy. The one read just now is authentic.
+            Ok(_) => fs::remove_file(pool::fd_path(&dir).join(&file)).map_err(|e| e.to_string())?,
+            Err(_) => {}
+        }
+        self.space.require(&self.root, sealed.len() as u64, 0)?;
+        let tmp = pool::child_directory(&pool::directory(&self.root)?, Path::new("tmp"))?;
+        publish_new(&tmp, &dir, &file, &sealed)?;
+        crate::proxyproto::drop_cache(&pool::regular(&dir, Path::new(&file))?);
+        match Self::read_snapshot(&dir, name) {
+            Ok(there) if there == sealed => Ok(()),
+            _ => Err(format!(
+                "recovery point {name} could not be read back from {}",
+                self.space.label
+            )),
+        }
     }
 
     /// Tests deliberately alter a sealed fixture to exercise later validation.
@@ -976,11 +1100,15 @@ impl Repo {
         let Some(writer) = w.take() else {
             return true;
         };
+        let mut written = 0;
         if writer.count() == 0 {
             writer.abandon();
         } else {
             match writer.finish(&self.keys) {
-                Ok(_) => report.packs_written += 1,
+                Ok(made) => {
+                    report.packs_written += 1;
+                    written = made.bytes;
+                }
                 Err(e) => {
                     report.compaction_skipped = Some(format!("writing a compacted pack: {e}"));
                     group.clear();
@@ -999,6 +1127,8 @@ impl Repo {
                 Err(e) => report.errors.push(format!("delete pack {}: {e}", p.name)),
             }
         }
+        // What was only moved to the new pack still takes up its space.
+        report.bytes_freed = report.bytes_freed.saturating_sub(written);
         true
     }
 }
@@ -1165,10 +1295,23 @@ impl Writer<'_> {
         blocks: Vec<(Id, u32, Vec<u8>)>,
         stats: &mut IngestStats,
     ) -> Res<Vec<Id>> {
+        Self::check_packed(&blocks)?;
+        self.add_checked(blocks, stats)
+    }
+
+    /// Whether every frame holds what its id says.
+    pub fn check_packed(blocks: &[(Id, u32, Vec<u8>)]) -> Res<()> {
         blocks
             .par_iter()
-            .map(|(id, n, z)| crate::proxyproto::unpack(id, *n, z).map(|_| ()))
-            .collect::<Res<Vec<()>>>()?;
+            .try_for_each(|(id, n, z)| crate::proxyproto::unpack(id, *n, z).map(|_| ()))
+    }
+
+    /// `put_packed` for blocks that `check_packed` passed.
+    pub fn add_checked(
+        &mut self,
+        blocks: Vec<(Id, u32, Vec<u8>)>,
+        stats: &mut IngestStats,
+    ) -> Res<Vec<Id>> {
         let mut ids = Vec::with_capacity(blocks.len());
         let mut fresh = Vec::new();
         for (id, n, z) in blocks {
@@ -1284,6 +1427,11 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Seals the open pack without a snapshot, for a copy that goes on later.
+    pub fn settle(&mut self) -> Res<()> {
+        self.seal_open()
+    }
+
     /// Seals the open pack and writes the snapshot manifest; the snapshot exists from here on.
     pub fn commit(self, s: &Snapshot) -> Res<()> {
         self.commit_checked(s, |_, _| Ok(()))
@@ -1316,8 +1464,11 @@ impl Writer<'_> {
 
 /// The production repository with the key from `/etc/airgap-engine/store.key`.
 pub fn open_default() -> Res<Repo> {
+    let owed = crate::destinations::owed()?;
     let key = crypto::load_key(Path::new(crate::paths::STORE_KEY))?;
-    Repo::open_active(&key)
+    let mut repo = Repo::open_active(&key)?;
+    repo.owed = owed;
+    Ok(repo)
 }
 
 fn read_from_dir(dir: &fs::File, path: &Path) -> Res<Vec<u8>> {

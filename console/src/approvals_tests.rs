@@ -18,6 +18,21 @@ fn oci_and_local_vm_deployments_use_the_same_approval_policy() {
 }
 
 #[test]
+fn connecting_is_a_repository_change_and_never_waits_for_an_approval() {
+    let action: Action =
+        serde_json::from_value(serde_json::json!({"kind":"connect","task":{"op":"list-disks"}}))
+            .unwrap();
+    assert_eq!(category(&action), Some(Category::Repository));
+    let mut policy = Policy::default();
+    policy.allow_connect(&action).unwrap();
+    policy.require = BTreeSet::from([Category::Retention, Category::LiveRecovery]);
+    policy.allow_connect(&action).unwrap();
+    policy.require.insert(Category::Repository);
+    let why = policy.allow_connect(&action).unwrap_err();
+    assert!(why.contains("in a terminal on the backup server"), "{why}");
+}
+
+#[test]
 fn workstation_rollup_uses_retention_approval_and_preserves_existing_categories() {
     use crate::workstation_ops::Task;
     let operation = |task| Action::Workstation {
@@ -57,6 +72,30 @@ fn workstation_rollup_uses_retention_approval_and_preserves_existing_categories(
         Some(Category::LiveRecovery)
     );
 }
+#[test]
+fn deleting_old_backups_uses_retention_approval_and_stopping_it_does_not() {
+    use crate::cleanup_plan::Task;
+    let of = |task| category(&Action::Cleanup { task });
+    let remove = Task::Remove {
+        points: vec!["a".repeat(24)],
+        digest: "b".repeat(64),
+        confirm: "old".into(),
+        keep_key: false,
+    };
+    assert_eq!(of(remove), Some(Category::Retention));
+    let scope = String::from("old-points");
+    assert_eq!(
+        of(Task::Rule {
+            scope: scope.clone(),
+            days: 30
+        }),
+        Some(Category::Retention)
+    );
+    assert_eq!(of(Task::Unrule { scope }), None);
+    assert_eq!(of(Task::Cancel { id: "act".into() }), None);
+    assert_eq!(of(Task::Due {}), None);
+}
+
 use crate::{destinations, maintenance, testdir::TempDir};
 use std::{
     os::unix::fs::{PermissionsExt, symlink},

@@ -1,8 +1,14 @@
 //! Verify the working repository before publishing changes to its storage topology.
 
 mod capacity;
+mod first;
+mod instance;
 mod retry;
+mod second;
+mod takeover;
+pub(crate) use first::create as create_first;
 
+use crate::operation_lock::OperationLock;
 use crate::repository::{self, LOCAL_ID, Pinned, SELECTION_PATH, Selection};
 use crate::store::{Config, Repo, crypto};
 use crate::util::Res;
@@ -26,6 +32,9 @@ pub fn run(args: &[&str]) -> Res<Value> {
             Ok(json!({"id":target.id,"path":target.base,"free_bytes":free,"verified":true}))
         }
         ["activate", id, expected] => activate(id, expected),
+        ["copy-points", id, set, points @ ..] => second::copy_points(id, set, points),
+        ["check-new", name, path] => second::check_new(name, path),
+        ["use-copy", id] => takeover::run(id),
         [op, id, revision, reserve] => capacity::run(op, id, revision, reserve),
         _ => Err("expected primary targets, a test or activation, or a capacity operation".into()),
     }
@@ -121,53 +130,9 @@ fn sync_dir(path: &Path) -> Res<()> {
 }
 
 fn probe(mount: &Pinned) -> Res<u64> {
-    let probe = mount
-        .io_path()
-        .join(format!(".airgap-probe-{}", random_name()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&probe)
-        .map_err(io_error)?;
-    let before = probe.join("before");
-    let after = probe.join("after");
-    let linked = probe.join("linked");
-    let result = (|| {
-        let expected = crypto::random::<32>();
-        let mut file = open_new(&before)?;
-        file.write_all(&expected)
-            .and_then(|()| file.sync_all())
-            .map_err(io_error)?;
-        drop(file);
-        fs::rename(&before, &after).map_err(io_error)?;
-        sync_dir(&probe)?;
-        let mut data = Vec::new();
-        checked_file(&after)?
-            .take(33)
-            .read_to_end(&mut data)
-            .map_err(io_error)?;
-        if data != expected || before.exists() {
-            return Err("primary target failed its rename/readback probe".into());
-        }
-        fs::hard_link(&after, &linked)
-            .map_err(|e| format!("primary target cannot publish a verified file without replacing an existing one: {e}"))?;
-        match fs::hard_link(&after, &linked) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-            _ => return Err("primary target did not reliably refuse an existing filename".into()),
-        }
-        crate::space::free_bytes(&probe)
-    })();
-    let cleanup = (|| {
-        for file in [before, after, linked] {
-            if let Err(e) = fs::remove_file(file)
-                && e.kind() != ErrorKind::NotFound
-            {
-                return Err(e.to_string());
-            }
-        }
-        fs::remove_dir(probe).map_err(io_error)
-    })();
-    cleanup.map_err(|e| format!("could not remove the primary target test probe: {e}"))?;
-    result
+    let path = mount.io_path();
+    crate::probe::run(&path).map_err(|failure| failure.message)?;
+    crate::space::free_bytes(&path)
 }
 
 fn active_source() -> Res<Pinned> {
@@ -211,7 +176,7 @@ fn verified_config(repo: Repo) -> Res<Config> {
     Ok(repo.cfg)
 }
 
-fn topology_locks() -> Res<(File, File)> {
+fn topology_locks() -> Res<(OperationLock, OperationLock)> {
     let engine = crate::journal::try_engine_lock()?.ok_or("another engine job is running")?;
     let gc = OpenOptions::new()
         .write(true)
@@ -219,6 +184,7 @@ fn topology_locks() -> Res<(File, File)> {
         .truncate(false)
         .open("/run/airgap-engine/gc.lock")
         .map_err(io_error)?;
+    let gc = OperationLock::of(gc);
     gc.try_lock()
         .map_err(|_| "another task is reading the engine store")?;
     Ok((engine, gc))
@@ -672,6 +638,8 @@ fn inventory(root: &Pinned, contents: Contents) -> Res<BTreeMap<PathBuf, u64>> {
                 root.directory(name)?;
             }
             OWNER if !matches!(contents, Contents::Capacity) => owned(&root.io_path())?,
+            // It names this folder, not what is in it, so no copy of the store takes it along.
+            instance::FILE => {}
             capacity::MARKER if matches!(contents, Contents::Capacity) => {
                 checked_file(&entry.path())?;
             }

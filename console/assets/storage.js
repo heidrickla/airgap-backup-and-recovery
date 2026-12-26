@@ -10,7 +10,7 @@ const storagePrimary = view => view.primary || view.network?.current || "";
 const storageKey = (op, id = "", set = "") => JSON.stringify([op,id,set]);
 const storageDate = value => {
   const seconds=timerSeconds(value);
-  if (seconds>0) return when(seconds)+" CT";
+  if (seconds>0) return at(seconds);
   return typeof value==="string" && value!=="n/a" ? value : "";
 };
 
@@ -25,10 +25,10 @@ function storageFacts(values) {
 }
 
 function storageCommit(receipt) {
-  if (!receipt) return '<p>No primary commit recorded yet.</p>';
+  if (!receipt) return '<p>No finished copy recorded yet.</p>';
   const verified=receipt.ok && receipt.committed;
   const label=verified ? "Commit verified" : receipt.committed ? "Committed, follow-up failed" : "Commit unconfirmed";
-  return `<p class="${verified ? "ir-good" : "ir-warn"}">Last primary copy · ${esc(storageDate(receipt.time))} · ${label}</p>`;
+  return `<p class="${verified ? "ir-good" : "ir-warn"}">Last copy · ${esc(storageDate(receipt.time))} · ${label}</p>`;
 }
 
 function storageNetwork(view, primary) {
@@ -44,8 +44,8 @@ function storageNetwork(view, primary) {
       const active = target.id === primary;
       const type = target.id === "local" ? "Local disk" : String(target.kind || "Network mount").toUpperCase();
       return `<li><div><h3>${esc(target.label)}</h3><small>${esc([type,target.path].filter(Boolean).join(" · "))}</small>
-        <p class="${target.available ? "ir-good" : "ir-warn"}">${active ? target.available ? "Primary target" : "Primary target unavailable" : target.available ? "Available" : "Unavailable"}</p></div>
-        <div class="infra-tools">${storageButton("test","Test",target.id)}${storageButton("primary","Use as primary",target.id,{disabled:active || !target.available || (target.id !== view.network?.current && blockWorkingSwitch)})}</div></li>`;
+        <p class="${target.available ? "ir-good" : "ir-warn"}">${active ? target.available ? "In use" : "In use, but unavailable" : target.available ? "Available" : "Unavailable"}</p></div>
+        <div class="infra-tools">${storageButton("test","Test",target.id)}${storageButton("primary","Save backups here",target.id,{disabled:active || !target.available || (target.id !== view.network?.current && blockWorkingSwitch)})}</div></li>`;
     }).join("")}</ul>
     ${rows.length ? "" : '<p class="st-note">No network mounts are registered.</p>'}
   </section>`;
@@ -244,17 +244,17 @@ function storageProfile(profile, primary) {
   const active = primary === profile.id, timer = profile.timer || {};
   return `<article class="ir-panel st-panel st-profile">
     <div class="ir-row"><div><h3>${esc(profile.name)}</h3><small>${esc(storageProvider(profile.provider))}</small></div>
-    ${active ? '<span class="ir-good st-primary-label">Primary target</span>' : ""}</div>
-    ${storageFacts([["Account",profile.account],["Container",profile.container],["Prefix",profile.prefix]])}
+    ${active ? '<span class="ir-good st-primary-label">In use</span>' : ""}</div>
+    ${storageFacts([["Account",profile.account],["Container",profile.container],["Folder",profile.prefix]])}
     <div class="infra-tools">
       ${storageButton("test","Test",profile.id)}
-      ${profile.provider === "b2" ? storageButton("primary","Use as primary",profile.id,{disabled:active}) : ""}
+      ${profile.provider === "b2" ? storageButton("primary","Save backups here",profile.id,{disabled:active}) : ""}
       ${storageButton("copy","Copy now",profile.id)}
       ${storageButton("find","Find set by ID",profile.id)}
       ${active ? "" : storageButton("schedule","Edit schedule",profile.id)}
       ${active || timer.enabled ? "" : storageButton("remove","Remove profile",profile.id)}
     </div>
-    <div class="st-schedule"><p>${esc(active ? "Copies follow the engine backup schedule." : storageScheduleLabel(profile))}</p>
+    <div class="st-schedule"><p>${esc(active ? "Copies follow the VM backup schedule." : storageScheduleLabel(profile))}</p>
       ${timer.error ? `<p class="ir-warn">${esc(timer.error)}</p>` : ""}
       ${storageFacts([["Next scheduled copy",timer.enabled ? storageDate(timer.next) : ""],
         ["Last scheduled run",storageDate(timer.last)]])}
@@ -456,8 +456,9 @@ function renderStorage(d) {
   const capacityOpen = root.querySelector("#st-capacity-volumes")?.open;
   const focusInCapacity = active?.closest("#st-capacity") != null;
   root.classList.add("st-root");
-  root.innerHTML = `<div class="infra-top"><div><h1>Storage</h1><p>Choose a primary backup destination and schedule independent archive copies.</p></div>
+  root.innerHTML = `<div class="infra-top"><div><h1>Storage</h1><p>Choose where backups are saved, and send extra copies elsewhere on their own schedule.</p></div>
     <div class="infra-tools"><a class="st-archive-link" data-st-focus="b2-browser" href="#/backblaze">Browse B2 archive</a>
+    <a class="st-archive-link" data-st-focus="b2-cleanup" href="#/cleanup">Clean up old backups</a>
     ${storageButton("add","Add archive","",{primary:true,disabled:!view.revision || !view.connections?.length})}</div></div>
     ${view.error ? `<p class="ir-warn st-note" role="status">${esc(view.error)}</p>` : ""}
     ${!view.revision && !view.error ? '<p class="st-note">Storage configuration is unavailable.</p>' : ""}
@@ -466,14 +467,14 @@ function renderStorage(d) {
     <div class="st-layout">
       <div class="st-local">
         <section class="ir-panel st-panel st-current" aria-labelledby="st-primary-heading">
-          <h2 id="st-primary-heading">Primary backup destination</h2>
+          <h2 id="st-primary-heading">Where backups are saved</h2>
           <p class="st-name">${esc(label)}</p>
           ${setup ?
             `<p>Choose a dedicated disk for your backups. Airgap leaves 15 GB free and keeps the encryption key on this server.</p>
             ${setup.disabled ? `<p>${esc(setup.disabled)} Airgap expects the disk at <code>/var/backups/vmimages</code>. Refresh inventory after mounting it.</p>` :
               '<p>Check that the right disk is mounted at <code>/var/backups/vmimages</code>. Airgap will create its folders and key after confirmation.</p>'+storageButton("initialize","Prepare backup disk","",{primary:true})}` :
-            `<p>${cloud ? "Engine backups require a verified B2 commit. A complete working copy stays on the backup server's local or network storage."
-            : "Engine backups write to this storage. Cloud archive schedules run separately."}</p>`}
+            `<p>${cloud ? "A VM backup counts once Backblaze B2 has it and Airgap checked it there. A complete working copy stays on the backup server's local or network storage."
+            : "VM backups are saved here. Cloud archives follow their own schedules."}</p>`}
           ${cloud ? storageCommit(view.primary_receipt) : ""}
           <p>VM image exports and workstation backup paths are managed separately.</p>
         </section>
@@ -484,11 +485,12 @@ function renderStorage(d) {
         <h2 id="st-archives-heading">Cloud archive profiles</h2>
         ${profiles.length && !view.connections?.length ? '<p class="st-note">Provision a cloud connection on the backup server before adding another archive.</p>' : ""}
         ${profiles.length ? profiles.map(profile => storageProfile(profile,primary)).join("") :
-          `<div class="ir-panel st-panel"><p>${view.connections?.length ? "Add an archive to copy completed engine backups to a cloud destination." : "Provision a Backblaze B2 or Azure connection on the backup server, then refresh."}</p></div>`}
+          `<div class="ir-panel st-panel"><p>${view.connections?.length ? "Add an archive to copy finished VM backups to the cloud." : "Provision a Backblaze B2 or Azure connection on the backup server, then refresh."}</p></div>`}
       </section>
     </div>
     <details class="st-help"${help ? " open" : ""}><summary data-st-focus="connection-requirements">Connection requirements</summary>
       <dl class="st-facts">
+        <dt>In use</dt><dd>The settings and the command line call the storage in use the primary target.</dd>
         <dt>Network storage</dt><dd>Register the mounted NFS or SMB path on the backup server.</dd>
         <dt>Backblaze B2</dt><dd>Bind a backup service credential to the configured bucket and prefix. Enable Object Lock for protected copies.</dd>
         <dt>Azure Blob Archive</dt><dd>Bind a scoped HTTPS container SAS on the backup server. Use an Archive-capable account with active locked retention. Azure restores require rehydration to an online tier before staging.</dd>
@@ -557,8 +559,8 @@ function storageAdd(view) {
   irDialog("Add cloud archive",
     '<div class="st-form"><label>Profile name<input id="st-name" type="text" maxlength="80" required></label>' +
     irField("st-connection","Cloud connection",connections.map(c => [c.id,`${c.label} · ${storageProvider(c.provider)}`])) +
-    `<label>Archive prefix<input id="st-prefix" type="text" maxlength="240" required value="${storagePrefix("")}"></label>
-    <p>Use a separate prefix for this archive. Access credentials are provisioned on the backup server.</p></div>`,
+    `<label>Folder for this archive<input id="st-prefix" type="text" maxlength="240" required value="${storagePrefix("")}"></label>
+    <p>Each archive needs a folder of its own in the bucket (its prefix). Access credentials are provisioned on the backup server.</p></div>`,
     "Add archive", () => {
       const name = $("st-name").value.trim(), connection = $("st-connection").value;
       const prefix = $("st-prefix").value.trim().replace(/\/$/,"");
@@ -566,7 +568,7 @@ function storageAdd(view) {
       if (!prefix || !/^[a-zA-Z0-9._/-]+$/.test(prefix) ||
           prefix.split("/").some(part => !part || part === "." || part === "..") ||
           prefix === "airgap-store" || prefix.startsWith("airgap-store/")) {
-        throw new Error("Choose a separate archive prefix with letters, digits, slashes, dashes, periods or underscores.");
+        throw new Error("Choose a separate archive folder with letters, digits, slashes, dashes, periods or underscores.");
       }
       const action = storageTask(view.revision,"add",{name,connection,prefix:`${prefix}/`});
       return () => storageRead(action,"Archive profile added.");
@@ -579,7 +581,7 @@ function storageAdd(view) {
 function storageSchedule(view, profile) {
   const schedule = profile.timer?.schedule;
   irDialog("Edit archive schedule",
-    `<div class="st-form"><p>${esc(profile.name)} copies committed engine backups independently of the backup schedule.</p>${jobScheduleFields(profile,false)}</div>`,
+    `<div class="st-form"><p>${esc(profile.name)} copies finished VM backups independently of the backup schedule.</p>${jobScheduleFields(profile,false)}</div>`,
     "Review schedule", () => {
       const next = jobReadSchedule();
       const enabled = !!next && $("jb-enabled").checked;
@@ -662,14 +664,14 @@ function storageClick(op, id, setId) {
     const copy = workingSwitch
       ? `Airgap consolidates the pool into a fresh repository on ${name} and verifies it before switching. All existing copies stay in place.`
       : `Airgap copies and verifies the full store before switching to ${name}. The existing copy stays in place.`;
-    const b2 = profile ? " Engine backups require a verified B2 commit, with a full working copy kept on local or network storage." : "";
-    return storageConfirm(action({id,confirm:id}),"Change primary backup destination",copy + b2,"Use as primary",name);
+    const b2 = profile ? " A VM backup then counts once Backblaze B2 has it and Airgap checked it there, with a full working copy kept on local or network storage." : "";
+    return storageConfirm(action({id,confirm:id}),"Change where backups are saved",copy + b2,"Save backups here",name);
   }
   if (op === "copy" && profile) {
     const cost = profile.provider === "azure"
       ? "Each Azure copy creates a full archive set. Storage and later retrieval can incur charges."
       : "This sends stored backup data to B2 and can incur storage and operation charges.";
-    return storageConfirm(action({id}),"Copy committed backups",`Copy committed engine backups to ${name}. ${cost}`,"Start copy");
+    return storageConfirm(action({id}),"Copy finished backups",`Copy finished VM backups to ${name}. ${cost}`,"Start copy");
   }
   if (op === "rehydrate" && point && profile.provider === "azure" && ["offline","rehydrating"].includes(point.status)) {
     return storageConfirm(action({id,set:setId}),"Request Azure rehydration",

@@ -259,7 +259,7 @@ fn private(path: &Path) -> Res<()> {
     if !location(path) {
         return Err("Invalid export root".into());
     }
-    crate::media::check_stage_root(path)
+    crate::staging::check_root(path, 0o077)
 }
 
 fn source(path: &Path) -> Res<(File, u64)> {

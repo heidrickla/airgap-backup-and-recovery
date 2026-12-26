@@ -4,6 +4,7 @@
 .jb-toolbar { display: flex; gap: 10px; padding: 13px 15px; border-bottom: 1px solid var(--edge); }
 .jb-toolbar input[type=search] { flex: 1 1 220px; max-width: none; }
 .jb-toolbar select { width: auto; min-width: 130px; }
+#jb-unused { margin: 13px 15px; }
 .jb-list { max-height: min(64rem, calc(100dvh - 220px)); min-height: 240px; overflow: auto; }
 .jb-root .jb-job {
   display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, .66fr) minmax(0, .78fr);

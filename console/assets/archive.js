@@ -19,6 +19,11 @@ function archiveModel(d, now) {
   const current = d.valid_until==null || d.valid_until>=now;
   if (d.valid_until!=null && current) deadlines.push(d.valid_until);
   let comparable = current && !d.infrastructure?.error && primary.length === 1 && primary[0].platform === "vcenter";
+  const uncertain = name => {
+    const key=name.toLowerCase();
+    if (!names.has(key)) names.set(key,[]);
+    names.get(key).push({unavailable:true});
+  };
   for (const s of sources) {
     const vms = (s.objects || []).filter(o => o.kind==="vm" || o.kind==="template");
     if (!s.current || !s.available || s.error || !arFresh(s.scanned, now, 3600) || !vms.length) comparable=false;
@@ -27,12 +32,10 @@ function archiveModel(d, now) {
       const key = vm.name.toLowerCase();
       if (!names.has(key)) names.set(key, []);
       names.get(key).push({name:vm.name,kind:vm.kind,primary:s.primary,unavailable:vm.state==="inaccessible"});
-      const alias=ivPlaceholderName(vm).toLowerCase();
-      if (alias) {
-        if (!names.has(alias)) names.set(alias,[]);
-        names.get(alias).push({unavailable:true});
-      }
+      if (vm.display_name) uncertain(vm.display_name);
     }
+    // Taking a system off the list says nothing about whether it still exists.
+    for (const vm of s.removed || []) uncertain(vm.name);
   }
   if (!comparable) messages.add("VM matching paused. Refresh the primary vCenter and any other VMware sources in Inventory.");
   const sourceTime = comparable ? Math.min(...sources.map(s=>s.scanned)) : null;
@@ -90,22 +93,23 @@ function archiveModel(d, now) {
     for (const g of archive?.groups || []) {
       if (g.kind==="packs" || g.kind==="other" || !g.points.length) {
         const caption=b.name===imageBucket && g.name==="Other objects" ? "Includes encrypted exports" : g.name;
-        capacity.shared.push({name:caption,prefix:g.prefix,files:g.files,bytes:g.bytes,oldest:g.oldest,newest:g.newest});
+        capacity.shared.push({name:caption,prefix:g.prefix,files:g.files,bytes:g.bytes,oldest:g.oldest,newest:g.newest,unlocks:g.unlocks});
         continue;
       }
-      const production=(g.kind==="engine" || g.kind==="media") && off?.scope==="production" && b.name===off.bucket &&
+      const production=["engine","media","system"].includes(g.kind) && off?.scope==="production" && b.name===off.bucket &&
         !!off.repository && g.prefix===off.repository;
       const kind=g.kind==="workstation" ? "Workstation" : g.kind==="archive" ? "Archive set" :
-        g.kind==="media" ? "Media or VM" : production ? "VM" : "Other repository";
+        g.kind==="media" ? "Media or VM" : g.kind==="system" && production ? "Server or other system" : production ? "VM" : "Other repository";
       const name=g.kind==="archive" || g.name==="Workstation backup" ? g.prefix :
-        kind==="Other repository" ? g.name+" ("+g.prefix+")" : g.name;
+        kind==="Other repository" ? g.name+" ("+g.prefix+")" :
+        g.kind==="system" ? d.engine?.systems?.find(p=>p.slot===g.name)?.name || g.name : g.name;
       const row=groups(kind,name);
       row.complete &&= ok;
       for (const p of g.points) {
         const where=production && g.kind==="engine" && ok && localOK ?
           (local.has(p.id+"_"+g.name) ? "Also in current store" : "Absent from current store") : null;
         const type=g.kind==="workstation" ? "Workstation commit" : g.kind==="archive" ? "Archive commit" :
-          g.kind==="media" || !production ? "Engine manifest" : "VM manifest";
+          g.kind!=="engine" || !production ? "Engine manifest" : "VM manifest";
         row.points.push({...p,kind:type,bucket:b.name,repository:g.prefix,listed:usage?.at,current:ok,where});
         if (ok && p.retain_until>now) deadlines.push(p.retain_until);
       }
@@ -179,7 +183,7 @@ function arEvidence(p) {
     else if (p.kind==="VM manifest") evidence.push("Current store comparison unavailable");
     if (p.retain_until) {
       const mode=p.retention_mode==="compliance" ? "Compliance" : p.retention_mode==="governance" ? "Governance" : "Retention";
-      evidence.push(mode+" until "+arDate(p.retain_until)+" "+ArchiveView.clock.format(new Date(p.retain_until*1000))+" CT");
+      evidence.push(mode+" until "+arDate(p.retain_until)+" "+ArchiveView.clock.format(new Date(p.retain_until*1000))+" "+zoneAt(p.retain_until));
     } else evidence.push(p.retention_mode==="none" ? "No retention set" : "Retention unknown");
     evidence.push(p.legal_hold===true ? "Legal hold" : p.legal_hold===false ? "Hold off" : "Hold unknown");
   }
@@ -219,29 +223,45 @@ function arRow(row, open) {
     </summary><ol tabindex="0" aria-label="${esc(row.name)} backups">${open?row.points.map(p=>arDetail(row,p)).join(""):""}</ol></details>`;
 }
 
+// Only a key without readFileLegalHolds leaves a hold unknown.
+const arHoldsUnread = meta => (meta?.buckets||[]).some(b=>{
+  const a=b.usage?.value?.archive, c=a?.scratch?.contents;
+  return c?.packs.unknown_holds || c?.metadata.unknown_holds || a?.groups.some(g=>g.points.some(p=>p.legal_hold==null));
+});
+
 function arCapacity(m) {
   const lines=m.storage.map(b=>{
     const old=b.older==null ? "Listing unavailable" :
       arSize(b.older)+" in "+n0(b.versions)+" previous versions · "+n0(b.hidden)+" hidden names · "+n0(b.unfinished)+" unfinished uploads";
     return `<div><strong>${esc(b.name)}</strong><p>${esc(arSize(b.bytes))} current in bucket · ${esc(n0(b.files))} objects · ${esc(old)}</p>
-      <p>${b.current?"Listed":"Last reading"} ${esc(when(b.listed))} CT</p>
-      ${b.shared.map(g=>`<p>${esc([g.prefix,g.name].filter(Boolean).join(" / "))} · ${esc(arSize(g.bytes))} · ${n0(g.files)} objects</p>`).join("")}</div>`;
+      <p>${b.current?"Listed":"Last reading"} ${esc(at(b.listed))}</p>
+      ${b.shared.map(g=>`<p>${esc([g.prefix,g.name].filter(Boolean).join(" / "))} · ${esc(arSize(g.bytes))} · ${n0(g.files)} objects${g.unlocks?.bytes ? " · "+esc(arUnlocks(g.unlocks)) : ""}</p>`).join("")}</div>`;
   });
   if (m.folders.length) lines.push(`<div><strong>Other encrypted folders</strong><p>${esc(m.imageBucket)} · sizes before encryption</p>
     ${m.folders.map(f=>`<p>${esc(f.name)} · ${esc(arSize(f.bytes))}${f.files!=null?" · "+n0(f.files)+" files":""}${f.newest?" · Last modified "+arDate(f.newest):""}</p>`).join("")}</div>`);
   return lines.join("") || "<p>Waiting for the first bucket listing.</p>";
 }
 
+// "35 GB unlocks between 4 Jan 2027 and 9 Jan 2027": never the earliest date alone.
+function arUnlocks(u) {
+  if (!u?.bytes) return "";
+  const first=arDate(u.first), last=arDate(u.last), days=Object.entries(u.days||{});
+  const each=days.length>1 && days.length<=6 ? " ("+days.map(([end,bytes])=>
+    arSize(bytes)+" by "+arDate(Number(end)-1)).join(", ")+")" : "";
+  return arSize(u.bytes)+" unlocks "+(first===last ? "on "+first : "between "+first+" and "+last)+each;
+}
+
 function arScratchLocks(totals) {
-  return n0(totals.active_retention)+" with active retention · "+
-    n0(totals.unknown_retention)+" retention unknown · "+
-    n0(totals.legal_holds)+" with legal hold · "+n0(totals.unknown_holds)+" hold unknown";
+  const lines=[arUnlocks(totals.unlocks) || (totals.active_retention ? n0(totals.active_retention)+" locked" : "")];
+  if (totals.unknown_retention) lines.push("B2 gave no lock date for "+n0(totals.unknown_retention));
+  if (totals.legal_holds) lines.push(n0(totals.legal_holds)+" on legal hold");
+  if (totals.unknown_holds) lines.push("legal hold not readable for "+n0(totals.unknown_holds));
+  return lines.filter(Boolean).join(" · ") || "Nothing locked";
 }
 
 function arScratchTotals(totals) {
   return esc(n0(totals.files)+" objects · "+arSize(totals.bytes))+
-    `<small>${esc(arScratchLocks(totals))}</small>`+
-    (totals.latest_retain_until?`<small>Latest reported retention date ${esc(arDate(totals.latest_retain_until))} CT</small>`:"");
+    `<small>${esc(arScratchLocks(totals))}</small>`;
 }
 
 const arScratchKey = (bucket, repo) => JSON.stringify([bucket.bucket,repo.name]);
@@ -262,7 +282,7 @@ function arScratchDetails(bucket, repo) {
       `repository.json · ${esc(arSize(descriptor.bytes))}<small>${esc(arEvidence({...descriptor,current:bucket.current}))}</small>` :
       "Descriptor absent from this listing"}</dd>
     <dt>Upload dates</dt><dd>${repo.first!=null && repo.latest!=null ?
-      esc(arDate(repo.first)+" through "+arDate(repo.latest)+" CT") : "Upload dates unavailable"}</dd>
+      esc(arDate(repo.first)+" through "+arDate(repo.latest)+" "+zoneAt(repo.latest)) : "Upload dates unavailable"}</dd>
     </dl>${runs?`<p>${repo.runs_seen>repo.runs.length ?
       "Showing "+n0(repo.runs.length)+" of "+n0(repo.runs_seen)+" listed backup runs" :
       n0(repo.runs.length)+" listed backup "+(repo.runs.length===1?"run":"runs")}</p>
@@ -295,7 +315,7 @@ function arScratch(m) {
   const focused=document.activeElement.closest("summary")?.parentElement.dataset.arScratchRepo;
   const open=new Set(previous.filter(e=>e.open).map(e=>e.dataset.arScratchRepo));
   list.innerHTML=m.scratch.map(bucket=>`<div class="ar-scratch-bucket">
-    <h3>${esc(bucket.bucket)}</h3><p>${bucket.current?"Listed":"Last completed listing"} ${esc(when(bucket.at))} CT</p>
+    <h3>${esc(bucket.bucket)}</h3><p>${bucket.current?"Listed":"Last completed listing"} ${esc(at(bucket.at))}</p>
     <p>Packs · ${arScratchTotals(bucket.contents.packs)}</p><p>Metadata and other objects · ${arScratchTotals(bucket.contents.metadata)}</p>
     ${bucket.repositories_seen>bucket.repositories.length?
       `<p>Showing ${n0(bucket.repositories.length)} of ${n0(bucket.repositories_seen)} scratch repositories. Totals include all listed objects.</p>`:""}
@@ -468,10 +488,11 @@ function renderArchive(d) {
   const c=m.counts;
   $("ar-total").textContent=n0(c.images)+" VM images · "+n0(c.manifests)+" VM manifests · "+
     (m.canLocate ? n0(c.remote)+" VM manifests absent from current store" : "Store comparison unavailable");
-  $("ar-checked").textContent=(m.sourceTime ? "VMware "+when(m.sourceTime)+" CT · " : "")+
-    (m.imageTime ? "Images "+when(m.imageTime)+" CT" : "Awaiting image listing");
+  $("ar-checked").textContent=(m.sourceTime ? "VMware "+at(m.sourceTime)+" · " : "")+
+    (m.imageTime ? "Images "+at(m.imageTime) : "Awaiting image listing");
   const notes=[...m.messages];
   if(c.unmatched) notes.unshift(n0(c.unmatched)+" VM "+(c.unmatched===1?"name is":"names are")+" missing from inventory. Check for moves or renames before retiring a backup.");
+  if (arHoldsUnread(d.b2meta)) notes.push("B2 does not tell this server which files are on legal hold, because its key may not read that. Airgap treats those files as held and does not delete them. To fix this, give the server a B2 key that also has readFileLegalHolds and readFileRetentions.");
   $("ar-notices").innerHTML=notes.map(msg=>"<p>"+esc(msg)+"</p>").join("");
   $("ar-buckets").innerHTML=arCapacity(m);
   arProfiles(m);

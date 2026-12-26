@@ -30,7 +30,7 @@ fn workstation_codec_reads_a_vm_pack_written_by_the_main_path() {
 
 pub use crate::testdir::TempDir;
 
-const KEY: [u8; 32] = [42; 32];
+pub(crate) const KEY: [u8; 32] = [42; 32];
 
 #[test]
 fn pack_writer_stops_at_the_last_readable_index_entry() {
@@ -266,6 +266,7 @@ fn a_flipped_byte_in_a_pack_is_found_by_verify_and_refused_on_restore() {
     );
     let e = restore(&repo, "20261116-070000_vm", "disk0.raw").unwrap_err();
     assert!(e.contains("authentication failed"), "{e}");
+    assert!(e.contains("Choose another recovery point"), "{e}");
 }
 
 #[test]
@@ -491,6 +492,28 @@ fn gc_blocks_on_a_missing_chunk_and_keeps_unrelated_packs() {
     assert!(blocked.error.contains("missing from authenticated"));
     assert_eq!(r.packs_deleted, 0);
     assert!(before.iter().all(|path| path.exists()));
+}
+
+/// People read this figure, and a pack written anew takes some of the space again.
+#[test]
+fn gc_counts_only_the_space_that_is_free_afterwards() {
+    let t = TempDir::new("freed");
+    let mut repo = small_repo(&t);
+    let shared = pseudo_random(63, 100 * 1024);
+    let mut old = shared.clone();
+    old.extend_from_slice(&pseudo_random(64, 1200 * 1024));
+    backup(&mut repo, "vm", "20261101-070000", &[("disk0.raw", &old)]);
+    backup(
+        &mut repo,
+        "vm",
+        "20261116-070000",
+        &[("disk0.raw", &shared)],
+    );
+    repo.delete_snapshot("20261101-070000_vm").unwrap();
+    let used = du(&t.0);
+    let r = repo.gc().unwrap();
+    assert!(r.packs_written > 0, "{r:?}");
+    assert_eq!(r.bytes_freed, used - du(&t.0), "{r:?}");
 }
 
 /// On a nearly full disk GC deletes the fully dead packs first, which needs no space, and only
@@ -1135,3 +1158,101 @@ const PINNED_PROD_DISK: (usize, &str) = (
     5,
     "806af06f42eb8ab45eb9fdecf7e2b9d8d7bfce8607be9831904474593b0283ab",
 );
+
+mod owed {
+    use super::*;
+    use crate::{copies, destinations::Owed};
+
+    fn owing(repo: &mut Repo, dir: &Path) {
+        repo.owed = Some(Owed {
+            dir: dir.into(),
+            to: copies::Owed {
+                job: "airgap-job@0123456789abcdef".into(),
+                destinations: vec!["dst-0000000a".into(), "dst-0000000b".into()],
+            },
+        });
+    }
+
+    fn waiting(dir: &Path) -> Vec<Vec<String>> {
+        let records = copies::read_all(dir).unwrap();
+        records.into_iter().map(|record| record.pending).collect()
+    }
+
+    /// Whatever stops the console afterwards, the next cleanup knows the point is not copied.
+    #[test]
+    fn a_point_is_listed_for_its_copies_before_it_exists() {
+        let dir = TempDir::new("owed-commit");
+        let mut repo = small_repo(&dir);
+        let list = dir.join("copies");
+        owing(&mut repo, &list);
+        let early = backup(&mut repo, "vm", "20261201-100000", &[("d", b"one")]);
+        assert_eq!(waiting(&list), [[early.name()], [early.name()]]);
+        // The same day's later point makes the first one obsolete. Its copies hold it.
+        repo.owed = None;
+        backup(&mut repo, "vm", "20261201-110000", &[("d", b"two")]);
+        let held: Vec<_> = waiting(&list).concat();
+        let clean = |repo: &mut Repo, uncopied: &[String]| {
+            let points = retention_guard::Points::Scheduled(Some(retention::POLICY));
+            let pins = retention_guard::Pins {
+                uncopied,
+                ..Default::default()
+            };
+            repo.collect_after(pins, points, |_| Ok(())).unwrap();
+            repo.list_snapshots().unwrap().contains(&early.name())
+        };
+        assert!(clean(&mut repo, &held));
+        assert!(!clean(&mut repo, &[]), "without the list it is deleted");
+    }
+
+    #[test]
+    fn no_point_is_made_whose_copies_cannot_be_listed() {
+        let dir = TempDir::new("owed-refused");
+        let mut repo = small_repo(&dir);
+        let list = dir.join("copies");
+        owing(&mut repo, &list);
+        fs::create_dir(&list).unwrap();
+        // The second destination's record cannot be read, so the first gets no entry either.
+        let broken = list.join("airgap-job@0123456789abcdef--dst-0000000b.json");
+        fs::write(&broken, b"{").unwrap();
+        let mut writer = repo.writer();
+        let entry = writer
+            .ingest("d", &b"one"[..], &Cpu, &mut IngestStats::default())
+            .unwrap();
+        let snapshot = Snapshot {
+            vm: "vm".into(),
+            run: "20261201-100000".into(),
+            time: "2026-12-01T10:00:00Z".into(),
+            meta: serde_json::json!({}),
+            files: vec![entry],
+        };
+        assert!(writer.commit(&snapshot).unwrap_err().contains("damaged"));
+        assert!(repo.list_snapshots().unwrap().is_empty());
+        fs::remove_file(&broken).unwrap();
+        assert!(waiting(&list).concat().is_empty());
+
+        // A point that could not be published is not waited for.
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.join("tmp"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Root can write there all the same.
+        if unsafe { libc::geteuid() } != 0 {
+            mode(0o500);
+            assert!(repo.save_snapshot(&snapshot).is_err());
+            assert!(
+                list.join("airgap-job@0123456789abcdef--dst-0000000a.json")
+                    .exists()
+            );
+            assert!(waiting(&list).concat().is_empty());
+            mode(0o700);
+        }
+        repo.save_snapshot(&snapshot).unwrap();
+        // One that is there already keeps its place in the list when it is made again.
+        assert!(repo.save_snapshot(&snapshot).is_err());
+        assert_eq!(waiting(&list), [[snapshot.name()], [snapshot.name()]]);
+        fs::write(&broken, b"{").unwrap();
+        assert!(repo.save_snapshot(&snapshot).is_err());
+        fs::remove_file(&broken).unwrap();
+        assert_eq!(waiting(&list), [[snapshot.name()]]);
+    }
+}

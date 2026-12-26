@@ -229,6 +229,27 @@ pub struct Disk {
     pub ca_bytes: u64,
     pub restore_bytes: u64,
     pub stages: Vec<Stage>,
+    /// The folder of the staged copies, when it is not on the backup disk at
+    /// /var/backups/vmimages.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restore: String,
+    /// The working store's filesystem, when it is not the backup disk at /var/backups/vmimages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSpace>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+pub struct StoreSpace {
+    pub path: String,
+    /// How warnings name it.
+    pub label: String,
+    pub total: u64,
+    pub avail: u64,
+    /// What backups leave free there.
+    pub reserve: u64,
+    /// Why there is no reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -291,6 +312,9 @@ pub struct Asset {
     pub note: String,
     pub compression: String,
     pub compression_note: String,
+    /// Where a connected system is reached, as the second line under its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]

@@ -13,11 +13,13 @@ pub const SEND_MAIL: &str = "/opt/backups/send_mail.py";
 pub const REQUESTS: &str = "/var/lib/airgap-console/requests";
 /// Written by root only, so the web process cannot plant a link where root writes.
 pub const RESULTS: &str = "/var/lib/airgap-console/results";
+/// Made by the root action that needs them, gone with it: the one-time sockets a typed login
+/// arrives through (root:airgap 0750) and those ssh reads it from (root 0700).
+pub const INTAKE: &str = "/run/airgap-console/secret";
+pub const ASKPASS: &str = "/run/airgap-console/askpass";
 pub const DOWNLOADS: &str = "/var/lib/airgap-console/downloads";
 pub const WORK: &str = "/var/lib/airgap-console/work";
-/// On the 300 GB backup disk, not on `/`.
-pub const RESTORE: &str = "/var/backups/vmimages/restore";
-pub const ARCHIVE_DOWNLOADS: &str = "/var/backups/vmimages/airgap-downloads";
+/// Restores and downloads go beside the working store: `workspace`.
 pub const BACKUP_DISK: &str = "/var/backups/vmimages";
 
 /// The backup credentials, `NAME=value` per line, which the root units source; the console reads

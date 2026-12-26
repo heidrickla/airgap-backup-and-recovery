@@ -1,0 +1,7 @@
+# A plain file lock outlives its file while a child is being started.
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "use OperationLock from shared/operation_lock.rs" },
+    { path = "std::fs::File::lock_shared", reason = "use OperationLock from shared/operation_lock.rs" },
+    { path = "std::fs::File::try_lock", reason = "use OperationLock from shared/operation_lock.rs" },
+    { path = "std::fs::File::try_lock_shared", reason = "use OperationLock from shared/operation_lock.rs" },
+]

@@ -11,7 +11,7 @@ use crate::workstation_progress::{JOURNAL_PREFIX, Phase as WorkPhase, Progress};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -324,55 +324,64 @@ pub fn view<'a>(
     let config = fs::read_to_string(config)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    if let Some(hosts) = config
+    // The computers in the settings report by themselves. The Console asks the others when they
+    // are on, so an old report of theirs is no fault.
+    let named = config
         .as_ref()
         .and_then(|c| c["backup_progress_hosts"].as_object())
-    {
-        for (key, label) in hosts {
-            let Some(label) = label.as_str().filter(|label| !label.trim().is_empty()) else {
-                continue;
-            };
-            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                continue;
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, label)| Some((key.clone(), label.as_str()?.to_owned(), true)));
+    let connected = crate::connect::program::computers()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name)| (id, name, false));
+    let hosts: Vec<_> = named.chain(connected).collect();
+    for (key, label, reports) in &hosts {
+        if label.trim().is_empty() {
+            continue;
+        }
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            continue;
+        }
+        let mut report = report_for(state_dir, key);
+        if let Some(report) = &mut report {
+            let mut points = std::mem::take(&mut report.committed_points);
+            points.retain(|point| (t.saturating_sub(HISTORY_S)..=t).contains(&point.time));
+            points.sort_unstable_by_key(|point| std::cmp::Reverse(point.time));
+            let mut seen = std::collections::HashSet::new();
+            points.retain(|point| seen.insert(point.run.clone()));
+            if !points.is_empty() {
+                view.workstation_points.push(WorkstationPoints {
+                    host: label.into(),
+                    observed_at: report.observed_at,
+                    points,
+                });
             }
-            let mut report = report_for(state_dir, key);
-            if let Some(report) = &mut report {
-                let mut points = std::mem::take(&mut report.committed_points);
-                points.retain(|point| (t.saturating_sub(HISTORY_S)..=t).contains(&point.time));
-                points.sort_unstable_by_key(|point| std::cmp::Reverse(point.time));
-                let mut seen = std::collections::HashSet::new();
-                points.retain(|point| seen.insert(point.run.clone()));
-                if !points.is_empty() {
-                    view.workstation_points.push(WorkstationPoints {
-                        host: label.into(),
-                        observed_at: report.observed_at,
-                        points,
+        }
+        match report {
+            Some(r) if fresh(t, r.observed_at) => {
+                if let Some(mut observation) = r.job {
+                    if let Some(work) = &mut observation.work
+                        && (t as u64).saturating_sub(work.sampled_at) > ETA_FRESH_SECONDS
+                    {
+                        work.eta_seconds = None;
+                        work.completion_eta_seconds = None;
+                    }
+                    view.jobs.push(Backup {
+                        name: label.into(),
+                        host: "Remote host".into(),
+                        observation,
+                        observed_at: r.observed_at,
+                        estimate: None,
                     });
                 }
             }
-            match report {
-                Some(r) if fresh(t, r.observed_at) => {
-                    if let Some(mut observation) = r.job {
-                        if let Some(work) = &mut observation.work
-                            && (t as u64).saturating_sub(work.sampled_at) > ETA_FRESH_SECONDS
-                        {
-                            work.eta_seconds = None;
-                            work.completion_eta_seconds = None;
-                        }
-                        view.jobs.push(Backup {
-                            name: label.into(),
-                            host: "Remote host".into(),
-                            observation,
-                            observed_at: r.observed_at,
-                            estimate: None,
-                        });
-                    }
-                }
-                r => view.unavailable.push(Unavailable {
-                    host: label.into(),
-                    last_seen: r.map(|r| r.observed_at),
-                }),
-            }
+            r if *reports => view.unavailable.push(Unavailable {
+                host: label.into(),
+                last_seen: r.map(|r| r.observed_at),
+            }),
+            _ => {}
         }
     }
     view.jobs.sort_by_key(|b| b.observation.started);
@@ -915,7 +924,7 @@ fn io_totals(text: &str) -> Option<(u64, u64)> {
     })
 }
 
-fn disk_activity(group: &str) -> Option<(u64, u64)> {
+pub(crate) fn disk_activity(group: &str) -> Option<(u64, u64)> {
     // systemd returns the kernel cgroup for the current invocation.
     let group = group.strip_prefix('/').filter(|group| !group.is_empty())?;
     let path = Path::new("/sys/fs/cgroup").join(group).join("io.stat");
@@ -1056,8 +1065,44 @@ fn encode_report(mut report: Report) -> Result<String, Box<dyn std::error::Error
     }
 }
 
-fn receive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let report = read_report(io::stdin().lock())?;
+/// Saves what a computer with a pushed backup program said over the Console's own access.
+pub(crate) fn accept(id: &str, report: &[u8]) -> Result<(), String> {
+    if !crate::credentials::id_ok(id) {
+        return Err("Invalid system id".into());
+    }
+    let group = crate::sys::gid_of(crate::paths::GROUP);
+    accept_in(Path::new(crate::paths::BACKUP_PROGRESS), id, report, group)
+}
+
+/// The Console's web process reads the report through `group`.
+fn accept_in(all: &Path, id: &str, report: &[u8], group: Option<u32>) -> Result<(), String> {
+    let folder = all.join(id);
+    for new in [all, &folder] {
+        if new.exists() {
+            continue;
+        }
+        fs::DirBuilder::new()
+            .mode(0o750)
+            .create(new)
+            .and_then(|()| std::os::unix::fs::chown(new, None, group))
+            .map_err(|e| format!("Cannot make {}: {e}", new.display()))?;
+    }
+    let file = folder.join("status.json");
+    receive(report, &file).map_err(|e| e.to_string())?;
+    std::os::unix::fs::chown(&file, None, group).map_err(|e| e.to_string())
+}
+
+/// Drops the report of a computer that no longer has the program.
+pub(crate) fn forget(id: &str) {
+    if crate::credentials::id_ok(id) {
+        let folder = Path::new(crate::paths::BACKUP_PROGRESS).join(id);
+        let _ = fs::remove_file(folder.join("status.json"));
+        let _ = fs::remove_dir(folder);
+    }
+}
+
+fn receive(input: impl Read, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let report = read_report(input)?;
     if !fresh(now(), report.observed_at) {
         return Err("backup status report is out of date".into());
     }
@@ -1084,7 +1129,7 @@ pub fn command(args: &[String]) -> ExitCode {
                 Ok(())
             })
         }
-        [verb, path] if verb == "receive" => receive(Path::new(path)),
+        [verb, path] if verb == "receive" => receive(io::stdin().lock(), Path::new(path)),
         _ => Err(
             "usage: airgap-console backup-progress observe|observe-rollup UNIT... | receive FILE"
                 .into(),
@@ -1591,6 +1636,29 @@ mod tests {
             receipts[0],receipts[1],receipts[2],receipts[3],receipts[0],
         ]});
         assert!(read_report(overflow.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_first_report_of_a_computer_makes_its_own_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let all = dir.path().join("progress");
+        let report = serde_json::json!({"observed_at": now(), "job": null}).to_string();
+        accept_in(&all, "sys-0000000a", report.as_bytes(), None).unwrap();
+        let folder = all.join("sys-0000000a");
+        for (path, mode) in [
+            (&all, 0o750),
+            (&folder, 0o750),
+            (&folder.join("status.json"), 0o640),
+        ] {
+            let found = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(found, mode, "{}", path.display());
+        }
+        assert!(report_for(all.to_str().unwrap(), "sys-0000000a").is_some());
+        // The next one replaces it, and nonsense from the computer does not.
+        accept_in(&all, "sys-0000000a", report.as_bytes(), None).unwrap();
+        accept_in(&all, "sys-0000000a", b"{", None).unwrap_err();
+        assert!(report_for(all.to_str().unwrap(), "sys-0000000a").is_some());
     }
 
     #[test]

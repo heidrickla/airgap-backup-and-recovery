@@ -7,9 +7,11 @@
 use crate::act::ActResult;
 use crate::validate::{self, Request};
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 
 /// `systemctl start --no-block` leaves the unit inactive for a moment after the request is written.
 pub const QUEUE_GRACE_S: i64 = 120;
+const REQUEST_EXPIRY_S: i64 = 86_400;
 
 const PROPS: &[&str] = &[
     "Id",
@@ -109,6 +111,8 @@ pub fn settle_one(a: &ActResult, u: Option<&UnitState>, t: i64) -> Option<ActRes
         },
         finished: Some(u.exited.unwrap_or(t)),
         message: format!("the action stopped without a result ({why})"),
+        // Nothing listens for the login any more.
+        awaiting_secret: None,
         ..a.clone()
     })
 }
@@ -227,15 +231,43 @@ pub fn write_back(
         .collect()
 }
 
+/// Removes request files no action will: older than a day, which no action runs for, and not
+/// those of an action still open, whose file is the only record of it. Returns their names.
+fn prune(requests: &str, actions: &[ActResult], t: i64) -> Vec<String> {
+    let open = |name: &str| {
+        actions.iter().any(|a| {
+            matches!(a.state.as_str(), "running" | "queued")
+                && name.strip_suffix(".json") == Some(a.id.as_str())
+        })
+    };
+    std::fs::read_dir(requests)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let m = std::fs::symlink_metadata(entry.path()).ok()?;
+            let old = m.is_file() && t.saturating_sub(m.mtime()) > REQUEST_EXPIRY_S;
+            (old && !open(&name) && std::fs::remove_file(entry.path()).is_ok()).then_some(name)
+        })
+        .collect()
+}
+
 /// The inventory pass: settle and write back. Failures are printed, never fatal.
 pub fn pass(t: i64) {
     use crate::paths::{GROUP, REQUESTS, RESULTS};
     let (all, settled) = settle(RESULTS, REQUESTS, t, query);
+    for id in &settled {
+        crate::connect::secret::Place::system().discard(id);
+    }
     for line in write_back(RESULTS, REQUESTS, &all, &settled, crate::sys::gid_of(GROUP)) {
         match line {
             Ok(m) => println!("action settled: {m}"),
             Err(e) => eprintln!("action not settled: {e}"),
         }
+    }
+    for name in prune(REQUESTS, &all, t) {
+        println!("leftover request removed: {name}");
     }
 }
 
@@ -366,6 +398,57 @@ mod tests {
             .find(|a| a.id == "20261116T115930-eeeeee")
             .unwrap();
         assert_eq!(fresh.state, "queued");
+    }
+
+    /// An action that died while it waited for a login must not go on asking for it.
+    #[test]
+    fn a_dead_action_no_longer_waits_for_a_login() {
+        let d = scratch("waiting");
+        let id = "20261116T080000-aaaaaa";
+        let path = format!("{}/{id}.json", d.res);
+        let mut waiting: ActResult =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        waiting.awaiting_secret = Some(crate::connect::secret::Ask::password("lab"));
+        std::fs::write(&path, serde_json::to_vec(&waiting).unwrap()).unwrap();
+        let (all, settled) = settle(&d.res, &d.req, T, |_| Some(show()));
+        write_back(&d.res, &d.req, &all, &settled, None);
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["state"], "failed");
+        assert!(after.get("awaiting_secret").is_none(), "{after}");
+    }
+
+    #[test]
+    fn only_old_requests_of_no_open_action_are_pruned() {
+        let base = crate::testdir::TempDir::new("reconcile-prune");
+        let requests = base.to_string_lossy().into_owned();
+        let aged = |name: &str, age: i64| {
+            let path = base.join(name);
+            std::fs::write(&path, "{}").unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs((T - age) as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        let (open, done) = ("20261110T080000-aaaaaa", "20261110T080000-bbbbbb");
+        aged(&format!("{open}.json"), 6 * 86_400);
+        aged(&format!("{done}.json"), 6 * 86_400);
+        aged("unfinished.tmp", REQUEST_EXPIRY_S + 1);
+        aged("recent.json", REQUEST_EXPIRY_S);
+        std::fs::create_dir(base.join("portable-1")).unwrap();
+        let action = |id: &str, state: &str| ActResult {
+            id: id.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        let actions = [action(open, "queued"), action(done, "failed")];
+        let mut gone = prune(&requests, &actions, T);
+        gone.sort();
+        assert_eq!(gone, [format!("{done}.json"), "unfinished.tmp".into()]);
+        assert_eq!(std::fs::read_dir(&*base).unwrap().count(), 3);
     }
 
     #[test]

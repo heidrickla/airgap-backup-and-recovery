@@ -1,5 +1,6 @@
 //! Process, time, logging and state-file helpers.
 
+use crate::operation_lock::OperationLock;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -85,6 +86,42 @@ pub fn read_env_file(path: &str) -> Res<BTreeMap<String, String>> {
     Ok(parse_env(&text))
 }
 
+/// The logins this server holds: `creds.env`, then those kept for systems and destinations
+/// connected in the Console, which only add names that `creds.env` leaves unset.
+pub fn read_credentials(path: &str) -> Res<BTreeMap<String, String>> {
+    add_stored(read_env_file(path), &crate::credentials::Store::system())
+}
+
+fn add_stored(
+    file: Res<BTreeMap<String, String>>,
+    store: &crate::credentials::Store,
+) -> Res<BTreeMap<String, String>> {
+    let stored = store.load();
+    // On stderr: some commands answer with JSON on stdout.
+    for problem in stored.problems() {
+        eprintln!("{problem}");
+    }
+    let names = stored.names();
+    // Without a creds.env the stored logins are enough; with neither, its error stands.
+    let mut all = match file {
+        Err(e) if names.is_empty() => return Err(e),
+        file => file.unwrap_or_default(),
+    };
+    for name in names {
+        if all.get(name).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        match stored.get(name) {
+            Ok(Some(value)) => {
+                all.insert(name.into(), value.into());
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+    Ok(all)
+}
+
 pub fn parse_env(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -155,7 +192,7 @@ pub fn capture(cmd: &mut Command) -> Res<Out> {
     let out = cmd
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
+        .map_err(|e| crate::exec::not_started(cmd, &e))?;
     Ok(Out {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -175,7 +212,7 @@ pub fn checked(cmd: &mut Command, what: &str) -> Res<Out> {
 
 /// The per-file lock beside a state file, `<dir>/.<name>.lock`, held across one whole write or
 /// read-modify-write so two writers never interleave and neither loses the other's update.
-pub fn state_lock(path: &Path) -> Res<fs::File> {
+pub fn state_lock(path: &Path) -> Res<OperationLock> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
@@ -186,6 +223,7 @@ pub fn state_lock(path: &Path) -> Res<fs::File> {
         .write(true)
         .open(&lp)
         .map_err(|e| format!("lock file {}: {e}", lp.display()))?;
+    let f = OperationLock::of(f);
     f.lock()
         .map_err(|e| format!("lock {}: {e}", lp.display()))?;
     Ok(f)
@@ -363,16 +401,8 @@ pub fn append_jsonl(path: &Path, value: &serde_json::Value) -> Res<()> {
 
 /// Opens (creating) a lock file and takes it, shared or exclusive. When it is busy, says so and
 /// waits.
-pub fn lock_at(path: &Path, shared: bool, what: &str) -> Res<fs::File> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
-    let f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("lock file {}: {e}", path.display()))?;
+pub fn lock_at(path: &Path, shared: bool, what: &str) -> Res<OperationLock> {
+    let f = lock_file(path)?;
     let got = if shared {
         f.try_lock_shared().is_ok()
     } else {
@@ -386,9 +416,32 @@ pub fn lock_at(path: &Path, shared: bool, what: &str) -> Res<fs::File> {
     Ok(f)
 }
 
+fn lock_file(path: &Path) -> Res<OperationLock> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("lock file {}: {e}", path.display()))?;
+    Ok(OperationLock::of(f))
+}
+
+/// Takes a lock for itself alone, or returns None at once while anyone has it.
+pub fn try_lock_at(path: &Path) -> Res<Option<OperationLock>> {
+    let f = lock_file(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", path.display())),
+    }
+}
+
 /// One engine job at a time (backup, boot check, instant recovery): an exclusive lock on
 /// `/run/airgap-engine/engine.lock`, waited for, released when the returned file drops.
-pub fn engine_lock() -> Res<fs::File> {
+pub fn engine_lock() -> Res<OperationLock> {
     lock_at(
         Path::new("/run/airgap-engine/engine.lock"),
         false,
@@ -396,15 +449,13 @@ pub fn engine_lock() -> Res<fs::File> {
     )
 }
 
+pub const GC_LOCK: &str = "/run/airgap-engine/gc.lock";
+
 /// The GC lock. GC holds it exclusively. Every reader of the store holds it shared for as long as
 /// it reads (verify, check-restore, restore, list) or, for a mount, while it loads the snapshot
 /// and the pack index; GC then pins the packs a mount reads through.
-pub fn gc_lock(shared: bool) -> Res<fs::File> {
-    lock_at(
-        Path::new("/run/airgap-engine/gc.lock"),
-        shared,
-        "the GC lock",
-    )
+pub fn gc_lock(shared: bool) -> Res<OperationLock> {
+    lock_at(Path::new(GC_LOCK), shared, "the GC lock")
 }
 
 pub fn gb(bytes: u64) -> f64 {
@@ -582,10 +633,35 @@ mod tests {
         let p = d.join("gc.lock");
         let reader = lock_at(&p, true, "test").unwrap();
         let second_reader = lock_at(&p, true, "test").unwrap();
-        let gc = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        let gc = OperationLock::of(fs::OpenOptions::new().write(true).open(&p).unwrap());
         assert!(gc.try_lock().is_err(), "GC got the lock under a reader");
         drop((reader, second_reader));
         assert!(gc.try_lock().is_ok());
+    }
+
+    #[test]
+    fn stored_logins_only_add_what_creds_env_leaves_unset() {
+        let d = crate::testdir::TempDir::new("stored-logins");
+        let store = crate::credentials::Store::at(d.join("credentials.d"));
+        let missing = || Err::<BTreeMap<String, String>, _>("cannot read creds.env".to_string());
+        let file = || parse_env("VCENTER_PASSWORD=file\nVCENTER_USERNAME=\nOTHER_KEY=x\n");
+        // With nothing connected, both the values and the error are creds.env's own.
+        assert_eq!(add_stored(Ok(file()), &store), Ok(file()));
+        assert_eq!(add_stored(missing(), &store), missing());
+        store
+            .write(
+                "sys-00000001",
+                &[("VCENTER_PASSWORD", "stored"), ("VCENTER_USERNAME", "u")],
+            )
+            .unwrap();
+        let all = add_stored(Ok(file()), &store).unwrap();
+        assert_eq!(all["VCENTER_PASSWORD"], "file");
+        assert_eq!(all["VCENTER_USERNAME"], "u");
+        assert_eq!(all["OTHER_KEY"], "x");
+        assert_eq!(
+            add_stored(missing(), &store).unwrap()["VCENTER_PASSWORD"],
+            "stored"
+        );
     }
 
     #[test]

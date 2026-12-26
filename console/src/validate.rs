@@ -100,6 +100,9 @@ pub enum Action {
     StorageAdd {
         target: crate::sources::storage::Target,
     },
+    Connect {
+        task: crate::connect::Task,
+    },
     Replica {
         task: crate::sources::replicas::Task,
         #[serde(default)]
@@ -145,10 +148,29 @@ pub enum Action {
     InventoryRescan {
         source: String,
     },
+    /// Old backups nobody needs any more, here and in B2.
+    Cleanup {
+        task: crate::cleanup_plan::Task,
+    },
     InventoryRemove {
         source: String,
         confirm: String,
     },
+    /// Take one system off the Inventory list.
+    InventoryHide {
+        source: String,
+        object: String,
+        selection: String,
+        /// The job Back up made for this system alone, which the person agreed to delete too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+    },
+    InventoryUnhide {
+        source: String,
+        object: String,
+    },
+    /// Back up one system to one destination, now and on a schedule.
+    Protect(crate::jobs::protect::Protect),
     InventoryBackup {
         source: String,
         object: String,
@@ -335,6 +357,7 @@ pub enum RecoveryPoint {
     Engine(String),
     Media(String),
     Tree(String),
+    Native(String),
 }
 
 impl Request {
@@ -360,6 +383,7 @@ impl Action {
     fn recovery_point(&self) -> Option<RecoveryPoint> {
         let point = match self {
             Self::ApplicationRecovery { task } => return task.point(),
+            Self::NativeRecovery { task, .. } => RecoveryPoint::Native(task.files_of()?.into()),
             Self::VerifyVm { vm, point }
             | Self::StageVm { vm, point }
             | Self::DeployVm { vm, point, .. }
@@ -406,17 +430,112 @@ impl Action {
         Some(point)
     }
 
+    /// Whether it reads or writes this server's working store, or the restore folder beside it.
+    /// What only looks at other machines works while the store is away.
+    pub fn uses_store(&self) -> bool {
+        use crate::{
+            application, cleanroom, cleanup_plan, destinations, maintenance, media,
+            sources::replicas,
+        };
+        match self {
+            Action::ArchiveRecovery { .. }
+            | Action::NativeRecovery { .. }
+            | Action::StageVm { .. }
+            | Action::StageVcenter { .. }
+            | Action::Discard { .. }
+            | Action::StagedVmBrowse { .. }
+            | Action::StagedVmFetch { .. }
+            | Action::EngineBackup { .. }
+            | Action::EngineRollup { .. }
+            | Action::EngineVerify { .. }
+            | Action::EngineBrowse { .. }
+            | Action::EngineFetch { .. }
+            | Action::EngineMount { .. }
+            | Action::EngineBootcheck { .. }
+            | Action::EngineBootcheckPoint { .. }
+            | Action::EngineRestore { .. }
+            | Action::EngineRestoreOci { .. }
+            | Action::EngineInstant { .. }
+            | Action::EngineReadiness { .. }
+            | Action::EngineReadyFix { .. } => true,
+            // Stopping, and withdrawing a rule or a key, must work while the store is away.
+            Action::Cleanup { task } => !matches!(
+                task,
+                cleanup_plan::Task::Cancel { .. }
+                    | cleanup_plan::Task::Unrule { .. }
+                    | cleanup_plan::Task::ForgetKey { .. }
+            ),
+            Action::Media { task, .. } => !matches!(task, media::Task::OpenstackStatus { .. }),
+            Action::ApplicationRecovery { task } => {
+                matches!(task, application::Task::Stage { .. })
+            }
+            Action::Destination { task } => matches!(
+                task,
+                destinations::Task::Primary { .. }
+                    | destinations::Task::Copy { .. }
+                    | destinations::Task::Stage { .. }
+            ),
+            Action::Replica { task, .. } => !matches!(task, replicas::Task::Create { .. }),
+            Action::Cleanroom { task, .. } => matches!(
+                task,
+                cleanroom::Task::Execute { .. } | cleanroom::Task::Resume { .. }
+            ),
+            Action::Maintenance { task, .. } => matches!(
+                task,
+                maintenance::Task::StoreList {}
+                    | maintenance::Task::StoreVerify {}
+                    | maintenance::Task::StoreGc {}
+            ),
+            // A backup of one system and a job ask once they know where the system's backups go.
+            Action::InventoryBackup { .. }
+            | Action::Protect(_)
+            | Action::Protection { .. }
+            | Action::Run { .. } => false,
+            Action::ApprovalDecision { .. }
+            | Action::RepositorySetup { .. }
+            | Action::ReportSchedule { .. }
+            | Action::StorageChange { .. }
+            | Action::StorageAdd { .. }
+            | Action::Connect { .. }
+            | Action::Workstation { .. }
+            | Action::InventoryRegister { .. }
+            | Action::InventoryProbe { .. }
+            | Action::InventoryAdd { .. }
+            | Action::InventoryRescan { .. }
+            | Action::InventoryRemove { .. }
+            | Action::InventoryHide { .. }
+            | Action::InventoryUnhide { .. }
+            | Action::VerifyVm { .. }
+            | Action::VerifyVcenter { .. }
+            | Action::VerifyMirror { .. }
+            | Action::DeployVm { .. }
+            | Action::Bundle { .. }
+            | Action::PushForge { .. }
+            | Action::CaDownload { .. }
+            | Action::HaDiff { .. }
+            | Action::HaRollback { .. }
+            | Action::EngineUnmount { .. }
+            | Action::EngineInstantKeep { .. }
+            | Action::EngineInstantStop { .. }
+            | Action::EngineReadyMark { .. }
+            | Action::WorkerTest { .. }
+            | Action::EnableCbt { .. } => false,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Action::ApprovalDecision { .. } => "approval-decision",
             Action::RepositorySetup { .. } => "repository-setup",
             Action::ApplicationRecovery { .. } => "application-recovery",
             Action::ArchiveRecovery { .. } => "archive-recovery",
+            Action::Cleanup { .. } => "cleanup",
             Action::Destination { .. } => "destination",
             Action::Protection { .. } => "protection",
             Action::ReportSchedule { .. } => "report-schedule",
             Action::StorageChange { .. } => "storage-change",
             Action::StorageAdd { .. } => "storage-add",
+            Action::Connect { .. } => "connect",
             Action::NativeRecovery { .. } => "native-recovery",
             Action::Replica { .. } => "replica",
             Action::Cleanroom { .. } => "cleanroom",
@@ -432,6 +551,9 @@ impl Action {
             Action::InventoryAdd { .. } => "inventory-add",
             Action::InventoryRescan { .. } => "inventory-rescan",
             Action::InventoryRemove { .. } => "inventory-remove",
+            Action::InventoryHide { .. } => "inventory-hide",
+            Action::InventoryUnhide { .. } => "inventory-unhide",
+            Action::Protect(_) => "protect",
             Action::InventoryBackup { .. } => "inventory-backup",
             Action::Run { .. } => "run",
             Action::VerifyVm { .. } => "verify-vm",
@@ -493,11 +615,13 @@ impl Action {
             }
             Action::ApplicationRecovery { task } => task.summary().into(),
             Action::ArchiveRecovery { stage, task } => task.summary(stage),
+            Action::Cleanup { task } => crate::cleanup::summary(task),
             Action::Destination { task } => task.summary(),
             Action::Protection { task } => task.summary(),
             Action::ReportSchedule { task } => task.summary().into(),
             Action::StorageChange { change } => change.summary(),
             Action::StorageAdd { target } => format!("add storage volume {}", target.name),
+            Action::Connect { task } => task.summary(),
             Action::Replica { task, .. } => task.summary(),
             Action::Cleanroom { task, .. } => task.summary(),
             Action::NativeRecovery { task, .. } => task.summary(),
@@ -532,6 +656,11 @@ impl Action {
             Action::InventoryAdd { label, .. } => format!("import {label}"),
             Action::InventoryRescan { source } => format!("rescan {source}"),
             Action::InventoryRemove { confirm, .. } => format!("remove {confirm} from inventory"),
+            Action::InventoryHide { object, .. } => format!("take {object} off the inventory list"),
+            Action::InventoryUnhide { object, .. } => {
+                format!("put {object} back on the inventory list")
+            }
+            Action::Protect(task) => task.summary(),
             Action::InventoryBackup { object, .. } => format!("back up inventory object {object}"),
             Action::Run { job } => format!("run {job}"),
             Action::VerifyVm { vm, point } | Action::StageVm { vm, point } => {
@@ -877,10 +1006,12 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         Action::ApplicationRecovery { task } => task.validate(inv),
         Action::ArchiveRecovery { stage, task } => task.validate(stage),
         Action::Destination { task } => task.validate(),
+        Action::Cleanup { task } => task.check(),
         Action::Protection { task } => task.validate(),
         Action::ReportSchedule { task } => task.validate(),
         Action::StorageChange { change } => change.validate(),
         Action::StorageAdd { target } => target.validate(),
+        Action::Connect { task } => task.validate(),
         Action::Replica { task, .. } => task.validate(),
         Action::Cleanroom { task, .. } => task.validate(),
         Action::NativeRecovery { task, .. } => task.validate(),
@@ -894,7 +1025,10 @@ pub fn validate(r: &Request, inv: &Inventory) -> Result<(), String> {
         | Action::InventoryAdd { .. }
         | Action::InventoryRescan { .. }
         | Action::InventoryRemove { .. }
+        | Action::InventoryHide { .. }
+        | Action::InventoryUnhide { .. }
         | Action::InventoryBackup { .. } => crate::sources::validate(&r.action),
+        Action::Protect(task) => task.validate(),
         Action::Run { job } => {
             if RUNNABLE_JOBS.contains(&job.as_str()) {
                 Ok(())

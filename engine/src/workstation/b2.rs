@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::offsite::{
     digest, parse_rfc3339,
-    s3::{Body, Client, MAX_GET_BYTES, PutReply, Response, xml_tag, xml_unescape},
+    s3::{Body, Client, MAX_GET_BYTES, PutReply, Response, b2_s3_endpoint, xml_tag, xml_unescape},
 };
 use crate::store::crypto::to_hex;
 use crate::util::Res;
@@ -101,6 +101,13 @@ impl Publisher {
         {
             return Err("unsafe B2 prefix".into());
         }
+        let named;
+        let endpoint = if endpoint.is_empty() {
+            named = b2_s3_endpoint(key_id, secret)?;
+            &named
+        } else {
+            endpoint
+        };
         let client = Client::new(endpoint, bucket, key_id, secret)?;
         let authority = client.authorize_account()?;
         let storage = &authority["apiInfo"]["storageApi"];

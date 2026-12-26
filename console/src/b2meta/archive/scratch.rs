@@ -1,7 +1,9 @@
 //! Explicit scratch namespaces. The current listing records object names and
 //! lock evidence. Pack-to-run membership requires a separate manifest read.
 
-use super::{LockEvidence, hex, label, lock_evidence, millis, private_repository_name, stamp_time};
+use super::{
+    LockEvidence, Unlocks, hex, label, lock_evidence, millis, private_repository_name, stamp_time,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -25,6 +27,8 @@ struct Totals {
     legal_holds: u64,
     unknown_holds: u64,
     latest_retain_until: Option<i64>,
+    #[serde(default)]
+    unlocks: Unlocks,
 }
 
 impl Totals {
@@ -37,6 +41,7 @@ impl Totals {
         self.legal_holds += u64::from(object.lock.legal_hold == Some(true));
         self.unknown_holds += u64::from(object.lock.legal_hold.is_none());
         self.latest_retain_until = self.latest_retain_until.max(object.lock.retain_until);
+        self.unlocks.record(&object.lock, object.bytes, at);
     }
 }
 
@@ -332,6 +337,18 @@ mod tests {
         assert_eq!(descriptor.contents.metadata.files, 2);
     }
 
+    /// Bytes that all come free at 110.
+    fn unlocks(bytes: u64) -> Unlocks {
+        let mut u = Unlocks::default();
+        let lock = LockEvidence {
+            retention_mode: None,
+            retain_until: Some(110),
+            legal_hold: None,
+        };
+        u.record(&lock, bytes, 100);
+        u
+    }
+
     #[test]
     fn counts_active_expired_and_unknown_evidence_for_packs_descriptors_and_runs() {
         let mut scratch = Rollup::new(100);
@@ -382,7 +399,8 @@ mod tests {
                 unknown_retention: 1,
                 legal_holds: 1,
                 unknown_holds: 1,
-                latest_retain_until: Some(110)
+                latest_retain_until: Some(110),
+                unlocks: unlocks(2),
             }
         );
         assert_eq!(
@@ -394,7 +412,8 @@ mod tests {
                 unknown_retention: 2,
                 legal_holds: 1,
                 unknown_holds: 2,
-                latest_retain_until: Some(110)
+                latest_retain_until: Some(110),
+                unlocks: unlocks(42),
             }
         );
         assert_eq!((repo.first, repo.latest), (Some(90), Some(99)));

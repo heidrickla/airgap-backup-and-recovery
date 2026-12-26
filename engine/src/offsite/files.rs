@@ -108,15 +108,19 @@ pub(super) fn logical(relative: &Path) -> Res<&str> {
         .ok_or_else(|| "invalid logical archive path".into())
 }
 
-/// Preserve the on-disk logical names while sourcing each referenced pack from its own volume.
+/// Everything the store's snapshots need.
 pub(crate) fn archive_closure(repo: &Repo) -> Res<Vec<Local>> {
+    closure_of(repo, repo.list_snapshots()?)
+}
+
+/// Preserve the on-disk logical names while sourcing each referenced pack from its own volume.
+pub(crate) fn closure_of(repo: &Repo, snapshots: Vec<String>) -> Res<Vec<Local>> {
     let roots = repo.roots();
     let mut objects = BTreeMap::new();
     append(
         &mut objects,
         Local::load(&repo.root, "config.json".into(), Kind::Config)?,
     )?;
-    let snapshots = repo.list_snapshots()?;
     if snapshots.is_empty() {
         return Err("the Airgap store has no committed snapshots".into());
     }
@@ -146,7 +150,7 @@ pub(crate) fn archive_closure(repo: &Repo) -> Res<Vec<Local>> {
     Ok(objects.into_values().collect())
 }
 
-pub(super) fn snapshot_packs(repo: &Repo, name: &str) -> Res<BTreeSet<usize>> {
+pub(crate) fn snapshot_packs(repo: &Repo, name: &str) -> Res<BTreeSet<usize>> {
     let mut packs = BTreeSet::new();
     let snapshot = repo.load_snapshot(name)?;
     if snapshot.name() != name {
@@ -158,7 +162,11 @@ pub(super) fn snapshot_packs(repo: &Repo, name: &str) -> Res<BTreeSet<usize>> {
                 .index
                 .get(&id)
                 .filter(|loc| loc.plain_len == length)
-                .ok_or_else(|| format!("snapshot {name} has a missing archive chunk"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "Part of recovery point {name} is damaged or missing in the backup store."
+                    )
+                })?;
             packs.insert(location.pack);
         }
     }

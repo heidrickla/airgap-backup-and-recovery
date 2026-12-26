@@ -47,7 +47,7 @@ Install `/etc/airgap-console/approvals.json` as `root:airgap` with mode `0640`. 
 
 | Policy | Console operations |
 | --- | --- |
-| `repository` | Isolated preparation, legacy store initialization, archive profile add and remove, primary switch, capacity changes, native storage enrollment and confirmed replacement, software update schedules and manual update checks |
+| `repository` | Isolated preparation, legacy store initialization, archive profile add and remove, primary switch, capacity changes, native storage enrollment and confirmed replacement, software update schedules and manual update checks. Connecting a system or destination with a typed login is refused in the browser: add it on the backup server |
 | `retention` | VM and workstation roll-ups, manual store garbage collection, backup job definitions and enablement, archive and report schedules, inventory enrollment removal |
 | `live-recovery` | VM deployment including OCI and KVM, native workload restore, replication plans and operations including retries, instant recovery changes, live guest readiness fixes, Home Assistant rollback, workstation restore, and Forge push-back |
 

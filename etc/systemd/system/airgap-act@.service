@@ -7,6 +7,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# A login typed for this action must not reach a core file.
+LimitCORE=0
 ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/bin/airgap-console act "$$1"' airgap-act %i
 # A VM deploy streams up to ~30 GB from B2 into ESXi.
 TimeoutStartSec=6h

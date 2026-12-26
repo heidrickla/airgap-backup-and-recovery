@@ -7,11 +7,12 @@
 
 use crate::destinations::capacity;
 use crate::engine::{Files, b, s, time, u};
-use crate::model::{Alert, Inventory};
+use crate::model::{Alert, Inventory, StoreSpace};
 use crate::paths::{BACKUP_DISK, ENGINE_SCRATCH};
+use crate::reconnect;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 const DAY: i64 = 86_400;
 const GB: u64 = 1_000_000_000;
@@ -85,6 +86,9 @@ pub struct Space {
     /// store, root or scratch.
     pub name: String,
     pub path: String,
+    /// What alerts call it, when its kind and path do not say enough.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub free: Option<u64>,
     pub size: Option<u64>,
     /// Space reserved on this disk. For a standalone disk, bulk writes respect this floor.
@@ -173,6 +177,13 @@ pub(crate) fn retention_result(retention: &Value) -> Option<Result<String, Strin
         summary.push_str(&format!(
             " Keeping mounted recovery points {}.",
             held.join(", ")
+        ));
+    }
+    let waiting = crate::engine::strings(&retention["copy_held"]);
+    if !waiting.is_empty() {
+        summary.push_str(&format!(
+            " Keeping {} until they are copied.",
+            waiting.join(", ")
         ));
     }
     if let Some(reason) = s(gc, "compaction_skipped") {
@@ -284,14 +295,26 @@ impl Health {
             .iter()
             .find(|sp| sp.name == "store")
             .map_or(DISKS[0].3, |sp| sp.warn);
+        let label = self
+            .space
+            .iter()
+            .find(|sp| sp.name == "store")
+            .and_then(|sp| sp.label.clone());
         self.space.retain(|sp| sp.name != "store");
         let mut alerts = Vec::new();
         if let Some(primary) = pool.primary {
             if let Some(free) = primary.free_bytes.filter(|free| *free < warn) {
                 alerts.push(alert(
                     "warn",
-                    format!("Working primary low on space for repository metadata ({} free)", gb(free)),
-                    format!("The working primary holds repository metadata. Its free-space warning threshold is {}.", gb(warn)),
+                    format!(
+                        "Working primary low on space for repository metadata ({} free)",
+                        gb(free)
+                    ),
+                    format!(
+                        "The {} holds repository metadata. Its free-space warning threshold is {}.",
+                        label.as_deref().unwrap_or("working primary"),
+                        gb(warn)
+                    ),
                     None,
                     "space:working-primary".into(),
                 ));
@@ -299,6 +322,7 @@ impl Health {
             self.space.push(Space {
                 name: "store".into(),
                 path: pool.primary_path.unwrap_or_default(),
+                label,
                 free: primary.free_bytes,
                 size: primary.total_bytes,
                 floor: primary.reserve_bytes.unwrap_or(DISKS[0].2),
@@ -622,6 +646,8 @@ pub fn build(files: &Files, inv: &Inventory) -> Health {
     h
 }
 
+const STORE_AWAY: &str = "No backup can run until it is back. Check that it is plugged in and switched on. If it is gone for good and you keep copies in a second place, open Back up and choose that place to go on with them.";
+
 /// Free space of the store, root and scratch disks against the engine's thresholds. The reading
 /// is the console's own df where the inventory has one (fresher than backups.json, so an alert
 /// clears as soon as space is freed), else the engine's. A disk that is not its own mount point
@@ -629,6 +655,17 @@ pub fn build(files: &Files, inv: &Inventory) -> Health {
 fn space(engine: &Value, inv: &Inventory) -> Vec<Space> {
     let mut out = Vec::new();
     for (name, path, floor, warn) in DISKS {
+        if name == "store"
+            && let Some(store) = &inv.disk.store
+        {
+            out.push(moved_store(store));
+            continue;
+        }
+        // The engine names all three disks on every server. Only instant VMs write to this one,
+        // so it is missed where it was set up once and not on a server that never had it.
+        if name == "scratch" && inv.monitored.is_some_and(|m| !m.scratch) {
+            continue;
+        }
         let e = &engine[name];
         let mut sp = Space {
             name: name.into(),
@@ -658,9 +695,31 @@ fn space(engine: &Value, inv: &Inventory) -> Vec<Space> {
             // Neither read it: the inventory reports its own df error.
             continue;
         }
+        // A disk that a person connected goes by the name they know.
+        if name == "store" && sp.mounted == Some(false) {
+            sp.label = Some(reconnect::label(Path::new(&sp.path)));
+        }
         out.push(sp);
     }
     out
+}
+
+/// The working store on a share, on another disk or beside other data. It has the engine's
+/// thresholds: what backups leave free there, and as much again as on the backup disk to warn.
+fn moved_store(store: &StoreSpace) -> Space {
+    let read = store.error.is_none();
+    Space {
+        name: "store".into(),
+        path: store.path.clone(),
+        label: Some(store.label.clone()),
+        free: read.then_some(store.avail),
+        size: read.then_some(store.total),
+        floor: store.reserve,
+        warn: store.reserve + (DISKS[0].3 - DISKS[0].2),
+        mounted: Some(read),
+        source: "inventory".into(),
+        error: store.error.clone(),
+    }
 }
 
 fn gb(b: u64) -> String {
@@ -693,6 +752,11 @@ fn alert(level: &str, title: String, detail: String, time: Option<i64>, key: Str
         time,
         key,
     }
+}
+
+/// The disk or share that holds the store is not there.
+pub fn store_away(h: &Health) -> bool {
+    (h.space.iter()).any(|sp| sp.name == "store" && sp.mounted == Some(false))
 }
 
 pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
@@ -829,18 +893,31 @@ pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
         if sp.name == "store" && h.pool_alerts.is_some() {
             continue;
         }
-        let label = match sp.name.as_str() {
+        let kind = match sp.name.as_str() {
             "store" => "store disk",
             "root" => "root disk",
             _ => "instant scratch disk",
         };
+        let label = sp
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{kind} {}", sp.path));
         let key = format!("space:{}", sp.name);
-        if sp.mounted == Some(false) {
+        if let (Some(false), Some(e)) = (sp.mounted, &sp.error) {
             out.push(alert(
                 "bad",
-                format!("{label} {} not mounted", sp.path),
+                format!("{label} not available"),
+                e.clone(),
+                None,
+                key,
+            ));
+        } else if sp.mounted == Some(false) {
+            out.push(alert(
+                "bad",
+                format!("{label} not mounted"),
                 match sp.name.as_str() {
                     "scratch" => "an instant VM cannot start until it is mounted".into(),
+                    "store" => STORE_AWAY.into(),
                     _ => "the engine cannot write to it until it is mounted".into(),
                 },
                 None,
@@ -856,12 +933,7 @@ pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
             };
             out.push(alert(
                 level,
-                format!(
-                    "{label} {} {word}: {} free, under {}",
-                    sp.path,
-                    gb(free),
-                    gb(limit)
-                ),
+                format!("{label} {word}: {} free, under {}", gb(free), gb(limit)),
                 format!(
                     "{} of {}; the engine refuses new data below {}; read by the {}",
                     gb(free),
@@ -875,7 +947,7 @@ pub fn alerts(h: &Health, t: i64) -> Vec<Alert> {
         } else if let Some(e) = &sp.error {
             out.push(alert(
                 "warn",
-                format!("{label} {}: free space unreadable", sp.path),
+                format!("{label}: free space unreadable"),
                 e.clone(),
                 None,
                 key,
@@ -1463,6 +1535,17 @@ mod tests {
             x.title,
             "instant scratch disk /srv/airgap-scratch not mounted"
         );
+        // It is missed only where it was set up. The other two disks every server has.
+        let mut chosen = inv();
+        for (scratch, missed) in [(false, false), (true, true)] {
+            chosen.monitored = Some(crate::model::Monitored {
+                scratch,
+                ..Default::default()
+            });
+            let al = alerts(&build(&f, &chosen), T);
+            assert_eq!(al.iter().any(|a| a.key == "space:scratch"), missed);
+            assert!(al.iter().any(|a| a.key == "space:store"));
+        }
         // The console's own df is fresher than backups.json: space freed clears the alert now.
         let mut i = inv();
         i.disk.filesystems.push(Filesystem {
@@ -1497,6 +1580,98 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_store_disk_says_what_to_do() {
+        let mut f = files();
+        assert!(!store_away(&build(&f, &inv())));
+        let h = &mut f.json.get_mut("backups.json").unwrap()["health"]["space"];
+        h["store"] = serde_json::json!({"path": "/var/backups/vmimages", "mounted": false});
+        let h = build(&f, &inv());
+        assert!(store_away(&h));
+        let al = alerts(&h, T);
+        let lost = al.iter().find(|a| a.key == "space:store").unwrap();
+        assert_eq!(lost.level, "bad");
+        assert!(lost.title.ends_with("/var/backups/vmimages not mounted"));
+        assert!(lost.detail.contains("open Back up"), "{}", lost.detail);
+    }
+
+    fn on_the_nas(avail: u64) -> StoreSpace {
+        StoreSpace {
+            path: "/srv/airgap-destinations/dst-0a1b2c3d/airgap-store/one".into(),
+            label: "backup storage Office NAS".into(),
+            total: 500 * GB,
+            avail,
+            reserve: 15 * GB,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_working_store_on_a_share_warns_with_the_share_s_name() {
+        let f = files();
+        let mut i = inv();
+        // The old backup disk has room, and the engine's last reading is of that disk.
+        i.disk.filesystems.push(Filesystem {
+            mount: BACKUP_DISK.into(),
+            total: 300 * GB,
+            avail: 200 * GB,
+            mounted: Some(true),
+        });
+        let mut found = |store| {
+            i.disk.store = Some(store);
+            let mut al = alerts(&build(&f, &i), T);
+            al.retain(|a| a.key == "space:store");
+            assert!(al.len() < 2);
+            al.pop().map(|a| (a.level, a.title, a.detail))
+        };
+        assert_eq!(found(on_the_nas(30 * GB)), None);
+        let (level, title, detail) = found(on_the_nas(20 * GB)).unwrap();
+        assert_eq!(
+            (level.as_str(), title.as_str()),
+            (
+                "warn",
+                "backup storage Office NAS low: 20.0 GB free, under 30.0 GB"
+            )
+        );
+        assert!(detail.contains("refuses new data below 15.0 GB"));
+        let (level, title, _) = found(on_the_nas(14 * GB)).unwrap();
+        assert_eq!(
+            (level.as_str(), title.as_str()),
+            (
+                "bad",
+                "backup storage Office NAS full: 14.0 GB free, under 15.0 GB"
+            )
+        );
+        // A store beside other data leaves more free, so the warning comes earlier.
+        let shared = StoreSpace {
+            reserve: 40 * GB,
+            ..on_the_nas(50 * GB)
+        };
+        assert!(found(shared).unwrap().1.ends_with("under 55.0 GB"));
+        let shared = StoreSpace {
+            reserve: 40 * GB,
+            ..on_the_nas(35 * GB)
+        };
+        assert!(found(shared).unwrap().1.ends_with("under 40.0 GB"));
+    }
+
+    #[test]
+    fn a_share_that_is_away_is_not_a_full_one() {
+        let why = "Office NAS is not connected: nas does not answer.";
+        let mut i = inv();
+        i.disk.store = Some(StoreSpace {
+            error: Some(why.into()),
+            ..Default::default()
+        });
+        i.disk.store.as_mut().unwrap().label = "backup storage Office NAS".into();
+        let al = alerts(&build(&files(), &i), T);
+        let a = al.iter().find(|a| a.key == "space:store").unwrap();
+        assert_eq!(
+            (a.level.as_str(), a.title.as_str(), a.detail.as_str()),
+            ("bad", "backup storage Office NAS not available", why)
+        );
+    }
+
+    #[test]
     fn a_healthy_secondary_accepts_packs_when_primary_metadata_space_is_low() {
         let report = pooled_capacity();
         let mut inventory = inv();
@@ -1527,6 +1702,14 @@ mod tests {
             .find(|a| a.key == "space:working-primary")
             .unwrap();
         assert_eq!(metadata.level, "warn");
+        assert!(metadata.detail.starts_with("The working primary holds"));
+        inventory.disk.store = Some(on_the_nas(GB));
+        let mut named = build(&files(), &inventory);
+        named.apply_capacity(Ok(&report));
+        assert!(alerts(&named, T).iter().any(|a| {
+            a.key == "space:working-primary"
+                && a.detail.starts_with("The backup storage Office NAS holds")
+        }));
         assert!(metadata.title.contains("repository metadata"));
         assert!(!metadata.detail.contains("refuses"));
     }

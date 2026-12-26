@@ -1,5 +1,6 @@
 //! Secondary vSphere sources export OVF disks through the provider's NFC lease.
 mod ovf;
+mod place;
 pub(in crate::sources) mod replica;
 
 use super::{Platform, Res, Target, collect, wire};
@@ -78,8 +79,21 @@ pub(in crate::sources) fn object_ref(value: &str) -> bool {
 }
 
 pub(super) fn restore_label(target: &Target) -> Option<String> {
+    if connected(target) {
+        return Some(format!(
+            "{} (switched off, with its network disconnected)",
+            target.label
+        ));
+    }
     let p = settings(target).ok()?.restore.as_ref()?;
     Some(format!("{} · {} · {}", p.folder, p.datastore, p.network))
+}
+
+/// Whether the system was connected by login. Such a system has no settings made by hand, so a
+/// restore finds its own place, and UEFI machines are copied with their boot settings. The
+/// connections of the site file, and the replicas built on them, stay with BIOS.
+fn connected(target: &Target) -> bool {
+    target.profile.folder.is_some()
 }
 
 fn settings(target: &Target) -> Res<&Settings> {
@@ -173,7 +187,7 @@ fn properties(target: &Target, object: &str, names: &[&str]) -> Res<Value> {
     parse_properties(&json_output(target, &args)?)
 }
 
-pub(super) fn parse_properties(raw: &Value) -> Res<Value> {
+pub(in crate::sources) fn parse_properties(raw: &Value) -> Res<Value> {
     let list = if raw.is_array() {
         raw
     } else {
@@ -193,6 +207,10 @@ pub(super) fn parse_properties(raw: &Value) -> Res<Value> {
     }
     Ok(json!(properties))
 }
+
+/// The longest one machine may take to be read or written. VMware packs the disks as it sends
+/// them, at about 25 MB/s on an ordinary host, so 4 hours end at 360 GB.
+const WHOLE_MACHINE: &str = "23h";
 
 const CONFIG: &[&str] = &[
     "config.uuid",
@@ -240,19 +258,20 @@ struct Ready {
     disks: usize,
     network: usize,
     bytes: u64,
+    uefi: bool,
 }
 
-fn mountable_config(props: &Value, devices: &[Device]) -> Res<Ready> {
+/// `uefi`: whether a machine that starts with UEFI can be taken as well.
+fn mountable_config(props: &Value, devices: &[Device], uefi: bool) -> Res<Ready> {
     let state = props["runtime.powerState"]
         .as_str()
         .filter(|s| matches!(*s, "poweredOn" | "poweredOff"))
         .ok_or("Expected a running or powered-off VMware guest")?;
+    let firmware = props["config.firmware"].as_str().unwrap_or("bios");
     if props["runtime.connectionState"] != "connected"
         || props["config.template"] != false
         || !props["config.keyId"].is_null()
-        || props["config.firmware"]
-            .as_str()
-            .is_some_and(|v| v != "bios")
+        || !(firmware == "bios" || uefi && firmware == "efi")
     {
         return Err("Native OVF requires a connected, unencrypted BIOS virtual machine".into());
     }
@@ -269,9 +288,6 @@ fn mountable_config(props: &Value, devices: &[Device]) -> Res<Ready> {
                     "VirtualTPM"
                         | "VirtualUSB"
                         | "VirtualUSBRemoteClientBackingInfo"
-                        | "VirtualSerialPort"
-                        | "VirtualParallelPort"
-                        | "VirtualFloppy"
                         | "VirtualNVDIMM"
                 )
         })
@@ -282,9 +298,8 @@ fn mountable_config(props: &Value, devices: &[Device]) -> Res<Ready> {
     for device in raw {
         let backing = &device["backing"];
         if !device["capacityInKB"].is_number() && !device["capacityInBytes"].is_number() {
-            if backing["fileName"].as_str().is_some_and(|v| !v.is_empty()) {
-                return Err("Detach external VMware image files before native backup".into());
-            }
+            // A disc image in a CD or floppy drive is no part of the machine. The restored one
+            // has the drive without it.
             continue;
         }
         let bytes = device["capacityInBytes"]
@@ -326,19 +341,67 @@ fn mountable_config(props: &Value, devices: &[Device]) -> Res<Ready> {
             .filter(|d| d.name.starts_with("ethernet-"))
             .count(),
         bytes,
+        uefi: firmware == "efi",
     })
+}
+
+/// Whether the machine has a virtual TPM, by the name VMware gives the device.
+pub(in crate::sources) fn has_tpm(props: &Value) -> bool {
+    hardware(props).is_ok_and(|all| {
+        all.iter().any(|d| {
+            d["deviceInfo"]["label"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("Virtual TPM"))
+        })
+    })
+}
+
+/// Why a machine of a connected system would be refused, or None. A list of all machines does
+/// not give the type of each device, so this goes by the names VMware gives them, and the
+/// check before each backup has the last word.
+pub(in crate::sources) fn refused(props: &Value) -> Option<String> {
+    let kind = |device: &Value| {
+        let label = device["deviceInfo"]["label"].as_str().unwrap_or_default();
+        let known = [
+            ("Virtual TPM", "VirtualTPM"),
+            ("USB device", "VirtualUSB"),
+            ("NVDIMM", "VirtualNVDIMM"),
+            ("PCI device", "VirtualPCIPassthrough"),
+        ];
+        if device["capacityInKB"].is_number() || device["capacityInBytes"].is_number() {
+            "VirtualDisk"
+        } else {
+            known
+                .iter()
+                .find(|(name, _)| label.starts_with(name))
+                .map_or("", |(_, kind)| kind)
+        }
+    };
+    let devices: Vec<_> = match hardware(props) {
+        Ok(all) => all
+            .iter()
+            .map(|d| Device {
+                name: String::new(),
+                kind: kind(d).into(),
+            })
+            .collect(),
+        Err(e) => return Some(e),
+    };
+    mountable_config(props, &devices, true).err()
 }
 
 fn ready(target: &Target, reference: &str) -> Res<Ready> {
     let props = properties(target, reference, CONFIG)?;
     uuid(&props, &target.identity)?;
-    mountable_config(&props, &devices(target, reference)?)
+    mountable_config(&props, &devices(target, reference)?, connected(target))
 }
 
 pub(super) fn preflight(target: &Target) -> Res<()> {
     endpoint(target)?;
     let reference = reference(target)?;
-    ready(target, &reference)?;
+    if ready(target, &reference)?.uefi {
+        uefi(target, &reference)?;
+    }
     let help = wire::text(
         &mut command(target, "10s", &["export.ovf", "-h"])?,
         128 << 10,
@@ -425,9 +488,16 @@ pub(super) fn capture(target: &Target, bundle: &Path, stopped: bool) -> Res<Cons
     }
     let parent = bundle.parent().ok_or("Missing VMware bundle stage")?;
     let stage = wire::Stage::new(parent)?;
-    // Export files and their bundle coexist briefly. Reserve worst-case disk
-    // capacity up front so concurrent staging cannot consume the backup mount.
-    stage.require(ready.bytes.saturating_mul(2).saturating_add(64 << 20))?;
+    let start = if ready.uefi {
+        Some(uefi(target, &reference)?)
+    } else {
+        None
+    };
+    // Export files and their bundle coexist briefly. Reserve room for both up front so
+    // concurrent staging cannot consume the backup mount.
+    let layout = properties(target, &reference, &["layoutEx.file"])?;
+    let copy = exported_size(&layout, ready.bytes);
+    stage.require(copy.saturating_mul(2).saturating_add(64 << 20))?;
     let state = if ready.state == "poweredOn" {
         let marker = stage
             .path()
@@ -477,14 +547,150 @@ pub(super) fn capture(target: &Target, bundle: &Path, stopped: bool) -> Res<Cons
         unchanged(target, &reference, &ready)?;
         Consistency::PoweredOff
     };
+    let exported = stage.path().join("workload");
+    ovf::tidy(&exported)?;
+    if let Some((_, nvram)) = &start {
+        ovf::add_nvram(&exported, nvram)?;
+    }
     ovf::build(
-        stage.path().join("workload").as_path(),
+        &exported,
         bundle,
         &target.workload().lineage,
-        ready.disks,
-        ready.network,
+        &ovf::Shape {
+            disks: ready.disks,
+            network: ready.network,
+            uefi: start.map(|(uefi, _)| uefi),
+        },
     )?;
     Ok(state)
+}
+
+/// A file on a datastore, from `[storage] folder/name`.
+fn split(file: &str) -> Option<(&str, &str)> {
+    let (store, path) = file.strip_prefix('[')?.split_once("] ")?;
+    (!store.is_empty() && !path.is_empty()).then_some((store, path))
+}
+
+/// Where VMware keeps the UEFI settings of the machine whose settings file is `vmx`.
+fn beside(vmx: &str) -> Option<String> {
+    Some(format!("{}.nvram", vmx.strip_suffix(".vmx")?))
+}
+
+fn read_file(target: &Target, datacenter: &str, file: &str) -> Res<Vec<u8>> {
+    let (store, path) = split(file).ok_or("Invalid VMware file name")?;
+    wire::text(
+        &mut command(
+            target,
+            "2m",
+            &[
+                "datastore.download",
+                "-dc",
+                datacenter,
+                "-ds",
+                store,
+                path,
+                "-",
+            ],
+        )?,
+        4 << 20,
+    )
+}
+
+/// The files VMware keeps for a machine.
+fn files(props: &Value) -> impl Iterator<Item = &Value> {
+    let listed = &props["layoutEx.file"];
+    listed
+        .as_array()
+        .or_else(|| listed["_value"].as_array())
+        .into_iter()
+        .flatten()
+}
+
+/// How large the compressed copy of a machine's disks can get. A thin disk takes only what is
+/// in use on the datastore, and a snapshot's part counts beside it. `capacity` is the size the
+/// disks have for the machine, and the answer where VMware does not tell the first.
+fn exported_size(props: &Value, capacity: u64) -> u64 {
+    let used = files(props)
+        .filter(|f| f["type"] == "diskExtent")
+        .map(|f| f["size"].as_u64())
+        .try_fold(0u64, |sum, size| sum.checked_add(size?))
+        .filter(|used| *used > 0);
+    // Data that does not compress grows by the headers of its blocks.
+    used.map_or(capacity, |used| {
+        capacity.min(used.saturating_add(used / 16).saturating_add(256 << 20))
+    })
+}
+
+/// Reads how a UEFI machine starts: its boot entries and keys, which are in a file beside the
+/// disks that an export leaves out. Without them many systems do not start again.
+fn uefi(target: &Target, reference: &str) -> Res<(ovf::Uefi, Vec<u8>)> {
+    let props = properties(
+        target,
+        reference,
+        &[
+            "config.bootOptions.efiSecureBootEnabled",
+            "config.files.vmPathName",
+            "layoutEx.file",
+        ],
+    )?;
+    let named = files(&props)
+        .find(|f| f["type"] == "nvram")
+        .and_then(|f| f["name"].as_str())
+        .map(str::to_owned);
+    let file = named
+        .or_else(|| beside(props["config.files.vmPathName"].as_str()?))
+        .ok_or("VMware did not say where the machine's UEFI settings are")?;
+    let nvram = read_file(target, &place::datacenter(target, reference)?, &file)
+        .ok()
+        .filter(|data| !data.is_empty())
+        .ok_or("Airgap cannot read the machine's UEFI settings, the .nvram file beside its disks. Start the machine once if it never ran. If Airgap uses a login of yours, it needs the privileges Datastore.Browse and Datastore.FileManagement on that storage.")?;
+    let secure_boot = props["config.bootOptions.efiSecureBootEnabled"] == true;
+    Ok((ovf::Uefi { secure_boot }, nvram))
+}
+
+/// Whether a machine with these properties starts as `wanted`. VMware leaves out Secure Boot
+/// where it was never set.
+fn starts_as(props: &Value, wanted: ovf::Uefi) -> bool {
+    props["config.firmware"] == "efi"
+        && (props["config.bootOptions.efiSecureBootEnabled"] == true) == wanted.secure_boot
+}
+
+/// Makes a restored machine start the way the original did.
+fn restore_uefi(
+    target: &Target,
+    reference: &str,
+    datacenter: &str,
+    wanted: ovf::Uefi,
+    nvram: &Path,
+) -> Res<()> {
+    let names = [
+        "config.firmware",
+        "config.bootOptions.efiSecureBootEnabled",
+        "config.files.vmPathName",
+    ];
+    let mut props = properties(target, reference, &names)?;
+    if !starts_as(&props, wanted) {
+        let secure = format!("-secure={}", wanted.secure_boot);
+        let args = ["device.boot", "-vm", reference, "-firmware", "efi", &secure];
+        wire::run(&mut command(target, "2m", &args)?)?;
+        props = properties(target, reference, &names)?;
+    }
+    let file = props["config.files.vmPathName"]
+        .as_str()
+        .and_then(beside)
+        .ok_or("Invalid VMware file name")?;
+    let (store, path) = split(&file).ok_or("Invalid VMware file name")?;
+    let mut upload = command(
+        target,
+        "2m",
+        &["datastore.upload", "-dc", datacenter, "-ds", store],
+    )?;
+    wire::run(upload.arg(nvram).arg(path))?;
+    let written = fs::read(nvram).map_err(|_| "Cannot read the UEFI settings of this point")?;
+    if !starts_as(&props, wanted) || read_file(target, datacenter, &file)? != written {
+        return Err("VMware did not keep the UEFI settings".into());
+    }
+    Ok(())
 }
 
 fn unchanged(target: &Target, reference: &str, ready: &Ready) -> Res<()> {
@@ -505,7 +711,7 @@ fn unchanged(target: &Target, reference: &str, ready: &Ready) -> Res<()> {
 fn export(target: &Target, reference: &str, snapshot: Option<&str>, stage: &Path) -> Res<()> {
     let mut command = command(
         target,
-        "4h",
+        WHOLE_MACHINE,
         &[
             "export.ovf",
             "-vm",
@@ -647,30 +853,60 @@ fn confirm_disconnected(after: &Value, uid: &Value, expected_adapters: usize) ->
 
 pub(super) fn restore(target: &Target, bundle: &Path, destination: &str) -> Res<String> {
     endpoint(target)?;
-    let placement = settings(target)?
-        .restore
-        .as_ref()
-        .ok_or("No VMware restore placement is configured")?;
-    if find(target, &placement.folder, destination)?.is_some() {
-        return Err("A virtual machine already uses this name in the VMware restore folder".into());
+    let configured = settings(target)?.restore.as_ref();
+    let free = |placement: &Placement, taken: &str| -> Res<()> {
+        match find(target, &placement.folder, destination)? {
+            Some(_) => Err(taken.into()),
+            None => Ok(()),
+        }
+    };
+    const TAKEN: &str = "A virtual machine already uses this name in the VMware restore folder";
+    if let Some(placement) = configured {
+        free(placement, TAKEN)?;
+    } else if !connected(target) {
+        return Err("No VMware restore placement is configured".into());
     }
     let stage = wire::Stage::new(bundle.parent().ok_or("Missing VMware restore stage")?)?;
-    stage.require(
-        fs::metadata(bundle)
-            .map_err(|_| "Cannot measure the verified OVF bundle")?
-            .len(),
-    )?;
+    let size = fs::metadata(bundle)
+        .map_err(|_| "Cannot measure the verified OVF bundle")?
+        .len();
+    stage.require(size)?;
     let shape = ovf::extract(bundle, stage.path(), &target.workload().lineage)?;
+    let found;
+    let placement = match configured {
+        Some(placement) => placement,
+        None => {
+            found = place::find(target, ovf::needs(stage.path(), size)?)?;
+            free(&found, TAKEN)?;
+            &found
+        }
+    };
+    if placement.network.is_empty() && shape.network > 0 {
+        return Err("The VMware host has no network for the machine's adapter. Add a virtual machine port group there, then restore again.".into());
+    }
     let options = stage.path().join("import-options.json");
     fs::write(&options, import_options().to_string())
         .map_err(|_| "Cannot prepare VMware import options")?;
-    if find(target, &placement.folder, destination)?.is_some() {
-        return Err("The VMware restore name was taken during staging".into());
-    }
+    free(
+        placement,
+        "The VMware restore name was taken during staging",
+    )?;
     import_ovf(target, placement, destination, &options, stage.path())?;
     let reference = find(target, &placement.folder, destination)?
         .ok_or("VMware did not report the restored virtual machine")?;
     isolated_copy(target, &reference, destination, &shape)?;
+    if let Some(uefi) = shape.uefi {
+        restore_uefi(
+            target,
+            &reference,
+            &placement.datacenter,
+            uefi,
+            &stage.path().join(ovf::NVRAM),
+        )
+        .map_err(|_| {
+            format!("The disks of {destination} are back on VMware, but not the UEFI settings it needs to start. Delete {destination} there and restore again.")
+        })?;
+    }
     Ok(format!(
         "Restored {destination} on VMware with power off and network adapters disconnected."
     ))
@@ -685,7 +921,7 @@ fn import_ovf(
 ) -> Res<()> {
     let mut command = command(
         target,
-        "4h",
+        WHOLE_MACHINE,
         &[
             "import.ovf",
             "-name",
@@ -700,12 +936,16 @@ fn import_ovf(
             &placement.host,
             "-pool",
             &placement.pool,
-            "-net",
-            &placement.network,
-            "-options",
         ],
     )?;
+    if !placement.network.is_empty() {
+        command.args(["-net", &placement.network]);
+    }
+    command.arg("-options");
     wire::run(command.arg(options).arg(stage.join("workload.ovf"))).map_err(|_| {
+        if connected(target) {
+            return format!("VMware did not take the machine. If a machine named {destination} is there, it is incomplete: delete it. If Airgap uses a login of yours, compare its privileges with the list in the manual, then restore again.");
+        }
         "VMware import was not confirmed. Inspect the restore folder for a stopped partial copy.".into()
     })
 }
@@ -838,6 +1078,7 @@ mod tests {
         let shape = ovf::Shape {
             disks: 1,
             network: 2,
+            uefi: None,
         };
         let devices = [
             device("disk-200-0", "VirtualDisk"),
@@ -935,18 +1176,84 @@ mod tests {
         ];
         assert_eq!(uuid(&props, UUID)?, UUID);
         assert!(uuid(&props, "00b63402-5903-4af0-b556-bc8ff8eea4be").is_err());
-        let ready = mountable_config(&props, &devices)?;
+        let ready = mountable_config(&props, &devices, false)?;
         assert_eq!((ready.disks, ready.network, ready.bytes), (2, 1, 3145728));
         assert!(ready.tools_running);
         assert_eq!(ready.state, "poweredOn");
         let mut shared = props.clone();
         shared["config.hardware.device"]["_value"][1]["backing"]["sharing"] =
             json!("sharingMultiWriter");
-        assert!(mountable_config(&shared, &devices).is_err());
+        assert!(mountable_config(&shared, &devices, true).is_err());
         let mut efi = props;
         efi["config.firmware"] = json!("efi");
-        assert!(mountable_config(&efi, &devices).is_err());
+        // Only a system connected by login takes UEFI. The site file's connections stay as they are.
+        assert!(mountable_config(&efi, &devices, false).is_err());
+        assert!(mountable_config(&efi, &devices, true)?.uefi);
+        efi["config.firmware"] = json!("other");
+        assert!(mountable_config(&efi, &devices, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_thin_machine_needs_room_for_what_it_uses() {
+        let gb = 1u64 << 30;
+        let layout = |sizes: &[Value]| {
+            let mut files = vec![
+                json!({"type":"config","size":4096}),
+                json!({"type":"nvram"}),
+            ];
+            files.extend(sizes.iter().map(|s| json!({"type":"diskExtent","size":s})));
+            json!({"layoutEx.file":{"_value":files}})
+        };
+        let thin = exported_size(&layout(&[json!(15 * gb), json!(gb)]), 64 * gb);
+        assert!((16 * gb..18 * gb).contains(&thin), "{thin}");
+        // Never more than the disks themselves, however many snapshots there are.
+        assert_eq!(exported_size(&layout(&[json!(70 * gb)]), 64 * gb), 64 * gb);
+        for unknown in [json!({}), layout(&[]), layout(&[json!(gb), Value::Null])] {
+            assert_eq!(exported_size(&unknown, 64 * gb), 64 * gb);
+        }
+    }
+
+    #[test]
+    fn a_connected_system_restores_without_settings_and_the_site_file_s_do_not() -> Res<()> {
+        let mut profile = crate::sources::profile(&json!({"platform":"vcenter",
+            "address":"lab.example","credential":"SYS_1A2B3C4D",
+            "folder":"/etc/airgap/systems/sys-1a2b3c4d",
+            "native":{"vmware":{"quiesce":true}}}))?;
+        let target = |profile: &crate::sources::Profile| Target {
+            profile: profile.clone(),
+            source: "fixture".into(),
+            instance: None,
+            object: "vm-12".into(),
+            identity: UUID.into(),
+            kind: "vm".into(),
+            name: "web".into(),
+            node: None,
+            label: "Lab".into(),
+        };
+        let label = restore_label(&target(&profile)).unwrap();
+        assert_eq!(label, "Lab (switched off, with its network disconnected)");
+        profile.folder = None;
+        assert_eq!(restore_label(&target(&profile)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn uefi_settings_are_found_beside_the_machine_and_checked_after_a_restore() {
+        let vmx = "[SAN 1] web shop/web.vmx";
+        let file = beside(vmx).unwrap();
+        assert_eq!(split(&file), Some(("SAN 1", "web shop/web.nvram")));
+        for bad in ["", "web/web.vmx", "[SAN 1]", "[SAN 1] ", "[] web/web.vmx"] {
+            assert_eq!(split(bad), None, "{bad}");
+        }
+        assert_eq!(beside("[SAN 1] web/web.vmtx"), None);
+        let props = |firmware: &str, secure: Value| json!({"config.firmware":firmware,"config.bootOptions.efiSecureBootEnabled":secure});
+        let uefi = |secure_boot| ovf::Uefi { secure_boot };
+        assert!(starts_as(&props("efi", json!(true)), uefi(true)));
+        assert!(starts_as(&props("efi", Value::Null), uefi(false)));
+        assert!(!starts_as(&props("efi", Value::Null), uefi(true)));
+        assert!(!starts_as(&props("efi", json!(true)), uefi(false)));
+        assert!(!starts_as(&props("bios", json!(true)), uefi(true)));
     }
 
     #[test]

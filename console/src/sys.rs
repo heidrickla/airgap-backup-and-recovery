@@ -6,11 +6,16 @@
 //! names are read from the file itself (never a value), so no list here has to follow the file.
 //! When this process cannot know the names while it could have sourced the file, it spawns
 //! nothing and redacts nothing: `cmd`, `tokio_cmd` and `cred_values` refuse with the reason.
+//!
+//! A login kept for a system or destination connected in the Console is looked up after the
+//! environment (`credential`), and its name and value are stripped and redacted alike.
 
+use crate::credentials::Store;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// Families of credential names, credentials whether or not `creds.env` sets them: the guest
 /// logins of a live fix, the GitHub App, every forge token.
@@ -87,13 +92,17 @@ fn creds_path() -> String {
     crate::paths::CREDS_ENV.into()
 }
 
-/// The names `creds.env` sets, read once per process: the environment was set when the process
-/// started, so a later change of the file does not change what it holds.
+/// The names `creds.env` and the stored logins set, read once per process: the environment was
+/// set when the process started, so a later change of the files does not change what it holds.
 fn delivered() -> Result<&'static BTreeSet<String>, String> {
     static NAMES: std::sync::OnceLock<Result<BTreeSet<String>, String>> =
         std::sync::OnceLock::new();
     NAMES
-        .get_or_init(|| names_from(std::fs::read_to_string(creds_path()), is_root()))
+        .get_or_init(|| {
+            let mut names = names_from(std::fs::read_to_string(creds_path()), is_root())?;
+            names.extend(Store::system().load().names().into_iter().map(String::from));
+            Ok(names)
+        })
         .as_ref()
         .map_err(|e| {
             format!("refused: the credential names are unknown ({e}), so no child may start")
@@ -124,7 +133,9 @@ fn cred_names() -> Result<Vec<std::ffi::OsString>, String> {
 }
 
 /// The credential values in this process's environment, for redaction; with a Gmail app
-/// password also as send_mail.py packs it (the spaces Gmail shows taken out).
+/// password also as send_mail.py packs it (the spaces Gmail shows taken out). The stored logins
+/// are read again at each call, since an action may have saved one, and one this process used
+/// stays redacted after it is removed.
 pub fn cred_values() -> Result<Vec<String>, String> {
     let d = delivered()?;
     let mut out = Vec::new();
@@ -142,7 +153,30 @@ pub fn cred_values() -> Result<Vec<String>, String> {
         }
         out.push(v);
     }
+    out.extend(Store::system().load().secrets().map(String::from));
+    if let Ok(used) = USED.lock() {
+        out.extend(used.iter().cloned());
+    }
     Ok(out)
+}
+
+/// Stored values this process has handed out.
+static USED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// A provider credential by name: this process's environment, then the stored logins. None when
+/// neither sets it; an error when a damaged stored login might have.
+pub fn credential(name: &str) -> Result<Option<String>, String> {
+    if let Some(value) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        return Ok(Some(value));
+    }
+    let stored = Store::system().load();
+    let value = stored.get(name)?.map(String::from);
+    if let (Some(value), Ok(mut used)) = (&value, USED.lock())
+        && stored.secrets().any(|secret| secret == value)
+    {
+        used.insert(value.clone());
+    }
+    Ok(value)
 }
 
 /// A child process with no credential in its environment; the tools that need one get it
@@ -174,12 +208,8 @@ pub fn tokio_cmd(prog: &str) -> Result<tokio::process::Command, String> {
 }
 
 fn need(name: &str) -> Result<String, String> {
-    match std::env::var(name) {
-        Ok(v) if !v.is_empty() => Ok(v),
-        _ => Err(format!(
-            "{name} is not set (the unit sources /etc/backups/creds.env)"
-        )),
-    }
+    credential(name)?
+        .ok_or_else(|| format!("{name} is not set (the unit sources /etc/backups/creds.env)"))
 }
 
 /// The b2raw and vmcrypt remotes, built from the environment exactly as
@@ -225,7 +255,8 @@ pub fn rclone_env() -> Result<Vec<(String, String)>, String> {
 /// vm_image_backup.govc_env: vCenter by name, certificate not verified, as the backup does. The
 /// name is `VCENTER_FQDN` from the environment, else the site file's `vcenter_fqdn`.
 pub fn govc_env() -> Result<Vec<(String, String)>, String> {
-    let url = match std::env::var("VCENTER_FQDN").ok().filter(|v| !v.is_empty()) {
+    // A damaged stored login must not decide this: without the name, the site file does.
+    let url = match credential("VCENTER_FQDN").unwrap_or_default() {
         Some(u) => u,
         None => crate::site::string("vcenter_fqdn")?,
     };
@@ -238,6 +269,10 @@ pub fn govc_env() -> Result<Vec<(String, String)>, String> {
     ])
 }
 
+pub(crate) fn not_started(prog: &str, e: &std::io::Error) -> String {
+    crate::tools::missing(prog, e).unwrap_or_else(|| format!("{prog}: {e}"))
+}
+
 /// `output` with `input` on stdin.
 pub fn output_with_stdin(c: &mut Command, input: &[u8]) -> Result<String, String> {
     let prog = c.get_program().to_string_lossy().to_string();
@@ -246,7 +281,7 @@ pub fn output_with_stdin(c: &mut Command, input: &[u8]) -> Result<String, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{prog}: {e}"))?;
+        .map_err(|e| not_started(&prog, &e))?;
     if let Some(mut i) = child.stdin.take() {
         i.write_all(input).map_err(|e| format!("{prog}: {e}"))?;
     }
@@ -281,7 +316,7 @@ pub fn output(c: &mut Command) -> Result<String, String> {
     let out = c
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("{prog}: {e}"))?;
+        .map_err(|e| not_started(&prog, &e))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
@@ -310,6 +345,22 @@ pub fn gid_of(group: &str) -> Option<u32> {
             None
         }
     })
+}
+
+/// Total and free bytes of the file system that holds `path`, as a normal user sees them.
+pub fn disk_space(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is a C string and stat points to writable memory.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statvfs initialized the structure on success.
+    let stat = unsafe { stat.assume_init() };
+    Ok((
+        stat.f_blocks.saturating_mul(stat.f_frsize),
+        stat.f_bavail.saturating_mul(stat.f_frsize),
+    ))
 }
 
 /// Writes through a temporary file and a rename, then sets mode and group.
@@ -455,6 +506,63 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         text
+    }
+
+    /// A stored login is found after the environment, and is stripped and redacted like it.
+    #[test]
+    fn a_stored_login_is_looked_up_last_and_never_shown() {
+        let d = crate::testdir::TempDir::new("stored");
+        let store = Store::at(d.join("credentials.d"));
+        store
+            .write(
+                "sys-00000001",
+                &[
+                    ("SYS_00000001_PASSWORD", "plant-10"),
+                    ("SYS_00000001_USERNAME", "operator"),
+                    ("VCENTER_PASSWORD", "plant-11"),
+                ],
+            )
+            .unwrap();
+        let creds = d.join("creds.env");
+        std::fs::write(&creds, STAND_IN).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sys::tests::child_stored", "--nocapture"])
+            .env("VCENTER_PASSWORD", "plant-01")
+            // Set by the unit as well: only the store's name says that it is a login.
+            .env("SYS_00000001_PASSWORD", "")
+            .env("SYS_00000001_USERNAME", "plant-12")
+            .env("AIRGAP_CREDS_ENV", &creds)
+            .env("AIRGAP_CREDENTIALS_DIR", d.join("credentials.d"))
+            .env("AIRGAP_TEST_KEEP", "keep-me")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("AIRGAP_TEST_KEEP=keep-me"), "{text}");
+        assert!(text.contains("stored: [redacted] operator"), "{text}");
+        assert!(!text.contains("plant-"), "{text}");
+    }
+
+    /// The child half of `a_stored_login_is_looked_up_last_and_never_shown`.
+    #[test]
+    fn child_stored() {
+        let Some(directory) = std::env::var_os("AIRGAP_CREDENTIALS_DIR") else {
+            return;
+        };
+        println!("{}", output(&mut cmd("env").unwrap()).unwrap());
+        assert_eq!(need("VCENTER_PASSWORD").unwrap(), "plant-01");
+        let used = need("SYS_00000001_PASSWORD").unwrap();
+        assert_eq!(used, "plant-10");
+        assert!(credential("SYS_00000001_NONE").unwrap().is_none());
+        // Removing the login does not make what was already used safe to print.
+        Store::at(directory.into()).remove("sys-00000001").unwrap();
+        let text = crate::alertmail::redact(&format!("{used} operator"), &cred_values().unwrap());
+        println!("stored: {text}");
+        assert!(need("SYS_00000001_PASSWORD").is_err());
     }
 
     /// The child spawns `env` through both builders and redacts a text holding every planted

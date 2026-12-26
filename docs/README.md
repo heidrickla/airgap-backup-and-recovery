@@ -21,6 +21,7 @@ Start with [installation and sign-in](SETUP.md). Open [Inventory](INVENTORY.md),
 
 | Source | Guide |
 |---|---|
+| Linux servers | [Connect, back up and rebuild a Linux server](LINUX-SERVER.md) |
 | Virtual machines and containers | [Native capture](NATIVE.md), [VMware tenant context](TENANT-BACKUPS.md), [Hyper-V](HYPERV.md), [Proxmox storage](PROXMOX-STORAGE.md) and [oVirt appliances](OVIRT.md) |
 | Amazon Web Services | [RDS and EC2](CLOUD.md#aws), [DynamoDB](DYNAMODB.md), [Redshift and Redshift Serverless](REDSHIFT.md), [EFS and FSx](AWS-FILES.md) |
 | Microsoft Azure | [VMs and PostgreSQL Flexible Server](CLOUD.md#azure), [SQL Database and Cosmos DB](AZURE-MANAGED.md), [Azure Files](AZURE-FILES.md) |

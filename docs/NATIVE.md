@@ -1,6 +1,6 @@
 # Native workload backup
 
-Enable native backup on a [site connection](INVENTORY.md#site-connections). Import the source in Inventory, select a workload, and open Backup access. Choose the native profile and select Save and test. Back up the selected object directly or add it to a managed job. The job result links to its exact recovery point.
+A vCenter, ESXi host or Proxmox server that was [connected by login](INVENTORY.md#connect-a-hypervisor-by-login) already has native backup, and the settings below do not apply to it. For any other source, enable native backup on a [site connection](INVENTORY.md#site-connections). Import the source in Inventory, select a workload, and open Backup access. Choose the native profile and select Save and test. Back up the selected object directly or add it to a managed job. The job result links to its exact recovery point.
 
 ## Recovery
 
@@ -8,7 +8,11 @@ From a workload, choose its recovery point and open Recovery options. Inventory 
 
 Airgap binds each point to the enrolled source, provider instance, and workload identity. A reused name or VMID does not inherit the old point. Native bundles use the encrypted engine repository and its retention policy. When the primary is B2, the job waits for the verified B2 primary commit before reporting success.
 
-The backup server needs its backup disk mounted at `/var/backups/vmimages` with a private, root-owned `restore` directory. The temporary bundle can be as large as the workload. Size the backup disk and provider spool for full captures and restores, including Docker image and volume archives. Use encrypted filesystems for staging protected data.
+The backup server needs its backup disk mounted at `/var/backups/vmimages` with a private, root-owned `restore` directory. A server whose first store the Console put on a share, or beside other data, uses the `restore` directory beside that store. The temporary bundle can be as large as the workload. Size the backup disk and provider spool for full captures and restores, including Docker image and volume archives. Use encrypted filesystems for staging protected data.
+
+## Linux servers
+
+[Linux servers](LINUX-SERVER.md) are read over SSH straight into the encrypted store, so the backup server needs no room for a second copy. Their files can be browsed, downloaded one at a time or restored to a folder.
 
 ## Proxmox VE
 
@@ -76,7 +80,7 @@ A disposable Linux VM tested Docker Engine 29.7.2 and Compose 2.40.3 with both t
 
 ## Additional vCenter and standalone ESXi
 
-Install a [govc release with snapshot export](https://github.com/vmware/govmomi/releases/tag/v0.56.2) on the backup server. Configure a secondary VMware connection with a dedicated account and a CA bundle. Airgap uses that server's inventory identity, VM managed-object reference, and VM UUID. The provider account needs to read the VM and snapshot properties, export the VM, and create and remove its backup snapshot. Restore also needs rights to import into the configured folder, resource pool, and datastore, use the isolated port group, and disconnect the new VM's virtual adapters.
+The backup server needs [`govc`](INVENTORY.md#govc) with snapshot export, which version 0.55.1 has. Configure a secondary VMware connection with a dedicated account and a CA bundle. Airgap uses that server's inventory identity, VM managed-object reference, and VM UUID. The provider account needs to read the VM and snapshot properties, export the VM, and create and remove its backup snapshot. Restore also needs rights to import into the configured folder, resource pool, and datastore, use the isolated port group, and disconnect the new VM's virtual adapters.
 
 ```json
 {
@@ -104,7 +108,7 @@ For a direct host connection, set `platform` to `esxi` and use its inventory pat
 
 For a running VM, Airgap creates a disk-only snapshot, exports its disks through VMware's NFC lease, and removes the temporary snapshot. The VM stays running. If the site enables quiescing and VMware Tools is running, Airgap requests guest quiescing. A point is labeled Guest-quiesced only when the provider confirms it. Other running points are Crash-consistent. A powered-off source is exported directly. [VMware snapshot export API](https://developer.broadcom.com/xapis/vsphere-web-services-api/latest/vim.vm.Snapshot.html), [VMware OVF manager](https://developer.broadcom.com/xapis/vsphere-web-services-api/latest/vim.OvfManager.html)
 
-Use this path for ordinary BIOS guests with persistent VMDKs. Keep EFI or vTPM guests, encrypted VMs, passthrough hardware, raw or shared disks, and workloads with custom OVF guest properties on a protection path that supports their additional state. Airgap checks the exported descriptor against the disk and adapter inventory, verifies each SHA-256 member, and imports a new VM with power off. It maps the adapters to the isolated port group and verifies that they are disconnected and disabled at power on. Allow space for both the exported files and the verified bundle during staging.
+On a site connection, use this path for ordinary BIOS guests with persistent VMDKs. A system [connected by login](INVENTORY.md#connect-a-hypervisor-by-login) also takes EFI guests: Airgap reads the `.nvram` file with the boot entries from the datastore, stores it with the disks and puts it beside the restored VM. Keep vTPM guests, and EFI guests on a site connection, encrypted VMs, passthrough hardware, raw or shared disks, and workloads with custom OVF guest properties on a protection path that supports their additional state. Airgap checks the exported descriptor against the disk and adapter inventory, verifies each SHA-256 member, and imports a new VM with power off. It maps the adapters to the isolated port group and verifies that they are disconnected and disabled at power on. Allow space for both the exported files and the verified bundle during staging.
 
 ## Troubleshooting
 

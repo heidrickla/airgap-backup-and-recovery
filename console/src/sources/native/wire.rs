@@ -1,15 +1,12 @@
 //! SSH stdin carries a single bounded request followed by a restore bundle, if any.
 use super::{Consistency, CoordinatedStorage, Res, Target, collect, docker, proxmox};
+use crate::{sys, workspace::Workspace};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -22,13 +19,13 @@ const TRANSFER_TIMEOUT: &str = "4h";
 pub(super) struct Stage(PathBuf);
 impl Stage {
     pub(super) fn new(root: &Path) -> Res<Self> {
-        crate::media::check_stage_root(root)?;
+        crate::staging::check_root(root, Workspace::rules_at(root)?.0)?;
         let mut random = [0; 12];
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| "Cannot allocate private staging")?;
         let folder = crate::repository::checksum(&random);
-        let path = root.join(format!("native-{}", &folder[..24]));
+        let path = root.join(crate::staging::native_folder(&folder));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -41,8 +38,14 @@ impl Stage {
         &self.0
     }
     pub(super) fn require(&self, bytes: u64) -> Res<()> {
-        if bytes > self.capacity()? {
-            Err("Native workload does not fit the private staging disk".into())
+        let free = self.capacity()?;
+        if bytes > free {
+            let gb = |bytes: u64| bytes.div_ceil(1_000_000_000);
+            Err(format!(
+                "There is too little free space on the backup disk to collect this system. For a while it needs {} GB, and Airgap can use {} GB there.",
+                gb(bytes),
+                free / 1_000_000_000
+            ))
         } else {
             Ok(())
         }
@@ -58,19 +61,10 @@ impl Drop for Stage {
 }
 
 fn capacity(path: &Path) -> Res<u64> {
-    let path =
-        CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid native staging path")?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: path is a C string and stat points to writable memory.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err("Cannot read free space on the native staging disk".into());
-    }
-    // SAFETY: statvfs initialized the structure on success.
-    let stat = unsafe { stat.assume_init() };
-    Ok(stat
-        .f_bavail
-        .saturating_mul(stat.f_frsize)
-        .saturating_sub(RESERVE))
+    let reserve = Workspace::rules_at(path)?.1.max(RESERVE);
+    sys::disk_space(path)
+        .map(|(_, free)| free.saturating_sub(reserve))
+        .map_err(|_| "Cannot read free space on the native staging disk".into())
 }
 
 pub(super) fn new_file(path: &Path) -> Res<File> {
@@ -105,6 +99,13 @@ impl Subject {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Operation {
+    /// Which node and installation this is. Changes nothing.
+    Identify {},
+    /// Takes off what connecting this installation put there. `account` includes what the
+    /// whole cluster shares: Airgap's user, its role and the line for its key.
+    Retire {
+        account: bool,
+    },
     Check {
         subject: Subject,
     },
@@ -139,6 +140,13 @@ pub(super) enum Operation {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Reply {
     Ready,
+    Identity {
+        node: String,
+        instance: String,
+    },
+    Retired {
+        left: Vec<String>,
+    },
     Replica {
         guest: Option<proxmox::replica::State>,
     },
@@ -199,6 +207,28 @@ pub(super) fn check(alias: &str, subject: Subject) -> Res<()> {
     match call(alias, Operation::Check { subject }, None, None)? {
         Some(Reply::Ready) => Ok(()),
         _ => Err("Native access check did not confirm readiness".into()),
+    }
+}
+
+pub(super) fn identify(alias: &str) -> Res<(String, String)> {
+    match call(alias, Operation::Identify {}, None, None)? {
+        Some(Reply::Identity { node, instance }) => Ok((node, instance)),
+        _ => Err("The Proxmox node did not say which one it is.".into()),
+    }
+}
+
+/// Returns what the node could not take off.
+pub(super) fn retire(alias: &str, account: bool) -> Res<Vec<String>> {
+    match call(alias, Operation::Retire { account }, None, None)? {
+        Some(Reply::Retired { left })
+            if left.len() <= 8
+                && left
+                    .iter()
+                    .all(|l| l.len() <= 200 && !l.chars().any(char::is_control)) =>
+        {
+            Ok(left)
+        }
+        _ => Err("The Proxmox node did not confirm the removal.".into()),
     }
 }
 
@@ -353,9 +383,12 @@ fn call(
     upload: Option<File>,
     download: Option<&Path>,
 ) -> Res<Option<Reply>> {
-    let timeout = if matches!(op, Operation::CheckStorage { .. }) {
+    let timeout = if matches!(
+        op,
+        Operation::CheckStorage { .. } | Operation::Retire { .. }
+    ) {
         "2m"
-    } else if matches!(op, Operation::Check { .. }) {
+    } else if matches!(op, Operation::Check { .. } | Operation::Identify {}) {
         "30s"
     } else {
         TRANSFER_TIMEOUT
@@ -445,10 +478,14 @@ pub(super) fn receive(provider: &str, spool: &Path, extra: &[String]) -> Res<()>
     {
         return Err("The request requires the restricted native SSH key".into());
     }
-    crate::media::check_stage_root(spool)?;
+    crate::staging::check_root(spool, 0o077)?;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let op = line(&mut input)?;
+    // The first of these changes nothing here, and the second removes the spool.
+    let _working = (!matches!(op, Operation::Identify {} | Operation::Retire { .. }))
+        .then(|| crate::staging::enter_spool(spool))
+        .transpose()?;
     let storage = matches!(
         op,
         Operation::CheckStorage { .. } | Operation::CaptureStorage { .. }

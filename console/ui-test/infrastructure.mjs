@@ -180,6 +180,20 @@ export async function testInfrastructure({evaluate,check,expect,s,sleep,posted,p
     expect(r.stale && r.reportOnly,JSON.stringify(r));
   });
 
+  await check("a source shows what has to be done before a day, as text",async()=>{
+    const r=await js(()=>{
+      const d=structuredClone(D);
+      const src=d.infrastructure.sources[0]; IV.scope=src.id;
+      renderInventory(d);
+      const quiet=!$("iv-source").textContent.includes("2027-03-25");
+      src.warning={date:"2027-03-25",text:"The password ends on 2027-03-25 <b>soon</b>."};
+      renderInventory(d);
+      const line=[...$("iv-source").querySelectorAll(".ir-warn")].some(e=>e.textContent===src.warning.text);
+      ivNavigate("");return {quiet,line};
+    });
+    expect(r.quiet && r.line,JSON.stringify(r));
+  });
+
   await check("independent backup confirms the exact idle workstation and latest committed point",async()=>{
     const before=posted.length;
     const open=await js(()=>{

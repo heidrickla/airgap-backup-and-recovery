@@ -41,8 +41,7 @@ impl Target {
         request: &str,
         earliest_capture: Option<i64>,
     ) -> Res<Point> {
-        let _lock = local_lock()?;
-        let stage = wire::Stage::new(Path::new(RESTORE))?;
+        let (_lock, stage) = local_stage()?;
         let path = stage.path().join(BUNDLE);
         let mut workload = self.workload();
         let object = self.subject();

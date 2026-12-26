@@ -16,9 +16,11 @@ use crate::govc::{BackupSource, ClonedVm, Govc, Hardware};
 use crate::hash::HashBackend;
 use crate::hashsel::{self, Plan};
 use crate::journal::{self, Journal, Resource};
+use crate::operation_lock::OperationLock;
 use crate::paths::{CLONE_PREFIX, STATE_DIR, valid_vm_name};
 use crate::store::crypto::to_hex;
 use crate::store::retention::POLICY;
+use crate::store::retention_guard::{Pins, Points};
 use crate::store::snapshot::{FileEntry, Snapshot, split_name};
 use crate::store::{IngestStats, Repo};
 use crate::util::{Res, gb, log, rfc3339, stamp, unix_now};
@@ -374,21 +376,68 @@ fn run_locked(
 /// snapshot is held (not deleted) and pins its packs for the GC; nothing else waits on mounts.
 /// The outcome goes to `gc.json`, which `backups.json` reports, so a GC that stopped or was
 /// deferred for days shows on the console.
+///
+/// A copy to a second place can read the store for an hour, so a finished backup does not wait for
+/// it: this cleanup is put off, and the next run does it. A server whose jobs copy nothing waits
+/// for its readers as it always did.
 pub fn apply_retention(repo: &mut Repo) -> Res<Value> {
+    let copies = Path::new(crate::copies::DIR).exists();
+    let lock = scheduled_lock(Path::new(crate::util::GC_LOCK), copies);
+    delete_points(repo, Points::Scheduled(Some(POLICY)), lock)
+}
+
+/// The same cleanup when a person asked for it. It waits until nobody reads the store.
+pub fn retention_now(repo: &mut Repo) -> Res<Value> {
+    let lock = crate::util::gc_lock(false).map(Some);
+    delete_points(repo, Points::Scheduled(Some(POLICY)), lock)
+}
+
+fn scheduled_lock(path: &Path, copies: bool) -> Res<Option<OperationLock>> {
+    if copies {
+        crate::util::try_lock_at(path)
+    } else {
+        crate::util::lock_at(path, false, "the GC lock").map(Some)
+    }
+}
+
+/// Deletes exactly these snapshots, with every check scheduled retention makes: what stays must
+/// read, the offsite copy must be current, and a mounted or held one is left.
+pub fn delete_chosen(repo: &mut Repo, names: &[String]) -> Res<Value> {
+    let lock = crate::util::gc_lock(false).map(Some);
+    delete_points(repo, Points::Named(names), lock)
+}
+
+/// `lock` is the GC lock, or None while a reader has it.
+fn delete_points(
+    repo: &mut Repo,
+    points: Points<'_>,
+    lock: Res<Option<OperationLock>>,
+) -> Res<Value> {
     let mut mounted = Vec::new();
-    let r = match crate::util::gc_lock(false) {
-        Ok(_gc) => match crate::mount::active() {
+    let r = match lock {
+        Ok(None) => Ok(retention_deferred(
+            "a copy or another task is reading the backups. The next run cleans up".into(),
+        )),
+        Ok(Some(_gc)) => match crate::mount::active() {
             Ok(active) => {
                 // The exclusive lock prevents a mount from loading an index during cleanup.
                 mounted = active.into_iter().map(|(name, _)| name).collect();
-                match journal::pending_store_deletions() {
-                    Ok(pending) => collect_after(
+                let pending = journal::pending_store_deletions()
+                    .map_err(|e| format!("read pending deletions: {e}"));
+                let uncopied = crate::destinations::awaiting_copy()
+                    .map_err(|e| format!("read the copies still to make: {e}"));
+                match pending.and_then(|pending| Ok((pending, uncopied?))) {
+                    Ok((pending, uncopied)) => collect_after(
                         repo,
-                        &mounted,
-                        &pending,
+                        Pins {
+                            mounted: &mounted,
+                            pending: &pending,
+                            uncopied: &uncopied,
+                        },
+                        points,
                         crate::offsite::cleanup::before_cleanup,
                     ),
-                    Err(e) => Ok(retention_deferred(format!("read pending deletions: {e}"))),
+                    Err(e) => Ok(retention_deferred(e)),
                 }
             }
             Err(e) => Ok(retention_deferred(format!("read active mounts: {e}"))),
@@ -415,16 +464,21 @@ fn retention_deferred(reason: String) -> Value {
 
 #[cfg(test)]
 fn retain_and_collect(repo: &mut Repo, mounted: &[String], pending: &[String]) -> Res<Value> {
-    collect_after(repo, mounted, pending, |_| Ok(()))
+    let pins = Pins {
+        mounted,
+        pending,
+        uncopied: &[],
+    };
+    collect_after(repo, pins, Points::Scheduled(Some(POLICY)), |_| Ok(()))
 }
 
 fn collect_after(
     repo: &mut Repo,
-    mounted: &[String],
-    pending: &[String],
+    pins: Pins<'_>,
+    points: Points<'_>,
     confirm: impl FnOnce(&Repo) -> Res<()>,
 ) -> Res<Value> {
-    let retention = repo.collect_after(mounted, pending, Some(POLICY), confirm)?;
+    let retention = repo.collect_after(pins, points, confirm)?;
     let gc = &retention.gc;
     match (&gc.deferred, &gc.blocked) {
         (Some(why), _) => log(&format!("gc deferred: {why}")),
@@ -593,7 +647,10 @@ pub(crate) fn promote_rollup(name: &str, days: &str) -> Res<Value> {
     Ok(report)
 }
 
-fn lock_rollup(lock: impl FnOnce() -> Res<std::fs::File>, journal: &Journal) -> Res<std::fs::File> {
+fn lock_rollup(
+    lock: impl FnOnce() -> Res<crate::operation_lock::OperationLock>,
+    journal: &Journal,
+) -> Res<crate::operation_lock::OperationLock> {
     let engine = lock()?;
     require_clear_rollup_journal(journal)?;
     Ok(engine)
@@ -1261,6 +1318,34 @@ mod tests {
         assert!(d["deferred_since"].is_null() && d["failing_since"].is_null());
     }
 
+    /// Only the wait for a reader is what differs. The cleanup that follows is the usual one.
+    #[test]
+    fn a_finished_backup_does_not_wait_for_a_copy_and_the_next_run_cleans_up() {
+        let dir = crate::testdir::TempDir::new("retention-later");
+        let path = dir.join("gc.lock");
+        let reader = crate::util::lock_at(&path, true, "test").unwrap();
+        let (sent, got) = std::sync::mpsc::channel();
+        let at = path.clone();
+        std::thread::spawn(move || sent.send(scheduled_lock(&at, true).map(|l| l.is_some())));
+        let taken = got.recv_timeout(Duration::from_secs(20));
+        assert_eq!(taken.expect("it waited for the copy"), Ok(false));
+
+        // The backup is reported as good, and why nothing was cleaned up is on record.
+        let mut repo = crate::store::tests::small_repo(&dir);
+        let put_off = delete_points(&mut repo, Points::Scheduled(Some(POLICY)), Ok(None)).unwrap();
+        let why = put_off["gc"]["deferred"].as_str().unwrap();
+        assert!(why.contains("next run"), "{why}");
+
+        // Without copies a run waits for its readers as before.
+        let (sent, got) = std::sync::mpsc::channel();
+        let at = path.clone();
+        std::thread::spawn(move || sent.send(scheduled_lock(&at, false).map(|l| l.is_some())));
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(reader);
+        assert_eq!(got.recv_timeout(Duration::from_secs(20)).unwrap(), Ok(true));
+        assert!(scheduled_lock(&path, true).unwrap().is_some());
+    }
+
     /// A full disk is never retried as a clone download, tagged or not: the clone would fill the
     /// same disk. An untagged read failure still falls back under `auto`, and only there.
     #[test]
@@ -1488,7 +1573,11 @@ mod tests {
         let mut repo = small_repo(&t);
         let (old, newer, other) = retention_fixture(&mut repo);
         let before = repo.list_snapshots().unwrap();
-        let held = collect_after(&mut repo, &[], &[], |_| Err("waiting on packs".into())).unwrap();
+        let schedule = Points::Scheduled(Some(POLICY));
+        let held = collect_after(&mut repo, Pins::default(), schedule, |_| {
+            Err("waiting on packs".into())
+        })
+        .unwrap();
         assert_eq!(
             held["gc"]["deferred"],
             "Waiting for verified offsite retention. waiting on packs"
@@ -1496,7 +1585,7 @@ mod tests {
         let mut repo = reopen(&t);
         assert_eq!(repo.list_snapshots().unwrap(), before);
         assert_eq!(restored(&repo, &old.name(), "disk0.raw"), SHARED_DISK);
-        let finished = collect_after(&mut repo, &[], &[], |_| Ok(())).unwrap();
+        let finished = collect_after(&mut repo, Pins::default(), schedule, |_| Ok(())).unwrap();
         assert_eq!(finished["deleted"], json!([old.name()]));
         let repo = reopen(&t);
         for name in [newer.name(), other.name()] {

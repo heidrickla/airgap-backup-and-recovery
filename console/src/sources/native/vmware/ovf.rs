@@ -14,6 +14,8 @@ const MAGIC: &[u8] = b"AIRGAP-OVF-1\n";
 const OVF: &str = "http://schemas.dmtf.org/ovf/envelope/1";
 const DESCRIPTOR: &str = "workload.ovf";
 const MANIFEST: &str = "workload.mf";
+/// Where a UEFI machine keeps its boot entries and Secure Boot keys. OVF has no place for it.
+pub(super) const NVRAM: &str = "workload.nvram";
 const MAX_META: u64 = 4 << 20;
 const MAX_MEMBERS: usize = 128;
 
@@ -21,6 +23,14 @@ const MAX_MEMBERS: usize = 128;
 pub(super) struct Shape {
     pub disks: usize,
     pub network: usize,
+    /// How a UEFI machine starts. None for BIOS.
+    pub uefi: Option<Uefi>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Uefi {
+    pub secure_boot: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -28,11 +38,13 @@ pub(super) struct Shape {
 struct Header {
     lineage: Lineage,
     members: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uefi: Option<Uefi>,
 }
 
 fn member_name(name: &str) -> bool {
     crate::validate::name_ok(name, 180)
-        && (matches!(name, DESCRIPTOR | MANIFEST) || name.ends_with(".vmdk"))
+        && (matches!(name, DESCRIPTOR | MANIFEST | NVRAM) || name.ends_with(".vmdk"))
 }
 
 fn open(path: &Path) -> Res<(File, u64)> {
@@ -98,15 +110,10 @@ fn shape(xml: &str, disks: &BTreeSet<&str>) -> Res<Shape> {
     }
     if ovf.descendants().any(|node| {
         node.is_element()
-            && (matches!(
-                node.tag_name().name(),
-                "Property" | "VirtualSystemCollection"
-            ) || node
-                .attributes()
-                .any(|a| a.name() == "key" && a.value().starts_with("guestinfo."))
+            && (node.tag_name().name() == "VirtualSystemCollection"
                 || node.tag_name().name() == "ExtraConfig" && !supported_extra(node))
     }) {
-        return Err("The OVF descriptor contains guest properties, extra configuration or multiple workloads".into());
+        return Err("The OVF descriptor contains extra configuration or multiple workloads".into());
     }
     let section = |name| -> Res<_> {
         let mut nodes = ovf
@@ -194,7 +201,83 @@ fn shape(xml: &str, disks: &BTreeSet<&str>) -> Res<Shape> {
     Ok(Shape {
         disks: disks.len(),
         network,
+        uefi: None,
     })
+}
+
+/// Takes the settings a restored machine must not get out of a fresh export. vCenter writes some
+/// for every machine, such as the name of its settings file (`nvram`), and a new version may
+/// add more. A drive with a disc image stays, empty: vCenter looks for the image on the new
+/// datastore and drops the whole machine when it is not there.
+pub(super) fn tidy(root: &Path) -> Res<()> {
+    let xml = metadata(root, DESCRIPTOR)?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|_| "Invalid VMware OVF descriptor")?;
+    let mut kept = String::with_capacity(xml.len());
+    let mut from = 0;
+    for node in doc.descendants() {
+        let (range, instead) = if node.is_text()
+            && node
+                .parent()
+                .is_some_and(|p| p.tag_name().name() == "ResourceSubType")
+        {
+            match node.text().and_then(without_image) {
+                Some(empty) => (node.range(), empty),
+                None => continue,
+            }
+        } else if node.tag_name().name() == "ExtraConfig" && !supported_extra(node) {
+            (node.range(), "")
+        } else {
+            continue;
+        };
+        if range.start < from {
+            return Err("Invalid VMware OVF descriptor".into());
+        }
+        kept.push_str(&xml[from..range.start]);
+        kept.push_str(instead);
+        from = range.end;
+    }
+    if from == 0 {
+        return Ok(());
+    }
+    kept.push_str(&xml[from..]);
+    let listed = metadata(root, MANIFEST)?;
+    let before = manifest(&listed)?[DESCRIPTOR];
+    if !before.eq_ignore_ascii_case(&crate::repository::checksum(xml.as_bytes())) {
+        return Err("VMware bundle member does not match its SHA-256 manifest".into());
+    }
+    let listed = listed.replace(before, &crate::repository::checksum(kept.as_bytes()));
+    fs::write(root.join(DESCRIPTOR), kept)
+        .and_then(|()| fs::write(root.join(MANIFEST), listed))
+        .map_err(|_| "Cannot store the VMware OVF descriptor".into())
+}
+
+/// Puts the boot settings of a UEFI machine beside its exported disks, under the same manifest.
+pub(super) fn add_nvram(root: &Path, nvram: &[u8]) -> Res<()> {
+    let failed = |_| "Cannot store the UEFI settings of the VMware export".to_string();
+    wire::new_file(&root.join(NVRAM))?
+        .write_all(nvram)
+        .map_err(failed)?;
+    let line = format!("SHA256({NVRAM})= {}\n", crate::repository::checksum(nvram));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(MANIFEST))
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .map_err(failed)
+}
+
+/// How much room the disks of an extracted machine take on a thin datastore: what the
+/// descriptor says is in use, or a careful guess from the size of the compressed copy.
+pub(super) fn needs(root: &Path, compressed: u64) -> Res<u64> {
+    let xml = metadata(root, DESCRIPTOR)?;
+    let document = roxmltree::Document::parse(&xml).map_err(|_| "Invalid VMware OVF descriptor")?;
+    let used: Option<u64> = document
+        .descendants()
+        .filter(|n| n.has_tag_name((OVF, "Disk")))
+        .map(|n| n.attribute((OVF, "populatedSize"))?.parse::<u64>().ok())
+        .try_fold(0u64, |sum, size| sum.checked_add(size?));
+    Ok(used
+        .unwrap_or_else(|| compressed.saturating_mul(2))
+        .max(compressed))
 }
 
 fn supported_extra(node: roxmltree::Node<'_, '_>) -> bool {
@@ -212,7 +295,34 @@ fn supported_extra(node: roxmltree::Node<'_, '_>) -> bool {
             Some("tools.toolsUpgradePolicy"),
             Some("manual" | "upgradeAtPowerCycle")
         )
-    )
+    ) || attr("key").is_some_and(bridge)
+}
+
+/// The empty drive to put in place of a drive that holds a disc image.
+fn without_image(kind: &str) -> Option<&'static str> {
+    match kind.trim() {
+        "vmware.cdrom.iso" => Some("vmware.cdrom.remotepassthrough"),
+        kind if kind.starts_with("vmware.floppy.") && !kind.ends_with("device") => {
+            Some("vmware.floppy.remotedevice")
+        }
+        _ => None,
+    }
+}
+
+/// The layout of the machine's PCI bridges, which vCenter writes for every machine:
+/// `pciBridge0.present` or `pciBridge1:0.pxm`.
+fn bridge(key: &str) -> bool {
+    let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    key.strip_prefix("pciBridge")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(at, field)| {
+            at.split(':').count() <= 2
+                && at.split(':').all(number)
+                && matches!(
+                    field,
+                    "present" | "virtualDev" | "functions" | "pciSlotNumber" | "pxm"
+                )
+        })
 }
 
 fn inspect(xml: &str, sha: &BTreeMap<&str, &str>) -> Res<Shape> {
@@ -260,25 +370,17 @@ fn transfer(
     Ok(())
 }
 
-pub(super) fn build(
-    root: &Path,
-    bundle: &Path,
-    lineage: &Lineage,
-    disk_count: usize,
-    network_count: usize,
-) -> Res<()> {
+pub(super) fn build(root: &Path, bundle: &Path, lineage: &Lineage, expected: &Shape) -> Res<()> {
     let checksums = metadata(root, MANIFEST)?;
     let checksums = manifest(&checksums)?;
     let shape = inspect(&metadata(root, DESCRIPTOR)?, &checksums)?;
-    if shape
-        != (Shape {
-            disks: disk_count,
-            network: network_count,
-        })
-    {
+    if (shape.disks, shape.network) != (expected.disks, expected.network) {
         return Err(
             "The OVF descriptor does not preserve the selected VMware disks and adapters".into(),
         );
+    }
+    if expected.uefi.is_some() != checksums.contains_key(NVRAM) {
+        return Err("The VMware export is missing the UEFI settings of the machine".into());
     }
     let mut members = BTreeMap::new();
     for item in fs::read_dir(root).map_err(|_| "Missing VMware export directory")? {
@@ -295,6 +397,7 @@ pub(super) fn build(
     let header = Header {
         lineage: lineage.clone(),
         members,
+        uefi: expected.uefi,
     };
     let serialized =
         serde_json::to_vec(&header).map_err(|_| "Cannot write VMware bundle metadata")?;
@@ -343,6 +446,7 @@ pub(super) fn extract(bundle: &Path, root: &Path, lineage: &Lineage) -> Res<Shap
         || header.members.keys().any(|name| !member_name(name))
         || !header.members.contains_key(DESCRIPTOR)
         || !header.members.contains_key(MANIFEST)
+        || header.members.contains_key(NVRAM) != header.uefi.is_some()
     {
         return Err("The VMware bundle has invalid members or belongs to another workload".into());
     }
@@ -361,7 +465,10 @@ pub(super) fn extract(bundle: &Path, root: &Path, lineage: &Lineage) -> Res<Shap
     wire::no_extra(&mut source)?;
     let checksums = metadata(root, MANIFEST)?;
     let checksums = manifest(&checksums)?;
-    let shape = inspect(&metadata(root, DESCRIPTOR)?, &checksums)?;
+    let shape = Shape {
+        uefi: header.uefi,
+        ..inspect(&metadata(root, DESCRIPTOR)?, &checksums)?
+    };
     if header
         .members
         .keys()
@@ -383,6 +490,9 @@ pub(super) fn extract_replica(bundle: &Path, root: &Path, lineage: &Lineage) -> 
     let shape = extract(bundle, root, lineage)?;
     if shape.network != 1 {
         return Err("VMware replication requires a recovery point with one virtual NIC".into());
+    }
+    if shape.uefi.is_some() {
+        return Err("VMware replication requires a machine that starts with BIOS".into());
     }
     Ok(shape)
 }
@@ -412,6 +522,14 @@ mod tests {
   </VirtualHardwareSection>
  </VirtualSystem>
 </Envelope>"#;
+
+    fn bios(disks: usize, network: usize) -> Shape {
+        Shape {
+            disks,
+            network,
+            uefi: None,
+        }
+    }
 
     fn sha(bytes: &[u8]) -> String {
         crate::repository::checksum(bytes)
@@ -453,31 +571,25 @@ mod tests {
         ];
         write_fixture(&source, &files);
         let lineage = test_lineage();
-        assert!(build(&source, &bundle, &lineage, 3, 1).is_err());
-        build(&source, &bundle, &lineage, 2, 1)?;
+        assert!(build(&source, &bundle, &lineage, &bios(3, 1)).is_err());
+        build(&source, &bundle, &lineage, &bios(2, 1))?;
         let wrong = Lineage {
             source: "replacement".into(),
             ..lineage.clone()
         };
         assert!(extract(&bundle, &target, &wrong).is_err());
-        assert_eq!(
-            extract_replica(&bundle, &target, &lineage)?,
-            Shape {
-                disks: 2,
-                network: 1
-            }
-        );
+        assert_eq!(extract_replica(&bundle, &target, &lineage)?, bios(2, 1));
         for (name, content) in files {
             assert_eq!(fs::read(target.join(name)).unwrap(), content);
         }
         fs::write(source.join("workload-disk2.vmdk"), b"KDMV\0sector A").unwrap();
-        assert!(build(&source, &temp.join("wrong.bundle"), &lineage, 2, 1).is_err());
+        assert!(build(&source, &temp.join("wrong.bundle"), &lineage, &bios(2, 1)).is_err());
         let nic = "<Item><rasd:ResourceType>10</rasd:ResourceType><rasd:Connection>isolated</rasd:Connection></Item>";
         let two_nics = XML.replace(nic, &nic.repeat(2));
         files[0].1 = two_nics.as_bytes();
         write_fixture(&source, &files);
         let historical = temp.join("two-nic.bundle");
-        build(&source, &historical, &lineage, 2, 2)?;
+        build(&source, &historical, &lineage, &bios(2, 2))?;
         let generic = temp.join("generic");
         let replica = temp.join("replica");
         fs::create_dir(&generic).unwrap();
@@ -492,7 +604,126 @@ mod tests {
     }
 
     #[test]
-    fn vmware_descriptor_rejects_unprotected_disks_and_guest_properties() {
+    fn a_uefi_machine_keeps_its_boot_settings_and_a_bios_bundle_is_unchanged() -> Res<()> {
+        let temp = crate::testdir::TempDir::new("ovf-uefi");
+        let folder = |name: &str| {
+            fs::create_dir(temp.join(name)).unwrap();
+            temp.join(name)
+        };
+        let source = folder("source");
+        write_fixture(
+            &source,
+            &[
+                (DESCRIPTOR, XML.as_bytes()),
+                ("workload-disk1.vmdk", b"KDMV\0sector 1"),
+                ("workload-disk2.vmdk", b"KDMV\0sector 2"),
+            ],
+        );
+        let lineage = test_lineage();
+        let plain = temp.join("bios.bundle");
+        build(&source, &plain, &lineage, &bios(2, 1))?;
+        // Points made before UEFI was supported have no such word in their header.
+        assert!(!String::from_utf8_lossy(&fs::read(&plain).unwrap()).contains("uefi"));
+
+        let uefi = Shape {
+            uefi: Some(Uefi { secure_boot: true }),
+            ..bios(2, 1)
+        };
+        let bundle = temp.join("uefi.bundle");
+        // Without the settings the copy might not start, so there is no such point.
+        assert!(build(&source, &bundle, &lineage, &uefi).is_err());
+        add_nvram(&source, b"boot entries")?;
+        assert!(build(&source, &temp.join("lost"), &lineage, &bios(2, 1)).is_err());
+        build(&source, &bundle, &lineage, &uefi)?;
+        let target = folder("target");
+        assert_eq!(extract(&bundle, &target, &lineage)?, uefi);
+        assert_eq!(fs::read(target.join(NVRAM)).unwrap(), b"boot entries");
+        // A header that hides the settings would restore a machine that does not start.
+        let mut bytes = fs::read(&bundle).unwrap();
+        let start = MAGIC.len() + 4;
+        let end = start + u32::from_be_bytes(bytes[start - 4..start].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[start..end]).unwrap();
+        assert!(header.as_object_mut().unwrap().remove("uefi").is_some());
+        let header = serde_json::to_vec(&header).unwrap();
+        let length = (header.len() as u32).to_be_bytes();
+        bytes.splice(start - 4..end, length.into_iter().chain(header));
+        let hidden = temp.join("hidden.bundle");
+        fs::write(&hidden, bytes).unwrap();
+        assert!(extract(&hidden, &folder("hidden"), &lineage).is_err());
+        assert!(
+            extract_replica(&bundle, &folder("replica"), &lineage)
+                .unwrap_err()
+                .contains("BIOS")
+        );
+
+        // The descriptor above does not say what is in use.
+        assert_eq!(needs(&target, 100)?, 200);
+        let used = XML
+            .replace("ovf:capacity=\"1048576\"", "ovf:populatedSize=\"700\"")
+            .replace("ovf:capacity=\"2097152\"", "ovf:populatedSize=\"300\"");
+        fs::write(target.join(DESCRIPTOR), used).unwrap();
+        assert_eq!((needs(&target, 100)?, needs(&target, 5000)?), (1000, 5000));
+        Ok(())
+    }
+
+    #[test]
+    fn a_descriptor_as_vcenter_writes_it_is_taken_without_the_name_of_the_settings_file() -> Res<()>
+    {
+        let extra = |key: &str, value: &str| {
+            format!(
+                r#"<vmw:ExtraConfig ovf:required="false" vmw:key="{key}" vmw:value="{value}"/>"#
+            )
+        };
+        let xml = XML
+            .replace(
+                r#"<vmw:ExtraConfig vmw:key="tools.syncTimeWithHost" vmw:value="false"/>"#,
+                &[
+                    extra("nvram", "web01.nvram"),
+                    extra("pciBridge0.present", "TRUE"),
+                    extra("pciBridge0.pxm", "-1"),
+                    extra("pciBridge1:0.pxm", "0"),
+                    extra("guestinfo.fixture", "x"),
+                ]
+                .join("\n"),
+            )
+            .replace(
+                "<Info>Fixture workload</Info>",
+                r#"<ProductSection><Property ovf:key="hostname" ovf:value="web01"/></ProductSection>"#,
+            )
+            .replace(
+                "   <Item><rasd:ResourceType>10<",
+                "   <Item><rasd:ResourceSubType>vmware.cdrom.iso</rasd:ResourceSubType><rasd:ResourceType>15</rasd:ResourceType></Item>\n   <Item><rasd:ResourceType>10<",
+            );
+        let temp = crate::testdir::TempDir::new("ovf-tidy");
+        let work = temp.join("export");
+        fs::create_dir(&work).unwrap();
+        let list = |xml: &str| {
+            format!(
+                "SHA256(workload-disk1.vmdk)= {}\nSHA256({DESCRIPTOR})= {}\n",
+                sha(b"d"),
+                sha(xml.as_bytes())
+            )
+        };
+        fs::write(work.join(DESCRIPTOR), &xml).unwrap();
+        fs::write(work.join(MANIFEST), list(&xml)).unwrap();
+        tidy(&work)?;
+        let after = metadata(&work, DESCRIPTOR)?;
+        assert!(!after.contains("nvram") && !after.contains("guestinfo"));
+        assert_eq!(after.matches("pciBridge").count(), 3);
+        assert!(after.contains(r#"ovf:value="web01""#));
+        assert!(after.contains(">vmware.cdrom.remotepassthrough<") && !after.contains(".iso<"));
+        assert_eq!(metadata(&work, MANIFEST)?, list(&after));
+        let files = BTreeSet::from(["workload-disk1.vmdk", "workload-disk2.vmdk"]);
+        assert!(shape(&xml, &files).is_err());
+        assert_eq!(shape(&after, &files)?, bios(2, 1));
+        // A descriptor that is not the one VMware listed is not made valid.
+        fs::write(work.join(DESCRIPTOR), &xml).unwrap();
+        assert!(tidy(&work).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vmware_descriptor_rejects_unprotected_disks_and_extra_settings() {
         let files = BTreeSet::from(["workload-disk1.vmdk", "workload-disk2.vmdk"]);
         assert!(shape(XML, &files).is_ok());
         for altered in [
@@ -500,10 +731,9 @@ mod tests {
             XML.replace("workload-disk2.vmdk", "workload-disk1.vmdk"),
             XML.replace("ovf:/disk/d2", "ovf:/disk/d1"),
             XML.replace("tools.syncTimeWithHost", "guestinfo.configuration"),
-            XML.replace(
-                "<Info>Fixture workload</Info>",
-                "<ProductSection><Property ovf:key=\"instance.environment\"/></ProductSection>",
-            ),
+            XML.replace("tools.syncTimeWithHost", "nvram"),
+            XML.replace("tools.syncTimeWithHost", "pciBridge.present"),
+            XML.replace("tools.syncTimeWithHost", "pciBridge0:1:2.present"),
             format!("<!DOCTYPE Envelope [<!ENTITY entity SYSTEM 'file:///fixture'>]>{XML}"),
         ] {
             assert!(shape(&altered, &files).is_err());

@@ -1,0 +1,15 @@
+[Unit]
+Description=Copy the new recovery points of backup job %i to its destinations
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/airgap-console copy-job %i
+TimeoutStartSec=6h
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

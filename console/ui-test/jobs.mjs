@@ -140,7 +140,7 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
       const detail = $("iv-detail");
       return {
         jobs:[...detail.querySelectorAll('[data-iv="job-open"]')].map(button => button.dataset.jobId).sort(),
-        enginePoint:[...$("iv-point").options].some(option => option.textContent.includes("Engine")),
+        enginePoint:[...$("iv-point").options].some(option => option.textContent.includes("VM backup")),
         servicePoints:pointsOf(D,"vcenter").length > 0 && pointsOf(D,"ha").length > 0
       };
     });
@@ -562,7 +562,9 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
       const previous = {timer:job.timer,last:job.last,running:job.running};
       const cases = [
         {ok:false}, {ok:false,partial:true}, {ok:false,unconfirmed:1}, {ok:false,submitted:true},
-        {ok:false,results:[{member:job.members[0],state:"waiting"}]}, {ok:true}, null
+        {ok:false,results:[{member:job.members[0],state:"waiting"}]}, {ok:true}, null,
+        {ok:true,copies:[{state:"copied"},{state:"failed"}]}, {ok:true,copies:[{state:"copying"}]},
+        {ok:true,copies:[{state:"copied"},{state:"absent"}]}, {ok:false,copies:[{state:"failed"}]}
       ];
       try {
         return cases.map((last,index) => {
@@ -577,7 +579,10 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     expect(JSON.stringify(actual) === JSON.stringify([
       ["Latest: Failed","Scheduled"],["Latest: Partial","Paused"],["Latest: Outcome unknown","Scheduled"],
       ["Latest: Awaiting confirmation","Scheduled"],["Latest: Incomplete","Scheduled"],
-      ["Latest: Succeeded","Scheduled"],["Scheduled"]
+      ["Latest: Succeeded","Scheduled"],["Scheduled"],
+      ["Latest: Backed up, copy failed","Scheduled"],["Latest: Backed up, copying","Scheduled"],
+      ["Latest: Backed up, not copied","Scheduled"],
+      ["Latest: Failed","Scheduled"]
     ]),JSON.stringify(actual));
   });
 
@@ -665,7 +670,9 @@ export async function testJobs({evaluate,check:checkCase,expect,s,sleep,posted,p
     expect(!clone.enabled && clone.name === "Image export copy" && clone.systems.includes("CertManager") &&
       cloned.task.members[0].selection === "select-vm-1",JSON.stringify([clone,cloned]));
     await selectJob("nightly");
+    await js(() => { const job=D.protection.jobs.find(j=>j.id==="nightly"); job.last={...job.last,copies:[{name:"Offsite",waiting:1}]}; });
     await useAction("remove");
+    expect(await js(() => $("dlg-b").textContent.includes("1 backup is not copied to Offsite yet, and that copy will not be made.")),"the lost copy is not named");
     const guard = await js(() => {
       const field=$("dlg-in"), button=$("dlg-ok"), initial=button.disabled;
       field.value="nightly";

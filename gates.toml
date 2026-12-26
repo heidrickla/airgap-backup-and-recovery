@@ -14,12 +14,12 @@ command = ["cargo", "fmt", "--check", "--manifest-path", "console/Cargo.toml"]
 [[gate]]
 name = "engine-clippy"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
-paths = ["engine/**", "shared/**", "gates.toml"]
+paths = ["engine/**", "shared/**", "clippy.toml", "gates.toml"]
 
 [[gate]]
 name = "engine-clippy-gpu"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "engine/Cargo.toml", "--all-targets", "--features", "gpu", "--", "-D", "warnings"]
-paths = ["engine/**", "shared/**", "gates.toml"]
+paths = ["engine/**", "shared/**", "clippy.toml", "gates.toml"]
 
 [[gate]]
 name = "engine-test"
@@ -29,7 +29,7 @@ paths = ["engine/**", "shared/**", "console/tests/samples/**", "gates.toml"]
 [[gate]]
 name = "console-clippy"
 command = ["cargo", "clippy", "--offline", "--locked", "--manifest-path", "console/Cargo.toml", "--all-targets", "--", "-D", "warnings"]
-paths = ["console/**", "shared/**", "gates.toml"]
+paths = ["console/**", "shared/**", "clippy.toml", "gates.toml"]
 
 [[gate]]
 name = "console-test"
@@ -64,4 +64,4 @@ paths = ["packaging/**", "tools/*.ps1", "tools/airgap-directory/**", "tools/airg
 [[gate]]
 name = "directory"
 command = ["bash", "tools/gate.sh", "directory"]
-paths = ["tools/airgap-directory/**", "shared/cli.rs", "tools/gate.sh", "gates.toml"]
+paths = ["tools/airgap-directory/**", "shared/cli.rs", "tools/gate.sh", "clippy.toml", "gates.toml"]

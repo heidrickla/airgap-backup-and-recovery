@@ -86,6 +86,7 @@ fn reviewed_rules_are_bounded_and_cannot_be_reused_with_other_members() {
         window_minutes: 60,
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
         members: vec![],
         rules: vec![base],
     };
@@ -232,6 +233,7 @@ fn retries_keep_the_frozen_set_and_hold_unconfirmed_receipts_across_discovery() 
         window_minutes: 5,
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
         members: vec![],
         rules: vec![rule(&snapshot, PRIMARY, Kind::Cluster, "Compute", false)],
     };
@@ -304,6 +306,7 @@ fn a_missing_rule_member_can_retry_after_a_verified_rename() {
         window_minutes: 5,
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
         members: vec![],
         rules: vec![rule(&before, PRIMARY, Kind::Cluster, "Compute", false)],
     };
@@ -364,6 +367,7 @@ fn a_rule_match_without_an_identity_keeps_its_row_and_does_not_block_other_membe
         window_minutes: 5,
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
         members: vec![],
         rules: vec![rule(&snapshot, PRIMARY, Kind::Tag, "Backup / Daily", false)],
     };

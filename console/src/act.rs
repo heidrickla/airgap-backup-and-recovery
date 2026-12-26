@@ -43,6 +43,12 @@ pub struct ActResult {
     pub archive_operation: Option<crate::destinations::recovery::Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_setup: Option<serde_json::Value>,
+    /// What a `connect` operation found or made, for the page. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<serde_json::Value>,
+    /// Set while the running action waits for a login: what to ask for, never an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_secret: Option<crate::connect::secret::Ask>,
     /// Refused at validation (bad input or a mistyped confirmation): shown in the log, never
     /// an alert, since nothing ran.
     #[serde(default)]
@@ -59,6 +65,12 @@ pub struct Log {
 impl Log {
     pub fn journal() -> Self {
         Self { file: None }
+    }
+    #[cfg(test)]
+    pub fn to(path: &Path) -> Self {
+        Self {
+            file: File::create(path).ok(),
+        }
     }
     pub fn line(&mut self, s: &str) {
         println!("{s}");
@@ -88,7 +100,7 @@ pub fn stage_finished(id: &str) -> bool {
             })
 }
 
-fn save(r: &ActResult) {
+pub(crate) fn save(r: &ActResult) {
     let gid = sys::gid_of(GROUP);
     let body = serde_json::to_vec_pretty(r).unwrap_or_default();
     if let Err(e) = sys::write_atomic(&result_path(&r.id), &body, 0o640, gid) {
@@ -175,6 +187,8 @@ pub fn main(id: Option<&String>) -> ExitCode {
                 | Action::RepositorySetup { .. }
                 | Action::ApplicationRecovery { .. }
                 | Action::Cleanroom { .. }
+                | Action::Connect { .. }
+                | Action::Protect(_)
         ) =>
         {
             Inventory::default()
@@ -189,6 +203,7 @@ pub fn main(id: Option<&String>) -> ExitCode {
     };
     let mut effective = std::borrow::Cow::Borrowed(&req);
     let outcome = (|| {
+        connect_store(&req.action, crate::reconnect::store)?;
         res.refused = true;
         res.recovery_point = req.validate_current(&mut inv, Path::new(HA_REPO))?;
         if let Action::ApprovalDecision {
@@ -207,6 +222,9 @@ pub fn main(id: Option<&String>) -> ExitCode {
             res.kind = reviewed.action.kind().into();
             res.summary = reviewed.action.summary();
             res.archive_operation = reviewed.action.archive_operation();
+            res.refused = false;
+            connect_store(&reviewed.action, crate::reconnect::store)?;
+            res.refused = true;
             res.recovery_point = reviewed.validate_current(&mut inv, Path::new(HA_REPO))?;
             log.line(&format!(
                 "Executing reviewed request {request} after approval from {}",
@@ -269,6 +287,23 @@ pub fn main(id: Option<&String>) -> ExitCode {
                     | Action::EngineInstant { .. }
                     | Action::EngineInstantKeep { .. }
                     | Action::EngineInstantStop { .. }
+                    | Action::Cleanup {
+                        task: crate::cleanup_plan::Task::Remove { .. }
+                            | crate::cleanup_plan::Task::Due {},
+                    }
+                    | Action::Connect {
+                        task: crate::connect::Task::AddSystem(_)
+                            | crate::connect::Task::RemoveSystem(_)
+                            | crate::connect::Task::MarkSystem(_)
+                            | crate::connect::Task::InstallProgram(_)
+                            | crate::connect::Task::UpdateProgram(_)
+                            | crate::connect::Task::RemoveProgram(_)
+                            | crate::connect::Task::UseDisk(_)
+                            | crate::connect::Task::UseShare(_)
+                            | crate::connect::Task::AddB2(_)
+                            | crate::connect::Task::RemoveDestination(_)
+                            | crate::connect::Task::UseCopy(_),
+                    }
             ))
         && let Ok(mut c) = cmd("systemctl")
     {
@@ -484,15 +519,38 @@ pub(crate) fn stream_observe(
     c: &mut Command,
     log: &mut Log,
     secrets: &[String],
+    stdout: impl FnMut(&str),
+) -> Result<(), String> {
+    stream_input(c, None, log, secrets, stdout)
+}
+
+/// `stream_observe` for a program that reads its whole request on stdin, where neither an
+/// argument list nor an environment shows it.
+pub(crate) fn stream_input(
+    c: &mut Command,
+    input: Option<&[u8]>,
+    log: &mut Log,
+    secrets: &[String],
     mut stdout: impl FnMut(&str),
 ) -> Result<(), String> {
     let prog = c.get_program().to_string_lossy().to_string();
     let mut child = c
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{prog}: {e}"))?;
+        .map_err(|e| sys::not_started(&prog, &e))?;
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take())
+        && let Err(e) = pipe.write_all(bytes)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{prog} did not take its request: {e}"));
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(32);
     let tx2 = tx.clone();
     let t1 = child.stdout.take().map(|o| {
@@ -602,10 +660,6 @@ fn point_files(
         .collect())
 }
 
-fn avail(path: &str) -> u64 {
-    sys::df(path).map(|x| x.1).unwrap_or(0)
-}
-
 fn confirmed_forge_target(
     mirror: &str,
     confirm: &str,
@@ -620,6 +674,18 @@ fn confirmed_forge_target(
     Ok(name)
 }
 
+/// Before the request is checked, since the points it names are read from the store.
+fn connect_store(
+    action: &Action,
+    connect: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if action.uses_store() {
+        connect()
+    } else {
+        Ok(())
+    }
+}
+
 fn execute(
     req: &Request,
     inv: &Inventory,
@@ -631,6 +697,7 @@ fn execute(
         Action::ApprovalDecision { .. } => {
             Err("An approval cannot be executed as an operation.".into())
         }
+        Action::Connect { task } => crate::connect::run(id, task, log, res),
         Action::RepositorySetup {
             target,
             prepare,
@@ -650,9 +717,10 @@ fn execute(
         Action::ReportSchedule { task } => task.execute(id, &req.requested_by),
         Action::Destination { task } => task.execute(id, res),
         Action::ArchiveRecovery { stage, task } => task.execute(id, stage, res),
+        Action::Cleanup { task } => crate::cleanup::execute(id, &req.requested_by, task, log, res),
         Action::StorageChange { change } => change.execute(),
         Action::StorageAdd { target } => crate::sources::storage::enroll(&req.id, target),
-        Action::NativeRecovery { task, .. } => task.execute(log),
+        Action::NativeRecovery { task, .. } => task.execute(id, log, res),
         Action::Replica { task, .. } => task.execute(id, log),
         Action::Cleanroom { task, .. } => task.execute(id, &req.requested_by, log),
         Action::Maintenance { task, .. } => task.execute(log),
@@ -665,7 +733,10 @@ fn execute(
         | Action::InventoryAdd { .. }
         | Action::InventoryRescan { .. }
         | Action::InventoryRemove { .. }
+        | Action::InventoryHide { .. }
+        | Action::InventoryUnhide { .. }
         | Action::InventoryBackup { .. } => crate::sources::execute(id, &req.action, log),
+        Action::Protect(task) => task.execute(id, log),
         Action::Run { job } => run_job(job, log),
         Action::VerifyVm { vm, point } => {
             let env = sys::rclone_env()?;
@@ -751,13 +822,14 @@ fn execute(
             let env = sys::rclone_env()?;
             let files = point_files(&env, vm, point)?;
             let bytes: u64 = files.iter().map(|f| f.1).sum();
-            let free = avail(BACKUP_DISK);
+            let place = crate::staging::open_plain()?;
+            let free = crate::staging::room(&place, 0)?;
             if bytes + GIB > free {
                 return Err(format!(
                     "needs {bytes} bytes plus 1 GiB; {free} bytes free on the backup disk"
                 ));
             }
-            let dir = format!("{RESTORE}/{id}");
+            let dir = format!("{}/{id}", place.restore().display());
             sys::ensure_dir(&dir, 0o700, 0, Some(0))?;
             res.stage = Some(id.to_string());
             stream(
@@ -802,18 +874,18 @@ fn execute(
                 .find(|a| &a.name == archive)
                 .map(|a| a.bytes)
                 .unwrap_or(0);
-            let free = avail(BACKUP_DISK);
+            let place = crate::staging::open_plain()?;
+            let free = crate::staging::room(&place, 0)?;
             if 2 * size + GIB > free {
                 return Err(format!(
                     "needs {} bytes; {free} free on the backup disk",
                     2 * size + GIB
                 ));
             }
-            let pass = std::env::var("VCSA_OFFSITE_PASSPHRASE")
-                .ok()
+            let pass = sys::credential("VCSA_OFFSITE_PASSPHRASE")?
                 .filter(|p| !p.trim().is_empty())
                 .ok_or("VCSA_OFFSITE_PASSPHRASE is not set")?;
-            let dir = format!("{RESTORE}/{id}");
+            let dir = format!("{}/{id}", place.restore().display());
             sys::ensure_dir(&dir, 0o700, 0, Some(0))?;
             res.stage = Some(id.to_string());
             stream(
@@ -872,7 +944,8 @@ fn execute(
                 return Err("Wait for the staging action to finish".into());
             }
             let _exclusive = crate::destinations::recovery::stage_lock(stage, true)?;
-            let dir = format!("{RESTORE}/{stage}");
+            let restore = crate::workspace::Workspace::ready()?.restore();
+            let dir = format!("{}/{stage}", restore.display());
             std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {dir}: {e}"))?;
             Ok(format!("removed {dir}"))
         }
@@ -900,7 +973,7 @@ fn execute(
         }
         Action::PushForge { mirror, confirm } => {
             let name = confirmed_forge_target(mirror, confirm, req.requested_at)?;
-            let token = std::env::var("FORGE_TOKEN_RW").ok();
+            let token = sys::credential("FORGE_TOKEN_RW")?;
             // Without a token nothing runs, so the site file is not needed to say so.
             if token.as_deref().is_none_or(|t| t.trim().is_empty()) {
                 return Err(validate::FORGE_PUSH_DISABLED.into());
@@ -1558,5 +1631,38 @@ mod tests {
         ));
         assert!(!is_progress("[15-11-26 23:43:23] Uploading d.vmdk... OK"));
         assert_eq!(last_frame("plain"), "plain");
+    }
+
+    #[test]
+    fn an_action_connects_the_store_only_when_it_needs_it() {
+        let action = |v: serde_json::Value| serde_json::from_value::<Action>(v).unwrap();
+        let away = |a: &Action| connect_store(a, || Err("Office NAS is not connected".into()));
+        let point = "20261117-010101_database";
+        for needs in [
+            serde_json::json!({"kind": "engine-restore", "snapshot": point}),
+            serde_json::json!({"kind": "engine-verify", "snapshot": point}),
+            serde_json::json!({"kind": "engine-fetch", "snapshot": point, "disk": "disk0", "path": "/etc/hosts"}),
+            serde_json::json!({"kind": "discard", "stage": "20261117T030405-a1b2c3"}),
+            serde_json::json!({"kind": "media", "task": {"op": "restore", "snapshot": point, "file": "disk0.raw"}}),
+            serde_json::json!({"kind": "destination", "task": {"op": "copy", "revision": "", "id": "0123456789abcdef"}}),
+            serde_json::json!({"kind": "native-recovery", "task": {"op": "verify", "snapshot": point}}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "scan"}}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "due"}}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "rule", "scope": "old-points", "days": 30}}),
+        ] {
+            let error = away(&action(needs.clone())).unwrap_err();
+            assert!(error.contains("not connected"), "{needs}");
+        }
+        for elsewhere in [
+            serde_json::json!({"kind": "run", "job": "airgap-engine-backup"}),
+            serde_json::json!({"kind": "verify-mirror", "mirror": "owner/repo.git"}),
+            serde_json::json!({"kind": "engine-instant-stop", "vm": "database"}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "cancel", "id": "20261117T030405-a1b2c3"}}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "unrule", "scope": "old-points"}}),
+            serde_json::json!({"kind": "cleanup", "task": {"do": "forget-key", "bucket": "archive"}}),
+            serde_json::json!({"kind": "destination", "task": {"op": "remove", "revision": "", "id": "0123456789abcdef", "confirm": ""}}),
+        ] {
+            away(&action(elsewhere)).unwrap();
+        }
     }
 }

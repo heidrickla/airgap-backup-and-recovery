@@ -10,13 +10,25 @@ mod approvals;
 mod b2meta;
 mod browse;
 mod cleanroom;
+mod cleanup;
+#[path = "../../shared/cleanup.rs"]
+mod cleanup_plan;
 #[path = "../../shared/cli.rs"]
 mod cli;
 #[path = "../../shared/cloud.rs"]
 mod cloud;
+// Its operations take what they need from the shared parts as each one is finished.
+#[allow(dead_code)]
+mod connect;
+#[path = "../../shared/copies.rs"]
+mod copies;
+#[path = "../../shared/credentials.rs"]
+mod credentials;
 mod destinations;
 mod engine;
 mod engine_act;
+#[path = "../../shared/enrolled.rs"]
+mod enrolled;
 mod ha_history;
 mod health;
 mod inventory;
@@ -31,13 +43,21 @@ mod native_point;
 mod oci_restore;
 #[path = "../../shared/openstack_volume.rs"]
 mod openstack_volume;
+#[path = "../../shared/operation_lock.rs"]
 mod operation_lock;
+#[path = "../../shared/ovf.rs"]
+mod ovf;
 mod parse;
 mod paths;
+mod plan;
 mod portable;
+#[path = "../../shared/probe.rs"]
+mod probe;
 mod progress;
 mod ratio;
 mod reconcile;
+#[path = "../../shared/reconnect.rs"]
+mod reconnect;
 mod recovery;
 mod repo_setup;
 mod reports;
@@ -47,14 +67,19 @@ mod serve;
 mod site;
 mod sources;
 mod staged_vm;
+mod staging;
 mod sys;
 #[cfg(test)]
 mod testdir;
 mod timefmt;
 mod timers;
+#[path = "../../shared/tools.rs"]
+mod tools;
 mod validate;
 #[path = "../../shared/vmware_identity.rs"]
 mod vmware_identity;
+#[path = "../../shared/workspace.rs"]
+mod workspace;
 mod workstation_ops;
 
 use std::process::ExitCode;
@@ -77,6 +102,9 @@ Jobs and recovery points
 airgap-console run-job JOB
 airgap-console retry-job JOB
 airgap-console retry-jobs
+airgap-console cleanup-due
+airgap-console copy-job JOB                Copy a job's new recovery points to its destinations
+airgap-console cleanup-facts
 airgap-console archive-job ID
 airgap-console import-forest ID
 airgap-console register-export CONNECTION OBJECT CAPTURED_AT FILE
@@ -89,6 +117,7 @@ airgap-console portable prepare ARCHIVE KEY NEW_DIRECTORY
 
 Service units and restricted receivers
 airgap-console act REQUEST_ID
+airgap-console askpass PROMPT              Started by ssh while a system is being connected
 airgap-console guest-serve INSTANCE
 airgap-console guest-stop INSTANCE
 airgap-console backup-progress observe UNIT...
@@ -102,6 +131,10 @@ airgap-console native-thaw NODE VMID UID PID NAME    Local watchdog only";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    // ssh starts its askpass program with the prompt as the only argument.
+    if let Some(status) = connect::askpass::requested(&args[1..]) {
+        return status;
+    }
     if let Some(status) = cli::information(&args[1..], USAGE) {
         return status;
     }
@@ -112,6 +145,7 @@ fn main() -> ExitCode {
         Some("archive-job") if args.len() == 3 => destinations::run(&args[2]),
         Some("run-job") if args.len() == 3 => jobs::run(&args[2]),
         Some("retry-job") if args.len() == 3 => jobs::retry(&args[2]),
+        Some("copy-job") if args.len() == 3 => jobs::copy(&args[2]),
         Some("retry-jobs") if args.len() == 2 => jobs::dispatch(),
         Some("import-forest") if args.len() == 3 => jobs::forest::import(&args[2]),
         Some("workstation-request") if args.len() == 2 => workstation_ops::receive(),
@@ -129,6 +163,8 @@ fn main() -> ExitCode {
             }
         },
         Some("b2-metrics") if args.len() == 2 => b2meta::main(),
+        Some("cleanup-due") if args.len() == 2 => cleanup::due(),
+        Some("cleanup-facts") if args.len() == 2 => cleanup::tell_facts(),
         Some("inventory") => inventory::main(args.get(2..).unwrap_or(&[])),
         Some("backup-progress") => progress::command(&args[2..]),
         Some("portable") => portable::command(&args[2..]),

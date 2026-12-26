@@ -83,12 +83,12 @@ function manualVmBackup(vm, action, source) {
   const transport = [["auto","Automatic"],["vadp","VMware snapshot (VADP)"],["clone","Clone"]];
   const via = [["auto","Automatic"],["hotadd","HotAdd proxy"],["nbdssl","NBDSSL"],["http","HTTP reader"]];
   irDialog("Back up " + vm,
-    `<p>${esc(source || "Primary vCenter")} · Run once with the selected settings. Scheduled backups stay unchanged.</p>` +
+    `<p>${esc(source || "Main vCenter")} · Run once with the selected settings. Scheduled backups stay unchanged.</p>` +
     irField("ir-transport","Backup transport",transport) + irField("ir-via","Disk reader",via) +
     '<label><input id="ir-full" type="checkbox"> Record whole-disk hashes for a later verification</label>',
     "Review backup", () => {
       const options={transport:$("ir-transport").value, read:$("ir-via").value, verify_full:$("ir-full").checked};
-      const summary=`Back up ${vm} on ${source || "the primary vCenter"} using ${options.transport} transport${options.transport==="clone"?"":" and the "+options.read+" reader"}${options.verify_full?" with full verification":""}. This starts a single backup.`;
+      const summary=`Back up ${vm} on ${source || "the main vCenter"} using ${options.transport} transport${options.transport==="clone"?"":" and the "+options.read+" reader"}${options.verify_full?" with full verification":""}. This starts a single backup.`;
       return () => act({...action,options}, "Back up now", summary, null, {ok:"Start backup"});
     });
   $("ir-transport").onchange = () => {
@@ -104,8 +104,8 @@ function inventoryAdd() {
     irField("iv-platform","Platform",Object.entries(PLATFORMS).filter(([id])=>id!=="storage")) +
     irField("iv-connection","Connection",[]) +
     '<div id="iv-new"><label>Hostname or IP address<input required id="iv-address" type="text" maxlength="255" placeholder="server.example.org"></label>' +
-    '<label>Connection ID<input required id="iv-id" type="text" maxlength="64" placeholder="east-office" aria-describedby="iv-id-help"></label>' +
-    '<small id="iv-id-help">A short name for this connection on the backup server, such as east-office. Airgap suggests one from the address.</small></div>' +
+    '<label>Short name<input required id="iv-id" type="text" maxlength="64" placeholder="east-office" aria-describedby="iv-id-help"></label>' +
+    '<small id="iv-id-help">What the settings on the backup server call this connection, such as east-office (its connection ID). Airgap suggests one from the address.</small></div>' +
     '<label>Display name<input required id="iv-label" type="text" maxlength="96" placeholder="Office desktop"></label><p id="iv-help"></p>' +
     '<div><button id="iv-probe" class="g" type="button" hidden>Check connection</button><p id="iv-probe-status" role="status" hidden></p></div>',
     "Import inventory", () => {
@@ -222,27 +222,6 @@ function ivState(src,obj) {
   return ({poweredOn:"Powered on",poweredOff:"Powered off",running:"Running",connected:"Connected",stopped:"Stopped",suspended:"Suspended",inaccessible:"Inaccessible"})[value] || value || "Unknown";
 }
 
-// A VMware property fault can leave the datastore path as the VM's name.
-function ivPlaceholderName(object) {
-  if (object.kind !== "vm" || object.state !== "inaccessible" || !object.name) return "";
-  try {
-    const parts = decodeURIComponent(object.name).split("/");
-    if (parts.length < 5 || parts.slice(0,3).join("/") !== "/vmfs/volumes") return "";
-    if (parts.slice(3).some(part => !part || part === "." || part === ".." || /[\u0000-\u001f\u007f\\]/.test(part))) return "";
-    const file = parts.at(-1);
-    const complete = file.match(/^(.+)\.vmx$/i);
-    if (complete) return complete[1];
-
-    // vCenter can clip an encoded fallback name at 80 characters.
-    const truncated = file.match(/^(.+)\.vm$/i);
-    if (object.name.length !== 80 || parts.length < 6 || truncated?.[1] !== parts.at(-2)) return "";
-    const encoded = encodeURIComponent(parts.join("/"));
-    return object.name.toLowerCase() === encoded.toLowerCase() ? truncated[1] : "";
-  } catch {
-    return "";
-  }
-}
-
 function ivIndex(d) {
   const tree=new Map(), rows=[], points=new Map();
   const protection=ivProtectionIndex(d);
@@ -279,7 +258,7 @@ function ivIndex(d) {
         ? (native.get(jobKey(src.id,o.id)) || []).filter(p=>p.platform===src.platform && p.identity===identity && p.instance===(src.instance ?? null))
         : [];
       const history=nativeHistory.length ? ordinary.concat(nativeHistory).sort(newestPointFirst) : ordinary;
-      const displayName=(src.platform==="vcenter" && ivPlaceholderName(o)) || o.name;
+      const displayName=o.display_name || o.name;
       const row={key,obj:o,src,kind:o.kind,name:o.name,displayName,history,workload,state:ivState(src,o),children:[],count:0};
       protection(row);
       tree.set(key,row);
@@ -338,6 +317,7 @@ function ivSource(scope, sources) {
     <small>${esc(PLATFORMS[s.platform])} · ${esc(s.address)} · ${s.report ? "Reported "+esc(when(s.status?.observed_at)) : "Imported "+esc(when(s.scanned))}</small>
     ${!scope.obj && s.coverage?.workloads ? `<p>${esc(s.coverage.bound)} of ${esc(s.coverage.workloads)} systems have a backup route.${s.current && s.coverage.available < s.coverage.bound ? ` ${esc(s.coverage.available)} currently available.` : ""}</p>` : ""}
     ${s.current?"":`<p class="ir-warn">${esc(s.error || (s.scanned?"Inventory is stale. Rescan before running a backup.":"Ready for first scan."))}</p>`}
+    ${s.warning?`<p class="ir-warn">${esc(s.warning.text)}</p>`:""}
     ${s.available?"":ivConnectionHelp(s)}`;
 }
 
@@ -407,7 +387,7 @@ function ivActions(r) {
   } else if (!s.current) note="Rescan this source before starting a backup.";
   else if (o.job_type && o.job_available === false) note="This workload or its host is offline. Its backup route remains assigned.";
   else if (r.workload) note=r.kind==="template"?"This template is listed for reference.":o.access?.message || (s.primary
-      ?"A VM needs a unique, supported name and identity to use the primary engine."
+      ?"A VM needs a name of its own, with ordinary characters, before Airgap can back it up."
       :"Register a backup service for this workload on the backup server.");
   if (o.selection && D.protection?.admin) {
     buttons+=btn("access","Backup access");
@@ -421,6 +401,10 @@ function ivActions(r) {
   if (D.maintenance?.some(m=>m.task.vm===o.engine_vm && o.engine_vm)) buttons+=btn("guard","Check restore guard");
   const host=r.obj.name;
   if (s.primary && o.kind==="host" && D.maintenance?.some(m=>m.task.host===host)) buttons+=btn("proxy","Manage proxy");
+  const hide=o.remove_token ? btn("hide","Remove from this list",IV.busy) : "";
+  // Why it looks wrong matters more than what else could be done with it.
+  buttons=o.notice ? hide+buttons : buttons+hide;
+  if (o.notice) note=o.notice;
   return {buttons,note};
 }
 
@@ -438,7 +422,7 @@ function ivDetails(r) {
   const imageInfo=!image ? "" : image.status==="confirmed" && image.latest ?
     `<div class="ir-cut"><div class="ir-cap">VM image export</div>${ivCoveragePoint(image.latest)}</div>` :
     `<p class="ir-amber">${esc(ivImageNote(image.reason))}. Check the archive in Recovery points.</p>`;
-  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,ivPointTime(p)+" · "+({tree:"Workstation",engine:"Engine",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
+  const recovery=points.length ? irField("iv-point","Recovery point",points.map(p=>[p.key,ivPointTime(p)+" · "+({tree:"Workstation",engine:"VM backup",vm:"VM image",media:p.prior?"Previous volume":"Storage snapshot",native:PLATFORMS[p.platform]})[p.kind]]))+
     '<div class="infra-tools" id="iv-recover"></div><div id="iv-point-info"></div>' :
     image?.status==="confirmed" ? "" :
     r.services.length ? '<p>No VM disk recovery point is linked to this guest.</p>' :
@@ -484,6 +468,52 @@ function ivRecovery() {
     ivFacts([["Run",p.run],...workstationRollupFacts(p)])+
     (unavailable ? `<p id="iv-rollup-unavailable">${esc(unavailable)}</p>` : "")
   ) : vmRollup.length ? `<div class="rollup-facts">${ivFacts(vmRollup)}</div>` : "";
+}
+
+function ivRemoved(sources) {
+  const scope=IV.tree.get(IV.scope)?.src;
+  const rows=sources.filter(s=>!scope || s===scope).flatMap(s=>(s.removed || []).map(o=>({s,o})));
+  const root=$("iv-removed"), open=root.querySelector("details")?.open;
+  root.innerHTML=rows.length ? `<details${open?" open":""}><summary id="iv-removed-toggle">Show removed systems (${rows.length})</summary>
+    <p>These are left out of the list, the counts and the reports. Their backups are still there. <a href="#/cleanup">Clean up old backups</a></p>
+    <ul>${rows.map(({s,o})=>`<li><span><b>${esc(o.name)}</b><small>${esc(OBJECTS[o.kind] || o.kind)} · ${esc(s.label)} · removed ${esc(when(o.at))}</small>${ivBackupsLeft(o.name,"small")}</span>
+      <button type="button" class="g" id="iv-unhide-${esc(s.id)}-${esc(o.id)}" data-iv="unhide" data-source="${esc(s.id)}" data-object="${esc(o.id)}" aria-label="Put ${esc(o.name)} back on the list"${IV.busy?" disabled":""}>Put back</button></li>`).join("")}</ul></details>` : "";
+  root.querySelector("details")?.addEventListener("toggle",async ev=>{
+    if (!ev.target.open || Cleanup.asked) return;
+    await loadCleanup();
+    renderInventory(D);
+  });
+}
+
+// What Clean up last found of a VM that is off the list. Backups know a VM by its name, so a
+// name that another listed VM has now says nothing.
+function ivBackupsLeft(name,tag="span") {
+  const same=other=>other.toLowerCase()===name.toLowerCase();
+  if (D.infrastructure.sources.some(s=>(s.objects || []).some(o=>["vm","template"].includes(o.kind) && same(o.display_name || o.name)))) return "";
+  // Systems that share a name carry an ID behind it. Which of them this was is not known here.
+  const all=Cleanup.data?.survey?.systems.filter(s=>same(s.name.replace(/ \((ID \w+|no ID)\)$/,"")) && s.points.some(p=>p.kind==="engine" || p.kind==="image"));
+  const system=all?.length===1 ? all[0] : null;
+  return system ? `<${tag}>It still has ${esc(clBackups(system.points.length)+" "+clWhere(system.places))}. <a href="#/cleanup" data-cl-system="${esc(system.id)}">Clean them up</a></${tag}>` : "";
+}
+
+async function ivHide(action,name) {
+  // A job that Back up made for this system alone goes with it. The server refuses any other.
+  // A deleted VM may have lost its name, so only its place in the inventory counts.
+  const jobs=action.kind!=="inventory-hide" ? [] : (D.protection?.jobs || []).filter(j=>(j.effective_members || j.members || []).some(m=>m.source===action.source && m.object===action.object));
+  const along=jobs.length===1 && jobs[0].only_this ? jobs[0] : null;
+  if (action.kind==="inventory-hide" && !await ask("Remove from this list",
+    `${name} leaves this list, the counts and the reports. The system itself and its backups are not touched. Show removed systems brings it back.`+
+      (along ? ` The job “${along.name}” backs up only this system, so it is stopped and deleted too.${jobUncopied(along)}` : ""),
+    null,{ok:along ? "Remove it and its job" : "Remove from this list"})) return;
+  if (along) action={...action,job:along.id};
+  await inventoryChange(action);
+  // The button that was pressed is gone, so the outcome takes the focus.
+  const note=$("iv-notice"), said=note.textContent;
+  note.focus();
+  if (!along && note.classList.contains("ir-warn")) note.insertAdjacentHTML("beforeend",jobs.map(j=>` <button type="button" class="g" data-iv="job-open" data-job-id="${esc(j.id)}">Open “${esc(j.name)}”</button>`).join(""));
+  if (action.kind!=="inventory-hide" || note.classList.contains("ir-warn")) return;
+  await loadCleanup();
+  if (note.textContent===said) note.insertAdjacentHTML("beforeend"," "+ivBackupsLeft(name));
 }
 
 function ivPreferredRow(rows) {
@@ -619,6 +649,7 @@ function paintInventory(d) {
   $("iv-scope-select").value=IV.scope;
   tree.parentElement.scrollTop=scroll;
   $("iv-source").innerHTML=ivSource(IV.tree.get(IV.scope),sources);
+  ivRemoved(sources);
   $("iv-export").disabled=!IV.rows.length;
   $("iv-native").hidden=!ivNativePoints(d).length;
   ivRefreshTable();
@@ -637,7 +668,7 @@ function ivNavigate(scope) {
 
 function ivExport() {
   const data=ivSearchRows().map(r=>{
-    const {backup_token, ...object}=r.obj;
+    const {backup_token, remove_token, ...object}=r.obj;
     return {source:r.src.label,connection:r.src.connection,platform:r.src.platform,server:r.src.address,
       scanned:r.src.scanned,current:r.src.current,object,latest_point:r.history[0]?.time || null,recovery_points:r.history.length,
       backup:r.workload ? {status:r.backup.status,latest:r.backup.latest,methods:r.backup.records,
@@ -797,8 +828,12 @@ async function replaceVolume(source,object,target) {
   }catch(e){ivNotice(e.message,true);}
 }
 function ivNativePoints(d) {
+  // A server goes by one name on every page. Other systems keep the name in their backup, which
+  // the restore checks a new name against.
+  const names=new Map((d?.engine?.systems || []).map(p=>[p.snapshot,p]));
   return (d?.infrastructure?.native_points || []).map(p=>({
-    ...p,key:p.snapshot,kind:"native",time:Date.parse(p.time)/1000
+    ...p,...(p.server && names.has(p.snapshot) ? {name:names.get(p.snapshot).name,address:names.get(p.snapshot).address} : {}),
+    key:p.snapshot,kind:"native",time:Date.parse(p.time)/1000
   }));
 }
 
@@ -860,7 +895,7 @@ function ivNativeRecovery(points, selected) {
   const labels=points.map(p=>[p.key,`${p.name} · ${p.source_label} · ${ivPointTime(p)}`]);
   irDialog("Native recovery points",
     (labels.length>1 ? irField("iv-native-point","Recovery point",labels) : "") +
-    '<div id="iv-native-details"></div><div class="infra-tools"><button type="button" class="g" id="iv-native-verify">Verify point</button><button type="button" id="iv-native-restore" hidden>Restore as copy</button></div>');
+    '<div id="iv-native-details"></div><div class="infra-tools"><button type="button" class="g" id="iv-native-verify">Verify point</button><button type="button" id="iv-native-files" hidden>Browse files</button><button type="button" id="iv-native-restore" hidden>Restore as copy</button></div>');
   const selector=$("iv-native-point");
   if (selector && selected) selector.value=selected;
   const point=()=>points.find(p=>p.key===selector?.value) || points[0];
@@ -872,7 +907,7 @@ function ivNativeRecovery(points, selected) {
     const drivers={"ceph-rbd":"Ceph RBD","lvm-thin":"LVM-thin","zfs":"ZFS"};
     const media=storage?.drivers?.map(driver=>drivers[driver]).filter(Boolean).join(", ");
     const consistency={"powered-off":"Powered off","quiesced":storage?"Guest filesystems quiesced":"Guest-quiesced",
-      "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot"}[p.consistency];
+      "crash-consistent":"Crash-consistent","provider-snapshot":"Provider snapshot","read-while-running":"Read while running"}[p.consistency];
     const stored=p.platform==="cloud" ? "Encrypted receipt only. Recovery requires the provider snapshot and its encryption keys."
       : postgres ? "Encrypted PostgreSQL schema and data. Recover a .dump file for pg_restore."
       : kubernetes ? "Encrypted configuration and CSI references. Volume recovery depends on the original provider snapshots."
@@ -884,6 +919,7 @@ function ivNativeRecovery(points, selected) {
       ["Format",p.origin?.format],
       ["Last provider check",p.platform==="cloud"?(p.provider_check ? (p.provider_check.passed?"Passed":"Failed")+" · "+ivPointTime(p,p.provider_check.at) : "No recent evidence"):null],
       ["Consistency",consistency],
+      ...ivServerFacts(p.server),
       ["Stored in Airgap",stored],
       ...ivManualRecovery(p),
       ["Capture method",postgres?"PostgreSQL logical snapshot":storage?"Coordinated storage snapshots":null],
@@ -893,7 +929,8 @@ function ivNativeRecovery(points, selected) {
       ["Restore unavailable",p.restore_error]
     ]);
     $("iv-native-restore").hidden=!p.restore;
-    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":kubernetes?"Stage recovery files":p.platform==="export"?"Recover file":"Restore as copy";
+    $("iv-native-restore").textContent=p.platform==="cloud"?"Restore in cloud":postgres?"Recover PostgreSQL archive":kubernetes?"Stage recovery files":p.platform==="export"?"Recover file":p.server?"Restore all files":"Restore as copy";
+    $("iv-native-files").hidden=!p.server;
     $("iv-native-verify").textContent=p.platform==="cloud"?"Check provider snapshot":postgres?"Verify PostgreSQL archive":kubernetes?"Verify stored configuration":"Verify point";
   };
   if (selector) selector.onchange=repaint;
@@ -903,14 +940,51 @@ function ivNativeRecovery(points, selected) {
     act({kind:"native-recovery",task:{op:"verify",snapshot:p.key}},
       "Verify native recovery point",p.platform==="cloud" ? `Verify the encrypted receipt and check that the provider still has the recorded snapshot for ${p.name}.` : `Read and verify the complete bundle for ${p.name}, captured ${ivPointTime(p)}.`,null,{ok:"Verify"});
   };
+  $("iv-native-files").onclick=()=>{
+    const p=point();
+    $("ir-dialog").close();
+    openGuestFiles(p.key);
+  };
   $("iv-native-restore").onclick=()=>{
     const p=point();
     if (!p.restore) return;
     $("ir-dialog").close();
+    if (p.server) return ivServerRestore(p);
     ivNativeRestore(p);
   };
   repaint();
   (selector || $("iv-native-verify")).focus();
+}
+
+// What a person should know before trusting a server's backup: how each disk was read, and what
+// is not in it.
+function ivServerFacts(server) {
+  if (!server) return [];
+  const how={btrfs:"Btrfs snapshot",zfs:"ZFS snapshot",lvm:"LVM snapshot","lvm-thin":"LVM snapshot",live:"Read while running"};
+  const why={network:"on the network, so it belongs to another machine",removable:"removable disk",container:"container storage",
+    unsupported:"a kind Airgap does not read",hidden:"covered by another disk"};
+  const moved=server.changed+server.vanished;
+  return [
+    ["Folders",server.filesystems.map(f=>`${f.mount} (${how[f.read] || "Read while running"})`).join(", ")],
+    ["Not in this backup",server.left_out.map(l=>`${l.mount} (${why[l.why] || l.why})`).join(", ")],
+    ["Changed while it was read",moved ? `${n0(moved)} ${moved===1?"file":"files"}, such as ${server.named.slice(0,3).join(", ")}` : null],
+    ["Databases that were running",server.databases.length ? server.databases.join(", ")+". Also make a dump with the database's own tool. Its files alone may not open." : null]
+  ];
+}
+
+function ivServerRestore(p) {
+  irDialog("Restore " + p.name,
+    `<p>${esc(p.restore.label)} · ${esc(ivPointTime(p))}</p>
+     <p>Airgap puts every file back with its owner and permissions, in a new folder on this backup server. The server itself is not touched.</p>
+     <label>New or empty folder<input id="iv-native-destination" required autofocus maxlength="1024" placeholder="/srv/restore"></label>`,
+    "Review restore",()=>{
+      const destination=$("iv-native-destination").value.trim();
+      if (!/^(?:\/[^/]+)+$/.test(destination) || destination.split("/").some(part=>part==="." || part===".."))
+        throw new Error("Enter the full path of a new or empty folder, for example /srv/restore.");
+      const task={op:"restore",snapshot:p.key,destination,revision:p.restore.revision};
+      return ()=>act({kind:"native-recovery",task},"Restore all files",
+        `Restore every file of ${p.name} from ${ivPointTime(p)} to ${destination} on this backup server.`,destination,{ok:"Restore files"});
+    });
 }
 
 function ivNativeRestore(p) {
@@ -1329,6 +1403,15 @@ $("iv-storage").onclick=()=>storageDialog();
 $("iv-native").onclick=()=>ivNativeRecovery(ivNativePoints(D));
 $("iv-export").onclick=ivExport;
 $("iv-list").before($("iv-page"));
+$("iv-list").insertAdjacentHTML("afterend",'<div id="iv-removed"></div>');
+$("iv-notice").tabIndex=-1;
+$("v-inventory").addEventListener("click",ev=>{
+  const id=ev.target.closest("[data-cl-system]")?.dataset.clSystem;
+  if (!id) return;
+  Cleanup.open.add(id);
+  // Clean up folds away the systems it does not call retired.
+  if (Cleanup.data.survey.systems.find(s=>s.id===id)?.cover.state!=="retired") Cleanup.open.add("rest");
+});
 $("iv-page").innerHTML=`
   <small id="iv-count" role="status"></small>
   <select id="iv-size" aria-label="Rows per page" hidden><option value="auto">Auto</option><option value="page">${PAGE_SIZE} rows</option><option value="all">Show all</option></select>
@@ -1372,6 +1455,8 @@ $("v-inventory").addEventListener("click",ev=>{
     if (b.disabled) $(iv==="next" ? "iv-prev" : "iv-next").focus({preventScroll:true});
     return;
   }
+  if(iv==="job-open") {JOBS_UI.selected=b.dataset.jobId; return go("jobs");}
+  if(iv==="unhide") return ivHide({kind:"inventory-unhide",source:b.dataset.source,object:b.dataset.object});
   if(iv==="remove" || iv==="scan") {
     const s=IV.tree.get(IV.scope)?.src;
     if(!s || IV.busy) return;
@@ -1387,12 +1472,12 @@ $("v-inventory").addEventListener("click",ev=>{
   if(iv==="membership") return jobMembership(s,o);
   if(iv==="access") return jobPermissions(s,o);
   if(iv==="replace") return storageDialog(s,o);
-  if(iv==="job-open") {JOBS_UI.selected=b.dataset.jobId; return go("jobs");}
+  if(iv==="hide") return ivHide({kind:"inventory-hide",source:s.id,object:o.id,selection:o.remove_token},r.displayName);
   if(iv==="children") return ivNavigate(r.key);
   if(iv==="source") return ivNavigate(s.id);
   if(iv==="backup" && o.backup_token) {
     const action={kind:"inventory-backup",source:s.id,object:o.id,selection:o.backup_token};
-    if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to the primary repository, verify the point and clean up the temporary snapshot.`);
+    if(o.backup_type==="storage") return act(action,"Back up storage volume",`Create a temporary snapshot of ${o.name}, copy it to your backup storage, verify the point and clean up the temporary snapshot.`);
     if (s.platform==="cloud" && o.records_existing) return act(action,"Record provider recovery point",`Check the latest eligible point for ${o.name} in ${s.instance}. Airgap records its original capture time. Azure controls backup creation and expiry.`,null,{ok:"Record point"});
     if (s.platform==="cloud") return act(action,"Create provider snapshot",`Protect ${o.name} in ${s.instance}. The provider stores the data and may charge for storage or copies. Airgap saves an encrypted receipt.`,null,{ok:"Create snapshot"});
     if (s.platform==="export") return act(action,"Back up workload data",`Read ${o.name} from ${s.instance}, encrypt it in the Airgap repository and verify the saved bytes.`,null,{ok:"Start backup"});

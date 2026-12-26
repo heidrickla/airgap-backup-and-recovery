@@ -13,6 +13,8 @@ ExecStart=/usr/bin/airgap-console serve
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=5
+# Typed logins pass through this process and must not reach a core file.
+LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/airgap-console/requests

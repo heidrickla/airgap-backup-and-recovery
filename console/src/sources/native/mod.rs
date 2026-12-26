@@ -4,11 +4,13 @@ pub(super) mod hyperv;
 mod managed;
 pub(crate) use managed::{ProviderCheck, provider_check};
 pub(super) mod proxmox;
+pub(super) mod server;
 pub(super) mod tenant;
 pub(super) mod vmware;
 mod wire;
 
 use super::*;
+use crate::act::ActResult;
 use crate::native_point::{BUNDLE, Consistency, CoordinatedStorage, Lineage, Point, Workload};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -78,7 +80,7 @@ impl Settings {
                         _ => false,
                     }
             }
-            Platform::Docker | Platform::Hyperv => {
+            Platform::Docker | Platform::Hyperv | Platform::Server => {
                 self.ssh.is_some()
                     && self.nodes.is_empty()
                     && node_settings
@@ -166,6 +168,9 @@ impl Target {
             {
                 object.id.clone()
             }
+            Platform::Server if object.kind == "server" && s.instance == object.identity => {
+                object.identity.clone()?
+            }
             Platform::Hyperv
                 if object.kind == "vm"
                     && s.instance.as_deref().is_some_and(hyperv::guid)
@@ -235,6 +240,7 @@ impl Target {
             Platform::Docker => "Docker native backup",
             Platform::Vcenter | Platform::Esxi => "VMware native backup",
             Platform::Hyperv => "Hyper-V native backup",
+            Platform::Server => "All files, read over SSH",
             _ => "Native workload backup",
         }
     }
@@ -261,7 +267,7 @@ impl Target {
             .is_ok_and(|cfg| cfg.ovirt_appliance(&self.subject()))
     }
 
-    fn coordinated_storage(&self) -> bool {
+    pub(super) fn coordinated_storage(&self) -> bool {
         self.object.starts_with("qemu:")
             && self.profile.platform == Platform::Proxmox
             && self
@@ -286,6 +292,7 @@ impl Target {
             consistency: None,
             coordinated_storage: None,
             origin: None,
+            server: None,
         }
     }
 
@@ -301,6 +308,7 @@ impl Target {
             Platform::Docker => docker::preflight(self),
             Platform::Vcenter | Platform::Esxi => vmware::preflight(self),
             Platform::Hyperv => hyperv::preflight(self),
+            Platform::Server => server::preflight(self),
             _ => Err("No native adapter is available for this platform".into()),
         }
     }
@@ -313,6 +321,9 @@ impl Target {
     ) -> Res<Point> {
         if matches!(self.profile.platform, Platform::Cloud | Platform::Export) {
             return self.capture_managed(log, request, earliest_capture);
+        }
+        if self.profile.platform == Platform::Server {
+            return server::capture(self, log);
         }
         self.capture(log, None)
     }
@@ -327,8 +338,7 @@ impl Target {
         stopped: Option<&str>,
         check: impl Fn() -> Res<()>,
     ) -> Res<Point> {
-        let _lock = local_lock()?;
-        let stage = wire::Stage::new(Path::new(RESTORE))?;
+        let (_lock, stage) = local_stage()?;
         let bundle = stage.path().join(BUNDLE);
         check()?;
         log.line(&format!("Collect {} from {}", self.name, self.label));
@@ -377,32 +387,51 @@ impl Target {
     }
 }
 
-fn local_lock() -> Res<fs::File> {
-    crate::media::check_stage_root(Path::new(RESTORE))?;
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|_| "Cannot check the backup disk mount")?;
-    if !crate::engine::is_mount_point(&mountinfo, BACKUP_DISK) {
-        return Err("Mount the backup disk before staging a native workload".into());
-    }
+/// One native bundle at a time, in a private folder that goes with the value. Keep the lock as
+/// long as the folder: without it the folder counts as abandoned.
+fn local_stage() -> Res<(crate::operation_lock::OperationLock, wire::Stage)> {
+    let place = crate::staging::open()?;
+    let root = place.restore();
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(Path::new(RESTORE).join(".media.lock"))
+        .open(root.join(crate::staging::LOCK))
         .map_err(|_| "Cannot open the backup disk staging lock")?;
+    let lock = crate::operation_lock::OperationLock::of(lock);
     lock.try_lock()
         .map_err(|_| "The backup disk is staging another operation")?;
-    Ok(lock)
+    // A folder that cannot go is no reason to miss this backup. The inventory reports it too.
+    if let Err(e) = crate::staging::clear_abandoned(&root, &lock) {
+        eprintln!("airgap native: {e}");
+    }
+    let stage = wire::Stage::new(&root)?;
+    Ok((lock, stage))
+}
+
+/// The engine's own reason, which it writes last. It names no secret.
+fn last_words(errors: &str) -> Option<String> {
+    let line = errors.lines().rev().find(|l| !l.trim().is_empty())?;
+    Some(
+        line.trim_start_matches("airgap-engine: ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(400)
+            .collect(),
+    )
 }
 
 fn engine(args: &[&str], paths: &[&Path]) -> Res<Point> {
     let mut command = sys::cmd(adapter_engine())?;
     command.args(args).args(paths);
+    crate::jobs::owes_copies(&mut command)?;
     let output = command
         .output()
         .map_err(|_| "Cannot start the repository adapter")?;
     if !output.status.success() {
-        return Err("The repository rejected, could not verify, or could not replicate this native workload point".into());
+        return Err(last_words(&String::from_utf8_lossy(&output.stderr)).unwrap_or_else(|| {
+            "The repository rejected, could not verify, or could not replicate this native workload point".into()
+        }));
     }
     let mut points = output
         .stdout
@@ -471,6 +500,11 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                     let label = point_restore_label(&target, &point)?;
                     Ok(json!({"label":label,"revision":target.fingerprint()}))
                 });
+            let offer = if point.workload.server.is_some() {
+                Ok(json!({"label":server::RESTORES_TO,"revision":server::LOCAL}))
+            } else {
+                offer
+            };
             let (restore, restore_error) = match offer {
                 Ok(offer) => (Some(offer), None),
                 Err(error) if lineage.platform == "export" => (None, Some(error)),
@@ -484,7 +518,7 @@ pub(super) fn history(catalog: &Catalog, profiles: &Profiles) -> Vec<Value> {
                 "source_label":current.map_or(&point.workload.label, |s| &s.label),
                 "platform":lineage.platform,"consistency":point.workload.consistency,
                 "coordinated_storage":point.workload.coordinated_storage,"restore":restore,
-                "restore_error":restore_error
+                "restore_error":restore_error,"server":point.workload.server
             })
         })
         .collect()
@@ -565,6 +599,16 @@ pub enum Task {
         destination: String,
         revision: String,
     },
+    /// One folder of a backed-up server.
+    Browse {
+        snapshot: String,
+        path: String,
+    },
+    /// One file of a backed-up server, for the person's own computer.
+    Fetch {
+        snapshot: String,
+        path: String,
+    },
 }
 
 impl Task {
@@ -583,11 +627,24 @@ impl Task {
                 destination,
                 ..
             } => format!("restore native workload point {snapshot} as {destination}"),
+            Self::Browse { snapshot, path } => format!("open {path} in {snapshot}"),
+            Self::Fetch { snapshot, path } => format!("download {path} from {snapshot}"),
+        }
+    }
+
+    /// The point whose files are looked at.
+    pub fn files_of(&self) -> Option<&str> {
+        match self {
+            Self::Browse { snapshot, .. } | Self::Fetch { snapshot, .. } => Some(snapshot),
+            _ => None,
         }
     }
 
     fn point(&self) -> Res<Point> {
-        let (Self::Verify { snapshot } | Self::Restore { snapshot, .. }) = self;
+        let (Self::Verify { snapshot }
+        | Self::Restore { snapshot, .. }
+        | Self::Browse { snapshot, .. }
+        | Self::Fetch { snapshot, .. }) = self;
         if !validate::snapshot_ok(snapshot) {
             return Err("Choose an exact native recovery point".into());
         }
@@ -642,11 +699,18 @@ impl Task {
     }
 
     pub fn validate(&self) -> Res<()> {
-        self.destination(&self.point()?).map(|_| ())
+        let point = self.point()?;
+        if server::handles(self, &point)? {
+            return Ok(());
+        }
+        self.destination(&point).map(|_| ())
     }
 
-    pub fn execute(&self, log: &mut Log) -> Res<String> {
+    pub fn execute(&self, id: &str, log: &mut Log, res: &mut ActResult) -> Res<String> {
         let point = self.point()?;
+        if server::handles(self, &point)? {
+            return server::recover(self, &point, id, log, res);
+        }
         let destination = self.destination(&point)?;
         log.line(&format!(
             "Read and verify the exact point for {}",
@@ -826,8 +890,7 @@ impl Target {
 }
 
 pub(super) fn with_verified_bundle<T>(point: &Point, run: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
-    let _lock = local_lock()?;
-    let stage = wire::Stage::new(Path::new(RESTORE))?;
+    let (_lock, stage) = local_stage()?;
     stage.require(point.bytes)?;
     let bundle = stage.path().join(BUNDLE);
     if engine(&["native-read", &point.snapshot], &[&bundle])? != *point {
@@ -885,9 +948,17 @@ mod tests {
                 name: "Ledger".into(),
                 coordinated_storage: None,
                 origin: None,
+                server: None,
                 consistency: Some(Consistency::PoweredOff),
             },
         })
+    }
+
+    #[test]
+    fn a_refusal_of_the_engine_is_told_in_its_own_words() {
+        let said = last_words("reading\nairgap-engine: The backups\u{1b} are missing.\n\n");
+        assert_eq!(said.unwrap(), "The backups are missing.");
+        assert_eq!(last_words("\n"), None);
     }
 
     #[test]

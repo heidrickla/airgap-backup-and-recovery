@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-zone="America/Chicago">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l12 4v9c0 8-5 13-12 15C9 28 4 23 4 15V6z' fill='%230b1622' stroke='%232ef0c0' stroke-width='2.5'/%3E%3Cpath d='M10.5 16l4 4 7-8' fill='none' stroke='%233fd8ff' stroke-width='3'/%3E%3C/svg%3E">
 <title>Airgap Console</title>
 <style>
 :root{
@@ -469,19 +470,20 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <a id="nav-inventory" data-view="inventory" href="#/inventory"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v11H3zM12 15v5M7 20h10M6 7h3"/></svg>Inventory</a>
     <a id="nav-jobs" data-view="jobs" href="#/jobs"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v16H4zM8 3v4M16 3v4M4 10h16M9 15l2 2 4-4"/></svg>Jobs</a>
     <span class="nav-group">Protection</span>
-    <a id="nav-protect" data-view="protect" href="#/protect"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21c-6-2-8-6-8-11V5l8-3 8 3v5c0 5-2 9-8 11ZM12 15V8m-3 3 3-3 3 3"/></svg>Back up</a>
+    <a id="nav-start" data-view="start" href="#/start"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21c-6-2-8-6-8-11V5l8-3 8 3v5c0 5-2 9-8 11ZM12 15V8m-3 3 3-3 3 3"/></svg>Back up</a>
     <a id="nav-points" data-view="points" href="#/points"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6v5h5M4 11a8.5 8.5 0 1 1 2.2 7M12.5 7v5l3 2"/></svg>Recovery points</a>
     <a id="nav-restore" data-view="restore" href="#/restore"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v6M4 5v6l-2 4v4h20v-4l-2-4M2 15h5l2 2h6l2-2h5M12 2v10M9 9l3 3 3-3"/></svg>Restore</a>
     <span class="nav-group">Management</span>
     <a id="nav-storage" data-view="storage" href="#/storage"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg>Storage</a>
     <a id="nav-backblaze" data-view="backblaze" href="#/backblaze"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18H6a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 8a5 5 0 0 1 0 10h-1M12 12v9m-3-3 3 3 3-3"/></svg>B2 archive</a>
+    <a id="nav-cleanup" data-view="cleanup" href="#/cleanup"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6m4-6v6"/></svg>Clean up</a>
     <a id="nav-operations" data-view="operations" href="#/operations"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4m4 0h10M7 4h4v4H7zM3 18h4m4 0h10M7 16h4v4H7zM3 12h10m4 0h4m-8-2h4v4h-4z"/></svg>Operations</a>
     <a id="nav-reports" data-view="reports" href="#/reports"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V8"/></svg>Reports</a>
     <a id="nav-configuration" data-view="configuration" href="#/configuration"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m10 2 4 0 .7 2.5 2.2 1.3 2.5-.6 2 3.6-1.7 1.9v2.6l1.7 1.9-2 3.6-2.5-.6-2.2 1.3L14 22h-4l-.7-2.5-2.2-1.3-2.5.6-2-3.6 1.7-1.9v-2.6L2.6 8.8l2-3.6 2.5.6 2.2-1.3Z"/></svg>Configuration</a>
   </nav>
   <button type="button" class="pill" id="status" title="Review alerts"><span class="live"></span>Loading</button>
   <div class="spacer"></div>
-  <div class="clock"><span id="clkd"></span> <b id="clk"></b> CT</div>
+  <div class="clock"><span id="clkd"></span> <b id="clk"></b> <data data-tz="short">CT</data></div>
   <button type="button" class="g" id="refresh" title="Refresh inventory" aria-label="Refresh inventory"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10a7 7 0 0 1 12-4l3 3m0-5v5h-5m4 5a7 7 0 0 1-12 4l-3-3m0 5v-5h5"/></svg><span>Refresh inventory</span></button>
   <div class="who"><span id="user"></span><a href="/auth/logout" aria-label="Sign out" title="Sign out"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6m0-8h11m-4-4 4 4-4 4"/></svg><span>Sign out</span></a></div>
 </header>
@@ -492,7 +494,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <button class="g" id="layout-reset" hidden title="Restore the default card order">Reset layout</button>
   <nav class="board-nav" aria-label="Dashboard panels">
     <a data-panel="summary" href="#/">Summary</a>
-    <a data-panel="engine" href="#/home/engine">Engine</a>
+    <a data-panel="engine" href="#/home/engine">VM backups</a>
     <a data-panel="activity" href="#/home/activity">Activity</a>
     <a data-panel="infra" href="#/home/infra">Infrastructure</a>
     <a data-panel="all" href="#/home/all">All panels</a>
@@ -500,12 +502,9 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <select id="panel-picker" aria-label="Dashboard panels"></select>
 </section>
 <section class="first-backup" id="first-backup" aria-labelledby="first-title" hidden>
-  <h2 id="first-title">Set up your first backup</h2>
-  <ol>
-    <li><a href="#/storage">Choose storage</a><p id="first-storage">Choose where to keep your backups.</p></li>
-    <li><a href="#/inventory">Add a system</a><p id="first-inventory">Connect a computer or server and check that Airgap can read it.</p></li>
-    <li><a href="#/jobs">Create a job</a><p id="first-job">Choose what to back up, when to run and how long to keep each copy.</p></li>
-  </ol>
+  <div><h2 id="first-title">Nothing is backed up yet</h2>
+    <p id="first-text">Choose a system and where its backups go. Airgap works out the rest.</p></div>
+  <a class="first-go" data-view="start" href="#/start">Back up a system</a>
 </section>
 <div class="grid" id="dashboard">
   <div class="card s3 kpi" data-card="kpi-points" data-goto="points" tabindex="0" role="link" title="Browse recovery points"><h2>Recovery points</h2><div class="v" id="k-points">–</div><div class="l" id="k-points-l"></div></div>
@@ -523,7 +522,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </section>
 
   <section class="card s8" data-card="activity-chart" aria-labelledby="activity-title">
-    <h2 id="activity-title">Engine backups<span class="r">Last 14 days · CT</span></h2>
+    <h2 id="activity-title" title="Backups made by the engine, airgap-engine"><data id="activity-name">VM backups</data><span class="r">Last 14 days · <data data-tz="short">CT</data></span></h2>
     <div class="day-summary" id="day-summary"></div>
     <div id="activity-days" aria-label="Daily bytes stored" role="group"></div>
     <div id="day-detail" role="status"></div>
@@ -554,11 +553,11 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </div>
 
   <div class="card s12" data-card="engine-points">
-    <h2><i></i>Engine recovery points<span class="r" id="eng-store"></span></h2>
-    <div class="row2"><select id="eng-vm"></select><button id="eng-backup">Engine backup now</button><span class="calm" id="eng-timers"></span></div>
+    <h2 title="Snapshots in the engine store"><i></i>VM recovery points<span class="r" id="eng-store"></span></h2>
+    <div class="row2"><select id="eng-vm"></select><button id="eng-backup">Back up now</button><span class="calm" id="eng-timers"></span></div>
     <div class="tw"><table id="eng-points"></table></div>
     <div id="eng-restore"></div>
-    <details class="engine-history"><summary>Engine run history</summary>
+    <details class="engine-history"><summary>VM backup history</summary>
       <div class="tw"><table id="eng-runs"></table></div>
     </details>
   </div>
@@ -697,7 +696,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   </div>
 
   <div class="card s5" data-card="schedule">
-    <h2><i></i>Schedule<span class="r">24 h, Central</span></h2>
+    <h2><i></i>Schedule<span class="r">24 h, <data data-tz="long">Central</data></span></h2>
     <div class="sched"><svg id="clock24" width="210" height="210" viewBox="0 0 210 210"></svg><div class="wk" id="wk"></div></div>
   </div>
 
@@ -712,6 +711,41 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     <div class="tw"><table id="actions"></table></div>
   </div>
 </div>
+<section id="v-start" class="bu" aria-labelledby="bu-title" hidden>
+  <div class="vtitle"><h1 id="bu-title" tabindex="-1">Back up a system</h1><span>Choose what to back up and where. Airgap works out the rest.</span></div>
+  <p class="bu-error" id="bu-error" role="alert" hidden></p>
+  <p class="bu-sr" id="bu-live" role="status"></p>
+  <div id="bu-form">
+    <div class="bu-card">
+      <h2 id="bu-what"><i aria-hidden="true">1</i>What</h2>
+      <input type="search" id="bu-search" aria-label="Search systems" placeholder="Search by name or address" hidden>
+      <p class="bu-hint" id="bu-count" role="status"></p>
+      <div class="bu-list" id="bu-systems" role="radiogroup" aria-labelledby="bu-what"></div>
+      <button type="button" class="g" id="bu-add-system" aria-expanded="false" aria-controls="bu-new-system">Add a system</button>
+      <div class="bu-new" id="bu-new-system" hidden></div>
+      <div class="bu-said" id="bu-said-system" role="status"></div>
+      <details class="bu-own" id="bu-own-system" hidden><summary>Change or remove a system</summary>
+        <ul id="bu-own-system-list"></ul>
+        <div class="bu-new" id="bu-manage-system"><p class="bu-line" role="status"></p></div></details>
+    </div>
+    <div class="bu-card">
+      <h2 id="bu-where"><i aria-hidden="true">2</i>Where</h2>
+      <div class="bu-list" id="bu-places" role="radiogroup" aria-labelledby="bu-where"></div>
+      <button type="button" class="g" id="bu-add-place" aria-expanded="false" aria-controls="bu-new-place">Add a destination</button>
+      <div class="bu-new" id="bu-new-place" hidden></div>
+      <div class="bu-said" id="bu-said-place" role="status"></div>
+      <details class="bu-own" id="bu-own-place" hidden><summary>Remove a destination</summary>
+        <ul id="bu-own-place-list"></ul>
+        <div class="bu-new" id="bu-manage-place"><p class="bu-line" role="status"></p></div></details>
+    </div>
+  </div>
+  <div class="bu-card" id="bu-now">
+    <h2 id="bu-now-title"><i aria-hidden="true">3</i>Back up now</h2>
+    <div id="bu-plan"></div>
+    <div class="bu-new" id="bu-setup"><p class="bu-line" role="status"></p></div>
+  </div>
+  <a class="bu-link" id="bu-vmware" data-view="protect" href="#/protect" hidden>More options for VMware VMs</a>
+</section>
 <section id="v-inventory" class="infra" aria-labelledby="infra-heading" hidden>
   <div class="infra-top">
     <div><h1 id="infra-heading">Inventory</h1><p id="iv-summary"></p></div>
@@ -990,6 +1024,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
         <h2 id="rs-what"><span class="num">1</span>What to restore</h2>
         <select id="rs-compact" aria-labelledby="rs-what"></select>
         <div id="rs-kinds"></div>
+        <button type="button" class="g" id="rs-others" aria-expanded="false" hidden>Show other kinds</button>
       </section>
       <section class="card" aria-labelledby="rs-where">
         <h2 id="rs-where"><span class="num">2</span>Recovery point<span class="r" id="rs-count" role="status"></span></h2>
@@ -1095,7 +1130,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <section class="card archive" id="archive" aria-labelledby="archive-title">
     <div class="ar-top">
       <div><h2 id="archive-title">Stored backups</h2><p id="ar-total"></p></div>
-      <button type="button" class="g" id="ar-export" title="Download the filtered review as JSON">Export review</button>
+      <a class="ar-cleanup" href="#/cleanup">Clean up old backups</a><button type="button" class="g" id="ar-export" title="Download the filtered review as JSON">Export review</button>
     </div>
     <div class="ar-tools">
       <input type="search" id="ar-search" aria-label="Find a system, bucket or run" placeholder="Search systems, buckets or runs" autocomplete="off">
@@ -1118,7 +1153,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       <details>
         <summary id="ar-point-filters">Point filters</summary>
         <div class="ar-point-fields">
-          <label>Backed up before (CT)<input type="date" id="ar-before" max="9999-12-31"></label>
+          <label>Backed up before (<data data-tz="short">CT</data>)<input type="date" id="ar-before" max="9999-12-31"></label>
           <label>Point evidence<select id="ar-evidence">
             <option value="all">Any evidence</option>
             <option value="remote">Absent from current store</option>
@@ -1141,7 +1176,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
     </details>
     <details class="ar-more" id="ar-scratch" hidden>
       <summary id="ar-scratch-title">Benchmark and lock-test data</summary>
-      <p>Counts cover current objects in the listed buckets. Lock evidence comes from the same listing. Pack totals are repository-wide. Reclaimable space is outside this view.</p>
+      <p>Counts cover current objects in the listed buckets. Lock evidence comes from the same listing. Pack totals are repository-wide. Reclaimable space is worked out in Clean up old backups.</p>
       <div id="ar-scratch-repositories"></div>
     </details>
     <details class="ar-more" id="ar-capacity"><summary>Storage by bucket, shared packs and older versions</summary><div id="ar-buckets"></div></details>
@@ -1151,7 +1186,7 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
       <p>Check the system identity and job history. A VM may have been renamed, moved or temporarily hidden. Name matches can also be reused.</p>
       <p>Check the required recovery window and whether another copy is usable. An offsite manifest records a point. Confirming that it can be restored requires its data packs and keys.</p>
       <p>Object Lock and legal holds can apply to individual objects or versions. The dates here cover the listed manifest or marker only. Several systems can share packs, so no size here estimates how much space deletion would free.</p>
-      <p>Export review saves the matching backup points, system totals, source times and benchmark listings. This view never removes files or changes retention.</p>
+      <p>Export review saves the matching backup points, system totals, source times and benchmark listings. This view never removes files or changes retention. <a href="#/cleanup">Clean up old backups</a> does, and works out first what each choice frees.</p>
     </details>
   </section>
   <div class="card"><h2><i></i>Buckets<span class="r">Last complete version listing for each bucket</span></h2><div class="bkts" id="b2-buckets"></div></div>
@@ -1160,6 +1195,42 @@ button.prow .s{font:11px var(--mono);color:var(--dim);text-align:right;white-spa
   <div class="card s7"><h2><i></i>Uploads to B2<span class="r">Engine offsite history</span></h2><p class="calm" id="b2-production"></p><div class="tw" tabindex="0" role="group" aria-label="Offsite upload history"><table id="b2-uploads" aria-label="Uploads to B2"></table></div><div class="calm" id="b2-calls" style="font-size:11px;margin-top:8px"></div></div>
   <div class="card s5"><h2><i></i>Keys and allowance<span class="r">Last authorization check</span></h2><div id="b2-keys"></div></div>
 </section>
+<section id="v-cleanup" class="infra" aria-labelledby="cl-heading" hidden>
+  <div class="infra-top">
+    <div><h1 id="cl-heading" tabindex="-1">Clean up old backups</h1><p>Free space by deleting backups you no longer need, on this server and in B2. You see a summary before anything is deleted.</p></div>
+    <div class="infra-tools"><span id="cl-checked"></span><button type="button" class="g" id="cl-scan">Check again</button></div>
+  </div>
+  <div id="cl-root"></div>
+  <div id="cl-bar" role="region" aria-label="Your choice" hidden><span id="cl-picked" role="status"></span>
+    <button type="button" class="g" id="cl-clear">Clear</button><button type="button" class="ir-primary" id="cl-review">Review and delete</button></div>
+</section>
+<dialog id="cl-dialog" class="infra" aria-labelledby="cl-r-title">
+  <h2 id="cl-r-title" tabindex="-1">Delete these backups?</h2>
+  <div id="cl-r-review">
+    <div id="cl-r-text"></div>
+    <form id="cl-r-form" autocomplete="off">
+      <p id="cl-r-need" class="ir-amber"></p>
+      <details id="cl-r-make" hidden><summary>Use a limited key of your own instead</summary><p>In B2, open Application Keys and add one key per bucket, limited to that bucket, with these capabilities: listBuckets, listFiles, readFiles, deleteFiles, readFileRetentions and readFileLegalHolds. Paste it when Airgap asks for your Backblaze key. With two buckets it then asks for the second key.</p></details>
+      <label id="cl-keep-row" hidden><input type="checkbox" id="cl-keep"> <span>Keep the limited delete key on this server until the locked backups are gone. Then nobody has to come back, but until then someone who takes over this server could also delete unlocked backups in that bucket. Without this, Airgap reminds you when the day comes and asks for your Backblaze key again.</span></label>
+      <label for="cl-typed">This cannot be undone. Type <strong id="cl-word"></strong> to confirm.</label>
+      <input type="text" id="cl-typed" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <p id="cl-r-error" role="status"></p>
+      <div class="infra-tools"><button type="button" class="g" id="cl-no">Cancel</button><button type="submit" class="d" id="cl-delete" disabled>Delete backups</button></div>
+    </form>
+  </div>
+  <form id="cl-key-form" autocomplete="off">
+    <div id="cl-r-key" hidden>
+      <p id="cl-key-help"></p>
+      <div id="cl-key-fields"></div>
+      <p id="cl-key-error" class="ir-warn" role="alert"></p>
+      <div class="infra-tools"><button type="button" class="g" id="cl-key-no">Cancel</button><button type="submit" class="ir-primary">Continue</button></div>
+    </div>
+  </form>
+  <div id="cl-r-done" hidden>
+    <h3 id="cl-r-outcome"></h3><p id="cl-r-message"></p>
+    <div class="infra-tools"><button type="button" class="ir-primary" id="cl-close">Close</button></div>
+  </div>
+</dialog>
 <section id="v-points" class="mv" hidden>
   <div class="vtitle card"><h1>Recovery points</h1><span id="rp-sub"></span><button type="button" id="rp-older" hidden>Browse older Home Assistant versions</button></div>
   <details class="card" id="rp-capacity">

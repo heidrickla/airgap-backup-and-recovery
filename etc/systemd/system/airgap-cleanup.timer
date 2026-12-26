@@ -1,0 +1,13 @@
+# Clean up turns this on before it removes anything, and it stays on. It leaves at once when
+# nothing waits.
+[Unit]
+Description=Airgap removal of approved old backups hourly
+
+[Timer]
+OnBootSec=10min
+OnCalendar=hourly
+RandomizedDelaySec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

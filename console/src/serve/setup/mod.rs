@@ -1,13 +1,14 @@
 //! First run belongs to an administrator at the server. The network service
 //! never accepts setup requests and has no default or emergency credentials.
 mod address;
-mod files;
+pub(crate) mod files;
 pub(super) mod https;
 mod prompt;
 mod storage;
-mod system;
+pub(crate) mod system;
 
 use super::{SignIn, config, local, settings};
+use crate::operation_lock::OperationLock;
 use crate::{paths::*, site};
 pub(super) use address::Address;
 use files::Plan;
@@ -31,9 +32,10 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     }
 }
 
-fn exclusive() -> Result<File> {
+fn exclusive() -> Result<OperationLock> {
     let lock =
         File::open(system::TEMPLATE).map_err(|_| "Install the current Airgap package first.")?;
+    let lock = OperationLock::of(lock);
     lock.try_lock()
         .map_err(|_| "Another setup is running. Let it finish before starting again.")?;
     Ok(lock)
@@ -165,6 +167,7 @@ fn run(args: &[String]) -> Result<()> {
     if let Some((program, args)) = packages {
         system::install(program, &args)?;
     }
+    system::start_bus()?;
     system::reload()?;
     system::check_unit()?;
     let account = system::prepare_account()?;
@@ -203,9 +206,7 @@ fn run(args: &[String]) -> Result<()> {
     println!("Before signing in, open the browser's certificate details.");
     println!("Check that the server certificate's SHA-256 fingerprint matches the one above.");
     if !reset {
-        println!(
-            "Next, open Storage to choose where to keep backups, then add a system in Inventory."
-        );
+        println!("Then choose Back up in the menu. It asks what to back up and where to keep it.");
     }
     Ok(())
 }
@@ -402,7 +403,8 @@ fn verify() -> Result<()> {
     }
     system::check_packages()?;
     let cfg = config()?;
-    let addr = site_address(&files::read(site::SITE_DEFAULT)?)?;
+    let text = files::read(site::SITE_DEFAULT)?;
+    let addr = site_address(&text)?;
     let certificate = https::inspect(
         &addr,
         &files::read(TLS_CERT)?,
@@ -425,7 +427,23 @@ fn verify() -> Result<()> {
         );
     }
     certificate.describe();
+    if let Some(missing) = without_govc(&parse_site(Some(&text))?, system::installed("govc")) {
+        println!("{missing}");
+    }
     Ok(())
+}
+
+/// What to do when the site file names a VMware system and nothing here can reach it. A system
+/// that is added in the Console brings govc itself.
+fn without_govc(site: &Value, installed: bool) -> Option<String> {
+    let named = site["vcenter_fqdn"].as_str().is_some_and(|s| !s.is_empty());
+    let connected = site["console"]["inventory_connections"]
+        .as_object()
+        .is_some_and(|all| {
+            let vmware = |c: &Value| matches!(c["platform"].as_str(), Some("vcenter" | "esxi"));
+            all.values().any(vmware)
+        });
+    ((named || connected) && !installed).then(|| crate::tools::lacking("govc"))?
 }
 
 #[cfg(test)]
@@ -467,6 +485,21 @@ mod tests {
         assert_eq!(site["engine"]["extra"], 42);
         assert_eq!(site["extra"], 1);
         assert!(!sample_systems(&site, &sample));
+    }
+
+    #[test]
+    fn setup_names_govc_when_the_site_file_has_vmware_and_govc_is_not_there() {
+        let vcenter = json!({"vcenter_fqdn": "vc.example.org"});
+        let esxi = json!({"console":{"inventory_connections":{"lab":{"platform":"esxi"}}}});
+        for site in [&vcenter, &esxi] {
+            let said = without_govc(site, false).unwrap();
+            assert!(said.contains(crate::tools::GOVC_ADDRESS), "{said}");
+            assert_eq!(without_govc(site, true), None);
+        }
+        let proxmox = json!({"console":{"inventory_connections":{"lab":{"platform":"proxmox"}}}});
+        for site in [json!({}), json!({"vcenter_fqdn": ""}), proxmox] {
+            assert_eq!(without_govc(&site, false), None);
+        }
     }
 
     #[test]

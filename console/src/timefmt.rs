@@ -1,5 +1,46 @@
 //! UTC civil time without a date library: the console only needs epoch seconds and ISO strings.
 
+use std::path::Path;
+
+/// The zone this server keeps, by the name browsers and systemd know it by. A schedule that
+/// names no zone runs in this one.
+pub fn server_zone() -> String {
+    zone_in(Path::new("/etc"), Path::new("/usr/share/zoneinfo"))
+}
+
+/// systemd reads the name off the link at `localtime`, and takes UTC when there is no such file.
+/// Where the file is a copy, `timezone` names it as long as both hold the same rules.
+fn zone_in(etc: &Path, zones: &Path) -> String {
+    let file = etc.join("localtime");
+    let name = match std::fs::read_link(&file) {
+        Ok(to) => to
+            .to_str()
+            .and_then(|to| to.split_once("/zoneinfo/"))
+            .map(|(_, name)| name.to_string()),
+        Err(_) => std::fs::read_to_string(etc.join("timezone"))
+            .ok()
+            .map(|name| name.trim().to_string())
+            .filter(|name| zone_name(name))
+            .filter(|name| {
+                std::fs::read(&file)
+                    .ok()
+                    .is_some_and(|rules| std::fs::read(zones.join(name)).is_ok_and(|z| z == rules))
+            }),
+    };
+    name.filter(|name| zone_name(name))
+        .unwrap_or_else(|| "UTC".into())
+}
+
+fn zone_name(name: &str) -> bool {
+    name.len() <= 100
+        && name.split('/').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        })
+}
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -161,5 +202,34 @@ mod tests {
         assert_eq!(parse_stamp("2026/07/24 03:45:30"), None);
         assert_eq!(parse_stamp("20261315-110005"), None);
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn the_servers_zone_is_read_as_systemd_reads_it() {
+        let dir = crate::testdir::TempDir::new("zone");
+        let (etc, zones) = (dir.join("etc"), dir.join("zones"));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(zones.join("Europe")).unwrap();
+        std::fs::write(zones.join("Europe/Berlin"), "TZif-berlin").unwrap();
+        assert_eq!(zone_in(&etc, &zones), "UTC");
+        let link = etc.join("localtime");
+        for (to, name) in [
+            ("/usr/share/zoneinfo/America/Chicago", "America/Chicago"),
+            ("../usr/share/zoneinfo/Etc/UTC", "Etc/UTC"),
+            ("/usr/share/zoneinfo/Etc/GMT+5", "Etc/GMT+5"),
+            ("/usr/share/zoneinfo/\"><script>", "UTC"),
+            ("/usr/share/zoneinfo/../x", "UTC"),
+            ("/somewhere/else", "UTC"),
+        ] {
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            assert_eq!(zone_in(&etc, &zones), name, "{to}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A copy of the rules has its name in a second file, which may be out of date.
+        std::fs::write(&link, "TZif-berlin").unwrap();
+        std::fs::write(etc.join("timezone"), "Europe/Berlin\n").unwrap();
+        assert_eq!(zone_in(&etc, &zones), "Europe/Berlin");
+        std::fs::write(&link, "TZif-other").unwrap();
+        assert_eq!(zone_in(&etc, &zones), "UTC");
     }
 }

@@ -1,6 +1,8 @@
 .archive {container-type:inline-size; font-variant-numeric:tabular-nums}
 .ar-top,.ar-tools,.ar-overline,.ar-pages {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .archive h2 {margin:0}
+.archive a {color:var(--cyan);text-underline-offset:4px}
+.ar-cleanup {margin-inline-start:auto;font:600 14px/1.4 var(--sans);padding-block:10px}
 .archive p,.ar-overline,.archive small {font:400 13px/1.5 var(--sans);color:var(--readable,#a6b9cb)}
 .archive p {margin:5px 0}
 .ar-tools {display:grid;grid-template-columns:minmax(0, 2fr) minmax(170px, 1fr) minmax(155px, 1fr);margin:14px 0 8px}

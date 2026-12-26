@@ -4,6 +4,7 @@ mod sqlite;
 mod tests;
 mod wal;
 
+use crate::operation_lock::OperationLock;
 use crate::{
     act::{self, ActResult, Log},
     browse, engine_act, inventory, media,
@@ -17,7 +18,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
@@ -388,7 +389,7 @@ impl Storage {
         }
     }
 
-    fn lock(&self, exclusive: bool, create: bool) -> Res<File> {
+    fn lock(&self, exclusive: bool, create: bool) -> Res<OperationLock> {
         if create {
             match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
                 Ok(()) => chown(&self.dir, Some(self.owner), self.group)
@@ -414,6 +415,7 @@ impl Storage {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.dir.join(".lock"))
             .map_err(|_| "Cannot open the SQLite workspace lock.")?;
+        let file = OperationLock::of(file);
         let locked = if exclusive {
             file.try_lock()
         } else {

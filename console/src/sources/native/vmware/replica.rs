@@ -432,7 +432,7 @@ fn inspect_vm(
     ]);
     let props = properties(target, reference, &names)?;
     let devices = devices(target, reference)?;
-    let ready = mountable_config(&props, &devices)?;
+    let ready = mountable_config(&props, &devices, false)?;
     let uuid = props["config.uuid"]
         .as_str()
         .filter(|v| valid_uuid(v))

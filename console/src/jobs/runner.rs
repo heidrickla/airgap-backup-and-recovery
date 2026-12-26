@@ -1,5 +1,6 @@
 use super::*;
 use crate::act::{Log, stream_redacted};
+use crate::operation_lock::OperationLock;
 use std::path::PathBuf;
 
 pub(super) fn manager(args: &[&str]) -> Res<String> {
@@ -61,6 +62,19 @@ pub(super) fn status(id: &str) -> (bool, Value) {
             _ => Value::Null,
         },
     )
+}
+
+/// What the running job has written to disks of this server so far.
+pub(super) fn stored(id: &str) -> Option<u64> {
+    let group = manager(&[
+        "show",
+        "-p",
+        "ControlGroup",
+        "--value",
+        &format!("{id}.service"),
+    ])
+    .ok()?;
+    crate::progress::disk_activity(group.trim()).map(|(_, written)| written)
 }
 
 fn retry_running(last: &Value) -> bool {
@@ -222,22 +236,52 @@ fn publish(id: &str, b: &Batch, indices: &[usize]) -> Res<()> {
     save(id, &latest)
 }
 
-fn retry_unit(id: &str) -> String {
+fn unit(template: &str, id: &str) -> String {
     format!(
-        "airgap-catchup@{}",
+        "{template}@{}",
         id.strip_prefix("airgap-job@").unwrap_or(id)
     )
+}
+fn retry_unit(id: &str) -> String {
+    unit("airgap-catchup", id)
 }
 fn enabled(id: &str) -> bool {
     let timer = timers::view(id);
     timer["enabled"] == true && timer["active"] == true
 }
 pub(super) fn dispatch() -> Res<()> {
+    dispatch_after(crate::connect::storage::spare::finish, start_due)
+}
+
+/// Nothing starts while the jobs may still name storage that is no longer in use: a backup would
+/// owe its copies to the wrong place.
+fn dispatch_after(follow: impl FnOnce() -> Res<()>, start: impl FnOnce() -> Res<()>) -> Res<()> {
+    follow()?;
+    start()
+}
+
+fn start_due() -> Res<()> {
     let mut issues = Vec::new();
     let jobs = read()?;
     let t = now();
     let mut monitor = None;
+    let copy_dir = Path::new(crate::copies::DIR);
+    // Servers whose jobs copy nothing have no records and skip this.
+    if copy_dir.exists()
+        && let Err(e) = lock().and_then(|_guard| copies::release(copy_dir, &read()?))
+    {
+        issues.push(e);
+    }
     for (id, job) in &jobs {
+        match copies::due(copy_dir, id, job, t) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(e) = crate::maintenance::submit(&unit("airgap-job-copy", id), id) {
+                    issues.push(format!("{id}: {e}"));
+                }
+            }
+            Err(e) => issues.push(format!("{id}: {e}")),
+        }
         let mut check = || -> Res<()> {
             let batch = load_in_window(id, job)?;
             if batch
@@ -366,6 +410,16 @@ fn coverage_scope(
     .collect()
 }
 
+fn late_takeover(why: String) -> crate::model::Alert {
+    crate::model::Alert {
+        level: "bad".into(),
+        key: "takeover-late".into(),
+        title: "The change to the copy is not finished".into(),
+        detail: format!("{why} Missed backups and copies start again once it is."),
+        time: None,
+    }
+}
+
 pub(super) fn alerts() -> Vec<crate::model::Alert> {
     let mut alerts = vec![];
     let problem = |id: &str, message: String| crate::model::Alert {
@@ -375,11 +429,16 @@ pub(super) fn alerts() -> Vec<crate::model::Alert> {
         detail: message,
         time: None,
     };
+    alerts.extend(crate::connect::storage::spare::late().map(late_takeover));
     let jobs = match read() {
         Ok(j) => j,
-        Err(e) => return vec![problem("jobs", e)],
+        Err(e) => {
+            alerts.push(problem("jobs", e));
+            return alerts;
+        }
     };
     for (id, j) in jobs {
+        alerts.extend(copies::alerts(Path::new(crate::copies::DIR), &id, &j));
         match load_in_window(&id, &j) {
             Ok(Some(b)) => {
                 alerts.extend(
@@ -455,10 +514,12 @@ fn vm_group(
     let outcome = (|| -> Res<_> {
         // Use the same shared lock as the engine so both read the same primary selection.
         let directory = fs::File::open(crate::cloud::DIR).map_err(|e| e.to_string())?;
+        let directory = OperationLock::of(directory);
         directory.lock_shared().map_err(|e| e.to_string())?;
         let registry = crate::cloud::Registry::load()?;
         let mut command = job.options.command_for(&names)?;
         command.env("AIRGAP_JOB_REQUEST", &request);
+        copies::tell(&mut command)?;
         let cached;
         let snapshot = match snapshot {
             Some(snapshot) => Some(snapshot),
@@ -551,6 +612,21 @@ fn reconcile_outstanding(id: &str, batch: &Batch, t: i64) -> Res<()> {
     Ok(())
 }
 
+/// Connects the working store once a run, when the first system needs it. A system that keeps its
+/// backups elsewhere is not held up by a NAS that is away.
+fn store_ready(
+    id: &str,
+    route: &Route,
+    known: &mut Option<Res<()>>,
+    connect: impl FnOnce() -> Res<()>,
+) -> Res<()> {
+    // The image export writes to its own place.
+    if id == IMAGE || !route.uses_store() {
+        return Ok(());
+    }
+    known.get_or_insert_with(connect).clone()
+}
+
 fn process(
     id: &str,
     job: &Job,
@@ -616,10 +692,12 @@ fn process(
     let mut engines = vec![];
     let mut others = vec![];
     let mut misses = vec![];
+    let mut store = None;
     for ((&i, member), route) in selected.iter().zip(rows).zip(routes) {
         b.results[i].member = member;
         let member = &b.results[i].member;
         let route = route.and_then(|route| {
+            store_ready(id, &route, &mut store, crate::reconnect::store)?;
             if forests.is_some_and(|forest| forest.requires_probe(member)) {
                 snapshot
                     .ok_or("No current source for the controller")?
@@ -758,6 +836,7 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
         .write(true)
         .open(format!("{STATE_DIR}/retry-{id}.lock"))
         .map_err(|e| e.to_string())?;
+    let serial = OperationLock::of(serial);
     if matches!(mode, Run::Start) {
         serial.lock().map_err(|e| e.to_string())?;
     } else if serial.try_lock().is_err() {
@@ -778,6 +857,7 @@ fn run_mode(id: &str, mut mode: Run<'_>, log: &mut Log) -> Res<String> {
     validate_members(&job.members, !job.rules.is_empty())?;
     membership::validate_rules(&job.members, &job.rules)?;
     check_window(job.window_minutes)?;
+    copies::owe(id, &job);
     let started = now();
     let before = load_in_window(id, &job)?;
     if matches!(mode, Run::Catchup) && before.as_ref().is_none_or(|batch| !batch.due(started)) {
@@ -1032,5 +1112,45 @@ mod tests {
             assert!(body.contains("exec /usr/bin/airgap-console run-job "));
             assert!(body.ends_with(&format!("airgap-job {id}\n")));
         }
+    }
+
+    #[test]
+    fn a_nas_that_is_away_stops_only_the_systems_whose_backups_go_there() {
+        let mut known = None;
+        let mut asked = 0;
+        let mut ready = |id: &str, route: &Route| {
+            store_ready(id, route, &mut known, || {
+                asked += 1;
+                Err("Office NAS is not connected".into())
+            })
+        };
+        let elsewhere = [
+            Route::Service("backup-database".into()),
+            Route::Workstation("desk".into(), "desk.example".into()),
+        ];
+        for route in &elsewhere {
+            ready("airgap-job@nightly", route).unwrap();
+        }
+        ready(IMAGE, &Route::Engine).unwrap();
+        for _ in 0..2 {
+            let error = ready("airgap-job@nightly", &Route::Engine).unwrap_err();
+            assert!(error.contains("not connected"), "{error}");
+        }
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn nothing_starts_while_a_takeover_cannot_be_finished() {
+        let started = std::cell::Cell::new(false);
+        let start = || {
+            started.set(true);
+            Ok(())
+        };
+        let error = dispatch_after(|| Err("disk full".into()), start).unwrap_err();
+        assert!(error == "disk full" && !started.get());
+        dispatch_after(|| Ok(()), start).unwrap();
+        assert!(started.get());
+        let alert = late_takeover("disk full".into());
+        assert!(alert.level == "bad" && alert.detail.starts_with("disk full"));
     }
 }

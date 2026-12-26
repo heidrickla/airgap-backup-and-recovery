@@ -12,6 +12,7 @@
 //! snapshots, only role-marked proxies (whose foreign disks are detached with their files kept),
 //! only proxy seeds and the store's `tmp/`. A row naming anything else is refused.
 
+use crate::operation_lock::OperationLock;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -590,7 +591,7 @@ pub fn leftovers_json(j: &Journal) -> Value {
 /// The engine lock held by one job: reconcile first, then `started`. Dropping it without `end`
 /// writes `ended` as failed.
 pub struct JobGuard {
-    _lock: fs::File,
+    _lock: OperationLock,
     pub id: String,
     pub started: u64,
     ended: bool,
@@ -882,7 +883,7 @@ pub fn reconcile_locked(j: &Journal, by: &str) -> Res<Report> {
 }
 
 /// The engine lock without waiting: None when a job holds it.
-pub(crate) fn try_engine_lock() -> Res<Option<fs::File>> {
+pub(crate) fn try_engine_lock() -> Res<Option<OperationLock>> {
     let dir = Path::new("/run/airgap-engine");
     fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let f = fs::OpenOptions::new()
@@ -891,6 +892,7 @@ pub(crate) fn try_engine_lock() -> Res<Option<fs::File>> {
         .write(true)
         .open(dir.join("engine.lock"))
         .map_err(|e| format!("lock file: {e}"))?;
+    let f = OperationLock::of(f);
     Ok(f.try_lock().is_ok().then_some(f))
 }
 
@@ -1222,7 +1224,7 @@ impl Remover for GovcRemover {
                 Resource::FixSnapshot { vm, .. } => {
                     // No site file or creds.env login: the snapshot is reverted through vCenter.
                     let logins = crate::readyfix::guest_logins().unwrap_or_default();
-                    let login = crate::util::read_env_file(crate::paths::CREDS_ENV)
+                    let login = crate::util::read_credentials(crate::paths::CREDS_ENV)
                         .ok()
                         .and_then(|env| crate::readyfix::login_in(&logins, &env, vm));
                     let vc = match login {

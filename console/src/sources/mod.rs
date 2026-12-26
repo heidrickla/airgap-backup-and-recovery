@@ -2,7 +2,8 @@
 //! Only the root action and timer may change this catalog or contact a connection.
 pub(crate) mod access;
 mod cloud;
-mod collect;
+pub(crate) mod collect;
+pub(crate) mod connected;
 mod export;
 pub(crate) use export::{KUBERNETES_POINT_FORMAT, command as register_export};
 pub(crate) mod membership;
@@ -10,9 +11,11 @@ pub(crate) mod native;
 mod platforms;
 pub(crate) mod portable;
 mod privileges;
+mod removed;
 pub(crate) mod replicas;
 pub(crate) mod service_recovery;
 pub(crate) mod storage;
+pub(crate) mod systems;
 mod vmware;
 
 use crate::{
@@ -22,6 +25,8 @@ use crate::{
     timefmt::now,
     validate::{self, Action},
 };
+pub(crate) use removed::{is_system, removed_vms};
+use removed::{notice, readable_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -61,8 +66,45 @@ pub struct Object {
     pub memory_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
     pub identity: Option<String>,
+    /// The id its firmware shows, by which a VM and the server inside it are known to be one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_export_captured_at: Option<i64>,
+    /// Why this machine cannot be backed up over a connection made in the Console, as far as
+    /// the last scan could tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<connected::Blocked>,
+}
+
+/// The id a machine's firmware shows, in one spelling. The standard stores its first three
+/// groups with the low byte first. VMware shows them as stored to the guests of older virtual
+/// hardware and turned round to those of newer, so both orders are the same id here.
+pub(crate) fn hardware_id(text: &str) -> Option<String> {
+    let id = text.trim().to_ascii_lowercase();
+    let groups: Vec<_> = id.split('-').collect();
+    let whole = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Firmware without an id of its own shows one of these.
+    let blank = |digit| id.bytes().all(|b| b == b'-' || b == digit);
+    if !whole || blank(b'0') || blank(b'f') {
+        return None;
+    }
+    let turned = |group: &str| -> String {
+        let bytes = group.as_bytes().rchunks(2);
+        bytes.flatten().map(|b| char::from(*b)).collect()
+    };
+    let other = format!(
+        "{}-{}-{}-{}-{}",
+        turned(groups[0]),
+        turned(groups[1]),
+        turned(groups[2]),
+        groups[3],
+        groups[4]
+    );
+    Some(id.min(other))
 }
 
 // A site administrator binds each credential and backup job to a specific endpoint.
@@ -82,6 +124,10 @@ struct Profile {
     jobs: BTreeMap<String, String>,
     #[serde(default)]
     native: Option<native::Settings>,
+    /// The files of a hypervisor connected in the Console: the one certificate it is known by,
+    /// and Airgap's key for its nodes.
+    #[serde(default)]
+    folder: Option<String>,
     #[serde(skip)]
     report: Option<String>,
     #[serde(skip)]
@@ -112,9 +158,11 @@ struct Source {
     rule_inventory: Option<membership::Inventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<storage::Target>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removed: BTreeMap<String, removed::Removed>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Catalog {
     sources: Vec<Source>,
     #[serde(default)]
@@ -171,6 +219,51 @@ fn endpoint(address: &str) -> bool {
         })
 }
 
+/// A host name or IP address with an optional port, and never an option for a tool.
+pub(crate) fn address_ok(address: &str) -> bool {
+    endpoint(address)
+}
+
+/// Whether a connection enrolled in the Console has the form of one in the site file.
+pub(crate) fn check_connection(value: &Value) -> Res<()> {
+    profile(value)?.check()
+}
+
+/// The inventory entries, id and label, that came from a connection.
+pub(crate) fn using(connection: &str) -> Res<Vec<(String, String)>> {
+    let catalog = load(Path::new(CATALOG))?;
+    let of = catalog
+        .sources
+        .iter()
+        .filter(|s| s.connection == connection);
+    Ok(of.map(|s| (s.id.clone(), s.label.clone())).collect())
+}
+
+/// What a person said about a computer they connected, and what Airgap then put on it. Neither
+/// changes how the computer is read, so the rest of the inventory never sees them.
+fn marks_ok(marks: &serde_json::Map<String, Value>) -> bool {
+    marks.iter().all(|(name, value)| match name.as_str() {
+        "often_off" => value.is_boolean(),
+        _ => value["destination"].is_string(),
+    })
+}
+
+fn profile(value: &Value) -> Res<Profile> {
+    const UNSUPPORTED: &str = "Unsupported connection settings.";
+    let mut value = value.clone();
+    let mut marks = serde_json::Map::new();
+    if let Some(all) = value.as_object_mut() {
+        for name in ["often_off", "program"] {
+            marks.extend(all.remove_entry(name));
+        }
+    }
+    let profile = Profile::deserialize(value).map_err(|_| UNSUPPORTED)?;
+    if !marks_ok(&marks) || (!marks.is_empty() && profile.platform != Platform::Server) {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(profile)
+}
+
 fn object_id(s: &str) -> bool {
     bounded(s, 160)
         && s.bytes()
@@ -200,7 +293,7 @@ fn validate_objects(rows: &mut [Object]) -> Res<()> {
                     | "application"
                     | "share"
             )
-            || [&r.identity, &r.state, &r.os, &r.address]
+            || [&r.identity, &r.hardware, &r.state, &r.os, &r.address]
                 .into_iter()
                 .flatten()
                 .any(|x| !bounded(x, 512))
@@ -244,12 +337,27 @@ impl Profile {
             self.platform,
             Platform::Cloud | Platform::Export | Platform::Tenant
         );
+        let connected = self.folder.is_some();
+        let interface = connected && self.platform == Platform::Proxmox;
         if !endpoint(&self.address)
             || (managed && (self.native.is_none() || self.ssh.is_some() || !self.jobs.is_empty()))
             || self
                 .ca_bundle
                 .as_ref()
                 .is_some_and(|s| !Path::new(s).is_absolute() || !bounded(s, 1024))
+            || self
+                .folder
+                .as_ref()
+                .is_some_and(|s| !Path::new(s).is_absolute() || !bounded(s, 1024))
+            || (connected
+                && (!matches!(
+                    self.platform,
+                    Platform::Vcenter | Platform::Esxi | Platform::Proxmox
+                ) || self.primary
+                    || self.credential.is_none()
+                    || self.ca_bundle.is_some()
+                    || self.ssh.is_some()
+                    || !self.jobs.is_empty()))
             || self.ssh.as_deref().is_some_and(|s| !key(s))
             || self.credential.as_deref().is_some_and(|c| {
                 !key(c)
@@ -262,6 +370,7 @@ impl Profile {
             })
             || (vmware && (self.ssh.is_some() || (!self.primary && self.credential.is_none())))
             || (!vmware
+                && !interface
                 && (self.credential.is_some()
                     || self.ca_bundle.is_some()
                     || (!managed && self.ssh.is_none() && self.report.is_none())))
@@ -294,7 +403,31 @@ fn connections(c: &Catalog) -> Res<Profiles> {
     Ok(p)
 }
 
+/// The site file's connections and those a person made in the Console. The site file wins.
 fn profiles() -> Res<Profiles> {
+    merge(site_profiles()?, crate::connect::registry::read()?)
+}
+
+fn merge(mut profiles: Profiles, enrolled: crate::enrolled::Enrolled) -> Res<Profiles> {
+    for (id, system) in enrolled.sources {
+        let enrolled = profile(&system.profile)?;
+        profiles.entry(id).or_insert(enrolled);
+    }
+    Ok(profiles)
+}
+
+/// Whether the site file itself reaches a system by this SSH alias.
+fn site_alias(alias: &str) -> bool {
+    site_profiles().is_ok_and(|profiles| {
+        profiles.values().any(|p| {
+            let native = p.native.iter();
+            let native = native.flat_map(|n| n.ssh.iter().chain(n.nodes.values()));
+            p.ssh.iter().chain(native).any(|name| name == alias)
+        })
+    })
+}
+
+fn site_profiles() -> Res<Profiles> {
     let site = crate::site::value("console")?;
     let mut profiles: Profiles = match site.get("inventory_connections") {
         Some(c) => serde_json::from_value(c.clone())
@@ -315,6 +448,7 @@ fn profiles() -> Res<Profiles> {
                 primary: true,
                 storage: None,
                 credential: None,
+                folder: None,
                 ssh: None,
                 report: None,
                 jobs: BTreeMap::new(),
@@ -345,6 +479,7 @@ fn profiles() -> Res<Profiles> {
                         primary: false,
                         storage: None,
                         credential: None,
+                        folder: None,
                         ssh: None,
                         ca_bundle: None,
                         report: Some(label.into()),
@@ -372,13 +507,14 @@ fn save(c: &Catalog) -> Res<()> {
     sys::write_atomic(CATALOG, &bytes, 0o640, sys::gid_of(GROUP))
 }
 
-fn lock() -> Res<fs::File> {
+fn lock() -> Res<crate::operation_lock::OperationLock> {
     let f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(format!("{STATE_DIR}/sources.lock"))
         .map_err(|e| e.to_string())?;
+    let f = crate::operation_lock::OperationLock::of(f);
     f.try_lock()
         .map_err(|_| "An inventory update is in progress. Try again when it finishes.")?;
     Ok(f)
@@ -452,6 +588,7 @@ impl Source {
             membership: None,
             rule_inventory: None,
             storage: p.storage.clone(),
+            removed: BTreeMap::new(),
         }
     }
 
@@ -473,6 +610,7 @@ impl Source {
             let scan = scan.validated()?;
             self.instance = scan.instance;
             self.objects = scan.objects;
+            self.prune_removed();
             self.rule_inventory = scan.rule_inventory;
             self.scanned = self.attempted;
             Ok(format!(
@@ -580,6 +718,7 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("access");
         obj.remove("rule_inventory");
+        obj.remove("removed");
     }
     if let Err(e) = &p {
         doc["error"] = json!(e);
@@ -588,6 +727,9 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
     doc["current"] = json!(active);
     doc["valid_until"] = json!(active.then(|| s.scanned.saturating_add(SOURCE_FRESH_SECONDS)));
     doc["available"] = json!(p.is_ok());
+    if let Some(warning) = connected::expiry(&s.connection) {
+        doc["warning"] = json!(warning);
+    }
     if s.platform == Platform::Vcenter {
         doc["rule_targets"] = json!(membership::targets(s));
     }
@@ -612,6 +754,27 @@ fn source_view(s: &Source, profiles: &Profiles, t: i64) -> Value {
             {
                 row["membership_exclusion"] = json!(target);
             }
+        }
+    }
+    // The rows above are matched by position, so the removed systems leave the list last.
+    if let Some(rows) = doc["objects"].as_array_mut() {
+        let mut objects = s.objects.iter();
+        rows.retain_mut(|row| {
+            let o = objects.next().expect("one row for each object");
+            if removed::is_system(&o.kind) {
+                row["remove_token"] = json!(token(s, o, "remove"));
+                let name = readable_name(o);
+                if name != o.name {
+                    row["display_name"] = json!(name);
+                }
+                if let Some(text) = notice(s, o) {
+                    row["notice"] = json!(text);
+                }
+            }
+            !s.is_removed(o)
+        });
+        if rows.len() != s.objects.len() {
+            doc["removed"] = json!(s.removed_view());
         }
     }
     doc["coverage"] = json!(protection_coverage(
@@ -737,6 +900,15 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
                 return Err("Type the exact server label to remove it from inventory".into());
             }
         }
+        Action::InventoryHide {
+            source,
+            object,
+            selection,
+            job: _,
+        } => removed::check(c, source, object, selection)?,
+        Action::InventoryUnhide { source, object } => {
+            removed::find(c, source, object)?;
+        }
         Action::InventoryBackup {
             source,
             object,
@@ -757,12 +929,22 @@ fn validate_request(a: &Action, c: &Catalog, profiles: &Profiles) -> Res<()> {
     Ok(())
 }
 
+/// These edit the saved list. They must keep working while a connection is broken.
+fn changes_list_only(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::InventoryRemove { .. }
+            | Action::InventoryHide { .. }
+            | Action::InventoryUnhide { .. }
+    )
+}
+
 pub fn validate(a: &Action) -> Res<()> {
     if let Action::InventoryProbe { connection } = a {
         return probe_profile(connection, &profiles()?).map(|_| ());
     }
     let c = load(Path::new(CATALOG))?;
-    if matches!(a, Action::InventoryRemove { .. }) {
+    if changes_list_only(a) {
         return validate_request(a, &c, &Profiles::new());
     }
     validate_request(a, &c, &connections(&c)?)
@@ -774,7 +956,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
     }
     let guard = lock()?;
     let mut c = load(Path::new(CATALOG))?;
-    let profiles = if matches!(a, Action::InventoryRemove { .. }) {
+    let profiles = if changes_list_only(a) {
         Profiles::new()
     } else {
         connections(&c)?
@@ -806,6 +988,7 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
                 membership: None,
                 rule_inventory: None,
                 storage: None,
+                removed: BTreeMap::new(),
             });
             format!(
                 "Saved {label}. Configure connection {connection} on the backup server to start discovery."
@@ -816,10 +999,31 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
             c.add(id, connection, label, p, || collect::enroll(p))?
         }
         Action::InventoryRemove { source, confirm } => {
-            crate::jobs::can_remove_source(source)?;
             c.sources.retain(|s| s.id != *source);
-            format!("Removed {confirm} from inventory. Backups and schedules are unchanged.")
+            crate::jobs::without_source(source, || save(&c))?;
+            return Ok(format!(
+                "Removed {confirm} from inventory. Backups and schedules are unchanged."
+            ));
         }
+        Action::InventoryHide {
+            source,
+            object,
+            job,
+            ..
+        } => {
+            let name = readable_name(removed::find(&c, source, object)?.1);
+            let before = c.clone();
+            let said = removed::remove(&mut c, source, object, now())?;
+            let gone = crate::jobs::without_system(
+                (source, object),
+                &name,
+                job.as_deref(),
+                || save(&c),
+                || save(&before),
+            )?;
+            return Ok(said + &gone);
+        }
+        Action::InventoryUnhide { source, object } => removed::restore(&mut c, source, object)?,
         Action::InventoryRescan { source } | Action::InventoryBackup { source, .. } => {
             let s = c
                 .sources
@@ -829,7 +1033,10 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
             let p = s.profile(&profiles)?;
             let msg = s.scan(collect::scan(p));
             save(&c)?;
-            let msg = msg?;
+            let mut msg = msg?;
+            if let Some(warning) = connected::expiry(&c.get(source)?.connection) {
+                msg = format!("{msg} {}", warning.text);
+            }
             if let Action::InventoryBackup {
                 object,
                 options,
@@ -851,6 +1058,9 @@ pub fn execute(id: &str, a: &Action, log: &mut Log) -> Res<String> {
                     access::verify_service_target(source, object, &profiles)?;
                 }
                 drop(guard);
+                if route.uses_store() {
+                    crate::reconnect::store()?;
+                }
                 return route.start(id, name, options, log);
             }
             return Ok(msg);

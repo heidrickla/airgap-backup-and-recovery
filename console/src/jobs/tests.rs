@@ -101,6 +101,7 @@ fn changed_schedule_or_membership_invalidates_an_open_editor() {
         rules: vec![],
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
     };
     let t = json!({"calendar":["*-*-* 02:00:00 UTC"],"next":"tomorrow","enabled":true});
     let rev = revision(ENGINE, &j, &t);
@@ -122,6 +123,68 @@ fn changed_schedule_or_membership_invalidates_an_open_editor() {
     assert!(validate_members(&[], false).is_err());
 }
 #[test]
+fn a_job_without_destinations_is_saved_and_revised_as_before() {
+    let text = json!({"name":"Nightly","window_minutes":5,"members":[],
+        "options":BackupOptions::default(),"coverage":coverage::Policy::default()});
+    let mut job: Job = serde_json::from_value(text.clone()).unwrap();
+    assert!(job.destinations.is_empty());
+    assert_eq!(serde_json::to_value(&job).unwrap(), text);
+    let before = revision(ENGINE, &job, &json!({}));
+    job.destinations = vec!["dst-00000001".into()];
+    assert_ne!(before, revision(ENGINE, &job, &json!({})));
+    let saved = serde_json::to_value(&job).unwrap();
+    assert_eq!(saved["destinations"], json!(["dst-00000001"]));
+    assert_eq!(serde_json::from_value::<Job>(saved).unwrap(), job);
+}
+
+#[test]
+fn jobs_follow_when_a_copy_replaces_a_lost_place() {
+    let named = |ids: &[&str]| Job {
+        destinations: ids.iter().map(|s| s.to_string()).collect(),
+        ..sample_job()
+    };
+    let mut jobs = Jobs::from([
+        ("a".into(), named(&["lost"])),
+        ("b".into(), named(&["lost", "cloud", "copy"])),
+        ("c".into(), named(&["cloud"])),
+        ("d".into(), named(&[])),
+    ]);
+    assert!(renamed(&mut jobs, "lost", "copy"));
+    let now: Vec<_> = jobs.values().map(|j| j.destinations.join(" ")).collect();
+    assert_eq!(now, ["copy", "cloud copy", "cloud", ""]);
+    assert!(!renamed(&mut jobs, "lost", "copy"));
+}
+
+#[test]
+fn a_job_names_only_known_and_distinct_destinations() {
+    let ids = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let known: BTreeSet<_> = ids(&["local", "dst-00000001"]).into_iter().collect();
+    let check = |chosen: &[&str]| check_destinations(&ids(chosen), Some(&known));
+    check(&[]).unwrap();
+    check(&["dst-00000001", "local"]).unwrap();
+    assert!(
+        check(&["dst-00000002"])
+            .unwrap_err()
+            .contains("no longer available")
+    );
+    assert!(check(&["local", "local"]).is_err());
+    let many: Vec<_> = (0..9).map(|i| format!("dst-0000000{i}")).collect();
+    assert!(check_destinations(&many, None).is_err());
+    check_destinations(&many[..8], None).unwrap();
+    assert!(check_destinations(&ids(&["../x"]), None).is_err());
+}
+
+#[test]
+fn a_destination_in_use_names_its_job() {
+    let mut job = sample_job();
+    job.destinations = vec!["dst-00000001".into()];
+    let jobs = Jobs::from([("airgap-job@1".to_string(), job)]);
+    unused_destination(&jobs, "dst-00000002").unwrap();
+    let e = unused_destination(&jobs, "dst-00000001").unwrap_err();
+    assert!(e.starts_with("Nightly sends"), "{e}");
+}
+
+#[test]
 fn unresolved_systems_do_not_silently_disappear() {
     let names = vec!["a".into(), "b".into()];
     let rows = defaults(
@@ -132,11 +195,12 @@ fn unresolved_systems_do_not_silently_disappear() {
     assert_eq!(rows[1].object, "vm-1");
     assert!(validate_members(&rows, false).is_err());
 }
-fn sample_job() -> Job {
+pub(super) fn sample_job() -> Job {
     Job {
         name: "Nightly".into(),
         options: Default::default(),
         coverage: Default::default(),
+        destinations: vec![],
         window_minutes: 5,
         rules: vec![],
         members: (0..3)
@@ -484,5 +548,53 @@ fn engine_member_arguments_are_one_closed_list() {
     assert_eq!(
         args.get_args().collect::<Vec<_>>(),
         ["backup", "--vms", "first,second"]
+    );
+}
+
+#[test]
+fn the_check_that_saving_a_job_turns_on_is_the_packaged_one() {
+    let timer = include_str!("../../../etc/systemd/system/airgap-job-retry.timer");
+    let service = include_str!("../../../etc/systemd/system/airgap-job-retry.service");
+    assert_eq!(super::FOLLOW, "airgap-job-retry.timer");
+    assert!(timer.contains("OnUnitActiveSec=1min") && timer.contains("WantedBy=timers.target"));
+    assert!(service.contains("airgap-console retry-jobs"));
+}
+
+#[test]
+fn a_system_that_cannot_leave_the_list_keeps_its_job() {
+    let steps = std::cell::RefCell::new(vec![]);
+    let step = |name: &'static str, ok: bool| {
+        let steps = &steps;
+        move || {
+            steps.borrow_mut().push(name);
+            ok.then_some(()).ok_or(format!("{name} failed."))
+        }
+    };
+    let went = |off, job, back| {
+        let drop_job = step("job", job);
+        let out = list_first(
+            step("off", off),
+            || drop_job().map(|()| " Gone.".into()),
+            step("back", back),
+        );
+        (steps.take(), out)
+    };
+    assert_eq!(
+        went(true, true, true),
+        (vec!["off", "job"], Ok(" Gone.".into()))
+    );
+    assert_eq!(
+        went(false, true, true),
+        (vec!["off"], Err("off failed.".into()))
+    );
+    let (order, out) = went(true, false, true);
+    assert_eq!(
+        (order, out),
+        (vec!["off", "job", "back"], Err("job failed.".into()))
+    );
+    let why = went(true, false, false).1.unwrap_err();
+    assert!(
+        why.contains("job failed.") && why.contains("Show removed systems"),
+        "{why}"
     );
 }

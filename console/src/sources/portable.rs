@@ -28,6 +28,33 @@ fn restored_connections_cannot_shadow_provisioned_sources() {
     }
 }
 
+#[test]
+fn the_site_file_wins_over_an_enrolled_system() {
+    let connection = |address: &str| json!({"platform":"docker","address":address,"ssh":"lab"});
+    let site = || {
+        Profiles::from([(
+            "sys-00000001".to_string(),
+            profile(&connection("site.example")).unwrap(),
+        )])
+    };
+    let mut enrolled = crate::enrolled::Enrolled::default();
+    assert_eq!(merge(site(), enrolled.clone()).unwrap().len(), 1);
+    for id in ["sys-00000001", "sys-00000002"] {
+        enrolled.sources.insert(
+            id.into(),
+            crate::enrolled::System {
+                name: id.into(),
+                fingerprint: String::new(),
+                profile: connection("enrolled.example"),
+            },
+        );
+    }
+    let all = merge(site(), enrolled).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all["sys-00000001"].address, "site.example");
+    assert_eq!(all["sys-00000002"].address, "enrolled.example");
+}
+
 pub(crate) fn prepare(catalog: &mut Catalog) -> Res<usize> {
     let mut ids = BTreeSet::new();
     if catalog.sources.len() > MAX_SOURCES {

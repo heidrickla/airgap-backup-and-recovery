@@ -24,7 +24,6 @@ pub const STATE_DIR: &str = "/var/lib/airgap-engine";
 pub const SCRATCH_DIR: &str = "/srv/airgap-scratch";
 pub const MNT_DIR: &str = "/run/airgap-engine/mnt";
 pub const GUEST_DIR: &str = "/run/airgap-engine/guest";
-pub const STAGE_DIR: &str = "/var/backups/vmimages/airgap-engine";
 pub const STORE_KEY: &str = "/etc/airgap-engine/store.key";
 pub const WORKERS_CONF: &str = "/etc/airgap-engine/workers.json";
 

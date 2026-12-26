@@ -1,39 +1,81 @@
 //! Independent, version-pinned B2 archives of the encrypted repository.
 
+use crate::copies::LOCK_DAYS;
+use crate::hash::Id;
 use crate::offsite::{
     self, digest,
     s3::{self, Body, Client, Response, xml_tag, xml_unescape},
     sigv4::sha256_hex,
 };
+use crate::operation_lock::OperationLock;
 use crate::store::{
-    Repo,
+    Config, Repo,
     crypto::{Keys, load_key, random, to_hex},
     snapshot,
 };
 use crate::util::{self, Res};
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::{
-    ffi::OsStrExt,
-    fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod points_tests;
+pub(crate) mod setup;
 
 const DAY: u64 = 86_400;
-const COMMIT_DAYS: u64 = 14;
-const OBJECT_DAYS: u64 = 30;
+/// Everything the archive writes sits in this folder under the profile's prefix.
+const ARCHIVE_DIR: &str = "archive-v1/";
 const MAX_COMMIT: u64 = 16 << 20;
 const MAX_OBJECT: u64 = 5_000_000_000;
 const CHUNK: u64 = 8 << 20;
 const MAX_ENTRIES: usize = 100_000;
 const RECENT_SETS: usize = 100;
+/// The most points one set takes. The rest wait for the next copy.
+const MAX_POINTS: usize = 256;
+/// How often a copy of a job's points writes down what is already in B2.
+const CHECKPOINT: Duration = Duration::from_secs(60);
+/// A copy holds off cleanup, and a backup waits for its cleanup, so a long copy stops after
+/// this time with its uploads written down and goes on in the next call.
+const TURN: Duration = Duration::from_secs(3600);
+const TURN_OVER: &str = "the copy's turn is over";
 const STAGE_MARKER: &str = ".airgap-stage-work";
 const STAGE_WORK: &[u8] = b"airgap-b2-stage-work-v1\n";
+
+/// How long the files of a set are locked. A set has one end, and every file it needs is locked at
+/// least until then, its commit and what an earlier set uploaded included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Term {
+    /// Days from the copy to the end of its set.
+    set: u64,
+    /// Days a file is locked for when it has less left than the set needs. The difference saves a
+    /// daily set from extending every file every day.
+    renew: u64,
+}
+
+/// For what a person was told: each job's copies, and all copies in a bucket connected in the
+/// Console.
+const PROMISED: Term = Term {
+    set: LOCK_DAYS,
+    renew: LOCK_DAYS + 7,
+};
+/// For copies of the whole store to a bucket that the site file names.
+const SITE: Term = Term { set: 14, renew: 30 };
+
+impl Term {
+    fn end(self, now: u64) -> u64 {
+        now + self.set * DAY
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +88,9 @@ impl Profile {
     fn read(value: &Value) -> Res<Self> {
         let profile: Self =
             serde_json::from_value(value.clone()).map_err(|_| "invalid B2 archive profile")?;
-        if !profile.credential.starts_with("B2_")
+        // The site file's logins are named B2_*. A bucket connected in the Console has the login
+        // named after its id.
+        if !(profile.credential.starts_with("B2_") || profile.connected())
             || profile.credential.len() > 64
             || !profile
                 .credential
@@ -62,6 +106,19 @@ impl Profile {
             );
         }
         Ok(profile)
+    }
+
+    fn connected(&self) -> bool {
+        self.credential.strip_prefix("DST_").is_some_and(|id| {
+            id.len() == 8
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        })
+    }
+
+    fn term(&self) -> Term {
+        if self.connected() { PROMISED } else { SITE }
     }
 }
 
@@ -113,12 +170,22 @@ struct Receipt {
     local: Fingerprint,
     remote: Entry,
     retain_until: u64,
+    /// Every chunk of a pack was read and checked in the bytes that are in B2.
+    #[serde(default)]
+    checked: bool,
 }
+
+/// Reads and checks a file before it goes to B2: its digest and whether all of it is good, or
+/// nothing when a part that a point needs is damaged.
+type Examine<'a> =
+    dyn Fn(&offsite::Local, &File) -> Res<Option<(digest::FileDigest, bool)>> + Sync + 'a;
 
 struct Archive {
     client: Client,
     prefix: String,
     cache: PathBuf,
+    /// For copies of the whole store.
+    term: Term,
 }
 
 struct Marker {
@@ -126,6 +193,23 @@ struct Marker {
     key: String,
     sha256: String,
     bytes: u64,
+}
+
+/// Copies only the named points, and the packs they need, as one set of their own. Asked again
+/// for a set that is there, it checks that set and answers for it.
+pub fn copy_points(profile: &Value, set: &str, points: &[&str]) -> Res<Value> {
+    if !valid_set(set) {
+        return Err("Invalid name for the set of copies.".into());
+    }
+    if points.is_empty()
+        || points.len() > MAX_POINTS
+        || points
+            .iter()
+            .any(|name| snapshot::split_name(name).is_none())
+    {
+        return Err(format!("name 1 to {MAX_POINTS} recovery points to copy"));
+    }
+    Archive::open(&Profile::read(profile)?, true, false)?.copy_points(set, points)
 }
 
 pub fn run(
@@ -193,7 +277,7 @@ fn list_reply(markers: BTreeMap<String, Marker>, recent: bool) -> Value {
 
 impl Archive {
     fn open(profile: &Profile, write: bool, audit: bool) -> Res<Self> {
-        let vars = util::read_env_file(crate::paths::CREDS_ENV)?;
+        let vars = util::read_credentials(crate::paths::CREDS_ENV)?;
         let get = |suffix| {
             let name = format!("{}_{suffix}", profile.credential);
             vars.get(&name)
@@ -202,6 +286,27 @@ impl Archive {
         };
         let (key_id, secret, bucket) = (get("KEY_ID")?, get("APP_KEY")?, get("BUCKET")?);
         let endpoint = s3::b2_s3_endpoint(key_id, secret)?;
+        let mut archive = Self::connect(
+            &endpoint,
+            (key_id, secret),
+            bucket,
+            &profile.prefix,
+            write,
+            audit,
+        )?;
+        archive.term = profile.term();
+        Ok(archive)
+    }
+
+    fn connect(
+        endpoint: &str,
+        (key_id, secret): (&str, &str),
+        bucket: &str,
+        profile_prefix: &str,
+        write: bool,
+        audit: bool,
+    ) -> Res<Self> {
+        let fixture = cfg!(test) && endpoint.starts_with("http://127.0.0.1:");
         let host = endpoint.strip_prefix("https://").filter(|host| {
             host.starts_with("s3.")
                 && host.ends_with(".backblazeb2.com")
@@ -209,14 +314,14 @@ impl Archive {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
         });
-        if host.is_none() {
+        if host.is_none() && !fixture {
             return Err("B2 returned an unsupported S3 endpoint".into());
         }
-        let client = Client::new(&endpoint, bucket, key_id, secret)?;
-        let prefix = format!("{}archive-v1/", profile.prefix);
+        let client = Client::new(endpoint, bucket, key_id, secret)?;
+        let prefix = format!("{profile_prefix}{ARCHIVE_DIR}");
         let account = client.authorize_account()?;
         check_authority(&account, bucket, &prefix, write)?;
-        if audit && !hardened_writer(&account, &profile.prefix, &prefix) {
+        if audit && !hardened_writer(&account, profile_prefix, &prefix) {
             return Err("Use a B2 writer key bound to the archive prefix with only backup and readback capabilities.".into());
         }
         let identity = sha256_hex(format!("{endpoint}\0{bucket}\0{prefix}").as_bytes());
@@ -224,6 +329,7 @@ impl Archive {
             client: client.with_pooled_reads(),
             prefix,
             cache: Path::new(crate::paths::STATE_DIR).join(format!("cloud-b2-{identity}.json")),
+            term: SITE,
         })
     }
 
@@ -251,8 +357,8 @@ impl Archive {
         require_status(&check, 200, "read archive prefix")?;
         Ok(json!({
             "object_lock_enabled": true, "restricted_writer_credential": true, "read_access": true,
-            "configured_mode": "COMPLIANCE", "minimum_retention_days": COMMIT_DAYS,
-            "target_retention_days": OBJECT_DAYS, "object_retention_verified": false,
+            "configured_mode": "COMPLIANCE", "minimum_retention_days": self.term.set,
+            "target_retention_days": self.term.renew, "object_retention_verified": false,
         }))
     }
 
@@ -386,32 +492,188 @@ impl Archive {
             return commit.result("online");
         }
 
-        let minimum = now + COMMIT_DAYS * DAY;
-        let target = now + OBJECT_DAYS * DAY;
         let mut receipts = BTreeMap::new();
-        offsite::pool(
-            &paths,
-            4,
-            |source| self.upload_local(source, cached.get(&source.rel), minimum, target),
-            |source, receipt| {
-                receipts.insert(source.rel.clone(), receipt?);
-                Ok(())
-            },
-        )?;
-        let commit = Commit {
-            schema: 1,
-            id: id.clone(),
-            created: now,
-            repo_id,
-            objects: receipts.values().map(|r| r.remote.clone()).collect(),
+        let store = |source: &offsite::Local, receipt| {
+            receipts.insert(source.rel.clone(), receipt);
+            Ok(())
         };
-        commit.validate(&id, now)?;
-        self.publish_commit(&commit, &master, minimum)?;
+        self.upload(&paths, &cached, now, self.term, None, store)?;
+        let commit = self.publish(&id, now, self.term, repo_id, &receipts, &master)?;
         // A failed optional cache write cannot revoke a verified remote commit.
         if let Err(error) = save_receipts_locked(&self.cache, &receipts) {
             util::log(&format!("B2 archive receipt cache: {error}"));
         }
         commit.result("online")
+    }
+
+    fn copy_points(&self, set: &str, points: &[&str]) -> Res<Value> {
+        self.require_lock()?;
+        let master = master()?;
+        let _cache = util::state_lock(&self.cache)?;
+        let engine = util::engine_lock()?;
+        let _gc = util::gc_lock(true)?;
+        let mut repo = Repo::open_active(&master)?;
+        // The shared GC lock keeps every file of the store in place while other backups run.
+        drop(engine);
+        self.store_points(&mut repo, set, points, &master, TURN)
+    }
+
+    fn store_points(
+        &self,
+        repo: &mut Repo,
+        id: &str,
+        wanted: &[&str],
+        master: &[u8; 32],
+        turn: Duration,
+    ) -> Res<Value> {
+        if let Some(marker) = self.markers(Some(id))?.remove(id) {
+            return self.published(repo, id, &marker, master);
+        }
+        let mut plan = PointPlan::read(repo, wanted)?;
+        if plan.points.is_empty() {
+            return Ok(plan.reply("nothing"));
+        }
+        let now = util::unix_now();
+        let mut known = load_receipts(&self.cache)?;
+        // Other jobs share this cache, so their files stay in it while the store has them.
+        let stored = std::mem::take(&mut plan.stored);
+        let remember = |known: &BTreeMap<String, Receipt>, receipts: &BTreeMap<_, _>| {
+            let mut merged: BTreeMap<&String, &Receipt> = known
+                .iter()
+                .filter(|(rel, _)| stored.contains(*rel))
+                .collect();
+            merged.extend(receipts);
+            if let Err(error) = save_receipts_locked(&self.cache, &merged) {
+                util::log(&format!("B2 archive receipt cache: {error}"));
+            }
+        };
+        let started = Instant::now();
+        let mut saved = started;
+        let receipts = loop {
+            let paths = plan.files(repo)?;
+            if plan.points.is_empty() {
+                return Ok(plan.reply("nothing"));
+            }
+            let damaged = Mutex::default();
+            let mut receipts = BTreeMap::new();
+            let examine = |source: &_, file: &_| plan.examine(repo, source, file, &damaged);
+            let done = |source: &offsite::Local, receipt| {
+                receipts.insert(source.rel.clone(), receipt);
+                if saved.elapsed() >= CHECKPOINT {
+                    remember(&known, &receipts);
+                    saved = Instant::now();
+                }
+                if started.elapsed() >= turn && receipts.len() < paths.len() {
+                    return Err(TURN_OVER.into());
+                }
+                Ok(())
+            };
+            let uploaded = self.upload(&paths, &known, now, PROMISED, Some(&examine), done);
+            // A first copy can take days on a home line. What reached B2 is kept, so the next
+            // try continues there instead of reading every uploaded file back.
+            remember(&known, &receipts);
+            match uploaded {
+                Err(e) if e == TURN_OVER => {
+                    return Ok(plan.reply("continues"));
+                }
+                uploaded => uploaded?,
+            }
+            let damaged: Vec<(usize, Vec<Id>)> =
+                damaged.into_inner().unwrap_or_else(PoisonError::into_inner);
+            if damaged.is_empty() {
+                break receipts;
+            }
+            // Another pack may have the same data undamaged. Points without one are left out of
+            // the next plan.
+            for (pack, chunks) in damaged {
+                repo.forget(pack, &chunks);
+            }
+            known.extend(receipts);
+        };
+        let mut result = self
+            .publish(id, now, PROMISED, plan.repo_id.clone(), &receipts, master)?
+            .result("online")?;
+        result["locked_until"] = json!(PROMISED.end(now));
+        result["points"] = json!(plan.points);
+        result["missing"] = json!(plan.missing);
+        result["failed"] = json!(plan.failed);
+        Ok(result)
+    }
+
+    /// Answers for a set that an earlier try finished without being heard.
+    fn published(&self, repo: &Repo, id: &str, marker: &Marker, master: &[u8; 32]) -> Res<Value> {
+        let commit = self.read_commit(id, marker, master)?;
+        if commit.repo_id != repo.cfg.repo_id {
+            return Err("the B2 set belongs to another backup store".into());
+        }
+        let mut result = self.status(&commit)?;
+        if result["status"] != "online" {
+            return Ok(json!({"status":"unavailable"}));
+        }
+        // The try that made it may be long ago.
+        let until = PROMISED.end(util::unix_now());
+        self.keep_until(marker, &commit, until)?;
+        result["locked_until"] = json!(until);
+        let points: Vec<_> = (commit.objects.iter())
+            .filter_map(|entry| entry.path.strip_prefix("snapshots/")?.strip_suffix(".snap"))
+            .collect();
+        result["points"] = json!(points);
+        result["missing"] = json!([]);
+        result["failed"] = json!([]);
+        Ok(result)
+    }
+
+    /// Locks everything a published set needs at least until then.
+    fn keep_until(&self, marker: &Marker, commit: &Commit, until: u64) -> Res<()> {
+        let head = self.client.head(&marker.key)?;
+        require_status(&head, 200, "read archive commit metadata")?;
+        self.ensure_retention(&marker.key, remote_version(&head)?, until)?;
+        offsite::pool(
+            &commit.objects,
+            4,
+            |entry| self.ensure_retention(&self.key(&entry.sha256), &entry.version, until),
+            |_, locked| locked.map(drop),
+        )
+    }
+
+    fn upload(
+        &self,
+        paths: &[offsite::Local],
+        cached: &BTreeMap<String, Receipt>,
+        now: u64,
+        term: Term,
+        examine: Option<&Examine>,
+        mut done: impl FnMut(&offsite::Local, Receipt) -> Res<()>,
+    ) -> Res<()> {
+        let minimum = term.end(now);
+        let target = now + term.renew * DAY;
+        offsite::pool(
+            paths,
+            4,
+            |source| self.upload_local(source, cached.get(&source.rel), minimum, target, examine),
+            |source, receipt| receipt?.map_or(Ok(()), |receipt| done(source, receipt)),
+        )
+    }
+
+    fn publish(
+        &self,
+        id: &str,
+        now: u64,
+        term: Term,
+        repo_id: String,
+        receipts: &BTreeMap<String, Receipt>,
+        master: &[u8; 32],
+    ) -> Res<Commit> {
+        let commit = Commit {
+            schema: 1,
+            id: id.into(),
+            created: now,
+            repo_id,
+            objects: receipts.values().map(|r| r.remote.clone()).collect(),
+        };
+        commit.validate(id, now)?;
+        self.publish_commit(&commit, master, term.end(now))?;
+        Ok(commit)
     }
 
     fn upload_local(
@@ -420,32 +682,48 @@ impl Archive {
         cached: Option<&Receipt>,
         minimum: u64,
         target: u64,
-    ) -> Res<Receipt> {
+        examine: Option<&Examine>,
+    ) -> Res<Option<Receipt>> {
         let file = source.open()?;
         let local = fingerprint(&file)?;
-        if let Some(receipt) = cached.filter(|r| {
+        let cached = cached.filter(|r| {
             r.local == local
                 && r.remote.path == source.rel
                 && r.remote.size == local.size
                 && valid_entry(&r.remote)
                 && r.retain_until > util::unix_now()
-        }) {
+        });
+        let reuse = |receipt: &Receipt, checked: bool| -> Res<Option<Receipt>> {
             let remote = receipt.remote.clone();
             let retain_until = if receipt.retain_until >= minimum {
                 receipt.retain_until
             } else {
                 self.ensure_retention(&self.key(&remote.sha256), &remote.version, target)?
             };
-            return Ok(Receipt {
-                local,
+            Ok(Some(Receipt {
+                local: fingerprint(&file)?,
                 remote,
                 retain_until,
-            });
+                checked,
+            }))
+        };
+        if let Some(receipt) = cached.filter(|r| r.checked || examine.is_none()) {
+            return reuse(receipt, receipt.checked);
         }
         let mut reader = &file;
-        let digest = digest::reader(&mut reader)?;
+        let (digest, checked) = match examine {
+            None => (digest::reader(&mut reader)?, false),
+            Some(examine) => match examine(source, &file)? {
+                Some(read) => read,
+                None => return Ok(None),
+            },
+        };
         if digest.size != local.size || fingerprint(&file)? != local {
             return Err("repository object changed while hashing for B2".into());
+        }
+        // These very bytes are in B2 already.
+        if let Some(receipt) = cached.filter(|r| r.remote.sha256 == digest.sha256) {
+            return reuse(receipt, checked);
         }
         reader
             .seek(std::io::SeekFrom::Start(0))
@@ -455,7 +733,7 @@ impl Archive {
         if fingerprint(&file)? != local {
             return Err("repository object changed while being copied to B2".into());
         }
-        Ok(Receipt {
+        Ok(Some(Receipt {
             remote: Entry {
                 path: source.rel.clone(),
                 size: digest.size,
@@ -464,7 +742,8 @@ impl Archive {
             },
             local,
             retain_until,
-        })
+            checked,
+        }))
     }
 
     fn put_or_verify(
@@ -712,7 +991,8 @@ fn allowed(account: &Value) -> &Value {
         .unwrap_or(&account["allowed"])
 }
 
-fn hardened_writer(account: &Value, profile_prefix: &str, archive_prefix: &str) -> bool {
+/// What a key may do that adding and reading copies does not need.
+fn beyond_writer(account: &Value) -> Vec<&str> {
     const WRITER_CAPABILITIES: &[&str] = &[
         "listBuckets",
         "listAllBucketNames",
@@ -725,13 +1005,16 @@ fn hardened_writer(account: &Value, profile_prefix: &str, archive_prefix: &str) 
         "readFileRetentions",
         "writeFileRetentions",
     ];
-    let scope = allowed(account);
-    if !scope["capabilities"].as_array().is_some_and(|caps| {
-        caps.iter().all(|cap| {
-            cap.as_str()
-                .is_some_and(|cap| WRITER_CAPABILITIES.contains(&cap))
-        })
-    }) {
+    let caps = allowed(account)["capabilities"].as_array();
+    caps.into_iter()
+        .flatten()
+        .map(|cap| cap.as_str().unwrap_or("unknown"))
+        .filter(|cap| !WRITER_CAPABILITIES.contains(cap))
+        .collect()
+}
+
+fn hardened_writer(account: &Value, profile_prefix: &str, archive_prefix: &str) -> bool {
+    if !allowed(account)["capabilities"].is_array() || !beyond_writer(account).is_empty() {
         return false;
     }
     allowed(account)["namePrefix"]
@@ -768,7 +1051,7 @@ fn check_authority(account: &Value, bucket: &str, prefix: &str, write: bool) -> 
     Ok(())
 }
 
-fn valid_set(id: &str) -> bool {
+pub(crate) fn valid_set(id: &str) -> bool {
     id.len() <= 96
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -919,8 +1202,131 @@ impl Commit {
     }
 }
 
+/// The files one set of points needs, and every file the store holds now.
+struct PointPlan {
+    points: Vec<String>,
+    /// Points that were deleted here before they could be copied.
+    missing: Vec<String>,
+    /// Points that are here and cannot be copied.
+    failed: Vec<Value>,
+    stored: BTreeSet<String>,
+    /// Which pack of the store a file is.
+    packs: BTreeMap<String, usize>,
+    repo_id: String,
+}
+
+impl PointPlan {
+    fn read(repo: &Repo, wanted: &[&str]) -> Res<Self> {
+        let snapshots = repo.list_snapshots()?;
+        let wanted: BTreeSet<_> = wanted.iter().map(|name| name.to_string()).collect();
+        let (points, missing): (Vec<_>, Vec<_>) = wanted
+            .into_iter()
+            .partition(|name| snapshots.contains(name));
+        let mut stored: BTreeSet<_> = snapshots
+            .iter()
+            .map(|name| format!("snapshots/{name}.snap"))
+            .collect();
+        stored.insert("config.json".into());
+        let mut packs = BTreeMap::new();
+        for (index, pack) in repo.packs.iter().enumerate() {
+            if let Some(rel) = repo.relative(&pack.path)?.to_str() {
+                packs.insert(rel.to_owned(), index);
+            }
+        }
+        stored.extend(packs.keys().cloned());
+        Ok(Self {
+            points,
+            missing,
+            failed: Vec::new(),
+            stored,
+            packs,
+            repo_id: repo.cfg.repo_id.clone(),
+        })
+    }
+
+    fn reply(&self, status: &str) -> Value {
+        json!({"status":status,"points":[],"missing":self.missing,"failed":self.failed})
+    }
+
+    fn fail(&mut self, name: &str, why: &str) {
+        self.points.retain(|point| point != name);
+        self.failed.push(crate::destinations::refused(name, why));
+    }
+
+    /// The files these points need. A point whose data is not all here is left out and named.
+    fn files(&mut self, repo: &Repo) -> Res<Vec<offsite::Local>> {
+        let whole = offsite::closure_of(repo, self.points.clone());
+        let Err(why) = whole else {
+            return supported(whole?);
+        };
+        let before = self.points.len();
+        for name in self.points.clone() {
+            if let Err(why) = offsite::snapshot_packs(repo, &name) {
+                self.fail(&name, &why);
+            }
+        }
+        if self.points.len() == before {
+            return Err(why);
+        }
+        if self.points.is_empty() {
+            return Ok(Vec::new());
+        }
+        supported(offsite::closure_of(repo, self.points.clone())?)
+    }
+
+    /// See `Examine`. Damaged chunks that a point needs are added to `damaged` with their pack.
+    fn examine(
+        &self,
+        repo: &Repo,
+        source: &offsite::Local,
+        file: &File,
+        damaged: &Mutex<Vec<(usize, Vec<Id>)>>,
+    ) -> Res<Option<(digest::FileDigest, bool)>> {
+        let Some(&pack) = self.packs.get(&source.rel) else {
+            let mut bytes = Vec::new();
+            let mut file = file;
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            match source.rel.strip_prefix("snapshots/") {
+                Some(name) => drop(repo.open_snapshot(name.trim_end_matches(".snap"), &bytes)?),
+                None if serde_json::from_slice(&bytes).is_ok_and(|cfg: Config| cfg == repo.cfg) => {
+                }
+                None => return Err("The settings of the backup store changed.".into()),
+            }
+            return Ok(Some((digest::reader(&bytes[..])?, true)));
+        };
+        let mut reading = repo.reading(pack, file.try_clone().map_err(|e| e.to_string())?);
+        let digest = digest::reader(&mut reading);
+        let bad: BTreeSet<Id> = match &digest {
+            Ok(_) => reading.damaged().into_iter().collect(),
+            Err(_) => repo.packs[pack].entries.iter().map(|e| e.id).collect(),
+        };
+        if !bad.is_empty() {
+            let mut needed = BTreeSet::new();
+            for name in &self.points {
+                let files = repo.load_snapshot(name)?.files;
+                let chunks = files.into_iter().flat_map(|file| file.chunks);
+                needed.extend(chunks.map(|(id, _)| id).filter(|id| {
+                    bad.contains(id) && repo.index.get(id).is_some_and(|loc| loc.pack == pack)
+                }));
+            }
+            if !needed.is_empty() {
+                let found = (pack, needed.into_iter().collect());
+                damaged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(found);
+                return Ok(None);
+            }
+        }
+        Ok(Some((digest?, bad.is_empty())))
+    }
+}
+
 fn closure(repo: &Repo) -> Res<Vec<offsite::Local>> {
-    let paths = offsite::archive_closure(repo)?;
+    supported(offsite::archive_closure(repo)?)
+}
+
+fn supported(paths: Vec<offsite::Local>) -> Res<Vec<offsite::Local>> {
     if paths.len() > MAX_ENTRIES || !paths.iter().all(|p| valid_repo_path(&p.rel)) {
         return Err(
             "local repository has no complete archivable set or exceeds archive limits".into(),
@@ -940,7 +1346,7 @@ fn local_matches(file: File, entry: &Entry) -> Res<bool> {
 
 // The copy holds state_lock from before reading the cache until publication
 // completes. Opening the same lock again would wait forever on our own copy.
-fn save_receipts_locked(path: &Path, receipts: &BTreeMap<String, Receipt>) -> Res<()> {
+fn save_receipts_locked(path: &Path, receipts: &impl Serialize) -> Res<()> {
     let state = serde_json::to_value(receipts).map_err(|e| e.to_string())?;
     util::write_json_locked(path, &state)
 }
@@ -992,9 +1398,10 @@ fn stage_files(destination: &Path, bytes: u64, write: impl FnOnce(&Path) -> Res<
         return Err("archive staging parent must be owned by the engine user and protected from other writers".into());
     }
     let free = crate::space::free_bytes(parent)?;
-    crate::space::require("archive staging filesystem", free, bytes, 1 << 30)?;
+    let reserve = Workspace::rules_at(parent)?.1.max(1 << 30);
+    crate::space::require("archive staging filesystem", free, bytes, reserve)?;
+    let managed = parent == Workspace::current()?.restore();
     let token = to_hex(&random::<8>());
-    let managed = parent == Path::new(crate::recovery::ROOT);
     let work = if managed {
         parent.join(format!(".airgap-b2-work-v1-{token}.partial"))
     } else {
@@ -1034,12 +1441,13 @@ fn stage_files(destination: &Path, bytes: u64, write: impl FnOnce(&Path) -> Res<
         .map_err(|e| format!("{e}. Verified B2 stage retained at {}", verified.display()))
 }
 
-fn lock_stage_work(work: &Path) -> Res<File> {
+fn lock_stage_work(work: &Path) -> Res<OperationLock> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(work)
         .map_err(|e| e.to_string())?;
+    let dir = OperationLock::of(dir);
     dir.lock_shared().map_err(|e| e.to_string())?;
     let opened = dir.metadata().map_err(|e| e.to_string())?;
     let named = fs::symlink_metadata(work).map_err(|e| e.to_string())?;
@@ -1050,28 +1458,8 @@ fn lock_stage_work(work: &Path) -> Res<File> {
 }
 
 fn rename_new(source: &Path, target: &Path) -> Res<()> {
-    let source =
-        CString::new(source.as_os_str().as_bytes()).map_err(|_| "invalid archive work path")?;
-    let target =
-        CString::new(target.as_os_str().as_bytes()).map_err(|_| "invalid archive stage path")?;
-    // Both path pointers are NUL-terminated and remain valid for the call.
-    let status = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if status != 0 {
-        return Err(format!(
-            "publish private archive stage: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
+    crate::workspace::rename_new(source, target)
+        .map_err(|e| format!("publish private archive stage: {e}"))
 }
 
 #[cfg(test)]
@@ -1149,10 +1537,11 @@ mod tests {
             local: fingerprint(&File::open(source).unwrap()).unwrap(),
             remote: entry("config.json"),
             retain_until: 100,
+            checked: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let receipts = BTreeMap::from([("config.json".into(), data)]);
+            let receipts = BTreeMap::from([("config.json".to_string(), data)]);
             tx.send(save_receipts_locked(&path, &receipts)).unwrap();
         });
         // Release on timeout so a regression fails this test without hanging CI.
@@ -1171,6 +1560,24 @@ mod tests {
     #[test]
     fn checks_scope_and_keeps_the_existing_offsite_prefix_separate() {
         assert!(Profile::read(&json!({"credential":"B2_TEST", "prefix":"new-archive/"})).is_ok());
+        // The login of a bucket connected in the Console, and nothing that only looks like one.
+        for (credential, ok) in [
+            (crate::credentials::family("dst-1a2b3c4d").as_str(), true),
+            ("DST_1A2B3C4D_VIEW", false),
+            ("DST_1a2b3c4d", false),
+            ("DST_", false),
+            ("SYS_1A2B3C4D", false),
+            ("VCENTER", false),
+        ] {
+            let read = Profile::read(&json!({"credential":credential, "prefix":"new-archive/"}));
+            assert_eq!(read.is_ok(), ok, "{credential}");
+            // Its copies are locked for as long as the person was told.
+            if let Ok(profile) = read {
+                assert_eq!(profile.term(), PROMISED);
+            }
+        }
+        let site = Profile::read(&json!({"credential":"B2_TEST", "prefix":"new-archive/"}));
+        assert_eq!(site.unwrap().term(), SITE);
         for prefix in [
             "airgap-store/",
             "airgap-store/nested/",
@@ -1250,12 +1657,13 @@ mod tests {
                 .unwrap(),
             prefix: "fixture/archive-v1/".into(),
             cache: PathBuf::new(),
+            term: SITE,
         };
         let report = archive.audit().unwrap();
         server.join().unwrap();
         assert_eq!(report["object_lock_enabled"], true);
         assert_eq!(report["object_retention_verified"], false);
-        assert_eq!(report["minimum_retention_days"], COMMIT_DAYS);
+        assert_eq!(report["minimum_retention_days"], 14);
     }
 
     #[test]
@@ -1490,6 +1898,7 @@ mod tests {
                 .unwrap(),
             prefix: "fixture/archive-v1/".into(),
             cache: PathBuf::new(),
+            term: SITE,
         };
         let commit = Commit {
             schema: 1,
@@ -1539,6 +1948,7 @@ mod tests {
                 .unwrap(),
             prefix: "fixture/archive-v1/".into(),
             cache: PathBuf::new(),
+            term: SITE,
         };
         let mut output = Vec::new();
         archive

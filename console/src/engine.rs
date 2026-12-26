@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+pub mod native;
+
 /// The schema the console was written against. A newer one is read as far as it matches.
 pub const KNOWN_SCHEMA: u64 = 1;
 /// Engine snapshots older than this are outside their objective once the daily timer runs.
@@ -630,8 +632,9 @@ pub struct TimerView {
     pub last: Option<i64>,
 }
 
-/// A compact hourly rollup keeps the activity chart independent of the run table limit.
-/// Central time changes offset on hour boundaries. The browser groups the hours by local date.
+/// A compact rollup keeps the activity chart independent of the run table limit.
+/// A quarter of an hour, because some zones start their day at half past or a quarter to. The
+/// browser groups the rows by the server's date.
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct ActivityHour {
     pub started: i64,
@@ -639,10 +642,21 @@ pub struct ActivityHour {
     pub failed: usize,
     pub unknown: usize,
     pub stored_bytes: u64,
+    /// The runs among these that were of a connected system.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub systems: usize,
+    /// The size of what those hold, which is not what they added to the store.
+    pub system_bytes: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct EngineView {
+    /// Backups of connected systems, which the store holds beside the VMs' (`native.rs`).
+    pub systems: Vec<native::SystemPoint>,
     /// Any state file was found.
     pub present: bool,
     pub files: Vec<FileNote>,
@@ -722,12 +736,14 @@ pub fn view(files: &Files, inv: &Inventory, mountinfo: &str, timers: Vec<TimerVi
         (None, None)
     };
     let backends = backends(files);
+    let systems = native::points(&files.get("backups.json")["native"], inv);
     EngineView {
         present: !files.json.is_empty() || !files.lines.is_empty(),
         files: files.notes.clone(),
         store: store(files.get("backups.json")),
         runs: runs(files.rows("runs.jsonl")),
-        activity: activity(files.rows("runs.jsonl"), now),
+        activity: activity(files.rows("runs.jsonl"), &systems, now),
+        systems,
         transports: transports(files.get("transports.json")),
         proxies: proxies(files.json.get("proxies.json")),
         readiness: readiness(
@@ -932,22 +948,42 @@ fn offsite_production(lines: &[Value]) -> Option<OffsiteRunView> {
         .map(offsite_row)
 }
 
-fn activity(lines: &[Value], now: i64) -> Vec<ActivityHour> {
+const ACTIVITY_SLOT: i64 = 900;
+
+fn slot(hours: &mut BTreeMap<i64, ActivityHour>, started: i64) -> &mut ActivityHour {
+    let at = started.div_euclid(ACTIVITY_SLOT) * ACTIVITY_SLOT;
+    let hour = hours.entry(at).or_default();
+    hour.started = at;
+    hour
+}
+
+fn activity(lines: &[Value], systems: &[native::SystemPoint], now: i64) -> Vec<ActivityHour> {
     let mut hours = BTreeMap::<i64, ActivityHour>::new();
     let range = now.saturating_sub(15 * 86_400)..=now;
     for row in lines.iter().filter(|r| crate::health::is_backup(r)) {
         let Some(started) = time(row, "started").filter(|x| range.contains(x)) else {
             continue;
         };
-        let at = started.div_euclid(3600) * 3600;
-        let hour = hours.entry(at).or_default();
-        hour.started = at;
+        let hour = slot(&mut hours, started);
         hour.runs += 1;
         hour.failed += usize::from(b(row, "ok") == Some(false));
         match u(row, "stored_bytes") {
             Some(bytes) => hour.stored_bytes = hour.stored_bytes.saturating_add(bytes),
             None => hour.unknown += 1,
         }
+    }
+    // The run history has no line for a connected system. Its backup is the record of the run,
+    // and what it added to the store was not written down.
+    for (started, bytes) in systems
+        .iter()
+        .filter_map(|p| Some((timefmt::parse_stamp(&p.run)?, p.bytes)))
+        .filter(|(at, _)| range.contains(at))
+    {
+        let hour = slot(&mut hours, started);
+        hour.runs += 1;
+        hour.unknown += 1;
+        hour.systems += 1;
+        hour.system_bytes = hour.system_bytes.saturating_add(bytes.unwrap_or(0));
     }
     hours.into_values().collect()
 }
@@ -1158,7 +1194,9 @@ fn points(files: &Files, inv: &Inventory) -> Vec<PointView> {
         .chain(run_rows.keys().cloned())
         .collect();
     for name in names {
-        let Some((run, vm)) = split_snapshot(&name) else {
+        // A connected system's backup is no VM. `native::points` lists it under its own name.
+        let Some((run, vm)) = split_snapshot(&name).filter(|(_, slot)| !native::is_slot(slot))
+        else {
             continue;
         };
         let brow = backup
@@ -2004,6 +2042,8 @@ fn backup_history(files: &Files, points: &[PointView]) -> BTreeSet<String> {
                 .filter_map(|name| split_snapshot(name).map(|(_, vm)| vm.to_string())),
         );
     }
+    // Cleanup deletes the backups of connected systems too.
+    names.retain(|name| !native::is_slot(name));
     names
 }
 
@@ -2095,6 +2135,7 @@ pub fn merge_assets(assets: &mut Vec<Asset>, v: &EngineView, t: i64) {
             (false, _, _) => ("off", format!("{count}; engine schedule is inactive")),
         };
         let row = Asset {
+            address: None,
             name: vm.clone(),
             kind: "engine snapshot".into(),
             last_good: last,
@@ -2925,7 +2966,7 @@ mod tests {
             serde_json::json!({"started":now-16*86400,"stored_bytes":42}),
             serde_json::json!({"started":now+1,"stored_bytes":1000}),
         ]);
-        let a = activity(&rows, now);
+        let a = activity(&rows, &[], now);
         assert_eq!(a.len(), 2);
         assert_eq!((a[0].runs, a[0].stored_bytes, a[0].unknown), (65, 6500, 0));
         assert_eq!((a[1].runs, a[1].failed, a[1].unknown), (1, 1, 1));
@@ -3018,6 +3059,7 @@ mod tests {
         let v = live();
         let mut a = vec![
             Asset {
+                address: None,
                 name: "CertManager".into(),
                 kind: "VM image".into(),
                 last_good: None,
@@ -3030,6 +3072,7 @@ mod tests {
                 compression_note: String::new(),
             },
             Asset {
+                address: None,
                 name: "Root CA".into(),
                 kind: "UCM backup".into(),
                 last_good: None,

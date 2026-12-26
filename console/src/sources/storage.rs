@@ -28,6 +28,10 @@ impl Target {
         }
         Ok(())
     }
+    /// A block volume, rather than a folder of files.
+    pub(super) fn is_volume(&self) -> bool {
+        matches!(self.driver.as_str(), "rbd" | "lvm")
+    }
     pub(super) fn slot(&self) -> String {
         format!("{}-{}", self.driver, self.name)
     }
@@ -37,6 +41,7 @@ impl Target {
             address: format!("{}:{}", self.driver, self.target),
             credential: None,
             ca_bundle: None,
+            folder: None,
             ssh: None,
             jobs: BTreeMap::new(),
             native: None,
@@ -108,6 +113,7 @@ impl Target {
             &self.target,
             identity,
         ]);
+        crate::jobs::owes_copies(&mut cmd)?;
         let mut point = None;
         let mut ambiguous = false;
         crate::act::stream_observe(&mut cmd, log, &sys::cred_values()?, |line| {

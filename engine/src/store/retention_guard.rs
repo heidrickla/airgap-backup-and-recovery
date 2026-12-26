@@ -22,8 +22,21 @@ pub(crate) struct RetentionReport {
     held: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     rollup_held: BTreeMap<String, u64>,
+    /// Due for deletion, kept because a job still has to copy them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    copy_held: Vec<String>,
     rollup: Option<Rollup>,
     pub(crate) gc: GcReport,
+}
+
+/// The points that something outside the store's own rules has a say in.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Pins<'a> {
+    pub mounted: &'a [String],
+    /// Awaiting deletion by reconciliation.
+    pub pending: &'a [String],
+    /// Not yet copied to a destination their job names.
+    pub uncopied: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -85,19 +98,37 @@ struct Plan {
     obsolete: Vec<String>,
     held: Vec<String>,
     rollup_held: BTreeMap<String, u64>,
+    copy_held: Vec<String>,
     survivors: Vec<String>,
     live: HashMap<Id, References>,
     rollup: Rollup,
 }
 
+/// The points a run may delete: those the schedule no longer keeps, or those a person chose.
+#[derive(Clone, Copy)]
+pub(crate) enum Points<'a> {
+    Scheduled(Option<retention::Policy>),
+    Named(&'a [String]),
+}
+
+impl From<Option<retention::Policy>> for Points<'_> {
+    fn from(policy: Option<retention::Policy>) -> Self {
+        Self::Scheduled(policy)
+    }
+}
+
 impl Plan {
-    fn build(
+    fn build<'a>(
         repo: &Repo,
-        mounted: &[String],
-        pending: &[String],
-        policy: Option<retention::Policy>,
+        pins: Pins<'_>,
+        points: impl Into<Points<'a>>,
         now: u64,
     ) -> Result<Self, Pause> {
+        let Pins {
+            mounted,
+            pending,
+            uncopied,
+        } = pins;
         repo.check_pack_layout()
             .map_err(|e| Pause::Deferred(format!("check repository volumes: {e}")))?;
         let (mut names, holds) = repo
@@ -109,11 +140,17 @@ impl Plan {
             )));
         }
 
-        let scheduled = policy.map_or_else(HashSet::new, |policy| obsolete_points(&names, policy));
+        let scheduled = match points.into() {
+            Points::Scheduled(policy) => {
+                policy.map_or_else(HashSet::new, |policy| obsolete_points(&names, policy))
+            }
+            Points::Named(chosen) => chosen.iter().cloned().collect(),
+        };
         let mut expiring_vms = HashSet::new();
         let mut obsolete = Vec::new();
         let mut held = Vec::new();
         let mut rollup_held = BTreeMap::new();
+        let mut copy_held = Vec::new();
         let mut survivors = Vec::new();
         let mut verified_packs = HashSet::new();
         let mut live = HashMap::<Id, References>::new();
@@ -149,12 +186,13 @@ impl Plan {
 
             let mounted = mounted.contains(&name);
             let expires = scheduled.contains(&name);
+            let uncopied = uncopied.contains(&name);
             let rollup_until = hold
                 .map_err(|e| Pause::blocked(&name, e))?
                 .map(|hold| hold.until)
                 .filter(|until| *until > now);
             let chunks = snapshot.files.iter().flat_map(|file| &file.chunks);
-            if expires && !mounted && rollup_until.is_none() {
+            if expires && !mounted && !uncopied && rollup_until.is_none() {
                 expiring_vms.insert(snapshot.vm);
                 for (id, _) in chunks {
                     live.entry(*id).or_default().expiring = true;
@@ -181,6 +219,9 @@ impl Plan {
                 if let Some(until) = rollup_until {
                     rollup_held.insert(name.clone(), until);
                 }
+                if uncopied {
+                    copy_held.push(name.clone());
+                }
             }
             survivors.push(name);
         }
@@ -195,6 +236,7 @@ impl Plan {
             obsolete,
             held,
             rollup_held,
+            copy_held,
             survivors,
             live,
             rollup,
@@ -269,7 +311,7 @@ impl Plan {
     }
 }
 
-fn obsolete_points(names: &[String], policy: retention::Policy) -> HashSet<String> {
+pub(crate) fn obsolete_points(names: &[String], policy: retention::Policy) -> HashSet<String> {
     let mut by_vm: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (run, vm) in names.iter().filter_map(|name| split_name(name)) {
         by_vm.entry(vm).or_default().push(run.to_owned());
@@ -335,17 +377,21 @@ impl Repo {
         pending: &[String],
         policy: Option<retention::Policy>,
     ) -> Res<RetentionReport> {
-        self.collect_after(mounted, pending, policy, |_| Ok(()))
+        let pins = Pins {
+            mounted,
+            pending,
+            uncopied: &[],
+        };
+        self.collect_after(pins, policy, |_| Ok(()))
     }
 
-    pub(crate) fn collect_after(
+    pub(crate) fn collect_after<'a>(
         &mut self,
-        mounted: &[String],
-        pending: &[String],
-        policy: Option<retention::Policy>,
+        pins: Pins<'_>,
+        points: impl Into<Points<'a>>,
         confirm: impl FnOnce(&Repo) -> Res<()>,
     ) -> Res<RetentionReport> {
-        let plan = match Plan::build(self, mounted, pending, policy, unix_now()) {
+        let plan = match Plan::build(self, pins, points, unix_now()) {
             Ok(plan) => plan,
             Err(pause) => return Ok(pause.report()),
         };
@@ -364,7 +410,7 @@ impl Repo {
             return Ok(pause.report());
         }
 
-        self.start_gc(mounted, &mut gc)?;
+        self.start_gc(pins.mounted, &mut gc)?;
         for name in &plan.held {
             log(&format!(
                 "retention: {name} is due for deletion; held while mounted"
@@ -376,6 +422,11 @@ impl Repo {
                 "retention: {name} is due for deletion; rollup keeps it until {until}"
             ));
         }
+        for name in &plan.copy_held {
+            log(&format!(
+                "retention: {name} is due for deletion; held until its copy is made"
+            ));
+        }
         for name in &plan.obsolete {
             self.delete_snapshot(name)?;
             log(&format!("retention: deleted snapshot {name}"));
@@ -385,6 +436,7 @@ impl Repo {
             deleted: plan.obsolete,
             held: plan.held,
             rollup_held: plan.rollup_held,
+            copy_held: plan.copy_held,
             rollup: Some(plan.rollup),
             gc,
         })
@@ -422,10 +474,48 @@ mod tests {
         repo.replace_fixture_snapshot(&old).unwrap();
         let _newer = backup(&mut repo, "vm", &stamp(first + 86_400), &files);
         repo.promote_rollup(&old.name(), 30, first + 600).unwrap();
-        let plan = |at| Plan::build(&repo, &[], &[], daily(), at).ok().unwrap();
+        let plan = |at| {
+            Plan::build(&repo, Pins::default(), daily(), at)
+                .ok()
+                .unwrap()
+        };
         assert_eq!(plan(until - 1).rollup_held[&old.name()], until);
         assert_eq!(plan(until).obsolete, [old.name()]);
         assert_eq!(plan(until + 1).obsolete, [old.name()]);
+    }
+
+    #[test]
+    fn a_point_waiting_for_its_copy_outlives_its_schedule() {
+        let t = TempDir::new("uncopied-point");
+        let mut repo = small_repo(&t);
+        let old = backup(&mut repo, "vm", "20261201-100000", &[("d", b"first")]);
+        let other = backup(&mut repo, "vm", "20261201-110000", &[("d", b"second")]);
+        let newest = backup(&mut repo, "vm", "20261201-120000", &[("d", b"third")]);
+        // A point the record names but the store has lost must not stop the cleanup.
+        let waiting = [old.name(), "20261130-100000_vm".to_string()];
+        let pins = Pins {
+            uncopied: &waiting,
+            ..Pins::default()
+        };
+        // Nor does choosing it by hand delete it.
+        let chosen = [old.name()];
+        let report = repo
+            .collect_after(pins, Points::Named(&chosen), |_| Ok(()))
+            .unwrap();
+        assert_eq!(report.copy_held, [old.name()]);
+        assert!(report.deleted.is_empty());
+        let report = repo.collect_after(pins, daily(), |_| Ok(())).unwrap();
+        assert_eq!(report.copy_held, [old.name()]);
+        assert_eq!(report.deleted, [other.name()]);
+        let mut bytes = Vec::new();
+        repo.restore_file(&old.files[0], &mut bytes).unwrap();
+        assert_eq!(bytes, b"first");
+
+        let report = repo
+            .collect_after(Pins::default(), daily(), |_| Ok(()))
+            .unwrap();
+        assert_eq!(report.deleted, [old.name()]);
+        assert_eq!(repo.list_snapshots().unwrap(), [newest.name()]);
     }
 
     #[test]
@@ -484,7 +574,7 @@ mod tests {
         let files = [("a", data.as_slice())];
         backup(&mut repo, "vm", "20261201-120000", &files);
         let latest = backup(&mut repo, "vm", "20261202-120000", &files);
-        let plan = Plan::build(&repo, &[], &[], daily(), unix_now())
+        let plan = Plan::build(&repo, Pins::default(), daily(), unix_now())
             .ok()
             .unwrap();
         assert!(repo.packs.len() >= 3);

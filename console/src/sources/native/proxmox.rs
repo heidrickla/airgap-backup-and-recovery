@@ -1,5 +1,6 @@
 //! PVE snapshots and restore commands operate on native VMIDs and verified guest UIDs.
 pub(in crate::sources) mod replica;
+mod retire;
 #[path = "proxmox_storage.rs"]
 mod storage;
 
@@ -45,6 +46,26 @@ pub(super) fn source(target: &Target) -> Res<(&str, Subject)> {
         .get(node)
         .ok_or("The current Proxmox node has no native connection")?;
     Ok((alias, Subject::new(target, Some(node.clone()))))
+}
+
+/// The node behind `alias` and the identity its installation goes by.
+pub(in crate::sources) fn identify(alias: &str) -> Res<(String, String)> {
+    wire::identify(alias)
+}
+
+pub(in crate::sources) fn retire(alias: &str, account: bool) -> Res<Vec<String>> {
+    wire::retire(alias, account)
+}
+
+/// Why the backup of a guest with these settings would be refused, or None. The node checks
+/// again before each backup.
+pub(in crate::sources) fn refused(object: &str, config: &Value) -> Option<String> {
+    let kind = match object.split_once(':')?.0 {
+        "qemu" => Kind::Qemu,
+        "lxc" => Kind::Lxc,
+        _ => return None,
+    };
+    protection(kind, config).err()
 }
 
 pub(super) fn preflight(target: &Target) -> Res<()> {
@@ -521,6 +542,19 @@ pub(super) fn receive(
     }
     let node = local_node()?;
     match op {
+        Operation::Identify {} => {
+            wire::no_extra(input)?;
+            Ok(Some(Reply::Identity {
+                node,
+                instance: cluster(&get, local_instance)?,
+            }))
+        }
+        Operation::Retire { account } => {
+            wire::no_extra(input)?;
+            Ok(Some(Reply::Retired {
+                left: retire::retire(spool, account)?,
+            }))
+        }
         Operation::Replica {
             subject,
             bridge,

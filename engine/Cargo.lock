@@ -33,6 +33,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "wgpu",
+ "zeroize",
  "zstd",
 ]
 

@@ -9,12 +9,23 @@ mod azure;
 mod backup;
 mod bootcheck;
 mod changed;
+mod cleanup;
+#[path = "../../shared/cleanup.rs"]
+mod cleanup_plan;
 #[path = "../../shared/cli.rs"]
 mod cli;
 #[path = "../../shared/cloud.rs"]
 mod cloud;
 mod cloud_b2;
+#[path = "../../shared/copies.rs"]
+mod copies;
+#[path = "../../shared/credentials.rs"]
+// The Console writes the logins; the engine looks them up and keeps a clean-up's delete key.
+#[allow(dead_code)]
+mod credentials;
 mod destinations;
+#[path = "../../shared/enrolled.rs"]
+mod enrolled;
 mod exec;
 mod fusefs;
 mod govc;
@@ -41,12 +52,20 @@ mod offsite;
 mod openstack;
 #[path = "../../shared/openstack_volume.rs"]
 mod openstack_volume;
+#[path = "../../shared/operation_lock.rs"]
+mod operation_lock;
+#[path = "../../shared/ovf.rs"]
+mod ovf;
 mod paths;
 mod primary;
+#[path = "../../shared/probe.rs"]
+mod probe;
 mod proxy;
 mod proxyproto;
 mod readiness;
 mod readyfix;
+#[path = "../../shared/reconnect.rs"]
+mod reconnect;
 mod recovery;
 mod remote;
 mod repo_setup;
@@ -58,12 +77,16 @@ mod space;
 mod store;
 #[cfg(test)]
 mod testdir;
+#[path = "../../shared/tools.rs"]
+mod tools;
 mod updates;
 mod util;
 mod vadp;
 #[path = "../../shared/vmware_identity.rs"]
 mod vmware_identity;
 mod winreg;
+#[path = "../../shared/workspace.rs"]
+mod workspace;
 mod workstation;
 
 use std::ffi::{OsStr, OsString};
@@ -75,19 +98,27 @@ use crate::util::{Res, gb, log};
 
 const USAGE: &str = "\
 airgap-engine init [--mount-id ID]        initialize or check local storage, optionally require the reviewed mount
+airgap-engine init --target ID --mount-id ID [--needs BYTES]  create the first store on a reviewed disk, share or shared filesystem
 airgap-engine updates <run|status|recover>  maintain enrolled Airgap software and inspect its last result
 airgap-engine backup [--vms a,b] [--transport auto|vadp|clone] [--read auto|hotadd|nbdssl|http] [--verify-full]
 airgap-engine tree-scrub                    read and check every pack of the latest workstation backup
 airgap-engine primary targets | primary <test|activate> <target-id> <current-id>
 airgap-engine primary <add|pause|resume|consolidate> <target-id> <capacity-revision> <reserve-GiB>
+airgap-engine primary copy-points <destination-id> <set-id> <snapshot>...  copy points to a second disk or share
+airgap-engine primary use-copy <destination-id>  keep working with that copy after the first store is lost
 airgap-engine repository-setup keygen KEY | inspect WORKSPACE KEY | prepare WORKSPACE KEY REVIEW | verify WORKSPACE KEY
 airgap-engine repository-setup inspect-target ID | prepare-target ID REVIEW    console-managed target
 airgap-engine archive <test|list|recent> <profile-id>
 airgap-engine archive audit <profile-id>               B2 only
 airgap-engine archive copy <profile-id> [set-id]      optional set ID on B2 only
+airgap-engine archive copy-points <profile-id> <set-id> <snapshot>...  copy only these points, B2 only
 airgap-engine archive status <profile-id> <set-id>
 airgap-engine archive rehydrate <profile-id> <set-id> Azure only
 airgap-engine archive stage <profile-id> <set-id> <new-directory>
+airgap-engine b2-setup                    make a locked bucket and a limited key, request on stdin and reply on stdout
+airgap-engine b2-delete-keys              make a clean-up's delete keys, request on stdin and reply on stdout
+airgap-engine b2-account                  say whose B2 key it is, request on stdin and reply on stdout
+airgap-engine b2-remove-keys              delete keys Airgap made, request on stdin and reply on stdout
 airgap-engine recovery list <stage-id> <offset>
 airgap-engine recovery files <stage-id> <snapshot> <offset>
 airgap-engine recovery verify <stage-id> <snapshot>
@@ -97,7 +128,12 @@ airgap-engine oci restore SNAPSHOT TARGET NAME REVISION --confirm 'RESTORE NAME 
 airgap-engine storage-probe <rbd|cephfs|lvm|zfs> <live-target>
 airgap-engine storage-backup <rbd|cephfs|lvm|zfs> <name> <live-target> <expected-identity>
 airgap-engine native-backup <descriptor> <bundle>
+airgap-engine native-backup -              take a server's files from standard input, as the Console sends them
 airgap-engine native-read <snapshot> [<new-file>]
+airgap-engine native-list <snapshot> <folder>              one folder of a backed-up server
+airgap-engine native-file <snapshot> <file> <max-bytes> <new-file>
+airgap-engine native-tree <snapshot> <empty-folder>        restore every file with its owner and rights
+airgap-engine native-tar <snapshot> <mount-point>          one filesystem as a tar archive on standard output
 airgap-engine cephfs-backup <name> <snapshot-subtree>
 airgap-engine image-online <name> <VG/LV>  capture a running LVM thin volume through a temporary snapshot
 airgap-engine image-backup <qemu|lvm|rbd> <name> <frozen-source> [previous-snapshot]
@@ -107,6 +143,7 @@ airgap-engine list [<vm> ...]             snapshots in the store, also rewrites 
 airgap-engine verify                      re-read and re-hash every chunk, check every snapshot
 airgap-engine gc                          apply retention and collect garbage
 airgap-engine rollup <snapshot> <30|90|365>   extend a stored VMware point's retention from its UTC capture
+airgap-engine old-backups                 carry out one reviewed cleanup request from the console, read as JSON on stdin
 airgap-engine check-restore <snapshot>    restore every file to a hash and compare
 airgap-engine restore <snapshot> <file> <dest>
 airgap-engine mount <vm> <run|latest>     mount a snapshot read-only under /run/airgap-engine/mnt
@@ -296,7 +333,7 @@ struct Args<'a> {
 
 fn options(command: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match command {
-        "init" => (&["--mount-id"], &[]),
+        "init" => (&["--mount-id", "--target", "--needs"], &[]),
         "backup" => (&["--vms", "--transport", "--read"], &["--verify-full"]),
         "tree-backup" => (
             &[
@@ -412,6 +449,20 @@ fn dispatch(args: &[String]) -> Res<bool> {
     if cmd == "oci" {
         return oci::command(&args[1..]);
     }
+    if matches!(
+        cmd.as_str(),
+        "b2-setup" | "b2-account" | "b2-delete-keys" | "b2-remove-keys"
+    ) {
+        if args.len() != 1 {
+            return Err(format!("{cmd} takes its request on standard input"));
+        }
+        return match cmd.as_str() {
+            "b2-setup" => cloud_b2::setup::command(),
+            "b2-account" => cloud_b2::setup::account_command(),
+            "b2-delete-keys" => cloud_b2::setup::delete_command(),
+            _ => cloud_b2::setup::remove_command(),
+        };
+    }
     if cmd == "recovery" {
         let args: Vec<_> = args[1..].iter().map(String::as_str).collect();
         println!("{}", recovery::run(&args)?);
@@ -435,6 +486,10 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
     let disk = a.opt("--disk").unwrap_or("disk0");
     let keep = a.has("--keep");
     match (cmd, a.pos.as_slice()) {
+        ("archive", ["copy-points", id, set, points @ ..]) => {
+            println!("{}", destinations::copy_points(id, set, points)?);
+            Ok(true)
+        }
         ("archive", [op, id, rest @ ..]) if rest.len() <= 2 => {
             let result =
                 destinations::command(op, id, rest.first().copied(), rest.get(1).map(Path::new))?;
@@ -448,6 +503,16 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
         ("primary", args) => {
             println!("{}", primary::run(args)?);
             Ok(true)
+        }
+        ("native-backup", ["-"]) => {
+            println!(
+                "{}",
+                serde_json::to_string(&native::capture_stream()?).map_err(|e| e.to_string())?
+            );
+            Ok(true)
+        }
+        ("native-list" | "native-file" | "native-tree" | "native-tar", args) => {
+            native::server::command(cmd, args)
         }
         ("native-backup", [description, bundle]) => {
             println!(
@@ -503,7 +568,17 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
             a.opt("--adapter"),
         )
         .map(|_| true),
-        ("init", []) => init(a.opt("--mount-id")).map(|_| true),
+        ("init", []) => match (a.opt("--target"), a.opt("--mount-id"), a.opt("--needs")) {
+            (None, reviewed, None) => init(reviewed).map(|_| true),
+            (Some(target), Some(mount), needs) => {
+                let needs = needs
+                    .map_or(Ok(0), str::parse)
+                    .map_err(|_| "--needs takes a number of bytes")?;
+                println!("{}", primary::create_first(target, mount, needs)?);
+                Ok(true)
+            }
+            _ => Err("init --target needs the reviewed --mount-id".into()),
+        },
         ("image-online", [name, lv]) => changed::online(name, lv).map(|_| true),
         ("image-backup", [kind, name, path, rest @ ..]) if rest.len() <= 1 => {
             changed::backup(kind, name, Path::new(path), rest.first().copied()).map(|_| true)
@@ -573,12 +648,13 @@ fn execute(cmd: &str, a: &Args<'_>) -> Res<bool> {
             let _job = journal::job("gc", None)?;
             let mut repo = store::open_default()?;
             // backups.json is written either way, so a GC that stopped shows on the console.
-            let v = backup::apply_retention(&mut repo);
+            let v = backup::retention_now(&mut repo);
             backup::write_state(&repo, None)?;
             let v = v?;
             println!("{v}");
             Ok(true)
         }
+        ("old-backups", []) => cleanup::main(),
         ("check-restore", [name]) => {
             let _gc = util::gc_lock(true)?;
             let repo = store::open_default()?;
@@ -909,6 +985,19 @@ fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
         log("repository exists and opens with the key");
         return Ok(());
     }
+    let key = ensure_key(key_path)?;
+    store::Repo::init(
+        &root.io_path(),
+        &key,
+        1 << 20,
+        store::pack::default_pack_target(),
+    )?;
+    log(&format!("repository created at {}", root.path.display()));
+    Ok(())
+}
+
+/// Loads the store key, creating it first when this server has none.
+pub(crate) fn ensure_key(key_path: &Path) -> Res<[u8; 32]> {
     if !key_path.try_exists().map_err(|e| e.to_string())? {
         let dir = key_path.parent().ok_or("key dir")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -925,15 +1014,7 @@ fn init_local(mount: &repository::Pinned, key_path: &Path) -> Res<()> {
             key_path.display()
         ));
     }
-    let key = store::crypto::load_key(key_path)?;
-    store::Repo::init(
-        &root.io_path(),
-        &key,
-        1 << 20,
-        store::pack::default_pack_target(),
-    )?;
-    log(&format!("repository created at {}", root.path.display()));
-    Ok(())
+    store::crypto::load_key(key_path)
 }
 
 #[cfg(test)]

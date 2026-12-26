@@ -6,6 +6,7 @@ use crate::destinations::recovery::stage_lock;
 use crate::model::Inventory;
 use crate::paths::{DOWNLOADS, WORK};
 use crate::validate::{self, RecoveryPoint};
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -68,7 +69,8 @@ impl Target<'_> {
 pub fn inspect(id: &str) -> Option<VmImage> {
     let (vm, point) = receipt(id)?;
     let stage = stage_lock(id, false).ok()?;
-    let disks = Export::open(&stage, 0)?.disks();
+    let closed = Workspace::current().ok()?.closed;
+    let disks = Export::open(&stage, 0, closed)?.disks();
     (!disks.is_empty()).then_some(VmImage { vm, point, disks })
 }
 
@@ -148,9 +150,9 @@ struct Export {
 }
 
 impl Export {
-    fn open(stage: &File, uid: u32) -> Option<Self> {
+    fn open(stage: &File, uid: u32, closed: u32) -> Option<Self> {
         let metadata = stage.metadata().ok()?;
-        if !owned(&metadata, uid) || metadata.mode() & 0o077 != 0 {
+        if !owned(&metadata, uid) || metadata.mode() & closed != 0 {
             return None;
         }
         let dev = metadata.dev();
@@ -412,7 +414,8 @@ pub(crate) fn with_guest<T>(
     if vm != target.vm || point != target.point {
         return Err("The staged VM or recovery point changed.".into());
     }
-    let disk = Export::open(&stage, 0)
+    let closed = Workspace::current()?.closed;
+    let disk = Export::open(&stage, 0, closed)
         .and_then(|image| image.disk(target.disk))
         .ok_or("This stage has no verified self-contained disk with that name.")?;
     let mount = GuestMount::open(&disk)?;
@@ -765,11 +768,15 @@ mod tests {
         fs::write(dir.join("wrong-format.vmdk"), b"unsupported image").unwrap();
         let root = File::open(&*base).unwrap();
         let uid = root.metadata().unwrap().uid();
-        let export = Export::open(&root, uid).unwrap();
+        let export = Export::open(&root, uid, 0o077).unwrap();
         assert_eq!(export.disks(), [DISK]);
         assert!(export.disk("extra.vmdk").is_none());
         fs::set_permissions(dir.join(DISK), fs::Permissions::from_mode(0o666)).unwrap();
         assert!(export.disks().is_empty());
+        // On a Windows share the Console's own account can look inside too, and nobody else.
+        fs::set_permissions(&*base, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Export::open(&root, uid, 0o077).is_none());
+        assert!(Export::open(&root, uid, 0o027).is_some());
     }
 
     #[test]

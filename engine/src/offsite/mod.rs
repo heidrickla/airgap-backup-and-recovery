@@ -15,7 +15,7 @@ mod files;
 mod rollup;
 pub mod s3;
 
-pub(crate) use files::archive_closure;
+pub(crate) use files::{archive_closure, closure_of, snapshot_packs};
 pub mod sigv4;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -31,7 +31,7 @@ use serde_json::json;
 use crate::paths::CREDS_ENV;
 use crate::store::crypto::to_hex;
 use crate::util::{
-    Res, append_jsonl, gb, log, read_env_file, rfc3339, stamp, unix_now, write_json_atomic,
+    Res, append_jsonl, gb, log, read_credentials, rfc3339, stamp, unix_now, write_json_atomic,
 };
 use s3::{Client, xml_tag};
 
@@ -554,9 +554,10 @@ pub fn run(o: &Options) -> Res<bool> {
     if o.test_subset && o.prefix == DEFAULT_PREFIX {
         return Err("--test-subset needs a scratch --prefix, not the store's own".into());
     }
+    crate::reconnect::store()?;
     let _job = crate::journal::job("offsite", None)?;
     let started = unix_now();
-    let creds = read_env_file(CREDS_ENV)?;
+    let creds = read_credentials(CREDS_ENV)?;
     let get = |suffix: &str| -> Res<String> {
         let name = format!("{}_{suffix}", o.creds);
         creds

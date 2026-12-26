@@ -7,8 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::paths::{GUEST_DIR, STAGE_DIR};
+use crate::paths::GUEST_DIR;
 use crate::util::{Res, capture, checked, log};
+use crate::workspace::Workspace;
 
 /// A guest path must be absolute and plain: no `..`, so it cannot climb out of the mount.
 pub fn guest_rel(path: &str) -> Res<PathBuf> {
@@ -278,9 +279,11 @@ pub fn cmd_ls(src: Source, guest_path: &str, keep: bool) -> Res<()> {
 }
 
 pub fn cmd_cp(src: Source, guest_path: &str, dest: Option<&Path>, keep: bool) -> Res<()> {
-    let default = Path::new(STAGE_DIR).join("restore");
-    let dest = dest.unwrap_or(&default);
-    let out = with_guest(src, keep, |root| copy_out(root, guest_path, dest))?;
+    let dest = match dest {
+        Some(dest) => dest.to_path_buf(),
+        None => Workspace::in_place()?.base.join("airgap-engine/restore"),
+    };
+    let out = with_guest(src, keep, |root| copy_out(root, guest_path, &dest))?;
     let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     println!("{} ({size} bytes)", out.display());
     let _ = capture(&mut Command::new("sync"));

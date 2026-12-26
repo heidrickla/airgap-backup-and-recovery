@@ -85,6 +85,7 @@ header a { display: none }
       <h2 class="group">Daily operations</h2>
       <ul>
         <li><a href="#console-overview">Overview</a></li>
+        <li><a href="#start">Back up a system</a></li>
         <li><a href="#inventory">Inventory</a></li>
         <li><a href="#jobs">Scheduled jobs</a></li>
         <li><a href="#backup">Snapshot consistency</a></li>
@@ -104,6 +105,7 @@ header a { display: none }
         <li><a href="#sqlite-selection">Record recovery</a></li>
         <li><a href="#storage">Storage targets</a></li>
         <li><a href="#b2-archive">B2 archive</a></li>
+        <li><a href="#clean-up">Clean up</a></li>
         <li><a href="#replication">Replica cutover</a></li>
         <li><a href="#cleanroom">Cleanroom rehearsal</a></li>
       </ul>
@@ -140,6 +142,16 @@ header a { display: none }
     <a class="full" href="../docs/images/console-overview.png">Full size</a>
     <a class="back" href="#views">All views</a>
   </section>
+  <section id="start" tabindex="-1" aria-labelledby="title-start">
+    <small>Daily operations</small>
+    <h2 id="title-start">Back up a system</h2>
+    <p>Choose a system and where its backups go. The plan says how Airgap backs it up and why, what is left out, when it runs again and how long copies are kept. Back up now starts the first backup.</p>
+    <a class="shot" tabindex="-1" href="../docs/images/start.png">
+      <img src="../docs/images/start.png" alt="Back up page with a server and a backup disk chosen, the plan and the Back up now button" loading="lazy">
+    </a>
+    <a class="full" href="../docs/images/start.png">Full size</a>
+    <a class="back" href="#views">All views</a>
+  </section>
   <section id="inventory" tabindex="-1" aria-labelledby="title-inventory">
     <small>Daily operations</small>
     <h2 id="title-inventory">Inventory</h2>
@@ -163,9 +175,9 @@ header a { display: none }
   <section id="backup" tabindex="-1" aria-labelledby="title-backup">
     <small>Daily operations</small>
     <h2 id="title-backup">Snapshot consistency</h2>
-    <p>Changed block tracking tells Airgap which disk areas to read. The consistency badge records the VM’s state when captured. VMware confirms a quiesced point. A powered-off point alone cannot establish how the guest shut down.</p>
+    <p>Read only changes uses changed block tracking, which tells Airgap which disk areas to read. The consistency badge records the VM’s state when captured. VMware confirms a quiesced point. A powered-off point alone cannot establish how the guest shut down.</p>
     <a class="shot" tabindex="-1" href="../docs/images/backup.png">
-      <img src="../docs/images/backup.png" alt="Back up shows CBT controls and different snapshot states for powered-off and running guests" loading="lazy">
+      <img src="../docs/images/backup.png" alt="Back up VMware VMs shows which VMs read only changes and different snapshot states for powered-off and running guests" loading="lazy">
     </a>
     <a class="full" href="../docs/images/backup.png">Full size</a>
     <a class="back" href="#views">All views</a>
@@ -278,6 +290,16 @@ header a { display: none }
       <img src="../docs/images/b2-archive.png" alt="B2 archive with systems grouped by backup source and a review of individual points" loading="lazy">
     </a>
     <a class="full" href="../docs/images/b2-archive.png">Full size</a>
+    <a class="back" href="#views">All views</a>
+  </section>
+  <section id="clean-up" tabindex="-1" aria-labelledby="title-clean-up">
+    <small>Storage and recovery</small>
+    <h2 id="title-clean-up">Clean up</h2>
+    <p>See the backups of systems you no longer back up and what deleting them frees, now and after their locks end. Nothing is deleted before you review it and type the name to confirm.</p>
+    <a class="shot" tabindex="-1" href="../docs/images/clean-up.png">
+      <img src="../docs/images/clean-up.png" alt="Clean up page listing old backups by system with the space each one frees" loading="lazy">
+    </a>
+    <a class="full" href="../docs/images/clean-up.png">Full size</a>
     <a class="back" href="#views">All views</a>
   </section>
   <section id="replication" tabindex="-1" aria-labelledby="title-replication">

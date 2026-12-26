@@ -484,6 +484,21 @@ pub fn apply(id: &str, schedule: Option<&Schedule>, enabled: bool) -> Result<(),
     })
 }
 
+/// Turns a timer that the package brings switched off on or off, and leaves it alone when it
+/// already is as wanted.
+pub(crate) fn switch(unit: &str, on: bool) -> Result<(), String> {
+    let now = systemctl(&[
+        "show",
+        "--property=UnitFileState,ActiveState",
+        "--value",
+        unit,
+    ])?;
+    if now.lines().any(|l| l == "active") != on {
+        systemctl(&[if on { "enable" } else { "disable" }, "--now", unit])?;
+    }
+    Ok(())
+}
+
 pub fn remove(id: &str) -> Result<(), String> {
     let timer = Timer::new(id)?;
     if !timer.owned {

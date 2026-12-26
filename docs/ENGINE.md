@@ -64,6 +64,8 @@ Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for ide
 ## Decisions
 
 - Airgap stores encrypted, deduplicated chunks and recovery maps. [Initialize an empty local store](SETUP.md#initialize-an-empty-local-store) on a dedicated mount. The engine checks the mount and store under the engine lock before it can create a key. Initializing an existing store checks it with the current key. A missing key or damaged configuration requires recovery.
+- `airgap-engine init --target ID --mount-id ID` creates the first store on another disk, an NFS or SMB share, or a filesystem that also holds other data. The Console passes the target it mounted and the kernel mount it checked. The engine tests writing, renaming and hard linking there, builds the store out of sight, renames it into place and records the selection. An interrupted run resumes with the same key. A store beside other data keeps the larger of 15 GB and a tenth of the filesystem free. The command refuses a server that already has a store or a key without one.
+- Restores, native bundles and prepared downloads go beside the working store, in its folders `restore` and `airgap-downloads`. That is `/var/backups/vmimages`, unless the Console put the store on a share, on another disk or beside other data on this server. These files are not encrypted, on a share either. On an SMB share, which has one mode for everything on it, root and the Console's own account can read them. Beside other data, staging keeps the store's reserve free.
 - The primary vSphere job reads a snapshot through VADP. With valid CBT, it can fetch only changed ranges. If the baseline cannot be used, the engine reads a new baseline. The full clone download remains a fallback.
 - A vSphere rehearsal copy powers on only after Airgap checks every NIC against `airgap-isolated`, a port group on a standard vSwitch with no uplinks. A copy on the wrong network could answer requests meant for production. [Replica return](REPLICATION.md) has separate cutover checks.
 - The vSphere boot check uses `zz-` VM names. The VADP backup job uses `airgap-engine-*` snapshots. Cleanup checks the resource type and name for each job.
@@ -82,6 +84,8 @@ Set `AIRGAP_REUSE_INDEX=1` to reuse a previous authenticated index check for ide
 | `/etc/airgap-engine/workers.json` | remote hash workers (optional; absent means CPU only) |
 | `/var/lib/airgap-engine/hashkeys/` | each worker host's client key and pinned host key (`known_hosts`), root 700, files 600 |
 | `/var/backups/vmimages/airgap-store/` | the store |
+| `<store folder>/.airgap-instance` | a random id of this one folder, written when a second place comes into use. The same share under another name shows the same id; a real copy has its own |
+| `<disk or share>/.airgap-instance` | a random id of a disk or share that the Console added beside the first one, written before it is compared with all the others. Two names for one empty share are found by it |
 | `/var/lib/airgap-engine/` | state files for the dashboard, and `journal.jsonl` |
 | `/run/airgap-engine/mnt/<vm>/<run>/` | read-only snapshot mounts |
 | `/run/airgap-engine/guest/...` | libguestfs mounts of guest file systems |
@@ -140,14 +144,15 @@ Chunks:
 
 Retention keeps the newest run per VM for each of the newest 7 days, 4 ISO weeks (Monday to Sunday, UTC), 6 months and 1 year. Unparseable stamps, mounted points and active local roll-up holds are retained. Every surviving point must pass verification before any expiration. A missing dependency or an outstanding reconciliation deletion holds cleanup. See [synthetic fulls and retention](SYNTHETIC-FULLS.md).
 
-Garbage collection, under the engine lock and `/run/airgap-engine/gc.lock` held exclusively:
+Garbage collection, under the engine lock and `/run/airgap-engine/gc.lock` held exclusively. Where jobs make copies, a finished backup does not wait for a copy or another reader that has the lock: its cleanup is put off, and the next run does it. `airgap-engine gc` waits.
 
 1. The engine authenticates manifests, confirms each surviving extent against its pack index and checks mount pins, journal entries and authenticated holds. An unreadable manifest, missing live chunk or damaged map blocks deletion. The backup keeps its own result. The console names the blocked point and records when the hold began.
 2. With a locked production mirror, cleanup waits for a matching receipt for the current maps. The verified copy retries this cleanup. A pending copy, unreadable receipt or insufficient lock leaves the reason in `gc.json`.
-3. Mounted snapshots pin their packs. The engine checks duplicate copies, data shared with expiring points and payloads that must be rewritten. When duplicates exist, a readable copy must survive. If the only copy that reads is elsewhere the engine moves its index and rewrites the damaged copy.
-4. Once the checks pass, stale temporary files can be removed and damaged packs quarantined when no mounts are active. The engine deletes the obsolete manifests.
-5. Packs with no live chunk are deleted first; that frees space and writes nothing, so a full disk can be reclaimed.
-6. Packs less than half live are compacted one new pack at a time: the new pack is synced before its source packs are deleted. Each new pack first needs two pack targets (512 MiB at the new default) free, or compaction stops there and `compaction_skipped` says why. A source whose chunk cannot be read is kept.
+3. A point that a job still has to copy to one of its destinations is kept past its retention and listed in `copy_held`. The records are in `/var/lib/airgap-console/copies`, one per job and destination. An unreadable record defers retention and GC.
+4. Mounted snapshots pin their packs. The engine checks duplicate copies, data shared with expiring points and payloads that must be rewritten. When duplicates exist, a readable copy must survive. If the only copy that reads is elsewhere the engine moves its index and rewrites the damaged copy.
+5. Once the checks pass, stale temporary files can be removed and damaged packs quarantined when no mounts are active. The engine deletes the obsolete manifests.
+6. Packs with no live chunk are deleted first; that frees space and writes nothing, so a full disk can be reclaimed.
+7. Packs less than half live are compacted one new pack at a time: the new pack is synced before its source packs are deleted. Each new pack first needs two pack targets (512 MiB at the new default) free, or compaction stops there and `compaction_skipped` says why. A source whose chunk cannot be read is kept.
 
 Opening the repository never moves anything. A pack whose index cannot be read is skipped and listed in `bad_packs` (damaged when the content is truncated, has no footer, a size mismatch, a failed index authentication or an entry outside the data; unreadable when the file could not be read, which is left in place), so one bad pack never stops a backup, restore or mount. A later backup stores again any chunk that was only in it. A chunk read tries the indexed copy, then any other copy, and returns the first that authenticates and matches its hash.
 
@@ -160,10 +165,11 @@ Each write that could fill a disk is preceded by a check that names the disk; ev
 | Disk | Size | Refused | Low |
 |---|---|---|---|
 | store, `/var/backups/vmimages` (`/dev/sdb`) | 316 GB | a new pack from a backup below 15 GB free; a manifest or GC pack only when it does not fit | below 30 GB |
+| store on a share, on another disk or beside other data | any | a new pack below what backups leave free there: 15 GB, or a tenth of the disk beside other data if that is more | 15 GB above that |
 | root, `/` (holds `/var/lib/airgap-engine`) | 19.7 GB | a state file when its size plus 4 MiB does not fit (no floor: the refused file could carry the alert) | below 2 GB; full below 512 MB |
 | scratch, `/srv/airgap-scratch` (`/dev/sdc`) | 269 GB | `instant` below 20 GB free | below 40 GB |
 
-A backup checks the store before each VM, and neither that refusal nor a kernel ENOSPC anywhere in the VADP path is retried through the full-clone fallback, which would fill the same disk (guard test `a_full_disk_never_falls_back_to_a_clone`). `backups.json` carries each disk's level in `health.space`; a store or scratch path that is not its own mount point is reported `unmounted`, never read as the root disk's space.
+A backup checks the store before each VM, and neither that refusal nor a kernel ENOSPC anywhere in the VADP path is retried through the full-clone fallback, which would fill the same disk (guard test `a_full_disk_never_falls_back_to_a_clone`). `backups.json` carries each disk's level in `health.space`; a store or scratch path that is not its own mount point is reported `unmounted`, never read as the root disk's space. Where the Console connected the storage, warnings and refusals call it by its name there.
 
 `verify` re-reads and re-hashes every chunk of every pack, lists each pack the open skipped as an error, and checks that each snapshot's chunks exist; a snapshot committed after verify opened the repository has its new packs read before a chunk is called missing. `check-restore <snapshot>` restores every file to a hasher and compares it with the whole-file BLAKE3 recorded when the source was read. A CBT disk has a whole-file hash only on a `--verify-full` run, but every block is still checked against its id.
 

@@ -10,7 +10,8 @@ export async function testInventoryUx({evaluate,check,expect,s,posted}) {
     const source=D.infrastructure.sources.find(source=>source.primary);
     const path=encodeURIComponent("/vmfs/volumes/sample-datastore/alpha guest/alpha guest.vmx");
     source.objects.push(
-      {id:"unreadable",kind:"vm",name:path,state:"inaccessible"},
+      {id:"unreadable",kind:"vm",name:path,display_name:"alpha guest",state:"inaccessible",remove_token:"t-1",
+        notice:"vCenter still lists this VM, but its files are missing. If you deleted it, remove it from this list."},
       {id:"healthy-path",kind:"vm",name:path,state:"poweredOn"},
       ...Array.from({length:23},(_,i)=>({id:"lab-"+i,kind:"vm",name:"Lab-"+i,state:"poweredOff"}))
     );
@@ -58,49 +59,82 @@ export async function testInventoryUx({evaluate,check,expect,s,posted}) {
           search.dispatchEvent(new Event("input"));
           return [...document.querySelectorAll("#iv-list [data-row]")].map(row=>row.dataset.row);
         });
-        const invalid=["ordinary name","%2Fvmfs%2Fvolumes%2Fbad%2","/vmfs/volumes/demo/../guest.vmx","/var/demo/guest.vmx","/vmfs/volumes/demo/guest.vmdk"];
         return {
           preferred:selected.src.current && selected.obj.state!=="inaccessible" && selected.history.length>0,
           currentRow:filtered.length===1 && row.dataset.row===originalIdentity,
           normal:normal.displayName===raw && foreign.displayName===raw,
           title,detailTitle,raw,displayed,copied,searched,originalIdentity,
           state:row.querySelector(".ir-state").textContent,
-          untouched:IV.tree.get(originalIdentity).obj.name===raw &&
-            invalid.every(name=>ivPlaceholderName({name,kind:"vm",state:"inaccessible"})==="")
+          explained:pane.innerText.includes("its files are missing"),
+          untouched:IV.tree.get(originalIdentity).obj.name===raw
         };
       });
-      expect(result.preferred && result.currentRow && result.normal && result.untouched &&
+      expect(result.preferred && result.currentRow && result.normal && result.untouched && result.explained &&
         result.title==="alpha guest" && result.detailTitle===result.title && result.state==="Inaccessible" &&
         result.displayed===result.raw && result.copied===result.raw &&
         result.searched.every(matches=>matches.length===1 && matches[0]===result.originalIdentity) &&
         posted.length===count,JSON.stringify(result));
     });
 
-    await check("Inventory recognizes only the clipped VMware path with the same folder and VM name",async()=>{
-      const result=await js(()=>{
-        const volume="00000000-00000000-0000-000000000000";
-        const clipped=encodeURIComponent("/vmfs/volumes/"+volume+"/lab-test/lab-test.vm").toLowerCase();
-        const alias=(name,state="inaccessible")=>ivPlaceholderName({name,kind:"vm",state});
-        const wrong=[
-          clipped.replace(/lab-test\.vm$/, "alt-case.vm"),
-          clipped.replace(volume,volume.slice(1)),
-          clipped.replace(volume,volume+"0"),
-          clipped.replace(volume,"%2e%2e"+"0".repeat(volume.length-6)),
-          clipped.replace(volume,"0".repeat(volume.length-5)+"%2f.."),
-          clipped.replace(volume,"0".repeat(volume.length-9)+"%2f%2e%2e"),
-          clipped.replace(/lab-test\.vm$/, "Lab-test.vm"),
-          clipped.replace(/\.vm$/, ".v1"),
-          clipped.replace("%2fvolumes%2f","%2fvolumes/00")
-        ];
-        return {
-          length:clipped.length,
-          alias:alias(clipped),
-          healthy:alias(clipped,"poweredOn"),
-          rejected:wrong.map(name=>alias(name))
-        };
+    await check("A system can be taken off the list and put back, and a refusal says why",async()=>{
+      const result=await js(async()=>{
+        const calls=[], realAsk=ask, realRun=runAndWait, realLoad=load, out={};
+        const source=D.infrastructure.sources.find(s=>s.primary);
+        const lost=source.objects.find(o=>o.id==="unreadable"), protection=D.protection, jobs=[...(protection?.jobs || [])];
+        D.protection={...protection,jobs};
+        let answer=false, reply;
+        ask=async(title,text)=>{out.asked=text;return answer;};
+        runAndWait=async action=>{calls.push(action);return reply;};
+        load=async()=>renderInventory(D);
+        try {
+          ivNavigate(source.id);
+          IV.selected=source.id+"|unreadable";
+          renderInventory(D);
+          const button=()=>$("iv-detail").querySelector('[data-iv="hide"]');
+          const press=async b=>{b.click();for(let i=0;i<20;i++) await Promise.resolve();await sleep(20);};
+          out.nothing=!$("iv-removed").children.length;
+          await press(button());
+          out.cancelled=calls.length===0;
+          answer=true;
+          reply={state:"failed",message:"alpha guest is in the job Nightly. Take it out of that job first."};
+          await press(button());
+          out.refused=$("iv-notice").textContent.includes("Nightly") && document.activeElement===$("iv-notice");
+          // The job is linked, unless Back up made it for this system alone: then it goes along.
+          const own={id:"airgap-job@0123456789abcdef",name:"Backup of alpha",members:[{source:source.id,object:"unreadable"}],only_this:false};
+          jobs.push(own);
+          await press(button());
+          out.linked=$("iv-notice").querySelector('[data-iv="job-open"]')?.dataset.jobId===own.id && !("job" in calls.at(-1)) && !out.asked.includes(own.name);
+          own.only_this=true;
+          own.last={copies:[{name:"Offsite",waiting:1}]};
+          await press(button());
+          out.along=calls.at(-1).job===own.id && out.asked.includes("1 backup is not copied to Offsite yet") && out.asked.includes("“Backup of alpha” backs up only this system") && !$("iv-notice").querySelector("button");
+          jobs.pop();
+          reply={state:"ok",message:"alpha guest is off the list."};
+          IV.selected=source.id+"|unreadable";
+          renderInventory(D);
+          source.objects=source.objects.filter(o=>o!==lost);
+          source.removed=[{id:lost.id,kind:"vm",name:"alpha guest",original:lost.name,at:D.now-60}];
+          await press(button());
+          out.hide=calls.at(-1);
+          out.gone=!IV.tree.has(source.id+"|unreadable");
+          const list=$("iv-removed").querySelector("details");
+          out.closed=!list.open && list.querySelector("summary").textContent==="Show removed systems (1)";
+          list.open=true;
+          renderInventory(D);
+          out.stays=$("iv-removed").querySelector("details").open && $("iv-removed").innerText.includes("alpha guest");
+          await press($("iv-removed").querySelector("button"));
+          out.back=calls.at(-1);
+          source.removed=undefined; source.objects.push(lost);
+          renderInventory(D);
+          out.empty=!$("iv-removed").children.length;
+          return {out,id:source.id};
+        } finally { ask=realAsk; runAndWait=realRun; load=realLoad; D.protection=protection; ivNotice(""); }
       });
-      expect(result.length===80 && result.alias==="lab-test" && !result.healthy && result.rejected.every(name=>!name),
-        JSON.stringify(result));
+      const {out,id}=result;
+      expect(out.nothing && out.cancelled && out.refused && out.linked && out.along && out.gone && out.closed && out.stays && out.empty &&
+        out.asked.includes("backups are not touched") &&
+        JSON.stringify(out.hide)===JSON.stringify({kind:"inventory-hide",source:id,object:"unreadable",selection:"t-1"}) &&
+        JSON.stringify(out.back)===JSON.stringify({kind:"inventory-unhide",source:id,object:"unreadable"}),JSON.stringify(result));
     });
 
     await check("Inventory follows an explicitly selected workload when an overview moves it to another page",async()=>{

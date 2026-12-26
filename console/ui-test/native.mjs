@@ -2,6 +2,7 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
   const snapshot="20261212-013500_native-"+"a".repeat(40);
   const vmSnapshot="20261212-014500_native-"+"c".repeat(40);
   const storagePoint="20261212-015500_native-"+"d".repeat(40);
+  const serverPoint="20261212-020500_native-"+"e".repeat(40);
   let sourceVmid, sourceId, sourceObject;
   const instance="fixture-daemon";
   const object="a".repeat(64);
@@ -34,7 +35,12 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
       {snapshot:storagePoint,time:"2026-12-12T01:55:00Z",bytes:33_500_000,name:stored.name,source:proxmox.id,source_label:proxmox.label,
         object:stored.id,identity:stored.identity,instance:proxmox.instance,platform:"proxmox",consistency:"quiesced",
         coordinated_storage:{disks:3,drivers:["ceph-rbd","lvm-thin","zfs"]},
-        restore:{label:"Recovery pool on pve-lab",revision:"coordinated-destination"}}
+        restore:{label:"Recovery pool on pve-lab",revision:"coordinated-destination"}},
+      {snapshot:serverPoint,time:"2026-12-12T02:05:00Z",bytes:9e9,name:"web<1>",source:"web",source_label:"Web server",
+        object:"server",identity:"f".repeat(64),instance:"f".repeat(64),platform:"server",consistency:"read-while-running",
+        restore:{label:"A folder on this backup server",revision:"local"},
+        server:{filesystems:[{mount:"/",kind:"ext4",read:"live",why:"unsupported",changed:2,vanished:1},{mount:"/srv",kind:"btrfs",read:"btrfs",changed:0,vanished:0}],
+          changed:2,vanished:1,named:["/var/log/a.log"],left_out:[{mount:"/mnt/nas",why:"network"}],databases:["MySQL"]}}
     ];
     const member={source:source.id,object,name:target.name,selection:target.selection};
     const template=d.protection.jobs.find(j=>j.kind==="managed");
@@ -222,6 +228,68 @@ export async function testNative({evaluate,check,expect,s,sleep,posted,pageError
           JSON.stringify(action));
       } finally {
         await s("Emulation.clearDeviceMetricsOverride");
+      }
+    });
+    await check("a server's backup opens its folders, downloads a file and restores to a folder",async()=>{
+      const point=serverPoint;
+      await evaluate('load()');
+      await evaluate(`(()=>{
+        window.serverSaved={run:runAndWait,view:{...W,sel:{...W.sel}}};
+        window.serverAsked=[];
+        window.serverAnswer=(action,id)=>({id,kind:action.kind,state:"ok",message:"Done",recovery_point:{kind:"native",key:"${point}"},
+          ...(action.task.op==="fetch" ? {download:"other.file"} : {listing:{snapshot:"${point}",disk:"files",path:action.task.path,truncated:false,
+            entries:[{name:"etc",kind:"d",size:0,mtime:1,target:null,lossy:false},{name:"app.db",kind:"f",size:12,mtime:1,target:null,lossy:false}]}})});
+        runAndWait=async(action,options)=>{serverAsked.push(action);options.onStart("r1");return serverAnswer(action,"r1");};
+      })()`);
+      try {
+        const facts=await evaluate(`(()=>{
+          ivNativeRecovery(ivNativePoints(D).filter(p=>p.server));
+          const result={text:$("iv-native-details").innerText,browse:!$("iv-native-files").hidden,restore:$("iv-native-restore").textContent};
+          $("iv-native-files").click();
+          return {...result,open:$("gb-open").textContent,disk:$("gb-disk").selectedOptions[0].textContent,view:W.view};
+        })()`);
+        for (const part of ["Read while running","/srv (Btrfs snapshot)","/mnt/nas (on the network","3 files, such as /var/log/a.log","MySQL"])
+          expect(facts.text.includes(part),part+" in "+facts.text);
+        expect(facts.browse && facts.restore==="Restore all files" && facts.open==="Browse files" && facts.disk==="All files" && facts.view==="restore",JSON.stringify(facts));
+        const list=await evaluate(`(async()=>{
+          const text=$("gb-list").innerText;
+          await readGuest("/app.db","fetch");
+          return {text,records:!!document.querySelector("[data-gb-records]"),status:$("gb-status").textContent,asked:serverAsked};
+        })()`);
+        expect(list.text.includes("app.db") && !list.records && list.status.includes("No matching download") &&
+          JSON.stringify(list.asked)===JSON.stringify([
+            {kind:"native-recovery",task:{op:"browse",snapshot:point,path:"/"}},
+            {kind:"native-recovery",task:{op:"fetch",snapshot:point,path:"/app.db"}}]),JSON.stringify(list));
+        const wrong=await evaluate(`(async()=>{
+          const good=serverAnswer;
+          serverAnswer=(...a)=>({...good(...a),recovery_point:{kind:"native",key:"another"}});
+          await readGuest("/etc");
+          return $("gb-status").textContent;
+        })()`);
+        expect(wrong.includes("recovery point changed"),wrong);
+        const start=posted.length;
+        const errors=await evaluate(`(()=>{
+          ivNativeRecovery(ivNativePoints(D).filter(p=>p.server));
+          $("iv-native-restore").click();
+          const seen=[];
+          for (const bad of ["restore","/","/a/../b","/a/"]) {
+            $("iv-native-destination").value=bad;
+            $("ir-ok").click();
+            seen.push($("ir-error").textContent);
+          }
+          $("iv-native-destination").value="/srv/restore";
+          $("ir-ok").click();
+          $("dlg-in").value="/srv/restore";
+          $("dlg-in").dispatchEvent(new Event("input"));
+          $("dlg-ok").click();
+          return seen;
+        })()`);
+        const end=Date.now()+2200;
+        while (!posted[start] && Date.now()<end) await sleep(25);
+        expect(errors.every(e=>e.includes("full path")) && posted[start]?.confirm==="/srv/restore" &&
+          posted[start].task.destination==="/srv/restore" && posted[start].task.revision==="local",JSON.stringify([errors,posted[start]]));
+      } finally {
+        await evaluate('runAndWait=serverSaved.run;clearGuestFiles();Object.assign(W,serverSaved.view);go("home","summary")');
       }
     });
     await check("a retired native point remains available for verification from Inventory",async()=>{

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::exec::{self, Spec};
 use crate::paths::{CREDS_ENV, OWN_PREFIX};
-use crate::util::{Res, log, read_env_file};
+use crate::util::{Res, log, read_credentials};
 use crate::vmware_identity::VmwareIdentity;
 
 /// How long a govc call may run and whether it may be repeated, from its verb. Reads are retried
@@ -55,7 +55,7 @@ pub struct Govc {
 
 impl Govc {
     pub fn from_creds() -> Res<Self> {
-        let c = read_env_file(CREDS_ENV)?;
+        let c = read_credentials(CREDS_ENV)?;
         let need = |k: &str| {
             c.get(k)
                 .filter(|v| !v.is_empty())

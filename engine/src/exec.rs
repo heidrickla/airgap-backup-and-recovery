@@ -431,11 +431,19 @@ fn spawn(cmd: &mut Command, piped_stdin: bool) -> std::io::Result<Child> {
     .spawn()
 }
 
+/// Why `cmd` did not start: how to get the program when it is one that a new server may lack.
+pub(crate) fn not_started(cmd: &Command, e: &std::io::Error) -> String {
+    let program = cmd.get_program();
+    program
+        .to_str()
+        .and_then(|name| crate::tools::missing(name, e))
+        .unwrap_or_else(|| format!("cannot start {program:?}: {e}"))
+}
+
 /// One attempt: Err only when the command cannot start. Only the overall limit applies here; the
 /// stall limit needs a reader that counts progress, which only `stream` has.
 pub fn run_once(cmd: &mut Command, stdin: Option<&[u8]>, spec: &Spec) -> Res<Raw> {
-    let mut child = spawn(cmd, stdin.is_some())
-        .map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
+    let mut child = spawn(cmd, stdin.is_some()).map_err(|e| not_started(cmd, &e))?;
     let input = stdin.map(|b| {
         let b = b.to_vec();
         let si = child.stdin.take();
@@ -511,8 +519,7 @@ pub fn stream<T>(
     spec: &Spec,
     consume: impl FnOnce(&mut dyn Read) -> Res<T>,
 ) -> Res<T> {
-    let mut child =
-        spawn(cmd, false).map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
+    let mut child = spawn(cmd, false).map_err(|e| not_started(cmd, &e))?;
     let t0 = Instant::now();
     let last = Arc::new(AtomicU64::new(0));
     let err = child.stderr.take().map(drain_stderr);
@@ -581,6 +588,24 @@ mod tests {
             attempts,
             backoff: Duration::from_millis(1),
             idempotent,
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_named_with_how_to_get_it() {
+        for (program, how) in [
+            ("/nowhere/govc", crate::tools::GOVC_PLACE),
+            ("/nowhere/curl", "install the package curl"),
+            ("/nowhere/other", "cannot start \"/nowhere/other\""),
+        ] {
+            let mut cmd = Command::new(program);
+            let spec = quick(true, 3);
+            let ran = run(&mut cmd, None, &spec).into_res().map(|_| ());
+            let streamed = stream(&mut cmd, &spec, |_| Ok(()));
+            let captured = crate::util::capture(&mut cmd).map(|_| ());
+            for why in [ran, streamed, captured] {
+                assert!(why.as_ref().is_err_and(|e| e.contains(how)), "{why:?}");
+            }
         }
     }
 

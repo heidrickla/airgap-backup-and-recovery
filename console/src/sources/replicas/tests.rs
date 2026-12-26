@@ -196,6 +196,7 @@ impl Backend for Sites {
                 label: site.label.clone(),
                 coordinated_storage: None,
                 origin: None,
+                server: None,
                 consistency: Some(if stopped {
                     Consistency::PoweredOff
                 } else {
@@ -268,6 +269,44 @@ fn setup() -> (Plan, Sites) {
         boots: 0,
     };
     (plan, sites)
+}
+
+#[test]
+fn a_plan_names_the_backups_it_made_and_the_next_one() {
+    let (mut plan, _) = setup();
+    let slot = |site: &Site, guest: &Guest| lineage(site, guest).slot().unwrap();
+    let first = slot(&plan.origin, &plan.active.guest);
+    assert_eq!(plan.slots(), [first.clone()].into());
+    let moved = Guest {
+        vmid: "210".into(),
+        ..plan.active.guest.clone()
+    };
+    let workload = Workload {
+        lineage: lineage(&plan.origin, &plan.active.guest),
+        name: "vm".into(),
+        label: "east".into(),
+        consistency: None,
+        coordinated_storage: None,
+        origin: None,
+        server: None,
+    };
+    plan.copies.push(Copy {
+        operation: PREPARE.into(),
+        point: Point {
+            snapshot: format!("20261214-030000_{first}"),
+            time: "2026-12-14T03:00:00Z".into(),
+            bytes: 1,
+            workload,
+        },
+        location: plan.active.clone(),
+        created: 1,
+    });
+    plan.active = Location {
+        side: Side::Recovery,
+        guest: moved,
+    };
+    let now = slot(&plan.recovery, &plan.active.guest);
+    assert_eq!(plan.slots(), [first, now].into());
 }
 
 #[test]

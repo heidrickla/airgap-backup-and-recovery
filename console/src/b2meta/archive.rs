@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 const MAX_GROUPS: usize = 512;
 const MAX_POINTS: usize = 4096;
+/// A group whose locks end on more days than this is told by its first and last day only.
+const MAX_UNLOCK_DAYS: usize = 31;
 const LAST_SECOND: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -28,7 +30,41 @@ pub struct Group {
     pub bytes: u64,
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
+    #[serde(default)]
+    pub unlocks: Unlocks,
     pub points: Vec<Point>,
+}
+
+/// When locked bytes come free. Every object counts on its own date, so a group whose locks
+/// differ is never described by the earliest one.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unlocks {
+    pub first: Option<i64>,
+    pub last: Option<i64>,
+    pub bytes: u64,
+    /// The end of a UTC day and the bytes whose locks end during it. Empty past the limit.
+    pub days: BTreeMap<i64, u64>,
+    #[serde(skip)]
+    crowded: bool,
+}
+
+impl Unlocks {
+    fn record(&mut self, lock: &LockEvidence, bytes: u64, at: i64) {
+        let Some(until) = lock.retain_until.filter(|until| *until > at) else {
+            return;
+        };
+        self.first = Some(self.first.map_or(until, |first| first.min(until)));
+        self.last = self.last.max(Some(until));
+        self.bytes += bytes;
+        if self.crowded {
+            return;
+        }
+        *self.days.entry((until / 86_400 + 1) * 86_400).or_default() += bytes;
+        if self.days.len() > MAX_UNLOCK_DAYS {
+            self.days.clear();
+            self.crowded = true;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,12 +109,14 @@ pub(super) struct Rollup {
     points: BTreeMap<(i64, u64), (usize, Point)>,
     seen_points: u64,
     truncated: bool,
+    at: i64,
     scratch: scratch::Rollup,
 }
 
 impl Rollup {
     pub(super) fn new(at: i64) -> Self {
         Self {
+            at,
             scratch: scratch::Rollup::new(at),
             ..Self::default()
         }
@@ -112,6 +150,7 @@ impl Rollup {
                     bytes: 0,
                     oldest: None,
                     newest: None,
+                    unlocks: Unlocks::default(),
                     points: Vec::new(),
                 });
                 index
@@ -121,6 +160,7 @@ impl Rollup {
         // The listing has already checked the bucket-wide file and byte totals.
         group.files += 1;
         group.bytes += bytes;
+        group.unlocks.record(&lock_evidence(row), bytes, self.at);
         if let Some(when) = when {
             group.oldest = Some(group.oldest.map_or(when, |oldest| oldest.min(when)));
             group.newest = Some(group.newest.map_or(when, |newest| newest.max(when)));
@@ -218,7 +258,9 @@ fn classify(key: &str) -> Option<Classified<'_>> {
             crate::validate::snapshot_slot_ok(vm).then_some(())?;
             Some((
                 GroupKey::new(
-                    if crate::media::non_vm_snapshot(leaf.strip_suffix(".snap")?) {
+                    if crate::engine::native::is_slot(vm) {
+                        "system"
+                    } else if crate::media::non_vm_snapshot(leaf.strip_suffix(".snap")?) {
                         "media"
                     } else {
                         "engine"
@@ -332,12 +374,15 @@ fn lock_evidence(row: &Value) -> LockEvidence {
         _ => (None, None),
     };
     let hold = &row["legalHold"];
+    // B2 answers null for a file that never had a hold. Only a key without readFileLegalHolds
+    // leaves it unknown.
     let legal_hold = match (
         hold["isClientAuthorizedToRead"].as_bool(),
-        hold["value"].as_str(),
+        hold.get("value"),
     ) {
-        (Some(true), Some("on")) => Some(true),
-        (Some(true), Some("off")) => Some(false),
+        (Some(true), Some(Value::String(value))) if value == "on" => Some(true),
+        (Some(true), Some(Value::String(value))) if value == "off" => Some(false),
+        (Some(true), Some(Value::Null)) => Some(false),
         _ => None,
     };
     LockEvidence {
@@ -395,6 +440,57 @@ mod tests {
         assert_eq!(
             metadata(true, json!({"mode":"governance","retainUntilTimestamp":-4})),
             (None, None)
+        );
+    }
+
+    #[test]
+    fn a_hold_is_unknown_only_when_the_key_may_not_read_it() {
+        let hold = |hold: Value| lock_evidence(&json!({"legalHold": hold})).legal_hold;
+        let seen = |value: Value| hold(json!({"isClientAuthorizedToRead": true, "value": value}));
+        assert_eq!(seen(json!("on")), Some(true));
+        assert_eq!(seen(json!("off")), Some(false));
+        assert_eq!(seen(Value::Null), Some(false));
+        assert_eq!(seen(json!("new state")), None);
+        assert_eq!(
+            hold(json!({"isClientAuthorizedToRead": false, "value": null})),
+            None
+        );
+        assert_eq!(hold(json!({"isClientAuthorizedToRead": true})), None);
+        assert_eq!(hold(Value::Null), None);
+    }
+
+    #[test]
+    fn mixed_locks_keep_every_date_and_its_bytes() {
+        let day = 86_400;
+        let mut r = Rollup::new(100 * day);
+        let pack = |n: usize| format!("airgap-store/packs/aa/aa{n:030x}.pack");
+        let locked = |until: i64| {
+            json!({"fileRetention": {"isClientAuthorizedToRead": true,
+                "value": {"mode": "compliance", "retainUntilTimestamp": until * 1000}}})
+        };
+        for (n, bytes, until) in [
+            (1, 10, 104 * day + 5),
+            (2, 5, 109 * day),
+            (3, 7, 104 * day + 90),
+            (4, 90, 99 * day),
+        ] {
+            r.record(&pack(n), bytes, &locked(until));
+        }
+        let u = r.finish().groups.remove(0).unlocks;
+        assert_eq!(
+            (u.first, u.last, u.bytes),
+            (Some(104 * day + 5), Some(109 * day), 22)
+        );
+        assert_eq!(u.days, BTreeMap::from([(105 * day, 17), (110 * day, 5)]));
+
+        let mut r = Rollup::new(0);
+        for n in 1..=40 {
+            r.record(&pack(n), 1, &locked(n as i64 * day));
+        }
+        let u = r.finish().groups.remove(0).unlocks;
+        assert_eq!(
+            (u.first, u.last, u.bytes, u.days.len()),
+            (Some(day), Some(40 * day), 40, 0)
         );
     }
 
@@ -495,6 +591,12 @@ mod tests {
             ),
             ("opaque/encrypted-ovf-object.gpg".into(), 11, &known),
         ];
+        let system = format!("native-{}", "a1".repeat(20));
+        let (kind, _) = classify(&format!(
+            "airgap-store/snapshots/20261212-050000_{system}.snap"
+        ))
+        .unwrap();
+        assert_eq!((kind.kind, kind.name.as_str()), ("system", system.as_str()));
         for (name, bytes, row) in &objects {
             rollup.record(name, *bytes, row);
         }

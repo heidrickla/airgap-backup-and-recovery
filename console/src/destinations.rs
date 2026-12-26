@@ -6,18 +6,20 @@ pub(crate) mod recovery;
 
 pub use capacity::Operation as CapacityOperation;
 
+use crate::operation_lock::OperationLock;
 use crate::{
     cloud::{self, Connection, Profile, Registry},
-    paths::{ENGINE_BIN, GROUP, RESTORE, adapter_engine},
+    copies::Attempt,
+    paths::{ENGINE_BIN, GROUP, adapter_engine},
     repository, site, sys, timers, validate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
 };
@@ -178,7 +180,22 @@ impl Task {
     }
 
     pub fn validate(&self) -> Res<()> {
-        self.check(&State::read()?)
+        self.check_live(&State::read()?)
+    }
+
+    fn check_live(&self, state: &State) -> Res<()> {
+        self.check(state)?;
+        if let Self::Remove { id, .. } = self {
+            let profile = state.profile(id)?;
+            if archive_of(&profile.connection).as_ref() == Some(id) {
+                return Err(format!(
+                    "Remove {} from the list of destinations instead, so that its keys go too.",
+                    profile.name
+                ));
+            }
+            crate::jobs::destination_free(id)?;
+        }
+        Ok(())
     }
 
     fn check(&self, state: &State) -> Res<()> {
@@ -280,7 +297,8 @@ impl Task {
         let id = self.id().unwrap_or_default();
         let _profile = profile_id(id).then(|| profile_lock(id)).transpose()?;
         let mut state = State::read()?;
-        self.check(&state)?;
+        self.check_live(&state)?;
+        let _hold = (state.registry.profiles.get(id)).map(hold).transpose()?;
         match self {
             Self::Add {
                 name,
@@ -289,6 +307,7 @@ impl Task {
                 ..
             } => {
                 let added = new_profile(&state, name, connection, prefix)?;
+                unused_place(&state, &added, bucket)?;
                 let id = random_id()?;
                 if state.registry.profiles.insert(id, added).is_some() {
                     return Err("Archive profile ID collision. Try again.".into());
@@ -319,12 +338,13 @@ impl Task {
                 }
                 .into())
             }
-            Self::Remove { .. } => {
+            // No job can be saved with it until it is gone.
+            Self::Remove { .. } => crate::jobs::without_destination(id, || {
                 timers::remove(&timer_id(id))?;
                 state.registry.profiles.remove(id);
                 save(&mut state.registry)?;
                 Ok("Removed the archive profile. Existing cloud data stays in place.".into())
-            }
+            }),
             Self::Test { .. } if state.network_target(id).is_some() => {
                 invoke(
                     adapter_engine(),
@@ -354,6 +374,139 @@ impl Task {
             }
         }
     }
+}
+
+/// The archive profile that holds the copies for a destination a job names. A cloud connected in
+/// the Console has one of its own, under an id made from the connection's. None for a working
+/// store, whose id has another form.
+pub(crate) fn archive_of(destination: &str) -> Option<String> {
+    if profile_id(destination) {
+        return Some(destination.into());
+    }
+    let hex = destination
+        .strip_prefix("dst-")
+        .filter(|_| crate::credentials::id_ok(destination))?;
+    Some(format!("{hex}{hex}"))
+}
+
+/// Gives a cloud that was just connected the archive its copies go to.
+pub(crate) fn add_archive(connection: &str, name: &str, prefix: &str) -> Res<()> {
+    let _settings = settings_lock()?;
+    let mut state = State::read()?;
+    let profile = new_profile(&state, name, connection, prefix)?;
+    unused_place(&state, &profile, bucket)?;
+    let id = archive_of(connection).ok_or("Invalid cloud connection.")?;
+    if state.registry.profiles.insert(id, profile).is_some() {
+        return Err("Archive profile ID collision. Try again.".into());
+    }
+    save(&mut state.registry)
+}
+
+pub(crate) fn has_archive(connection: &str) -> Res<bool> {
+    let id = archive_of(connection).ok_or("Invalid cloud connection.")?;
+    Ok(Registry::load()?.profiles.contains_key(&id))
+}
+
+/// Whether the archives of a connected cloud can go: none is the primary destination, copies on
+/// a schedule of its own or was added by hand.
+pub(crate) fn can_remove_archive(connection: &str) -> Res<()> {
+    removable_archive(&State::read()?, connection)
+}
+
+fn removable_archive(state: &State, connection: &str) -> Res<()> {
+    let own = archive_of(connection);
+    for (id, profile) in &state.registry.profiles {
+        if profile.connection != connection {
+            continue;
+        }
+        if own.as_ref() != Some(id) {
+            return Err(format!(
+                "The archive {} uses this destination. Remove that archive first.",
+                profile.name
+            ));
+        }
+        let timer = state.timer(id)?;
+        if state.primary() == id || timer["enabled"] != false || timer["active"] == true {
+            return Err(format!(
+                "{} still gets copies of the whole backup store. Choose another primary destination and pause its archive schedule first.",
+                profile.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the archive of a connected cloud. What it holds stays there. Repeating it is no error.
+pub(crate) fn remove_archive(connection: &str) -> Res<()> {
+    let id = archive_of(connection).ok_or("Invalid cloud connection.")?;
+    let _settings = settings_lock()?;
+    let _profile = profile_lock(&id)?;
+    let mut state = State::read()?;
+    removable_archive(&state, connection)?;
+    if state.registry.profiles.remove(&id).is_some() {
+        timers::remove(&timer_id(&id))?;
+        save(&mut state.registry)?;
+    }
+    Ok(())
+}
+
+/// The archives that only take a copy of the whole store, on their own schedule. The engine can
+/// copy the points of one job to B2 only.
+pub(crate) fn whole_store_only(registry: &Registry) -> BTreeSet<String> {
+    let profiles = registry.profiles.iter();
+    profiles
+        .filter(|(_, profile)| !profile.is_b2())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Every id a job may name as a destination: a working store or share of this server, an archive
+/// that takes copies of single jobs, and what a person connected in the Console.
+pub(crate) fn ids() -> Res<BTreeSet<String>> {
+    let enrolled = crate::connect::registry::read()?;
+    let mut going = BTreeSet::new();
+    for id in &enrolled.removing {
+        going.extend(names(id)?);
+    }
+    let choices = repository::choices()?;
+    let mut ids = offered(&choices, Registry::load()?, enrolled);
+    ids.retain(|id| !going.contains(id));
+    Ok(ids)
+}
+
+fn offered(
+    choices: &Value,
+    registry: Registry,
+    enrolled: crate::enrolled::Enrolled,
+) -> BTreeSet<String> {
+    let whole_only = whole_store_only(&registry);
+    let targets = choices["targets"].as_array().into_iter().flatten();
+    let mut ids: BTreeSet<_> = targets
+        .filter_map(|target| target["id"].as_str().map(String::from))
+        .chain(registry.profiles.into_keys())
+        .chain(enrolled.clouds.into_keys())
+        .chain(enrolled.mounts.into_keys())
+        .collect();
+    ids.retain(|id| !whole_only.contains(id));
+    ids
+}
+
+/// Every name under which a job may know a connected destination.
+pub(crate) fn names(id: &str) -> Res<Vec<String>> {
+    let mut names = vec![id.to_string()];
+    names.extend(archive_of(id).filter(|archive| archive != id));
+    if let Some(saved) = crate::connect::registry::read()?.mounts.get(id) {
+        names.extend(repository::find_at(&saved.path).ok().map(|t| t.id));
+    }
+    Ok(names)
+}
+
+/// Keeps the connected destination of an archive from being removed during its use.
+fn hold(profile: &Profile) -> Res<Option<crate::operation_lock::OperationLock>> {
+    let id = &profile.connection;
+    (id.starts_with("dst-"))
+        .then(|| crate::connect::retire::hold(id))
+        .transpose()
 }
 
 struct State {
@@ -611,6 +764,37 @@ fn new_profile(state: &State, name: &str, connection: &str, prefix: &str) -> Res
     })
 }
 
+/// The bucket that a B2 login is for. Only root can read it.
+fn bucket(binding: &Connection) -> Res<Option<String>> {
+    match binding {
+        Connection::B2 { credential } => sys::credential(&format!("{credential}_BUCKET")),
+        Connection::Azure { .. } => Ok(None),
+    }
+}
+
+/// Refuses a folder of a bucket that another archive uses, whatever key each of them has.
+fn unused_place(
+    state: &State,
+    new: &Profile,
+    bucket: impl Fn(&Connection) -> Res<Option<String>>,
+) -> Res<()> {
+    let Some(place) = bucket(&new.binding)? else {
+        return Ok(());
+    };
+    for old in state.registry.profiles.values() {
+        let inside = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
+        if inside(&old.prefix, &new.prefix)
+            && bucket(&old.binding)?.is_some_and(|name| name.eq_ignore_ascii_case(&place))
+        {
+            return Err(format!(
+                "This folder of the bucket {place} is already connected as {}. Use that destination, or choose another bucket or folder.",
+                old.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_prefix(prefix: &str) -> bool {
     let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
     !prefix.is_empty()
@@ -670,7 +854,7 @@ fn cache_dir() -> Res<()> {
     sys::ensure_dir(CACHE_DIR, 0o750, 0, sys::gid_of(GROUP))
 }
 
-fn lock(resource: &str) -> Res<File> {
+fn lock(resource: &str) -> Res<OperationLock> {
     cache_dir()?;
     let file = OpenOptions::new()
         .write(true)
@@ -680,16 +864,17 @@ fn lock(resource: &str) -> Res<File> {
         .custom_flags(0o400000)
         .open(Path::new(CACHE_DIR).join(resource))
         .map_err(|_| "Cannot open archive operation lock.")?;
+    let file = OperationLock::of(file);
     file.try_lock()
         .map_err(|_| "A storage operation is already using this configuration.")?;
     Ok(file)
 }
 
-fn settings_lock() -> Res<File> {
+fn settings_lock() -> Res<OperationLock> {
     lock("settings.lock")
 }
 
-fn profile_lock(id: &str) -> Res<File> {
+fn profile_lock(id: &str) -> Res<OperationLock> {
     if !profile_id(id) {
         return Err("Invalid archive profile ID.".into());
     }
@@ -699,6 +884,7 @@ fn profile_lock(id: &str) -> Res<File> {
 fn switch_primary(state: &mut State, id: &str) -> Res<String> {
     let directory =
         File::open(cloud::DIR).map_err(|_| "Cannot coordinate the primary backup destination.")?;
+    let directory = OperationLock::of(directory);
     directory
         .try_lock()
         .map_err(|_| "A backup is using the primary destination. Try again after it finishes.")?;
@@ -763,16 +949,7 @@ fn switch_primary(state: &mut State, id: &str) -> Res<String> {
 }
 
 fn stage_path(request: &str) -> Res<PathBuf> {
-    let root = Path::new(RESTORE);
-    let mount =
-        fs::read_to_string("/proc/self/mountinfo").map_err(|_| "Cannot check recovery storage.")?;
-    if !crate::engine::is_mount_point(&mount, crate::paths::BACKUP_DISK)
-        || !fs::symlink_metadata(root)
-            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o077 == 0)
-        || sys::df(RESTORE).is_none()
-    {
-        return Err("Mount the backup disk and prepare its private stage directory first.".into());
-    }
+    let root = crate::staging::open()?.restore();
     let destination = root.join(request);
     if !matches!(fs::symlink_metadata(&destination), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -782,13 +959,17 @@ fn stage_path(request: &str) -> Res<PathBuf> {
 }
 
 fn engine_process(program: &str, args: &[&str], action: &str) -> Res<Vec<u8>> {
+    engine_output(program, args, action, Stdio::null())
+}
+
+fn engine_output(program: &str, args: &[&str], action: &str, stderr: Stdio) -> Res<Vec<u8>> {
     const MAX_REPLY: u64 = 2 * 1024 * 1024;
     // GNU timeout accepts a single duration. Leave ten minutes for the six-hour unit to finish.
     let mut child = sys::cmd("/usr/bin/timeout")?
         .args(["--kill-after=10s", "350m", program])
         .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| format!("Cannot start the {action}."))?;
@@ -854,6 +1035,39 @@ fn cloud_command(
     invoke(program, &args, "archive operation")
 }
 
+/// Copies some of a job's points to one destination and lists the new set with its archives.
+/// The engine's reasons go to the copy unit's journal.
+pub(crate) fn copy_points(destination: &str, attempt: &Attempt) -> Res<Value> {
+    if let Some(saved) = crate::enrolled::Enrolled::load()?.mounts.get(destination) {
+        return copy_to_mount(destination, &saved.name, attempt);
+    }
+    let id = &archive_of(destination).ok_or("This destination takes no copies.")?;
+    let _hold = (Registry::load()?.profiles.get(id)).map(hold).transpose()?;
+    let mut args = vec!["archive", "copy-points", id, &attempt.id];
+    args.extend(attempt.points.iter().map(String::as_str));
+    let reply = engine_output(adapter_engine(), &args, "copy", Stdio::inherit())
+        .and_then(|bytes| parse_reply(&bytes))
+        .map_err(|_| "Check this server's internet connection. The log of its copy service says what went wrong.".to_string())?;
+    // A listing that is busy now shows the set at its next refresh.
+    if reply["id"].is_string()
+        && let Ok(_lock) = profile_lock(id)
+        && let Err(error) = cache::record(id, "copy-points", None, None, Ok(reply.clone()))
+    {
+        eprintln!("Archive list not updated: {error}");
+    }
+    Ok(reply)
+}
+
+fn copy_to_mount(destination: &str, name: &str, attempt: &Attempt) -> Res<Value> {
+    let mut args = vec!["primary", "copy-points", destination, &attempt.id];
+    args.extend(attempt.points.iter().map(String::as_str));
+    engine_output(adapter_engine(), &args, "copy", Stdio::inherit())
+        .and_then(|bytes| parse_reply(&bytes))
+        .map_err(|_| {
+            format!("Check that {name} is switched on and connected, and has free space. The log of its copy service says what went wrong.")
+        })
+}
+
 fn archive(
     id: &str,
     op: &str,
@@ -874,10 +1088,11 @@ pub fn run(id: &str) -> ExitCode {
     let result = (|| {
         let _lock = profile_lock(id)?;
         let state = State::read()?;
-        let _ = state.bound(id)?;
+        let _hold = hold(state.bound(id)?)?;
         if state.primary() == id || state.timer(id)?["enabled"] != true {
             return Err("Scheduled archive is paused or this profile is primary.".into());
         }
+        crate::reconnect::store()?;
         archive(id, "copy", None, None, adapter_engine())
     })();
     match result {

@@ -6,6 +6,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
+use crate::operation_lock::OperationLock;
 use crate::util::{Res, unix_now, write_file_atomic};
 use host::{Host, Package, Window};
 use policy::{Artifact, Attempt, Config, MAX_POLICY, Release, Role, Slot};
@@ -111,7 +112,7 @@ impl State {
         self.root.join("status.json")
     }
 
-    fn lock(&self) -> Res<File> {
+    fn lock(&self) -> Res<OperationLock> {
         ensure_dir(&self.root, 0o755)?;
         let f = OpenOptions::new()
             .read(true)
@@ -123,6 +124,7 @@ impl State {
             .open(self.root.join("updater.lock"))
             .map_err(|e| format!("Cannot open updater lock: {e}"))?;
         validate_file(&f)?;
+        let f = OperationLock::of(f);
         f.try_lock()
             .map_err(|_| "Another updater process holds the maintenance lock")?;
         Ok(f)

@@ -87,8 +87,20 @@ pub async fn page(State(state): State<Shared>, headers: HeaderMap) -> Response {
     if user(&state, &headers).is_none() {
         return Redirect::to("/auth/login").into_response();
     }
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], PAGE).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        in_zone(PAGE, &timefmt::server_zone()),
+    )
+        .into_response()
 }
+
+/// The page shows every time in the zone its schedules run in, which is this server's.
+fn in_zone(page: &str, zone: &str) -> String {
+    page.replacen(PAGE_ZONE, &format!("data-zone=\"{zone}\""), 1)
+}
+
+/// The zone as the page file has it, for the tests that open the file itself.
+const PAGE_ZONE: &str = "data-zone=\"America/Chicago\"";
 
 fn load_inventory() -> Option<Inventory> {
     crate::inventory::current()
@@ -293,6 +305,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             .filter(|p| p.ratio.is_some())
             .max_by_key(|p| p.time);
         out.push(Asset {
+            address: None,
             name: vm.name.clone(),
             kind: "VM image".into(),
             last_good: last,
@@ -329,6 +342,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
     if inv.monitored.is_none_or(|s| s.vcenter) || !inv.b2.vcenter.is_empty() {
         let vc_last = inv.b2.vcenter.iter().map(|a| a.time).max();
         out.push(Asset {
+        address: None,
         name: "vCenter appliance".into(),
         kind: "VAMI archive".into(),
         last_good: vc_last,
@@ -353,6 +367,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
         let source_has_objective = objective.is_some();
         let (raw, stored, r) = ratio::total(g.repos.iter().map(|m| (m.raw_bytes, m.stored_bytes)));
         out.push(Asset {
+            address: None,
             name: format!("{label} ({})", g.repos.len()),
             kind: "git mirror".into(),
             last_good: g.newest_fetch,
@@ -393,6 +408,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
             .and_then(|u| u.exited)
             .or(inv.ha.commits.first().map(|c| c.time));
         out.push(Asset {
+            address: None,
             name: "Home Assistant config".into(),
             kind: "git history".into(),
             last_good: ha_last,
@@ -418,6 +434,7 @@ pub fn assets(inv: &Inventory, units: &[UnitInfo], t: i64, out_of_scope: &[Strin
     if inv.monitored.is_none_or(|s| s.ca) || !inv.ca.is_empty() {
         let ca_last = inv.ca.iter().map(|c| c.time).max();
         out.push(Asset {
+            address: None,
             name: "Root CA".into(),
             kind: "UCM backup".into(),
             last_good: ca_last,
@@ -446,6 +463,18 @@ pub fn out_of_service(u: &UnitInfo) -> bool {
 fn unit_failure_stands(u: &UnitInfo, row_failed: bool) -> bool {
     !out_of_service(u)
         && (u.active == "failed" || (row_failed && (u.active.is_empty() || u.result != "success")))
+}
+
+/// The backups of a VM that was taken off the Inventory list stay visible, without a warning
+/// about their age.
+fn leave_out_removed(assets: &mut [Asset], removed: &[String]) {
+    for a in assets {
+        if matches!(a.kind.as_str(), "VM image" | "engine snapshot") && removed.contains(&a.name) {
+            a.objective_s = None;
+            a.state = "off".into();
+            a.note = format!("taken off the Inventory list; {}", a.note);
+        }
+    }
 }
 
 pub fn alerts(inv: &Inventory, units: &[UnitInfo], assets: &[Asset], t: i64) -> Vec<Alert> {
@@ -493,11 +522,14 @@ pub fn alerts(inv: &Inventory, units: &[UnitInfo], assets: &[Asset], t: i64) -> 
                 level: "bad".into(),
                 title: format!("{}: older than its objective", a.name),
                 detail: format!(
-                    "last good {}; objective {} days",
+                    "last good {}; objective {}",
                     a.last_good
                         .map(timefmt::iso)
                         .unwrap_or_else(|| "never".into()),
-                    a.objective_s.unwrap_or(0) / DAY
+                    match a.objective_s.unwrap_or(0) {
+                        limit if limit % DAY == 0 => format!("{} days", limit / DAY),
+                        limit => format!("{} hours", limit / 3600),
+                    }
                 ),
                 time: a.last_good,
                 key: format!("objective:{}", a.name),
@@ -533,6 +565,14 @@ pub fn alerts(inv: &Inventory, units: &[UnitInfo], assets: &[Asset], t: i64) -> 
         });
     }
     out
+}
+
+/// While the store is away, its own alert says what to do. The inventory's failure to read it is
+/// the same fault.
+fn one_alert_for_the_store(alerts: &mut Vec<Alert>, health: &crate::health::Health) {
+    if crate::health::store_away(health) {
+        alerts.retain(|a| !a.key.starts_with("inventory-source:engine repository"));
+    }
 }
 
 /// How a failed unit ended: its exit status, or systemd's result (signal, timeout, core-dump).
@@ -660,6 +700,8 @@ fn alertable_failure(a: &ActResult) -> bool {
     a.state == "failed"
         && !a.refused
         && a.requested_by != TEST_REQUESTER
+        // The person connecting something is reading its error; a mistyped password is no alert.
+        && a.kind != "connect"
         && a.kind != "test-alert-delivery"
 }
 
@@ -764,18 +806,29 @@ async fn gather_inner(record_reports: bool) -> (Gathered, Vec<crate::reports::Ch
         .apply_capacity(network.as_ref().map_err(String::as_str));
     let mut assets = assets(&inv, &units, t, &out_of_scope());
     engine::merge_assets(&mut assets, &ev, t);
+    leave_out_removed(&mut assets, &crate::sources::removed_vms());
+    let (infrastructure, job_view, destinations) = super::protection::views(network).await;
+    engine::native::name(&mut ev.systems, &infrastructure);
+    engine::native::merge_assets(&mut assets, &ev.systems, &infrastructure, &job_view, t);
     let settled = settled_actions().await;
     let audit = if record_reports {
         crate::reports::console_audit(&settled)
     } else {
         vec![]
     };
-    let (actions, archive_actions) = action_views(settled, t);
+    let (mut actions, archive_actions) = action_views(settled, t);
     let mut alerts = alerts(&inv, &units, &assets, t);
     alerts.extend(engine_unit_alerts(&inv, &engine_units));
     alerts.extend(engine::alerts(&ev, t));
+    one_alert_for_the_store(&mut alerts, &ev.health);
     alerts.extend(action_alerts(&actions, t));
     let resolved = resolved_action_keys(&actions);
+    // Only now: a success resolves a failure of the same backup, which the full text tells apart.
+    for text in (actions.iter_mut().map(|a| &mut a.summary))
+        .chain(alerts.iter_mut().map(|alert| &mut alert.title))
+    {
+        engine::native::say(text, &ev.systems);
+    }
     let token = match std::fs::read_to_string(GITHUB_TOKEN_STATE) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -786,8 +839,8 @@ async fn gather_inner(record_reports: bool) -> (Gathered, Vec<crate::reports::Ch
         t,
     ));
     alerts.extend(crate::jobs::alerts());
+    alerts.extend(crate::cleanup::alerts(t));
     alerts.extend(mail_alert(ALERT_STATE));
-    let (infrastructure, job_view, destinations) = super::protection::views(network).await;
     let mut workload_protection =
         crate::jobs::coverage::view(&infrastructure, &job_view, Some(&inv), t);
     crate::sources::service_recovery::annotate(
@@ -1062,7 +1115,16 @@ pub fn new_id(t: i64) -> String {
     format!("{s}-{}", auth::random_hex(3))
 }
 
-async fn start_unit(unit: &str) -> Result<(), String> {
+/// Whether systemd starts the unit by itself. No answer is no.
+pub(super) async fn unit_enabled(unit: &str) -> bool {
+    match crate::sys::tokio_cmd("systemctl") {
+        Ok(mut cmd) => (cmd.args(["is-enabled", "--quiet", unit]).status().await)
+            .is_ok_and(|status| status.success()),
+        Err(_) => false,
+    }
+}
+
+pub(super) async fn start_unit(unit: &str) -> Result<(), String> {
     let out = crate::sys::tokio_cmd("systemctl")?
         .args(["start", "--no-block", unit])
         .output()
@@ -1114,6 +1176,9 @@ pub async fn create_action(
         Ok(req) => req,
         Err(e) => return bad(e),
     };
+    if let Err(why) = crate::approvals::refuse_connect(&req.action) {
+        return bad(why);
+    }
     let approval_required = match crate::approvals::required(&req.action) {
         Ok(required) => required,
         Err(error) => return bad(error),
@@ -1171,6 +1236,69 @@ pub async fn cleanrooms(State(state): State<Shared>, headers: HeaderMap) -> Resp
     }
 }
 
+/// The systems and destinations of the Back up a system page.
+pub async fn start(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    let actor = auth::session(&state, &headers).map(|session| session.actor);
+    let read = move || {
+        let mut view = crate::jobs::protect::start()?;
+        view["open"] = json!(open_connects(
+            std::path::Path::new(REQUESTS),
+            actor.as_deref().unwrap_or_default(),
+            |id| {
+                let bytes = std::fs::read(crate::act::result_path(id)).ok()?;
+                Some(serde_json::from_slice::<ActResult>(&bytes).ok()?.state)
+            },
+        ));
+        Ok(view)
+    };
+    match blocking_read(read).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// The steps this person started that still run, so that a page that was reloaded finds the
+/// question one of them waits with. A request file stays for as long as its action runs.
+fn open_connects(
+    requests: &std::path::Path,
+    actor: &str,
+    state: impl Fn(&str) -> Option<String>,
+) -> Vec<Value> {
+    let files = std::fs::read_dir(requests).into_iter().flatten().flatten();
+    let mut open: Vec<_> = files
+        .filter_map(|file| {
+            let request: Request =
+                serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+            let Action::Connect { task } = &request.action else {
+                return None;
+            };
+            let mine = !actor.is_empty() && request.actor.as_deref() == Some(actor);
+            let runs = state(&request.id).is_none_or(|s| s == "running");
+            (mine && runs).then(|| json!({"id":request.id,"task":task}))
+        })
+        .collect();
+    open.sort_by_key(|step| step["id"].as_str().map(str::to_owned));
+    open
+}
+
+/// How one system would be backed up to one destination.
+pub async fn plan(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<crate::jobs::protect::Query>,
+) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    match blocking_read(move || crate::jobs::protect::preview(&q)).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn membership_preview(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1184,6 +1312,35 @@ pub async fn membership_preview(
     };
     match blocking_read(move || crate::jobs::membership::preview(request)).await {
         Ok(preview) => Json(preview).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn cleanup(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = guard(&state, &headers) {
+        return *r;
+    }
+    match blocking_read(|| crate::cleanup::view(now())).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// What a choice would delete, free and keep. It changes nothing; the digest it returns is
+/// what the action has to match later.
+pub async fn cleanup_review(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = guard_write(&state, &headers) {
+        return *r;
+    }
+    let Ok(ask) = serde_json::from_slice::<crate::cleanup::Review>(&body) else {
+        return bad("That choice is not valid. Open the page again.");
+    };
+    match blocking_read(move || crate::cleanup::review(&ask, now())).await {
+        Ok(review) => Json(review).into_response(),
         Err(e) => bad(e),
     }
 }
@@ -1307,14 +1464,17 @@ pub async fn download(
         return (StatusCode::NOT_FOUND, "nothing to download").into_response();
     };
     let folder = if archive {
-        ARCHIVE_DOWNLOADS
+        match crate::workspace::Workspace::current() {
+            Ok(place) => place.downloads(),
+            Err(e) => return bad(e),
+        }
     } else {
-        DOWNLOADS
+        DOWNLOADS.into()
     };
     let Ok(f) = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(format!("{folder}/{file}"))
+        .open(folder.join(file.as_str()))
         .await
     else {
         return (
@@ -1404,6 +1564,33 @@ pub async fn ha_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloaded_page_finds_only_its_own_steps_that_still_run() {
+        let dir = crate::testdir::TempDir::new("open");
+        let look = json!({"kind":"connect","task":{"op":"list-disks"}});
+        for (n, actor, action) in [
+            (1, "sam", look.clone()),
+            (2, "somebody", look.clone()),
+            (3, "sam", look),
+            (4, "sam", json!({"kind":"inventory-rescan","source":"s"})),
+        ] {
+            let id = format!("20261225T100000-00000{n}");
+            let request = json!({"id":id,"requested_by":actor,"requested_at":1,"actor":actor,"action":action});
+            std::fs::write(dir.join(format!("{id}.json")), request.to_string()).unwrap();
+        }
+        let open = |actor: &str| -> Vec<_> {
+            open_connects(&dir, actor, |id| {
+                Some(if id.ends_with('3') { "ok" } else { "running" }.into())
+            })
+        };
+        assert_eq!(
+            open("sam"),
+            [json!({"id":"20261225T100000-000001","task":{"op":"list-disks"}})]
+        );
+        assert!(open("").is_empty());
+        assert!(open_connects(&dir.join("none"), "sam", |_| None).is_empty());
+    }
 
     #[test]
     fn archive_downloads_outlive_the_log_but_expire_with_the_file() {
@@ -1578,6 +1765,19 @@ mod tests {
             keys,
             ["inventory-source:B2", "inventory-source:/var/backups/ucm"]
         );
+        // A store that is away has an alert of its own.
+        i.errors = vec!["engine repository: gone".into(), "B2: timeout".into()];
+        let mut health = crate::health::Health::default();
+        for (mounted, left) in [(Some(true), 2), (Some(false), 1)] {
+            health.space = vec![crate::health::Space {
+                name: "store".into(),
+                mounted,
+                ..Default::default()
+            }];
+            let mut al = alerts(&i, &[], &[], t);
+            one_alert_for_the_store(&mut al, &health);
+            assert_eq!(al.len(), left, "{al:?}");
+        }
     }
 
     #[test]
@@ -1818,6 +2018,33 @@ mod tests {
         );
         // A refused request still shows in the action log.
         assert!(acts.iter().any(|a| a.refused && a.state == "failed"));
+    }
+
+    #[test]
+    fn the_old_backups_of_a_removed_vm_raise_no_warning() {
+        let asset = |name: &str, kind: &str| Asset {
+            address: None,
+            name: name.into(),
+            kind: kind.into(),
+            last_good: Some(0),
+            points: 1,
+            target: String::new(),
+            objective_s: Some(DAY),
+            state: "bad".into(),
+            note: "1 snapshot".into(),
+            compression: String::new(),
+            compression_note: String::new(),
+        };
+        let mut a = [
+            asset("build-02", "VM image"),
+            asset("build-02", "engine snapshot"),
+            asset("build-02", "git mirror"),
+            asset("web", "VM image"),
+        ];
+        leave_out_removed(&mut a, &["build-02".into()]);
+        let states: Vec<_> = a.iter().map(|a| a.state.as_str()).collect();
+        assert_eq!(states, ["off", "off", "bad", "bad"]);
+        assert_eq!((a[0].objective_s, a[0].points), (None, 1));
     }
 
     #[test]
@@ -2148,5 +2375,105 @@ mod tests {
         if let Ok(out) = std::env::var("AIRGAP_UI_FIXTURE") {
             std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
         }
+    }
+
+    /// The overview of a server that has only ever backed up one connected Linux server, beside
+    /// the other one as `newcomer.json`.
+    #[test]
+    fn newcomer_ui_fixture() {
+        let _site = crate::site::TestSite::new(Some(r#"{"console":{"inventory":"auto"}}"#));
+        let n = engine::native::tests::newcomer();
+        let t = engine::native::tests::NOW;
+        let mut ev = engine::view(&n.files, &n.inv, "", vec![]);
+        engine::native::name(&mut ev.systems, &n.infra);
+        let mut assets = assets(&n.inv, &[], t, &[]);
+        engine::merge_assets(&mut assets, &ev, t);
+        engine::native::merge_assets(&mut assets, &ev.systems, &n.infra, &n.jobs, t);
+        let mut found = alerts(&n.inv, &[], &assets, t);
+        found.extend(engine::alerts(&ev, t));
+        // Nothing here was ever set up for instant VMs, so their disk is not missing.
+        assert!(
+            found.iter().all(|a| !a.key.starts_with("space:")),
+            "{found:?}"
+        );
+        let g = Gathered {
+            t,
+            inv: n.inv,
+            units: vec![],
+            engine_units: vec![],
+            extra_backup_units: vec![],
+            ev,
+            infrastructure: n.infra,
+            job_view: n.jobs,
+            destinations: json!({"profiles":[],"network":{"current":"local",
+                "targets":[{"id":"local","kind":"local","label":"This server","available":true,"path":"/var/backups/vmimages"}],
+                "capacity":{"pack_bytes":67_108_864u64,"usable_bytes":28_000_000_000u64,"error":null,"volumes":[
+                    {"id":"local","label":"This server","role":"primary","available":true,"free_bytes":43_000_000_000u64,
+                     "total_bytes":43_000_000_000u64,"reserve_bytes":15_000_000_000u64,"usable_bytes":28_000_000_000u64}]}}}),
+            workload_protection: json!({"rows":[]}),
+            assets,
+            actions: vec![],
+            archive_actions: vec![],
+            alerts: found,
+            resolved: vec![],
+            b2: Default::default(),
+            retention: crate::recovery::retention(&crate::recovery::Scripts {
+                vm: "/nonexistent",
+                vcenter: "/nonexistent",
+                ca: "/nonexistent",
+            }),
+        };
+        let mut doc = overview_doc(&g, "ui-test");
+        let types = doc["recovery"]["types"].as_array().unwrap();
+        let of = |id: &str| types.iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(of("engine")["count"]["value"], 0);
+        assert_eq!(of("system")["count"]["value"], 2);
+        assert_eq!(of("system")["state"], "ok");
+        assert!(!doc["recovery"]["left_out"].to_string().contains("Servers"));
+        assert_eq!(
+            doc["assets"].as_array().unwrap().len(),
+            1,
+            "{}",
+            doc["assets"]
+        );
+        doc["backup_progress"] = json!({"jobs":[],"unavailable":[]});
+        doc["media"] = json!({"sources":[],"restore":[],"restore_kvm":[]});
+        doc["workload_protection"] = g.workload_protection;
+        doc["infrastructure"] = g.infrastructure;
+        doc["protection"] = g.job_view;
+        doc["destinations"] = g.destinations;
+        if let Ok(out) = std::env::var("AIRGAP_UI_FIXTURE") {
+            let beside = std::path::Path::new(&out).with_file_name("newcomer.json");
+            std::fs::write(beside, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_page_is_served_in_the_servers_zone() {
+        // The page file names the zone once, where the server puts its own.
+        assert_eq!(PAGE.matches(PAGE_ZONE).count(), 1);
+        assert_eq!(in_zone(PAGE, "America/Chicago"), PAGE);
+        let page = in_zone(PAGE, "Europe/Berlin");
+        assert!(page.contains("data-zone=\"Europe/Berlin\"") && !page.contains(PAGE_ZONE));
+    }
+
+    #[test]
+    fn an_age_limit_under_a_day_is_named_in_hours() {
+        let asset = |limit| Asset {
+            address: None,
+            name: "web01".into(),
+            kind: "Linux server".into(),
+            last_good: None,
+            points: 0,
+            target: String::new(),
+            objective_s: Some(limit),
+            state: "bad".into(),
+            note: String::new(),
+            compression: String::new(),
+            compression_note: String::new(),
+        };
+        let said = |limit| alerts(&inv(0), &[], &[asset(limit)], 0)[0].detail.clone();
+        assert_eq!(said(2 * DAY), "last good never; objective 2 days");
+        assert_eq!(said(12 * 3600), "last good never; objective 12 hours");
     }
 }

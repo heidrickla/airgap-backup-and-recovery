@@ -234,3 +234,11 @@
   .iv-coverage-head { display: none; }
   .iv-coverage-body .iv-toolbar > input, .iv-coverage-body .iv-toolbar > select { width: 100%; }
 }
+#iv-removed details {padding:4px 17px 12px;border-top:1px solid var(--line)}
+#iv-removed summary {min-height:44px;align-content:center;cursor:pointer}
+#iv-removed ul {list-style:none;margin:8px 0 0;padding:0}
+#iv-removed li {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line)}
+#iv-removed li span {min-width:0;overflow-wrap:anywhere}
+#iv-removed li small {display:block}
+#iv-removed li button {flex:none;white-space:nowrap}
+#iv-notice:focus {outline:none}

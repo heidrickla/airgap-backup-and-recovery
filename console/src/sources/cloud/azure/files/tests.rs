@@ -245,6 +245,7 @@ fn captures_verifies_and_reuses_the_same_azure_files_snapshot() -> Res<()> {
                 captured: crate::timefmt::provider_time(SNAPSHOT_AT).unwrap(),
                 format: "Provider snapshot receipt".into(),
             }),
+            server: None,
         };
         assert!(workload.valid_capture());
         assert_eq!(cli.exact_reads.get(), 1);

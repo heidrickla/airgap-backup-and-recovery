@@ -19,7 +19,11 @@ function fileSources(d) {
     key:p.snapshot, vm:p.vm, snapshot:p.snapshot, disks:p.disks?.length?p.disks:["disk0"],
     label:p.vm+" · "+p.run+(p.mounted?" · Mounted":"")
   }));
-  return live.concat(stagedImages(d).map(p=>({...p,label:p.vm+" · "+p.point+" · Staged "+p.stage})));
+  // A server's backup has one set of folders where a virtual machine has disks.
+  const servers=ivNativePoints(d).filter(p=>p.server).map(p=>({
+    key:p.key, vm:p.name, snapshot:p.key, disks:["files"], server:true, label:p.name+" · "+ivPointTime(p)
+  }));
+  return live.concat(servers,stagedImages(d).map(p=>({...p,label:p.vm+" · "+p.point+" · Staged "+p.stage})));
 }
 
 function currentSource(d,key) {
@@ -51,7 +55,7 @@ function renderBrowser(d,requested) {
   keepSelect("gb-snap",(p?"":option("","Choose a recovery point"))+options.map(x=>option(x.key,x.label)).join(""));
   source.value=p?.key || "";
   const valid=p && disk && p.disks.filter(x=>x===disk).length===1;
-  keepSelect("gb-disk",(valid?"":option("","Choose a disk"))+(p?.disks||[]).map(x=>option(x,x)).join(""));
+  keepSelect("gb-disk",(valid?"":option("","Choose a disk"))+(p?.disks||[]).map(x=>option(x,p.server?"All files":x)).join(""));
   part.value=valid?disk:"";
   part.disabled=!p;
   const next=guestIdentity(p,part.value);
@@ -59,8 +63,8 @@ function renderBrowser(d,requested) {
   GB.source=next;
   GB.key=p?.key;
   $("gb-open").disabled=!valid || GB.busy;
-  $("gb-open").textContent=!p ? "Browse" : p.stage ? "Browse staged disk" : "Mount and browse";
-  $("gb-note").textContent=!p ? "Choose a recovery point" : p.stage ? "Staged VM image · Opens read-only for each request" : "Read-only snapshot · Unmount when finished";
+  $("gb-open").textContent=!p ? "Browse" : p.stage ? "Browse staged disk" : p.server ? "Browse files" : "Mount and browse";
+  $("gb-note").textContent=!p ? "Choose a recovery point" : p.stage ? "Staged VM image · Opens read-only for each request" : p.server ? "Backup of a Linux server · Read-only" : "Read-only snapshot · Unmount when finished";
   const M=p?.stage ? [] : d.engine?.mounts || [];
   $("gb-mounts").innerHTML = M.length
     ? M.map((m) => `<div class="notice" style="display:flex;gap:10px;align-items:center"><span style="flex:1">${esc(m.snapshot)} mounted at ${esc(m.path)}${m.guest.length ? "; guest file system open: " + esc(m.guest.join(", ")) : ""}. A mounted snapshot holds off garbage collection; unmount when done.</span><button class="g" data-eng="unmount" data-snap="${esc(m.snapshot)}">Unmount</button></div>`).join("")
@@ -105,13 +109,14 @@ function renderListing() {
         : esc(e.name);
       const download=e.kind==="f" && !e.lossy
         ? `<button type="button" class="g" data-gbget="${esc(path)}" aria-label="Download ${esc(e.name)}">Download</button>` : "";
-      const records=download && /\.(?:db|sqlite|sqlite3)$/i.test(e.name)
+      const records=download && L.disk!=="files" && /\.(?:db|sqlite|sqlite3)$/i.test(e.name)
         ? ` <button type="button" class="g" data-gb-records="${esc(path)}" aria-label="Recover records from ${esc(e.name)}">Recover records</button>` : "";
       return `<tr><td>${name}</td><td class="m">${e.kind==="f"?esc(sz(e.size)):""}</td><td class="m">${e.mtime?esc(when(e.mtime)):""}</td><td>${download}${records}</td></tr>`;
     }).join("") || '<tr><td colspan="4" class="calm">'+(term?"No matching names.":"This directory is empty.")+'</td></tr>')+"</tbody>";
 }
 
 function guestAction(p,disk,path,operation) {
+  if (p.server) return {kind:"native-recovery",task:{op:operation,snapshot:p.snapshot,path}};
   return p.stage ? {kind:"staged-vm-"+operation,stage:p.stage,vm:p.vm,point:p.point,disk,path} :
     {kind:"engine-"+operation,snapshot:p.snapshot,disk,path};
 }
@@ -130,7 +135,7 @@ async function readGuest(path,operation="browse") {
     const action=guestAction(p,disk,path,operation);
     let request;
     const res=await runAndWait(action,{location:"Operations",onStart:id=>{request=id;}});
-    const point=p.stage ? ["vm",p.vm+"|"+p.point] : ["engine",p.snapshot];
+    const point=p.stage ? ["vm",p.vm+"|"+p.point] : [p.server ? "native" : "engine",p.snapshot];
     if (!request || res.id!==request || res.kind!==action.kind) throw new Error("The response did not match this request. See Operations.");
     if (res.state!=="ok") throw new Error(res.message || "Guest files are unavailable.");
     if (res.recovery_point?.kind!==point[0] || res.recovery_point.key!==point[1]) throw new Error("The recovery point changed. Refresh and try again.");
@@ -169,8 +174,17 @@ function openGuestFiles(key) {
   if (!p) return toast("The selected recovery point is unavailable.",true);
   pick("files",p.key,p.vm);
   go("restore");
+  showBrowser(p);
+}
+
+// A virtual machine still needs its disk chosen. A server has one set of folders, so they open.
+async function showBrowser(p) {
   $("gb-disk").focus({preventScroll:true});
   gbCard.scrollIntoView({block:"center"});
+  if (!p?.server || GB.listing) return;
+  await readGuest("/");
+  // Whoever went on to something else meanwhile stays there.
+  if (GB.listing && document.activeElement===$("gb-disk")) $("gb-search").focus({preventScroll:true});
 }
 
 document.addEventListener("click",event=>{

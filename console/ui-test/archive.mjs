@@ -29,7 +29,8 @@ export function withArchive(overview) {
   ];
   const totals=(files=0,bytes=0,evidence={})=>({files,bytes,active_retention:0,unknown_retention:0,
     legal_holds:0,unknown_holds:0,latest_retain_until:null,...evidence});
-  const packs=totals(3,44000,{active_retention:1,unknown_retention:2,legal_holds:1,unknown_holds:1,latest_retain_until:now+day});
+  const packs=totals(3,44000,{active_retention:1,unknown_retention:2,legal_holds:1,unknown_holds:1,latest_retain_until:now+6*day,
+    unlocks:{first:now+day,last:now+6*day,bytes:35000,days:{[now+day+1]:20000,[now+6*day+1]:15000}}});
   const metadata=totals(3,1480,{unknown_retention:2,unknown_holds:1});
   const run={id:"20261115-013008-6000e755",time:now-day,objects:totals(2,1280,{unknown_retention:2,unknown_holds:1}),
     start:true,manifest:false,commit:true};
@@ -98,8 +99,8 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
         return flags;
       });
       expect(r.open && r.focused && r.runList && r.recoveredFocus && r.overflow<=0 && !r.mixed && r.writeControls===0 &&
-        ["2 repositories","3 packs","Benchmark trial","Lock test","repository.json","1 with active retention","2 retention unknown",
-          "1 with legal hold","1 hold unknown","Partial run metadata","repository-wide","Reclaimable"].every(x=>r.text.includes(x)),
+        ["2 repositories","3 packs","Benchmark trial","Lock test","repository.json","35 kB unlocks between 17 Nov 2026 and 22 Nov 2026 (20 kB by 17 Nov 2026, 15 kB by 22 Nov 2026)",
+          "B2 gave no lock date for 2","1 on legal hold","legal hold not readable for 1","Partial run metadata","repository-wide","Reclaimable"].every(x=>r.text.includes(x)),
         JSON.stringify(r));
     } finally {
       await s("Emulation.clearDeviceMetricsOverride");
@@ -121,17 +122,19 @@ export async function testArchive({check,evaluate,expect,posted,s,sleep}, serve)
     });
     expect(r.legacy && r.stale,JSON.stringify(r));
   });
-  await check("An inaccessible inventory entry with a VMX path does not turn into an apparent deletion",async()=>{
-    const flags=await js(()=>{
+  await check("A VM with missing files or one removed from the list does not turn into an apparent deletion",async()=>{
+    const flags=await js(()=>[
+      vc=>vc.objects.push({kind:"vm",state:"inaccessible",name:"%2fvmfs%2fvolumes%2flab%2f1",display_name:"Lab gateway"}),
+      vc=>vc.removed=[{id:"vm-9",kind:"vm",name:"Lab gateway",original:"Lab gateway",at:1}]
+    ].map(change=>{
       const d=structuredClone(D);
-      const primary=d.infrastructure.sources.find(src=>src.primary && src.platform==="vcenter");
-      const name=encodeURIComponent("/vmfs/volumes/lab/Lab gateway/Lab gateway.vmx");
-      primary.objects.push({kind:"vm",state:"inaccessible",name});
+      change(d.infrastructure.sources.find(src=>src.primary && src.platform==="vcenter"));
       const model=archiveModel(d,d.now);
       const row=model.rows.find(r=>r.name==="Lab gateway");
       return [model.comparable,row.match,row.unmatched,model.counts.unmatched];
-    });
-    expect(JSON.stringify(flags)===JSON.stringify([true,"Check identity",false,0]),JSON.stringify(flags));
+    }));
+    const kept=[true,"Check identity",false,0];
+    expect(JSON.stringify(flags)===JSON.stringify([kept,kept]),JSON.stringify(flags));
   });
   await check("stale, failed, absent and partial sources never justify a missing-VM claim",async()=>{
     const bad=await js(()=>{

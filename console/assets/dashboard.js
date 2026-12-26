@@ -48,42 +48,35 @@ $("status").addEventListener("click",()=>{
   $("alerts-title").scrollIntoView({block:"center"});
 });
 
+// systemd writes a timer's times in the server's own zone, as `Sat 2026-12-26 02:00:00 CST`.
+const wallTime=new Intl.DateTimeFormat("sv-SE",{timeZone:TZ,dateStyle:"short",timeStyle:"medium"});
+const wallZone=new Intl.DateTimeFormat("en-US",{timeZone:TZ,timeZoneName:"short"});
 function timerSeconds(value) {
   if (Number.isFinite(value)) return value;
-  const stamp=typeof value==="string" && value.match(/^(?:[A-Za-z]{3} )?(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) UTC$/);
-  return stamp ? Date.parse(stamp[1]+"T"+stamp[2]+"Z")/1000 : null;
+  const stamp=typeof value==="string" && value.match(/^(?:[A-Za-z]{3} )?(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) ([A-Z]{2,5}|[+-]\d{2,4})$/);
+  if (!stamp) return null;
+  const [,day,clock,zone]=stamp, read=text=>Date.parse(text.replace(" ","T")+"Z")/1000, asUtc=read(day+" "+clock);
+  if (zone==="UTC" || !Number.isFinite(asUtc)) return Number.isFinite(asUtc) ? asUtc : null;
+  // The offset a day before and a day after differ around a clock change, when an hour can come twice.
+  const times=[-DAY,DAY].map(d=>asUtc-(read(wallTime.format((asUtc+d)*1000))-asUtc-d)).filter(t=>read(wallTime.format(t*1000))===asUtc);
+  return times.find(t=>wallZone.formatToParts(t*1000).some(p=>p.type==="timeZoneName" && p.value===zone)) ?? times[0] ?? null;
 }
 
 function renderFirstBackup(d) {
   const panel=$("first-backup");
-  const visible=W.view==="home" && lastPanel==="summary" && d.inventory.monitored && !recoveryPointCounts(d).total;
-  panel.hidden=!visible;
-  if (!visible) return;
-  const storage=d.destinations?.network;
-  const capacity=storage?.capacity;
-  const hint=$("first-storage");
-  if (capacity?.pack_bytes || d.inventory.monitored.store || (storage?.current && storage.current!=="local")) {
-    hint.textContent=capacity?.usable_bytes>0 ? "Review the selected location and check free space." :
-      "Check the backup location and available space before running a job.";
-  } else {
-    hint.textContent=firstDisk(d)?.disabled===null ?
-      "Review the mounted disk and prepare it for encrypted backups." :
-      "Choose where to store backups and check the space available.";
-  }
-  $("first-inventory").textContent=d.infrastructure?.sources?.length ?
-    "Select a connected system and check its backup access." :
-    "Connect a computer or server and check that Airgap can read it.";
-  $("first-job").textContent=d.protection?.jobs?.some(j=>j.members?.length) ?
-    "Run the job, then check that you can restore a file." :
-    "Choose what to back up, when to run and how long to keep each copy.";
+  panel.hidden=!(W.view==="home" && lastPanel==="summary" && d.inventory.monitored && !recoveryPointCounts(d).total);
+  if (panel.hidden) return;
+  const waiting=d.protection?.jobs?.find(j=>j.members?.length);
+  $("first-text").textContent=waiting ? `“${waiting.name}” is set up but has not made a backup yet. Run it now, then try getting a file back.` :
+    "Choose a system and where its backups go. Airgap works out the rest.";
 }
 
 function renderKpis(d) {
   const {inventory:inv,now}=d;
-  const {engine,workstations,complete,mirrors,versions,other,total}=recoveryPointCounts(d);
+  const {engine,workstations,systems:connected,vms:machines,computers,complete,mirrors,versions,other,total}=recoveryPointCounts(d);
   $("k-points").textContent=n0(total);
-  $("k-points-l").textContent=n0(engine)+" engine · "+n0(workstations)+" workstation · "+n0(other)+" other";
-  $("k-points").parentElement.title=[complete+" complete VM images",engine+" engine snapshots",workstations+" workstation points",
+  $("k-points-l").textContent=n0(machines)+" VM · "+n0(computers)+" computer · "+n0(other)+" other";
+  $("k-points").parentElement.title=[complete+" complete VM images",engine+" engine snapshots",workstations+" workstation points",...(connected?[connected+" backups of servers and other systems"]:[]),
     inv.b2.vcenter.length+" vCenter archives",mirrors+" repository mirrors",versions+" HA config versions",inv.ca.length+" CA backups"].join(" · ");
 
   const vms=inv.b2.vms;
@@ -125,13 +118,13 @@ function renderKpis(d) {
     const capacity=d.destinations?.network?.capacity;
     const usable=capacity?.pack_bytes && !capacity.error && Number.isFinite(capacity.usable_bytes);
     $("k-b2").textContent=usable?arSize(capacity.usable_bytes):"—";
-    $("k-b2-l").textContent=usable?"Available above the reserve":
+    $("k-b2-l").textContent=usable?"Free for backups"+buKept(capacity):
       inv.monitored.store?"Check storage":"Choose a backup location";
   }
 
   const next=(d.protection?.jobs||[]).filter(j=>j.timer?.enabled && j.timer.active!==false)
     .map(j=>({name:j.name,next:timerSeconds(j.timer.next)})).filter(j=>j.next>now).sort((a,b)=>a.next-b.next)[0];
-  $("k-next").innerHTML=next ? esc(fmtHM.format(new Date(next.next*1000)))+"<small>CT</small>" : "—";
+  $("k-next").innerHTML=next ? esc(fmtHM.format(new Date(next.next*1000)))+"<small>"+zoneAt(next.next)+"</small>" : "—";
   $("k-next-l").textContent=next ? fmtDay.format(new Date(next.next*1000))+" · "+next.name : "No upcoming job reported";
 }
 
@@ -167,7 +160,7 @@ function renderActivityChart(d) {
   const end=Date.parse(dayKey.format(new Date(d.now*1000))+"T00:00:00Z");
   const days=Array.from({length:14},(_,i)=>{
     const date=new Date(end-(13-i)*DAY*1000);
-    return {id:date.toISOString().slice(0,10),label:shortDay.format(date),n:0,bad:0,unknown:0,bytes:0};
+    return {id:date.toISOString().slice(0,10),label:shortDay.format(date),n:0,bad:0,unknown:0,bytes:0,systems:0,held:0};
   });
   const activity=d.engine?.activity??d.engine?.runs??[];
   for (const run of activity) {
@@ -178,13 +171,21 @@ function renderActivityChart(d) {
     day.bad+=run.failed??Number(run.ok===false);
     day.unknown+=run.unknown??Number(run.stored_bytes==null);
     day.bytes+=run.stored_bytes??0;
+    day.systems+=run.systems??0;
+    day.held+=run.system_bytes??0;
   }
   const total=days.reduce((n,x)=>n+x.bytes,0), reported=days.reduce((n,x)=>n+x.n,0);
   const peak=Math.max(1,...days.map(x=>x.bytes));
   const summary=reported ? (days.some(x=>x.unknown) ? "Reported size" : "Stored")+" across "+n0(reported)+(reported===1?" run":" runs") : "No runs reported";
   $("day-summary").innerHTML="<strong>"+esc(reported && days.some(x=>x.n>x.unknown) ? arSize(total) : "—")+"</strong> "+summary;
+  // A backup of a connected system does not say what it added, so its runs are the figure.
+  const systems=days.some(x=>x.systems);
+  $("activity-name").textContent=systems ? "Backups" : "VM backups";
+  if (systems && days.every(x=>x.n===x.unknown)) $("day-summary").innerHTML="<strong>"+n0(reported)+"</strong> "+(reported===1?"backup":"backups")+" in 14 days";
   const chart=$("activity-days"),focus=chart.contains(document.activeElement)?document.activeElement.dataset.day:null;
-  const text=x=>x.label+" · "+(x.n ? (x.unknown===x.n ? "Size unavailable" : arSize(x.bytes)+(x.unknown?" reported":" stored"))+
+  // The size of a connected system's backup is what it holds, not what it added to the store.
+  const sizes=x=>[x.unknown===x.n ? "" : arSize(x.bytes)+(x.unknown>x.systems?" reported":" stored"),x.held ? arSize(x.held)+" backed up" : ""].filter(Boolean).join(" · ");
+  const text=x=>x.label+" · "+(x.n ? (sizes(x) || "Size unavailable")+
     " · "+x.n+(x.n===1?" run":" runs")+(x.bad?" · "+x.bad+" failed":"") : "No run reported");
   const current=days.find(x=>x.id===selectedDay) || days.at(-1);
   const select=x=>{
@@ -202,7 +203,7 @@ function renderActivityChart(d) {
     b.setAttribute("aria-label",text(x));
     b.title=text(x);
     b.className=x.bad?"is-failed":!x.n?"empty":"";
-    b.innerHTML='<span><i style="height:'+(100*x.bytes/peak)+'%"></i></span><small>'+x.label+"</small>";
+    b.innerHTML='<span><i style="height:'+Math.max(100*x.bytes/peak,x.systems?25:0)+'%"></i></span><small>'+x.label+"</small>";
     b.onclick=()=>select(x);
     b.onfocus=()=>select(x);
     b.onkeydown=e=>{

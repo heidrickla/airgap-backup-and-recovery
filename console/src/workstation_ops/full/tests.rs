@@ -1,6 +1,5 @@
 use super::*;
 use crate::testdir::TempDir;
-use std::os::unix::fs::PermissionsExt;
 
 const ID: &str = "20261214T023000-0123ab";
 const OTHER: &str = "20261214T023001-0123ac";
@@ -100,7 +99,7 @@ fn only_one_request_can_reserve_and_launch_after_a_baseline() {
 fn provisioned_writer_and_flags_run_as_exact_arguments_and_an_old_writer_is_refused() {
     let dir = TempDir::new("independent-writer");
     let program = dir.join("writer platform");
-    fs::write(
+    crate::testdir::stub(
         &program,
         r#"#!/bin/sh
 if [ "$1" = "--help" ]; then
@@ -109,9 +108,7 @@ else
     printf '%s\n' "$@" "$AIRGAP_REUSE_INDEX" "$AIRGAP_WORKSTATION_RECEIPTS"
 fi
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let path = program.to_str().unwrap();
     let config = [
         path,
@@ -153,11 +150,10 @@ fi
         ]
     );
     assert!(supports_full(path));
-    fs::write(
+    crate::testdir::stub(
         &program,
         "#!/bin/sh\nprintf '%s\\n' 'airgap-engine tree-backup'\n",
-    )
-    .unwrap();
+    );
     assert!(!supports_full(path));
     for args in [
         [path, "--full-after", BASE],

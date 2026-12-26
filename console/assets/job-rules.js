@@ -58,7 +58,7 @@ function jobRuleReview(plan) {
     <summary>${label} (${rows.length})</summary><ul>${rows.map(row => {
       const system = row.system || row;
       const match = systems.get(jobKey(system.source,system.object));
-      const alias = match?.source.platform === "vcenter" && match.object.name === system.name && ivPlaceholderName(match.object);
+      const alias = match?.object.name === system.name && match.object.display_name;
       const label = alias ? `${alias} (${system.object})` : system.name;
       return `<li>${esc(label)} <small>${esc(system.label)}${row.reason ? " · " + esc(row.reason) : ""}</small></li>`;
     }).join("")}</ul></details>` : "";

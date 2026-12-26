@@ -579,6 +579,7 @@ fn enqueue(request: &Request) -> Result<(), Refusal> {
         .mode(0o600)
         .open(dispatch.join("dispatch.lock"))
         .map_err(|_| Refusal::Unavailable)?;
+    let lock = crate::operation_lock::OperationLock::of(lock);
     lock.try_lock().map_err(|_| Refusal::Busy)?;
     ensure_idle()?;
     let mut command = match &request.task {

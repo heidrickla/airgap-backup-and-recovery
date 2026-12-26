@@ -9,6 +9,7 @@ fn home() -> Profile {
         primary: true,
         credential: None,
         ca_bundle: None,
+        folder: None,
         ssh: None,
         report: None,
         jobs: BTreeMap::new(),
@@ -17,7 +18,7 @@ fn home() -> Profile {
     }
 }
 
-fn guest() -> Object {
+pub(super) fn guest() -> Object {
     Object {
         id: "vm-9".into(),
         kind: "vm".into(),

@@ -136,7 +136,7 @@ export async function testDestinations({evaluate,check:checkCase,expect,s,sleep,
       return {suggestion,rejected,title,bound,passwords:form.querySelectorAll('input[type="password"]').length,open:$("ir-dialog").open};
     });
     expect(draft.open && !draft.passwords && draft.bound && draft.title === "Add cloud archive" &&
-      draft.suggestion === "airgap-archives/restore-history/" && draft.rejected.includes("separate archive prefix") &&
+      draft.suggestion === "airgap-archives/restore-history/" && draft.rejected.includes("separate archive folder") &&
       posted.length === n,JSON.stringify(draft));
     expect(await close("ir-dialog","ir-ok"),"archive form did not submit");
     await action(n,{op:"add",connection:"deep-store",name:"Restore history",prefix:"restore/history/"},{pending:true});
@@ -188,7 +188,7 @@ export async function testDestinations({evaluate,check:checkCase,expect,s,sleep,
       renderStorage(D);
       return result;
     });
-    expect(isolated.primary.includes("verified B2 commit") && isolated.primaryDisabled && !isolated.selects && !isolated.remove,JSON.stringify(isolated));
+    expect(isolated.primary.includes("once Backblaze B2 has it") && isolated.primaryDisabled && !isolated.selects && !isolated.remove,JSON.stringify(isolated));
   });
 
   await check("copy, Azure rehydration and staging submit the selected profile and exact set",async () => {

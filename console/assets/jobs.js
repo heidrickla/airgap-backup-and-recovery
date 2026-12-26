@@ -1,5 +1,5 @@
-const JOBS_UI = { data:null, selected:null, refreshPicker:null };
-const JOB_KINDS = { managed:"Managed backup", engine:"Engine backup", image:"VM image export", service:"Service job" };
+const JOBS_UI = { data:null, selected:null, refreshPicker:null, unused:false };
+const JOB_KINDS = { managed:"Managed backup", engine:"VM backup", image:"VM image export", service:"Service job" };
 const JOB_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const JOB_TRANSPORTS = [["auto","Automatic"],["vadp","VMware snapshot (VADP)"],["clone","Clone"]];
 const JOB_READERS = [["auto","Automatic"],["hotadd","HotAdd proxy"],["nbdssl","NBDSSL"],["http","HTTP reader"]];
@@ -47,6 +47,11 @@ function jobState(job) {
   return job.timer.active ? ["Scheduled","good"] : ["Timer inactive","warn"];
 }
 
+// A new server has the timers of features nobody set up there. They are not jobs to a person until
+// one is switched on, given a system or run.
+const jobUnused = job => job.kind !== "managed" && !job.running && !job.last && !job.membership_error &&
+  !job.members?.length && !job.rules?.length && !job.timer?.error && !job.timer?.enabled && !timerSeconds(job.timer?.last);
+
 function jobStatus(label, color) {
   return `<span class="jb-status ${color}">${esc(label)}</span>`;
 }
@@ -61,6 +66,11 @@ function jobAction(action, text, options = {}) {
   return `<button type="button" data-jb-action="${action}" class="${options.className || "g"}"${options.disabled ? " disabled" : ""}>${esc(text)}</button>`;
 }
 
+// A deleted job no longer makes the copies that its finished backups still wait for.
+const jobUncopied = job => (job?.last?.copies || []).filter(copy => copy.waiting > 0).map(copy => copy.waiting === 1
+  ? ` 1 backup is not copied to ${copy.name} yet, and that copy will not be made.`
+  : ` ${copy.waiting} backups are not copied to ${copy.name} yet, and those copies will not be made.`).join("");
+
 function jobResultState(job) {
   const last = job.last;
   if (!last) return null;
@@ -69,6 +79,9 @@ function jobResultState(job) {
   if (missing) return [(last.partial ? "Partial · " : "") + missing + " missing","bad"];
   if (last.partial) return ["Partial","warn"];
   if (last.submitted) return ["Awaiting confirmation","warn"];
+  if (last.ok === true && last.copies?.some(copy => copy.state === "failed")) return ["Backed up, copy failed","warn"];
+  if (last.ok === true && last.copies?.some(copy => copy.state === "copying")) return ["Backed up, copying","good"];
+  if (last.ok === true && last.copies?.some(copy => copy.state === "absent")) return ["Backed up, not copied","warn"];
   if (last.ok === true) return ["Succeeded","good"];
   if (last.results?.some(row => ["waiting","running"].includes(row.state))) {
     return job.running ? null : ["Incomplete","warn"];
@@ -189,11 +202,16 @@ function renderJobs(d) {
         <div class="jb-toolbar"><input type="search" id="jb-search" aria-label="Search jobs" placeholder="Search jobs" autocomplete="off">
         <select id="jb-filter" aria-label="Filter jobs"><option value="all">All jobs</option>${irOptions(Object.entries(JOB_KINDS))}</select></div>
         <div id="jb-list" class="jb-list" role="group" aria-label="Matching jobs"></div>
+        <button type="button" class="g" id="jb-unused" hidden></button>
       </section><section class="ir-panel jb-detail" id="jb-detail" aria-label="Selected job" tabindex="-1"></section></div>`;
     $("jb-search").oninput = $("jb-filter").onchange = () => renderJobs(JOBS_UI.data);
     root.onclick = event => {
       const button = event.target.closest("button");
       if (!button || button.disabled) return;
+      if (button.id === "jb-unused") {
+        JOBS_UI.unused = !JOBS_UI.unused;
+        return renderJobs(JOBS_UI.data);
+      }
       if (button.dataset.jbJob != null) {
         JOBS_UI.selected = button.dataset.jbJob;
         return renderJobs(JOBS_UI.data);
@@ -216,7 +234,13 @@ function renderJobs(d) {
     };
   }
   const protection = d?.protection;
-  const jobs = protection?.jobs || [];
+  const all = protection?.jobs || [];
+  // One that something on another page points at is shown.
+  const unused = all.filter(job => jobUnused(job) && job.id !== JOBS_UI.selected).length;
+  const jobs = all.filter(job => JOBS_UI.unused || !jobUnused(job) || job.id === JOBS_UI.selected);
+  $("jb-unused").hidden = !unused;
+  $("jb-unused").setAttribute("aria-expanded",String(JOBS_UI.unused));
+  $("jb-unused").textContent = `${JOBS_UI.unused ? "Hide" : "Show"} unused jobs (${unused})`;
   const admin = protection?.admin === true;
   $("jb-new").hidden = !admin;
   $("jb-error").hidden = !protection?.error;
@@ -290,7 +314,7 @@ function jobClick(op) {
   }
   if (op === "remove" && job.kind === "managed") {
     task.confirm = job.id;
-    return jobSubmit(task,"Remove backup job",`Remove the schedule for ${job.name}? Existing backups are retained.`,"Remove",job.name);
+    return jobSubmit(task,"Remove backup job",`Remove the schedule for ${job.name}? Existing backups are retained.${jobUncopied(job)}`,"Remove",job.name);
   }
 }
 
@@ -369,14 +393,14 @@ function jobSetValue(id, value) {
 function jobScheduleFields(job, clone) {
   const timer = job?.timer || {};
   const defaults = timer.schedule || {days:[1,2,3,4,5,6,7],time:"02:00",zone:"local",every_hours:0};
-  const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : ["America/Chicago"];
+  const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : [TZ];
   const legacy = !timer.schedule && !!timer.calendar;
   const enabled = !clone && (job ? timer.enabled : true);
   return `<fieldset class="jb-field"><legend>Schedule</legend>
     ${legacy ? `<p class="jb-warning">Existing schedule: ${esc(timer.calendar)}. Choose whether to replace it.</p>
       <label class="jb-check"><input id="jb-replace" type="checkbox"> Replace the existing schedule</label>` : ""}
     <label class="jb-check"><input id="jb-scheduled" type="checkbox"${!job || timer.schedule || legacy ? " checked" : ""}> Run on a schedule</label>
-    <p id="jb-scheduled-maps" class="jb-help" hidden>Scheduled Engine and workstation backups automatically create full recovery maps and reuse stored blocks.</p>
+    <p id="jb-scheduled-maps" class="jb-help" hidden>Scheduled VM and workstation backups automatically create full recovery maps and reuse stored blocks.</p>
     <div id="jb-schedule-fields" class="jb-schedule-fields">
       <div class="jb-day-picker" role="group" aria-label="Days of the week">${JOB_DAYS.map((day,index) =>
         `<label><input type="checkbox" value="${index + 1}" data-jb-day${defaults.days.includes(index + 1) ? " checked" : ""}><span aria-hidden="true">${day.slice(0,3)}</span><span class="jb-sr">${day}</span></label>`

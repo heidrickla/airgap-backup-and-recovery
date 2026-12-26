@@ -1,11 +1,13 @@
 //! Read-only recovery from already published cloud stages.
 
+use crate::operation_lock::OperationLock;
 use crate::store::{
     Repo,
     crypto::{load_key, random, to_hex},
     snapshot::{FileEntry, Snapshot, split_name},
 };
 use crate::util::Res;
+use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
@@ -17,8 +19,6 @@ use std::os::unix::{
 };
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) const ROOT: &str = "/var/backups/vmimages/restore";
-const DOWNLOADS: &str = "/var/backups/vmimages/airgap-downloads";
 const PAGE: usize = 50;
 const MEMBER_NAME_MAX: usize = 4096;
 
@@ -26,13 +26,13 @@ pub fn run(args: &[&str]) -> Res<Value> {
     match args {
         ["list", id, offset] => {
             let offset = number(offset)?;
-            with_stage(Path::new(ROOT), id, Repo::open_manifests, |repo| {
+            with_stage(&Workspace::current()?, id, Repo::open_manifests, |repo| {
                 list(repo, offset)
             })
         }
         ["files", id, name, offset] => {
             let offset = number(offset)?;
-            with_stage(Path::new(ROOT), id, Repo::open_manifests, |repo| {
+            with_stage(&Workspace::current()?, id, Repo::open_manifests, |repo| {
                 let snapshot = snapshot(repo, name)?;
                 let files = snapshot
                     .files
@@ -48,7 +48,7 @@ pub fn run(args: &[&str]) -> Res<Value> {
                 Ok(json!({"total":snapshot.files.len(),"files":files}))
             })
         }
-        ["verify", id, name] => with_stage(Path::new(ROOT), id, Repo::open, |repo| {
+        ["verify", id, name] => with_stage(&Workspace::current()?, id, Repo::open, |repo| {
             let snapshot = snapshot(repo, name)?;
             let mut bytes = 0u64;
             for file in &snapshot.files {
@@ -63,7 +63,7 @@ pub fn run(args: &[&str]) -> Res<Value> {
         }),
         ["restore", id, name, index, dest] => {
             let index = number(index)?;
-            with_stage(Path::new(ROOT), id, Repo::open, |repo| {
+            with_stage(&Workspace::current()?, id, Repo::open, |repo| {
                 restore(repo, &snapshot(repo, name)?, index, Path::new(dest))
             })
         }
@@ -104,12 +104,12 @@ fn directory(path: &Path, mask: u32) -> Res<File> {
     Ok(file)
 }
 
-fn fd_path(file: &File) -> PathBuf {
+pub(crate) fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 // Open from a trusted parent one component at a time, rejecting symlinks and other writers.
-fn trusted_path(path: &Path) -> Res<File> {
+pub(crate) fn trusted_path(path: &Path) -> Res<File> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err("An absolute recovery path is required".into());
@@ -125,7 +125,7 @@ fn trusted_path(path: &Path) -> Res<File> {
 }
 
 fn with_stage<T>(
-    base: &Path,
+    place: &Workspace,
     id: &str,
     open: impl FnOnce(&Path, &[u8; 32]) -> Res<Repo>,
     f: impl FnOnce(&Repo) -> Res<T>,
@@ -133,11 +133,11 @@ fn with_stage<T>(
     if !valid_stage(id) {
         return Err("Invalid archive stage ID".into());
     }
-    let base = trusted_path(base)?;
-    if base.metadata().map_err(|e| e.to_string())?.mode() & 0o077 != 0 {
+    let base = trusted_path(&place.restore())?;
+    if base.metadata().map_err(|e| e.to_string())?.mode() & place.closed != 0 {
         return Err("The archive stage parent must be private".into());
     }
-    let stage = directory(&fd_path(&base).join(id), 0o077)?;
+    let stage = OperationLock::of(directory(&fd_path(&base).join(id), place.closed)?);
     stage
         .lock_shared()
         .map_err(|e| format!("Cannot lock archive stage: {e}"))?;
@@ -224,7 +224,7 @@ fn restore(repo: &Repo, snapshot: &Snapshot, index: usize, dest: &Path) -> Res<V
         .get(index)
         .ok_or("No archived member at that index")?;
     check_name(&file.name)?;
-    if dest.starts_with(ROOT) {
+    if dest.starts_with(Workspace::current()?.restore()) {
         return Err("Restore output must be outside the archive staging directory".into());
     }
     let parent_fd = trusted_path(dest.parent().ok_or("A restore directory is required")?)?;
@@ -253,7 +253,8 @@ fn publish(
         file.size,
         0,
     )?;
-    let (out, temp) = open_output(&parent, dest.parent() == Some(Path::new(DOWNLOADS)))?;
+    let managed = Workspace::current().is_ok_and(|w| dest.parent() == Some(&w.downloads()));
+    let (out, temp) = open_output(&parent, managed)?;
     let result: Res<_> = (|| {
         let mut writer = BufWriter::with_capacity(8 << 20, &out);
         let checked = crate::backup::restore_checked(repo, snapshot, file, &mut writer)?;

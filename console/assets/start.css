@@ -1,0 +1,101 @@
+/* Back up a system: two choices beside each other, then the plan and its button. */
+.bu {display:grid;gap:16px;max-width:1180px}
+.bu .vtitle {margin:0}
+#bu-title:focus,#bu-state:focus {outline:none}
+#bu-form {display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+.bu-card {border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);padding:17px 19px;min-width:0}
+.bu-card h2 {display:flex;align-items:center;gap:11px;margin:0 0 12px;font:640 18px/1.3 var(--sans);letter-spacing:-.02em;color:var(--text);overflow-wrap:anywhere}
+.bu-card h2 i {flex:none;display:grid;place-items:center;width:27px;height:27px;border:1px solid var(--line2);border-radius:50%;background:var(--inset);font:600 14px var(--sans)}
+.bu-card h3 {margin:0 0 8px;font:620 15px/1.4 var(--sans);color:var(--text)}
+.bu fieldset {border:0;margin:0;padding:0;min-width:0}
+.bu legend {padding:0;margin-bottom:8px;font:600 14px/1.4 var(--sans)}
+.bu-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.bu p {margin:0 0 10px;font:14px/1.5 var(--sans);overflow-wrap:anywhere}
+.bu-hint,.bu small {color:var(--dim)}
+.bu small {display:block;font:13px/1.45 var(--sans)}
+.bu .warn {color:var(--amber)}
+.bu .bu-error {color:var(--red)}
+#bu-search {width:100%;margin-bottom:10px;padding-inline:11px;border:1px solid var(--line2);border-radius:7px;min-height:42px}
+.bu-list {display:grid;gap:7px;max-height:min(276px,44vh);overflow-y:auto;padding:3px;margin:-3px -3px 10px}
+.bu-list:empty {display:none}
+.bu-row {display:grid;grid-template-columns:20px minmax(0,1fr) auto;align-items:center;gap:4px 11px;padding:10px 12px;min-height:48px;border:1px solid var(--line);border-radius:8px;background:var(--inset);cursor:pointer}
+.bu-row+.bu-row {margin-top:7px}
+.bu-list .bu-row+.bu-row {margin:0}
+.bu-row:hover {border-color:var(--cyan)}
+.bu-row.on,.bu-row:has(input:checked) {border-color:var(--cyan);background:#123545}
+.bu-row.off {cursor:default;border-color:var(--line);opacity:.75}
+.bu-row:has(:focus-visible) {outline:2px solid var(--cyan);outline-offset:1px}
+.bu-row input {accent-color:var(--cyan);width:18px;height:18px;min-height:0;margin:0}
+.bu-row input:is(:focus,:focus-visible) {outline:none}
+.bu-main {min-width:0;overflow-wrap:anywhere}
+.bu-main b {display:block;font:600 14px/1.4 var(--sans)}
+.bu-state {font:550 13px/1.35 var(--sans);text-align:end;max-width:14em;overflow-wrap:anywhere;color:var(--dim)}
+.bu-state.ok,.bu-steps .ok b {color:var(--teal)}
+.bu-state.warn,.bu-steps .warn b {color:var(--amber)}
+.bu button {min-height:42px;padding-inline:16px}
+.bu-new {margin-top:12px;padding-top:14px;border-top:1px solid var(--line)}
+#bu-add-system[hidden]+.bu-new,#bu-add-place[hidden]+.bu-new {margin:0;padding:0;border:0}
+.bu-new form {display:grid;gap:7px}
+.bu-new form>button {justify-self:start;margin-top:6px}
+.bu-new label:not(.bu-row) {font:600 14px/1.4 var(--sans);margin-top:5px}
+.bu-new :is(input:not([type=radio]),select,textarea),.bu-when :is(select,input) {width:100%;min-height:42px;padding-inline:11px;border:1px solid var(--line2);border-radius:7px;background:var(--inset);color:var(--text);font:15px/1.4 var(--sans)}
+#bu-share-login:not([hidden]) {display:grid;gap:7px}
+.bu-new code {font:13px/1.45 var(--mono);color:var(--text);overflow-wrap:anywhere}
+.bu-login,.bu-ask {margin-top:14px}
+.bu-new textarea {padding-block:9px;font-family:var(--mono);resize:vertical}
+.bu-said:not(:empty) {margin-top:12px}
+.bu-said ul {margin:0;padding-inline-start:18px;color:var(--dim);font:14px/1.5 var(--sans)}
+.bu-own {margin:10px 0 0!important}
+.bu-own ul {list-style:none;margin:0;padding:0;display:grid;gap:7px}
+.bu-own li {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--inset)}
+.bu-own [data-bu-update] {margin:10px 0 14px}
+.bu-check {display:flex;align-items:center;gap:10px;min-height:42px}
+.bu-check+small {display:block;margin-bottom:12px}
+.bu .bu-check input {width:18px;height:18px;min-height:0;flex:none;accent-color:var(--cyan)}
+.bu-new:has(>.bu-line:only-child:empty) {display:none}
+.bu-line {margin:10px 0 0;color:var(--dim)}
+.bu-line:empty {display:none}
+.bu-kinds {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));margin-bottom:12px}
+.bu-kinds button {padding:10px 12px;text-align:start;color:var(--text)}
+.bu-kinds button[aria-pressed=true] {border-color:var(--cyan);background:#123545}
+.bu-facts {margin:0 0 14px;display:grid;gap:11px}
+.bu-facts>div {display:grid;grid-template-columns:118px minmax(0,1fr);gap:2px 14px}
+.bu-facts dt {color:var(--dim);font:600 14px/1.5 var(--sans)}
+.bu-facts dd {margin:0;font:14px/1.5 var(--sans);overflow-wrap:anywhere}
+.bu-facts ul {margin:0;padding-inline-start:18px}
+.bu-when {display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}
+.bu-when label {display:grid;gap:4px;font:13px/1.4 var(--sans);color:var(--dim);flex:0 1 220px}
+.bu-when label:nth-child(n+2) {flex-basis:150px}
+.bu-steps {list-style:none;margin:0 0 14px;padding:0;display:grid;gap:7px}
+.bu-steps li {display:grid;grid-template-columns:118px minmax(0,1fr) auto;gap:2px 14px;align-items:center;font:14px/1.5 var(--sans)}
+.bu-steps b {font-weight:600;color:var(--dim)}
+.bu-steps .warn {border:1px solid #94682a;background:#332718;border-radius:8px;padding:10px 12px;margin-inline:-13px}
+.bu details {margin-bottom:16px}
+.bu summary {display:inline-flex;align-items:center;min-height:42px;color:var(--cyan);font:600 14px/1.4 var(--sans);cursor:pointer}
+.bu-term {margin-top:3px}
+#v-start .bu-go {min-height:48px;padding-inline:26px;font:600 16px/1.35 var(--sans);background:var(--cyan);border-color:var(--cyan);color:#03232c}
+#v-start .bu-go:disabled {background:var(--inset);border-color:var(--line2);color:var(--dim);opacity:1}
+.bu .bu-go:enabled:hover {background:#8be6f4}
+.bu .bu-go+p {margin:10px 0 0}
+.bu progress {width:100%;height:12px;accent-color:var(--cyan);margin-bottom:10px}
+.bu-actions {display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.bu-link {color:var(--cyan);font:600 14px/1.4 var(--sans);min-height:42px;display:inline-flex;align-items:center;text-underline-offset:4px}
+/* The plan beside itself keeps its button on the first screen. */
+@media (min-width:75rem) {
+  .bu-facts.split {display:block;columns:2;column-gap:36px}
+  .bu-facts.split>div {break-inside:avoid;padding-bottom:11px}
+  .bu-facts.split>div,.bu-steps li {grid-template-columns:96px minmax(0,1fr) auto}
+}
+@media (max-width:62rem) {
+  #bu-form {grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:620px) {
+  .bu {gap:12px}
+  #bu-form {gap:12px}
+  .bu-card {padding:14px}
+  .bu-row {grid-template-columns:20px minmax(0,1fr)}
+  .bu-state {grid-column:2;text-align:start;max-width:none}
+  .bu-facts>div,.bu-steps li {grid-template-columns:minmax(0,1fr)}
+  .bu-steps .warn {margin-inline:0}
+  .bu .bu-go {width:100%}
+}

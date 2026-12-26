@@ -8,8 +8,10 @@ mod local;
 mod portable;
 mod protection;
 mod reporting;
+mod secret;
 pub(crate) mod setup;
 mod tls;
+pub(crate) use auth::random_hex;
 
 use crate::paths::*;
 use axum::Router;
@@ -57,6 +59,8 @@ pub const SCRIPT: &str = concat!(
     "\n",
     include_str!("../../assets/archive.js"),
     "\n",
+    include_str!("../../assets/cleanup.js"),
+    "\n",
     include_str!("../../assets/dashboard.js"),
     "\n",
     include_str!("../../assets/repo-setup.js"),
@@ -64,6 +68,8 @@ pub const SCRIPT: &str = concat!(
     include_str!("../../assets/portable.js"),
     "\n",
     include_str!("../../assets/reports.js"),
+    "\n",
+    include_str!("../../assets/start.js"),
     "\n",
     include_str!("../../assets/workspace.js")
 );
@@ -309,6 +315,8 @@ fn router(state: Shared) -> Router {
                         "\n",
                         include_str!("../../assets/archive.css"),
                         "\n",
+                        include_str!("../../assets/cleanup.css"),
+                        "\n",
                         include_str!("../../assets/shell.css"),
                         "\n",
                         include_str!("../../assets/points.css"),
@@ -321,7 +329,9 @@ fn router(state: Shared) -> Router {
                         "\n",
                         include_str!("../../assets/application-recovery.css"),
                         "\n",
-                        include_str!("../../assets/reports.css")
+                        include_str!("../../assets/reports.css"),
+                        "\n",
+                        include_str!("../../assets/start.css")
                     ),
                 )
             }),
@@ -330,17 +340,22 @@ fn router(state: Shared) -> Router {
         .route("/auth/logout", get(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/status", get(api::status))
+        .route("/api/start", get(api::start))
+        .route("/api/plan", get(api::plan))
         .merge(reporting::router())
         .route(
             "/api/jobs/membership-preview",
             post(api::membership_preview),
         )
+        .route("/api/cleanup", get(api::cleanup))
+        .route("/api/cleanup/review", post(api::cleanup_review))
         .route("/api/actions", get(api::actions).post(api::create_action))
         .route("/api/approvals", get(api::approvals))
         .route("/api/cleanrooms", get(api::cleanrooms))
         .route("/api/directory-recovery/{id}", get(directory::preview))
         .route("/api/actions/{id}", get(api::action_result))
         .route("/api/actions/{id}/log", get(api::action_log))
+        .route("/api/actions/{id}/secret", post(secret::submit))
         .route("/api/download/{id}", get(api::download))
         .route("/api/ha/history", get(api::ha_history))
         .route("/api/ha/files", get(api::ha_files))
@@ -360,6 +375,14 @@ async fn serve(cfg: Config, tls: tokio_rustls::TlsAcceptor) -> Result<(), String
         println!("airgap-console serving https on {addr}");
         let app = app.clone();
         servers.spawn(async move { axum::serve(listener, app).await });
+    }
+    // The last run of this server may have ended with a power cut. The inventory, which runs as
+    // root, removes what that left and reads the storage again. During setup there is no last run:
+    // setup makes the first inventory itself, enables the timer last, and stops at a second one.
+    if api::unit_enabled("airgap-inventory.timer").await
+        && let Err(e) = api::start_unit("airgap-inventory.service").await
+    {
+        eprintln!("airgap-console: the inventory did not start: {e}");
     }
     // Every listener runs until the process ends; the first to stop takes the service down
     // so systemd restarts it whole.
@@ -460,7 +483,9 @@ mod tests {
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 && !PAGE.contains(&format!("id=\"{id}\""))
                 && !SCRIPT.contains(&format!("id=\"{id}\""))
-                && !SCRIPT.contains(&format!("irField(\"{id}\","))
+                && !["irField", "buField"]
+                    .iter()
+                    .any(|make| SCRIPT.contains(&format!("{make}(\"{id}\",")))
             {
                 missing.push(id.to_string());
             }

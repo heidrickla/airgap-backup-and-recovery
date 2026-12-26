@@ -250,7 +250,7 @@ function docsOverview(fixture) {
   return d;
 }
 
-export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,output,reports,origin}) {
+export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,output,reports,start,cleanups,origin}) {
   const docs=docsOverview(fixture);
   const restoreOverview=serve(JSON.stringify(docs));
   const before=posted.length;
@@ -277,11 +277,15 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     await save(name,clip);
   }
   const paint=()=>evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
-  async function view(name,expression,ready,lastElement) {
+  async function reach(ready,what) {
+    for (let i=0;i<100 && !await evaluate(`!!(${ready})`);i++) await sleep(50);
+    assert.ok(await evaluate(`!!(${ready})`),"The page did not show "+what);
+  }
+  async function view(name,expression,ready,lastElement,fixedHeight) {
     if (expression) await evaluate(expression);
     await paint();
     assert.ok(await evaluate(ready),`The ${name} screenshot did not reach its expected console view`);
-    const height=await evaluate(`Math.ceil((${lastElement || '$("foot")'}).getBoundingClientRect().bottom+scrollY+8)`);
+    const height=fixedHeight ?? await evaluate(`Math.ceil((${lastElement || '$("foot")'}).getBoundingClientRect().bottom+scrollY+8)`);
     await save(name,{x:0,y:0,width:await evaluate("innerWidth"),height});
   }
   try {
@@ -315,6 +319,26 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
     await paint();
     await progress("backup-progress-mobile");
     await size(desktop,1120);
+    start.guide();
+    await evaluate('go("start")');
+    await reach('document.querySelector("#bu-systems input") && document.querySelector("#bu-places input")',"systems and places");
+    await evaluate(`(() => {
+      const pick=(id,name)=>[...$(id).querySelectorAll("label")].find(l=>l.querySelector("b").textContent===name).querySelector("input").click();
+      pick("bu-systems","web01");pick("bu-places","Backup disk");
+    })()`);
+    await reach('$("bu-go") && !$("bu-go").disabled',"the plan");
+    await view("start",'document.activeElement.blur();scrollTo(0,0)',
+      '$("bu-plan").innerText.includes("Files, read over the server\'s login") && $("bu-plan").innerText.includes("Backup disk")','$("bu-now")');
+    cleanups.guide(docs.user);
+    await evaluate('Cleanup.open.clear();Cleanup.chosen.clear();go("cleanup")');
+    await reach('document.querySelector("[data-cl-row]")',"the old backups");
+    // The bar with the choice stays at the bottom of the window, so the window shows the whole list.
+    await size(desktop,1500);
+    await view("clean-up",`document.querySelector("[data-cl-all]").click();document.activeElement.blur();scrollTo(0,0)`,
+      '$("cl-root").innerText.includes("Old research") && $("cl-picked").textContent==="4 backups of 1 system chosen" && $("cl-root").getBoundingClientRect().bottom<=$("cl-bar").getBoundingClientRect().top',
+      null,1500);
+    await evaluate("Cleanup.chosen.clear();clMarks()");
+    await size(desktop,1120);
     await view("recovery-points",`go("points");$("rp-clear").click();
       $("rp-capacity").open=false;
       $("rp-chips").querySelector('[data-rpt="engine"]').click();`,
@@ -344,7 +368,7 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       'document.querySelector(\'[data-card="timeline"]\')');
     await evaluate("closeRowMenu()");
     await s("Input.dispatchMouseEvent",{type:"mouseMoved",x:0,y:0});
-    await size(1600,1120);
+    await size(1600,1460);
     const primary=docs.infrastructure.sources.find(s=>s.primary);
     await view("inventory",`go("inventory");ivNavigate("");ivNotice("");
       [...$("iv-list").querySelectorAll("[data-row]")].find(button=>button.dataset.row===${JSON.stringify(primary.id+"|vm-1")}).click();`,
@@ -365,7 +389,7 @@ export async function captureDocs({evaluate,s,sleep,posted},{fixture,serve,outpu
       }`,
       '$("op-tools").innerText.includes("Copy the VM store offsite") && $("op-history").innerText.includes("CertManager")');
     await view("backup",'go("protect")',
-      '$("pane-protect").innerText.includes("Powered off") && $("pane-protect").innerText.includes("Enable CBT") && !$("pane-protect").innerText.includes("ago ago")',
+      '$("pane-protect").innerText.includes("Powered off") && $("pane-protect").innerText.includes("Read only changes") && !$("pane-protect").innerText.includes("ago ago")',
       '$("pane-protect").querySelector(".card")');
     const point=docs.engine.points.find(p=>p.vm===VM && p.in_store);
     await view("restore",`pick("engine",${JSON.stringify(point.snapshot)});go("restore")`,

@@ -1,3 +1,4 @@
+use crate::operation_lock::OperationLock;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -26,7 +27,7 @@ impl Journal {
 
 pub struct Owner {
     dir: File,
-    _lock: File,
+    _lock: OperationLock,
 }
 
 pub struct Sealed {
@@ -203,10 +204,8 @@ impl Owner {
         if fd < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let lock = unsafe { File::from_raw_fd(fd) };
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let lock = OperationLock::of(unsafe { File::from_raw_fd(fd) });
+        lock.lock().map_err(|e| e.to_string())?;
         Ok(Self { dir, _lock: lock })
     }
 

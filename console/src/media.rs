@@ -1,21 +1,20 @@
 //! Registered image and file sources and private recovery staging for the Console.
 
+use crate::operation_lock::OperationLock;
 use crate::{
     act::{ActResult, Log, stream_redacted},
     browse::guest_path_ok,
     engine::split_snapshot,
     model::Inventory,
     openstack_volume::{self, Driver},
-    paths::{BACKUP_DISK, DOWNLOADS, GROUP, RESTORE, adapter_engine},
+    paths::{DOWNLOADS, GROUP, WORK, adapter_engine},
     site, sys, validate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink,
 };
@@ -200,6 +199,28 @@ fn openstack_sources() -> Result<BTreeMap<String, openstack_volume::Source>, Str
     }
 }
 
+/// The systems the site file registers, by name and by what the store calls their backups. A
+/// server without a site file has none.
+pub(crate) fn registered() -> Result<Vec<(String, String)>, String> {
+    if !Path::new(&site::path())
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(vec![]);
+    }
+    let media = sources()?;
+    let media = media.iter().filter_map(|(id, s)| {
+        let name = s.label.clone().unwrap_or_else(|| id.clone());
+        Some((name, s.slot(id)?))
+    });
+    let volumes = openstack_sources()?;
+    let volumes = volumes.iter().map(|(id, s)| {
+        let name = s.label.clone().unwrap_or_else(|| id.clone());
+        (name, s.slot(id))
+    });
+    Ok(media.chain(volumes).collect())
+}
+
 pub(crate) fn slot_reserved(slot: &str) -> Result<bool, String> {
     if slot.starts_with("openstack-") {
         return Ok(true);
@@ -235,12 +256,14 @@ fn source(key: &str, operation: &str) -> Result<Source, String> {
         .ok_or_else(|| format!("no registered media source {key} for {operation}"))
 }
 
-/// These name prefixes are assigned by the native media snapshot writers.
+/// These name prefixes are assigned by the native media snapshot writers. The backup of a
+/// connected system has a name of its own shape.
 pub fn non_vm_snapshot(snapshot: &str) -> bool {
     split_snapshot(snapshot).is_some_and(|(_, slot)| {
-        ["qemu-", "lvm-", "rbd-", "cephfs-", "zfs-", "openstack-"]
-            .iter()
-            .any(|prefix| slot.starts_with(prefix))
+        crate::engine::native::is_slot(slot)
+            || ["qemu-", "lvm-", "rbd-", "cephfs-", "zfs-", "openstack-"]
+                .iter()
+                .any(|prefix| slot.starts_with(prefix))
     })
 }
 
@@ -504,8 +527,7 @@ impl Task {
             Plan::Openstack { registration, args } => {
                 let mut command = sys::cmd(adapter_engine())?;
                 for key in registration.credential_keys() {
-                    let value = std::env::var_os(&key)
-                        .filter(|v| !v.is_empty())
+                    let value = sys::credential(&key)?
                         .ok_or("OpenStack application credentials are unavailable.")?;
                     command.env(key, value);
                 }
@@ -543,7 +565,8 @@ impl Task {
                     );
                 }
                 let stage = Stage::create(id, false)?;
-                let link = stage.work.join("image");
+                // A Windows share holds no symbolic links.
+                let link = Path::new(WORK).join(format!("image-{id}"));
                 let pending = stage.work.join(".working-files");
                 let copied = (|| {
                     // The action-specific guestmount key preserves relative VMDK extents.
@@ -615,7 +638,7 @@ fn finish_file(stage: &Path, pending: &Path, name: &Path) -> Result<(), String> 
 }
 
 struct Stage {
-    _lock: File,
+    _lock: OperationLock,
     work: PathBuf,
     final_path: PathBuf,
     limit: u64,
@@ -626,17 +649,16 @@ impl Stage {
         if !validate::id_ok(id) {
             return Err("recovery action ID is malformed".into());
         }
-        let root = Path::new(RESTORE);
-        check_stage_root(root)?;
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
-            .map_err(|error| format!("cannot verify the backup disk mount: {error}"))?;
-        let dev = |path| {
+        let place = crate::staging::open()?;
+        let root = place.restore();
+        let dev = |path: &Path| {
             fs::metadata(path)
                 .map(|meta| meta.dev())
                 .map_err(|error| error.to_string())
         };
-        let backup_device = dev(BACKUP_DISK)?;
-        if !backup_disk_mounted(&mountinfo, backup_device, dev("/")?, dev(RESTORE)?) {
+        let backup_device = dev(&place.base)?;
+        let shared = place.beside_other_data();
+        if !own_device(backup_device, dev(Path::new("/"))?, dev(&root)?, shared) {
             return Err("backup disk must be mounted before staging recovery".into());
         }
         let lock = OpenOptions::new()
@@ -644,7 +666,7 @@ impl Stage {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(root.join(".media.lock"))
+            .open(root.join(crate::staging::LOCK))
             .map_err(|error| format!("open media recovery lock: {error}"))?;
         if !lock
             .metadata()
@@ -652,15 +674,15 @@ impl Stage {
         {
             return Err("backup disk changed while preparing recovery staging".into());
         }
+        let lock = OperationLock::of(lock);
         lock.try_lock()
             .map_err(|error| format!("acquire media recovery lock: {error}"))?;
-        let (_, free) = sys::df(RESTORE).ok_or("cannot read free space on the backup disk")?;
-        let limit = staging_limit(free)?;
+        let limit = staging_limit(crate::staging::room(&place, 0)?)?;
         let final_path = root.join(id);
         let work = if direct {
             final_path.clone()
         } else {
-            root.join(format!("engine-{id}"))
+            root.join(crate::staging::engine_folder(id))
         };
         DirBuilder::new()
             .mode(0o700)
@@ -690,8 +712,9 @@ impl Stage {
     }
 }
 
-fn backup_disk_mounted(mountinfo: &str, backup: u64, root: u64, staging: u64) -> bool {
-    backup == staging && backup != root && crate::engine::is_mount_point(mountinfo, BACKUP_DISK)
+/// Staged files stay on the backup storage. Only a working copy may share the system disk.
+fn own_device(backup: u64, root: u64, staging: u64, shared: bool) -> bool {
+    backup == staging && (shared || backup != root)
 }
 
 fn staging_limit(free: u64) -> Result<u64, String> {
@@ -717,22 +740,6 @@ fn limited_file_command(limit: u64) -> Result<Command, String> {
         adapter_engine(),
     ]);
     Ok(command)
-}
-
-pub(crate) fn check_stage_root(root: &Path) -> Result<(), String> {
-    let metadata =
-        fs::symlink_metadata(root).map_err(|error| format!("recovery staging: {error}"))?;
-    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
-        return Err("recovery staging root must be a private root-owned directory".into());
-    }
-    for parent in root.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(parent)
-            .map_err(|error| format!("recovery staging parent: {error}"))?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err("recovery staging parents must be root-owned directories".into());
-        }
-    }
-    Ok(())
 }
 
 fn publish_stage(work: &Path, final_path: &Path, name: &Path) -> Result<PathBuf, String> {
@@ -842,26 +849,7 @@ fn write_download(
     written
 }
 
-pub(crate) fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let target = CString::new(target.as_os_str().as_bytes())?;
-    // Both paths are valid for the call. musl has no renameat2 wrapper.
-    let status = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
+pub(crate) use crate::workspace::rename_new;
 
 #[cfg(test)]
 mod tests {
@@ -1132,16 +1120,16 @@ mod tests {
         assert_eq!(fs::metadata(&output).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read(output).unwrap(), b"first");
         assert!(!stage.exists());
-        assert!(check_stage_root(&link).is_err());
+        assert!(crate::staging::check_root(&link, 0o077).is_err());
     }
 
     #[test]
-    fn stage_admission_requires_the_backup_mount_and_keeps_a_space_reserve() {
-        let mounted = "42 17 8:32 / /var/backups/vmimages rw - ext4 /dev/vdc rw\n";
-        assert!(backup_disk_mounted(mounted, 32, 1, 32));
-        assert!(!backup_disk_mounted("", 32, 1, 32));
-        assert!(!backup_disk_mounted(mounted, 1, 1, 1));
-        assert!(!backup_disk_mounted(mounted, 32, 1, 1));
+    fn stage_admission_requires_the_backup_storage_and_keeps_a_space_reserve() {
+        assert!(own_device(32, 1, 32, false));
+        assert!(!own_device(1, 1, 1, false));
+        assert!(!own_device(32, 1, 1, false));
+        assert!(own_device(1, 1, 1, true));
+        assert!(!own_device(32, 1, 1, true));
         assert!(staging_limit(GIB).is_err());
         assert_eq!(staging_limit(3 * GIB).unwrap(), 2 * GIB);
     }

@@ -260,6 +260,48 @@ fn profile_enrollment_excludes_existing_store_and_overlapping_prefixes() {
     assert!(!public.to_string().contains("AZURE_ARCHIVE_SAS"));
 }
 
+/// Two keys for the same folder would be two destinations that hold one copy.
+#[test]
+fn a_folder_of_a_bucket_is_connected_once_whatever_the_key() {
+    let mut state = state();
+    let connect = |state: &mut State, id: &str, prefix: &str| {
+        let binding = Connection::B2 {
+            credential: crate::credentials::family(id),
+        };
+        state.connections.insert(id.into(), binding);
+        new_profile(state, id, id, prefix).unwrap()
+    };
+    let bucket = |binding: &Connection| {
+        Ok(match binding {
+            Connection::B2 { credential } if credential == "DST_00000003" => Some("other".into()),
+            Connection::B2 { credential } if credential == "DST_00000004" => None,
+            Connection::B2 { credential } if credential == "DST_00000002" => Some("Mine-1".into()),
+            Connection::B2 { .. } => Some("mine-1".to_string()),
+            Connection::Azure { .. } => None,
+        })
+    };
+    let first = connect(&mut state, "dst-00000001", "home/");
+    unused_place(&state, &first, bucket).unwrap();
+    state.registry.profiles.insert(AZURE.into(), first);
+    for (id, prefix, free) in [
+        ("dst-00000002", "home/", false),
+        ("dst-00000002", "home/inside/", false),
+        // The bucket that the site file names is the same one.
+        ("dst-00000002", "archive/b2/", false),
+        ("dst-00000002", "homes/", true),
+        ("dst-00000003", "home/", true),
+        ("dst-00000004", "home/", true),
+    ] {
+        let new = connect(&mut state, id, prefix);
+        let checked = unused_place(&state, &new, bucket);
+        assert_eq!(checked.is_ok(), free, "{id} {prefix}");
+    }
+    let again = connect(&mut state, "dst-00000002", "home/");
+    let error = unused_place(&state, &again, bucket).unwrap_err();
+    assert!(error.contains("connected as dst-00000001."), "{error}");
+    assert!(unused_place(&state, &again, |_| Err("Unreadable.".into())).is_err());
+}
+
 #[test]
 fn active_archive_and_primary_roles_cannot_be_removed_or_scheduled_twice() {
     let mut state = state();
@@ -335,4 +377,90 @@ fn last_commit_must_match_the_active_profile() {
     );
     assert!(primary_receipt(AZURE, &v).is_none());
     assert!(primary_receipt(B2, b"{}").is_none());
+}
+
+#[test]
+fn a_connected_cloud_has_one_archive_under_an_id_of_its_own() {
+    assert_eq!(
+        archive_of("dst-1a2b3c4d").as_deref(),
+        Some("1a2b3c4d1a2b3c4d")
+    );
+    assert!(profile_id(&archive_of("dst-1a2b3c4d").unwrap()));
+    assert_eq!(
+        archive_of("0123456789abcdef").as_deref(),
+        Some("0123456789abcdef")
+    );
+    for other in ["local", "dst-1A2B3C4D", "sys-1a2b3c4d", &"a".repeat(64), ""] {
+        assert_eq!(archive_of(other), None, "{other}");
+    }
+}
+
+#[test]
+fn a_connected_cloud_stays_while_the_whole_store_is_copied_there() {
+    let id = archive_of("dst-1a2b3c4d").unwrap();
+    let mut state = state();
+    removable_archive(&state, "dst-1a2b3c4d").unwrap();
+    let binding = Connection::B2 {
+        credential: "DST_1A2B3C4D".into(),
+    };
+    state
+        .connections
+        .insert("dst-1a2b3c4d".into(), binding.clone());
+    let profile = new_profile(&state, "Offsite", "dst-1a2b3c4d", "airgap/1/").unwrap();
+    assert_eq!(profile.binding, binding);
+    state.registry.profiles.insert(id.clone(), profile.clone());
+    let idle = json!({"enabled":false,"active":false});
+    state.timers.insert(id.clone(), idle.clone());
+    removable_archive(&state, "dst-1a2b3c4d").unwrap();
+    for busy in [
+        json!({"enabled":true,"active":false}),
+        json!({"enabled":false,"active":true}),
+    ] {
+        state.timers.insert(id.clone(), busy);
+        let error = removable_archive(&state, "dst-1a2b3c4d").unwrap_err();
+        assert!(error.contains("pause its archive schedule"), "{error}");
+    }
+    state.timers.insert(id.clone(), idle.clone());
+    state.registry.primary = Some(id.clone());
+    assert!(removable_archive(&state, "dst-1a2b3c4d").is_err());
+    state.registry.primary = None;
+
+    // The Storage page cannot take the archive away from under the connection.
+    let remove = Task::Remove {
+        revision: "current".into(),
+        id: id.clone(),
+        confirm: id.clone(),
+    };
+    let error = remove.check_live(&state).unwrap_err();
+    assert!(error.contains("list of destinations"), "{error}");
+
+    let by_hand = Profile {
+        name: "By hand".into(),
+        prefix: "other/".into(),
+        ..profile
+    };
+    state
+        .registry
+        .profiles
+        .insert("00000000000000aa".into(), by_hand);
+    state.timers.insert("00000000000000aa".into(), idle);
+    let error = removable_archive(&state, "dst-1a2b3c4d").unwrap_err();
+    assert!(error.contains("The archive By hand uses"), "{error}");
+}
+
+#[test]
+fn a_job_is_offered_only_places_that_take_copies_of_one_job() {
+    let registry: Registry =
+        serde_json::from_value(json!({"primary":null,"revision":"r","profiles":{
+        "00000000000000a2":{"connection":"c","name":"Azure","prefix":"a/","binding":
+            {"provider":"azure","credential":"A","account":"acc","container":"con"}},
+        "00000000000000b2":{"connection":"c","name":"Backblaze","prefix":"b/","binding":
+            {"provider":"b2","credential":"B"}}}}))
+        .unwrap();
+    let choices = json!({"targets":[{"id":"local"}]});
+    let ids = offered(&choices, registry, crate::enrolled::Enrolled::default());
+    assert_eq!(
+        ids,
+        BTreeSet::from(["00000000000000b2".into(), "local".into()])
+    );
 }

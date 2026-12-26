@@ -7,7 +7,7 @@
 //! up: engine snapshots share deduplicated chunks, so the engine's figure is the store's, and
 //! HA versions share one `.git`.
 
-use crate::engine::EngineView;
+use crate::engine::{EngineView, native::STORE};
 use crate::measure::Measured;
 use crate::model::{Asset, Inventory};
 use crate::timefmt;
@@ -21,9 +21,12 @@ const INVENTORY_EVERY: i64 = 3_600;
 /// The engine backup runs daily and writes the store size after each run.
 const ENGINE_EVERY: i64 = 2 * DAY;
 
+/// The type of the connected systems' backups.
+const SYSTEMS: &str = "system";
+
 #[derive(Serialize, Debug, Clone, PartialEq, Default)]
 pub struct TypeSummary {
-    /// vm, engine, vcenter, repo, ha, ca: the page's colors and the timeline's key.
+    /// vm, engine, system, vcenter, repo, ha, ca: the page's colors and the timeline's key.
     pub id: &'static str,
     pub label: &'static str,
     pub count: Measured<usize>,
@@ -178,8 +181,8 @@ fn span(times: impl Iterator<Item = i64>) -> (Option<i64>, Option<i64>) {
     (v.iter().min().copied(), v.iter().max().copied())
 }
 
-fn state_of(assets: &[Asset], kind: &str) -> (String, Vec<String>) {
-    let mine: Vec<&Asset> = assets.iter().filter(|a| a.kind == kind).collect();
+fn state_of(assets: &[Asset], of: impl Fn(&Asset) -> bool) -> (String, Vec<String>) {
+    let mine: Vec<&Asset> = assets.iter().filter(|a| of(a)).collect();
     let rank = |s: &str| match s {
         "bad" => 4,
         "warn" => 3,
@@ -229,7 +232,7 @@ pub fn summary(
     let vm: Vec<_> = images.iter().filter(|p| p.complete == Some(true)).collect();
     let recent: Vec<_> = vm.iter().filter(|p| p.time >= since).collect();
     let (oldest, newest) = span(vm.iter().map(|p| p.time));
-    let (state, stale) = state_of(assets, "VM image");
+    let (state, stale) = state_of(assets, |a| a.kind == "VM image");
     types.push(TypeSummary {
         id: "vm",
         label: "VM images in B2",
@@ -297,7 +300,7 @@ pub fn summary(
             "fewer than two runs with a store size in 30 days".to_string(),
         ),
     };
-    let (state, stale) = state_of(assets, "engine snapshot");
+    let (state, stale) = state_of(assets, |a| a.kind == "engine snapshot");
     types.push(TypeSummary {
         id: "engine",
         label: "Engine snapshots",
@@ -330,10 +333,56 @@ pub fn summary(
         stale,
     });
 
+    // Only a server that backs up connected systems has this type.
+    if !ev.systems.is_empty() {
+        let (oldest, newest) = span(ev.systems.iter().filter_map(|p| p.time));
+        let (state, stale) = state_of(assets, |a| a.target == STORE);
+        types.push(TypeSummary {
+            id: SYSTEMS,
+            label: "Servers and other systems",
+            count: read(
+                Some(inv.generated).filter(|at| inv.engine.listed && *at > 0),
+                "engine store listing",
+                INVENTORY_EVERY,
+                "store not listed",
+            )
+            .and(Some(ev.systems.len()), ""),
+            bytes: Measured::unknown("engine store size", "counted with the engine snapshots"),
+            bytes_note:
+                "these backups are in the same store as the engine snapshots and share its size"
+                    .into(),
+            shared: true,
+            oldest,
+            newest,
+            retention: store
+                .filter(|s| !s.policy.is_empty())
+                .map(|s| s.policy.clone())
+                .unwrap_or_else(|| "not written yet".into()),
+            retention_note: "the policy the engine records in backups.json and applies".into(),
+            retention_basis: if store.is_some_and(|s| !s.policy.is_empty()) {
+                "effective"
+            } else {
+                "unknown"
+            },
+            added_points_30d: Some(
+                ev.systems
+                    .iter()
+                    .filter(|p| p.time.is_some_and(|x| x >= since))
+                    .count(),
+            ),
+            added_short: "retained".into(),
+            added_note: RETAINED_30D.into(),
+            growth_note: "counted with the engine snapshots".into(),
+            state,
+            stale,
+            ..Default::default()
+        });
+    }
+
     let vc = &inv.b2.vcenter;
     let (oldest, newest) = span(vc.iter().map(|a| a.time));
     let recent: Vec<_> = vc.iter().filter(|a| a.time >= since).collect();
-    let (state, stale) = state_of(assets, "VAMI archive");
+    let (state, stale) = state_of(assets, |a| a.kind == "VAMI archive");
     types.push(TypeSummary {
         id: "vcenter",
         label: "vCenter archives",
@@ -363,7 +412,7 @@ pub fn summary(
     );
     let repos: Vec<_> = inv.mirrors.groups.iter().flat_map(|g| &g.repos).collect();
     let (oldest, newest) = span(repos.iter().filter_map(|m| m.fetched));
-    let (state, stale) = state_of(assets, "git mirror");
+    let (state, stale) = state_of(assets, |a| a.kind == "git mirror");
     types.push(TypeSummary {
         id: "repo",
         label: "Repository mirrors",
@@ -402,7 +451,7 @@ pub fn summary(
         INVENTORY_EVERY,
         "the whole history was not scanned",
     );
-    let (state, stale) = state_of(assets, "git history");
+    let (state, stale) = state_of(assets, |a| a.kind == "git history");
     let known = h.value.is_some();
     types.push(TypeSummary {
         id: "ha",
@@ -433,7 +482,7 @@ pub fn summary(
     );
     let (oldest, newest) = span(inv.ca.iter().map(|c| c.time));
     let recent: Vec<_> = inv.ca.iter().filter(|c| c.time >= since).collect();
-    let (state, stale) = state_of(assets, "UCM backup");
+    let (state, stale) = state_of(assets, |a| a.kind == "UCM backup");
     types.push(TypeSummary {
         id: "ca",
         label: "CA backups",
@@ -477,7 +526,8 @@ pub fn summary(
         .collect();
     let left_out = types
         .iter()
-        .filter(|x| !x.bytes.fresh(t))
+        // The engine's size has these backups in it already.
+        .filter(|x| x.id != SYSTEMS && !x.bytes.fresh(t))
         .map(|x| match x.bytes.at.filter(|_| x.bytes.value.is_some()) {
             Some(at) => format!("{}: stale, read {}", x.label, timefmt::iso(at)),
             None => format!("{}: unknown ({})", x.label, x.bytes.why),
@@ -502,6 +552,7 @@ mod tests {
 
     fn asset(kind: &str, name: &str, state: &str) -> Asset {
         Asset {
+            address: None,
             name: name.into(),
             kind: kind.into(),
             last_good: None,

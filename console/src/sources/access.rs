@@ -44,6 +44,11 @@ pub(crate) enum Route {
     Native(Box<native::Target>),
 }
 impl Route {
+    /// Whether its backups go into this server's working store. Other machines keep the rest.
+    pub(crate) fn uses_store(&self) -> bool {
+        matches!(self, Self::Engine | Self::Volume(..) | Self::Native(_))
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Self::Engine => "engine",
@@ -86,11 +91,11 @@ impl Route {
     }
 }
 
-struct Choice {
-    id: String,
+pub(super) struct Choice {
+    pub(super) id: String,
     label: String,
     detail: String,
-    route: Route,
+    pub(super) route: Route,
     fingerprint: String,
 }
 impl Choice {
@@ -104,13 +109,19 @@ impl Choice {
         }
     }
 }
-struct Access<'a> {
+pub(super) struct Access<'a> {
     selection: String,
     choices: Vec<Choice>,
     record: Option<&'a Record>,
 }
 impl<'a> Access<'a> {
-    fn new(s: &'a Source, o: &Object, p: &Profile, profiles: &Profiles, engine: bool) -> Self {
+    pub(super) fn new(
+        s: &'a Source,
+        o: &Object,
+        p: &Profile,
+        profiles: &Profiles,
+        engine: bool,
+    ) -> Self {
         let mut choices = vec![];
         let selection = s
             .membership
@@ -178,13 +189,25 @@ impl<'a> Access<'a> {
             record,
         }
     }
-    fn selected(&self) -> Option<&Choice> {
+    pub(super) fn choices(&self) -> &[Choice] {
+        &self.choices
+    }
+    pub(super) fn selection(&self) -> &str {
+        &self.selection
+    }
+    /// The last access check passed for exactly this choice as it is now.
+    pub(super) fn checked(&self, choice: &Choice) -> bool {
+        self.record.is_some_and(|r| {
+            matches!(r.status.as_str(), "ready" | "limited") && r.tested == choice.fingerprint
+        })
+    }
+    pub(super) fn selected(&self) -> Option<&Choice> {
         match self.record {
             Some(r) if !r.assigned.is_empty() => self.choices.iter().find(|c| c.id == r.assigned),
             _ => self.choices.first(),
         }
     }
-    fn revision(&self) -> &str {
+    pub(super) fn revision(&self) -> &str {
         self.record.map_or("", |r| r.revision.as_str())
     }
     fn choose(&self, revision: &str, profile: Option<&str>) -> Res<&Choice> {
@@ -312,7 +335,7 @@ pub(super) fn decorate(
     }
 }
 
-fn available(s: &Source, o: &Object) -> bool {
+pub(super) fn available(s: &Source, o: &Object) -> bool {
     fn offline(o: &Object) -> bool {
         matches!(
             o.state.as_deref(),
@@ -374,6 +397,12 @@ fn member(s: &Source, m: &Member, p: &Profiles, mode: &Resolution<'_>) -> Res<Ro
             .clone()
             .unwrap_or_else(|| "Refresh inventory before using this system".into()));
     }
+    if matches!(mode, Resolution::Save(_)) && !retained && s.is_removed(o) {
+        return Err(format!(
+            "{} is off the list. Choose Show removed systems in Inventory to bring it back first.",
+            super::readable_name(o)
+        ));
+    }
     if !retained && !available(s, o) {
         return Err("The system or its host is offline".into());
     }
@@ -393,6 +422,14 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub(super) fn profiles(&self) -> &Profiles {
+        &self.profiles
+    }
+
     #[cfg(test)]
     pub(crate) fn membership_fixture(mut document: Value) -> Self {
         let now = now();
@@ -405,6 +442,7 @@ impl Snapshot {
                 address: s["address"].as_str().unwrap().into(),
                 credential: (connection != "primary").then(|| "TEST_CONNECTION".into()),
                 ca_bundle: None,
+                folder: None,
                 ssh: None,
                 jobs: BTreeMap::new(),
                 report: None,
@@ -505,7 +543,7 @@ impl Snapshot {
         let s = self.catalog.get(source)?;
         Ok(s.objects
             .iter()
-            .filter(|o| o.kind == "vm" && ids.contains(&o.id))
+            .filter(|o| o.kind == "vm" && ids.contains(&o.id) && !s.is_removed(o))
             .map(|o| {
                 let verified = o.identity.is_some();
                 (
@@ -634,6 +672,64 @@ pub(crate) fn validate_binding(
     Ok(())
 }
 
+/// A check that passed and is not saved yet. Nobody else changes the inventory until it is.
+#[must_use = "the backup access changes only when this is saved"]
+pub(crate) struct Tested {
+    _guard: crate::operation_lock::OperationLock,
+    catalog: Catalog,
+    source: String,
+    object: String,
+    record: Record,
+    message: String,
+}
+
+impl Tested {
+    /// Saves the way to read the system together with what `rest` saves, or neither.
+    pub(crate) fn save_with<T>(mut self, rest: impl FnOnce() -> Res<T>) -> Res<T> {
+        together(
+            &mut self.catalog,
+            (&self.source, &self.object),
+            self.record,
+            save,
+            rest,
+        )
+    }
+}
+
+/// Puts the record of before back when `rest` fails, so the next run of a job that was there
+/// reads its system as it did.
+fn together<T>(
+    c: &mut Catalog,
+    (source, object): (&str, &str),
+    record: Record,
+    save: impl Fn(&Catalog) -> Res<()>,
+    rest: impl FnOnce() -> Res<T>,
+) -> Res<T> {
+    let before = put(c, source, object, Some(record))?;
+    save(c)?;
+    rest().or_else(|why| {
+        put(c, source, object, before)?;
+        match save(c) {
+            Ok(()) => Err(why),
+            Err(e) => Err(format!(
+                "{why} The way Airgap reads this system could not be put back either. {e} Open Inventory and test its backup access."
+            )),
+        }
+    })
+}
+
+fn put(c: &mut Catalog, source: &str, object: &str, record: Option<Record>) -> Res<Option<Record>> {
+    let s = c
+        .sources
+        .iter_mut()
+        .find(|s| s.id == source)
+        .ok_or("Source was removed")?;
+    Ok(match record {
+        Some(record) => s.access.insert(object.into(), record),
+        None => s.access.remove(object),
+    })
+}
+
 pub(crate) fn test(
     id: &str,
     source: &str,
@@ -642,14 +738,24 @@ pub(crate) fn test(
     revision: &str,
     profile: Option<&str>,
 ) -> Res<String> {
-    let _guard = lock()?;
+    let tested = probe(id, source, object, selection, revision, profile)?;
+    let message = tested.message.clone();
+    tested.save_with(|| Ok(message))
+}
+
+/// Tries a way to read the system. A failure is noted beside the way that was in use, which stays.
+pub(crate) fn probe(
+    id: &str,
+    source: &str,
+    object: &str,
+    selection: &str,
+    revision: &str,
+    profile: Option<&str>,
+) -> Res<Tested> {
+    let guard = lock()?;
     let mut c = load(Path::new(CATALOG))?;
     let profiles = connections(&c)?;
-    let s = c
-        .sources
-        .iter_mut()
-        .find(|s| s.id == source)
-        .ok_or("Source was removed")?;
+    let s = c.get(source)?;
     let (o, a) = find(s, object, &profiles)?;
     if a.selection != selection {
         return Err("System identity changed. Refresh inventory.".into());
@@ -689,9 +795,21 @@ pub(crate) fn test(
         message,
         checks,
     };
-    s.access.insert(object.into(), record);
-    save(&c)?;
-    result
+    match result {
+        Ok(message) => Ok(Tested {
+            _guard: guard,
+            catalog: c,
+            source: source.into(),
+            object: object.into(),
+            record,
+            message,
+        }),
+        Err(why) => {
+            put(&mut c, source, object, Some(record))?;
+            save(&c)?;
+            Err(why)
+        }
+    }
 }
 
 fn check(
@@ -768,6 +886,99 @@ mod tests {
         }
         assert!(service_ready("other-backup").is_err());
     }
+    #[test]
+    fn a_way_to_read_a_system_is_saved_with_its_job_or_not_at_all() {
+        let (mut catalog, mut profiles) = super::super::tests::fixture();
+        let other = Profile {
+            primary: false,
+            credential: Some("OTHER".into()),
+            jobs: BTreeMap::from([("vm-9".into(), "airgap-inventory-mail".into())]),
+            ..profiles["primary"].clone()
+        };
+        profiles.insert("other".into(), other);
+        let s = &mut catalog.sources[0];
+        let (id, vm) = (s.id.clone(), s.objects[0].clone());
+        let selection = token(s, &vm, "system");
+        let old = |assigned: &str| Record {
+            assigned: assigned.into(),
+            selection: selection.clone(),
+            revision: "old".into(),
+            checked: 1,
+            tested: "engine|engine".into(),
+            status: "ready".into(),
+            message: "Fine.".into(),
+            checks: vec![],
+        };
+        s.access.insert(vm.id.clone(), old("engine"));
+        let member = Member {
+            source: id.clone(),
+            object: vm.id.clone(),
+            name: vm.name.clone(),
+            selection: selection.clone(),
+        };
+        let disk = std::cell::RefCell::new(catalog.clone());
+        let next_run = || {
+            let c = disk.borrow();
+            super::member(c.get(&id).unwrap(), &member, &profiles, &Resolution::Run)
+                .unwrap()
+                .kind()
+        };
+        assert_eq!(next_run(), "engine");
+        let new = || Record {
+            revision: "new".into(),
+            ..old("job.other")
+        };
+        let keep = |c: &Catalog| {
+            *disk.borrow_mut() = c.clone();
+            Ok(())
+        };
+        let failed: Res<()> = together(&mut catalog, (&id, &vm.id), new(), keep, || {
+            assert_eq!(next_run(), "job", "the job is saved over the tested way");
+            Err("No space left".into())
+        });
+        assert_eq!(failed.unwrap_err(), "No space left");
+        assert_eq!(next_run(), "engine");
+        assert_eq!(disk.borrow().sources[0].access[&vm.id].revision, "old");
+        // A system that had no answer yet has none again.
+        catalog.sources[0].access.clear();
+        let failed: Res<()> =
+            together(&mut catalog, (&id, &vm.id), new(), keep, || Err("x".into()));
+        assert!(failed.is_err() && disk.borrow().sources[0].access.is_empty());
+        together(&mut catalog, (&id, &vm.id), new(), keep, || Ok(())).unwrap();
+        assert_eq!(next_run(), "job");
+        // Without the tested way on disk, no job is saved for it.
+        let full = |_: &Catalog| Err("No space left".to_string());
+        let failed = together(
+            &mut catalog,
+            (&id, &vm.id),
+            old("engine"),
+            full,
+            || -> Res<()> { panic!("the job was saved") },
+        );
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_job_cannot_be_given_a_system_that_is_off_the_list() {
+        let (mut catalog, profiles) = super::super::tests::fixture();
+        let (id, vm) = (
+            catalog.sources[0].id.clone(),
+            catalog.sources[0].objects[0].clone(),
+        );
+        let member = Member {
+            source: id.clone(),
+            object: vm.id.clone(),
+            name: vm.name.clone(),
+            selection: token(&catalog.sources[0], &vm, "system"),
+        };
+        let add = |c: &Catalog| {
+            super::member(&c.sources[0], &member, &profiles, &Resolution::Save(&[])).map(|_| ())
+        };
+        add(&catalog).unwrap();
+        super::super::removed::remove(&mut catalog, &id, &vm.id, now()).unwrap();
+        assert!(add(&catalog).unwrap_err().contains("is off the list"));
+    }
+
     #[test]
     fn offline_schedule_edits_can_only_keep_the_same_system() {
         let (mut catalog, profiles) = super::super::tests::fixture();

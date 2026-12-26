@@ -83,6 +83,7 @@ pub(super) fn publish(config: &Config, id: &str, captured: i64, input: &Path) ->
     let dest = spool.join(m.filename());
     // Serialize only the final pointer change for producers sharing this spool.
     let lock = File::open(spool).map_err(|_| "Cannot open spool")?;
+    let lock = crate::operation_lock::OperationLock::of(lock);
     lock.lock().map_err(|_| "Cannot lock export spool")?;
     if let Ok((previous, _)) = config.manifest(a, t)
         && (previous.captured > captured

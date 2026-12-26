@@ -113,9 +113,12 @@ impl<'a> Client<'a> {
     }
 
     pub(super) fn authenticate(source: &'a Source) -> Res<Self> {
+        let stored = crate::credentials::Store::system().load();
         let env = |key: String| {
-            std::env::var(key)
+            std::env::var(&key)
                 .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| stored.get(&key).ok().flatten().map(Into::into))
                 .filter(|value| !value.is_empty() && value.len() < 8192)
                 .ok_or("OpenStack application credentials are unavailable.")
         };

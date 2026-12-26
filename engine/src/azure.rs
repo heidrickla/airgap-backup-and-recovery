@@ -178,7 +178,7 @@ pub fn run(
 ) -> Res<Value> {
     let profile = Profile::parse(value)?;
     validate_operation(operation, set, destination)?;
-    let sas = util::read_env_file(CREDS)?
+    let sas = util::read_credentials(CREDS)?
         .remove(&profile.credential)
         .ok_or("the Azure archive SAS is not provisioned")?;
     let mut azure = http::Azure::new(&profile.account, &profile.container, sas)?;

@@ -1,7 +1,11 @@
 "use strict";
 // Airgap Console page: everything shown comes from /api/overview, refreshed every 30 s.
 
-const TZ = "America/Chicago";
+// The server writes the zone its schedules run in on the page, and every time is shown in it.
+const TZ = (() => {
+  const zone=document.documentElement.dataset.zone;
+  try { return new Intl.DateTimeFormat("en-GB",{timeZone:zone}) && zone; } catch { return "UTC"; }
+})();
 const DAY = 86400;
 let D = null; // last overview
 // Expanded rows and recovery point groups keep their keys across overview refreshes.
@@ -14,6 +18,21 @@ const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, day: "2-digit", mon
 const fmtDay = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, weekday: "short", day: "2-digit", month: "short" });
 const fmtHM = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
 const when = (t) => (t ? fmt.format(new Date(t * 1000)) : "never");
+// Which letters a zone has depends on the reader's country: CT is American, CET is European. The
+// first language that has letters for this one names it, and else its offset does (GMT+3).
+const ZONE_NAMES = [["en-US","shortGeneric"],["en-US","longGeneric"],...["en-GB","en-US","en-AU","en-NZ","en-ZA","en-IN"].map(l=>[l,"short"])]
+  .map(([locale,style])=>new Intl.DateTimeFormat(locale,{timeZone:TZ,timeZoneName:style}));
+function zoneNames(t) {
+  if (/^(Etc\/)?(UTC|UCT|Zulu|Universal)$/.test(TZ)) return {short:"UTC",long:"UTC"};
+  const [generic,long,...others]=ZONE_NAMES.map(f=>f.formatToParts(new Date(t*1000)).find(p=>p.type==="timeZoneName").value);
+  const letters=name=>/^[A-Z]{2,5}$/.test(name);
+  if (letters(generic) && long.endsWith(" Time")) return {short:generic,long:long.slice(0,-5)};
+  const short=others.find(letters) || others[0];
+  return {short,long:short};
+}
+const zoneAt = (t) => zoneNames(t || Date.now()/1000).short;
+const zoneLong = () => zoneNames(Date.now()/1000).long;
+const at = (t) => when(t) + " " + zoneAt(t);
 const gb = (b) => (b == null ? "size unknown" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " kB");
 const retentionUtc = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short"
@@ -71,7 +90,7 @@ async function api(path, opts = {}) {
   }
   const ct = r.headers.get("content-type") || "";
   const body = ct.includes("json") ? await r.json() : await r.text();
-  if (!r.ok) throw new Error(body.error || body || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(body.error || body || r.statusText),{status:r.status});
   return body;
 }
 
@@ -177,7 +196,7 @@ function renderWorkstationProgress(work, now) {
     : work.phase !== "committed" ? "<span>Phase ETA unavailable</span>" : "";
   const untilDone = work.completion_eta_seconds == null ? null : work.sampled_at + work.completion_eta_seconds - now;
   const finish = untilDone > 0
-    ? `<b>Backup ETA about ${esc(dur(untilDone))}</b><span>${esc(when(now + untilDone))} CT, using recent rate and prior completions</span>`
+    ? `<b>Backup ETA about ${esc(dur(untilDone))}</b><span>${esc(at(now + untilDone))}, using recent rate and prior completions</span>`
     : "";
   return { stage, detail: bar + counters + eta + finish };
 }
@@ -193,7 +212,7 @@ function renderBackupProgress(d) {
     const elapsed = job.started == null ? null : Math.max(0, d.now - job.started);
     const work = job.work ? renderWorkstationProgress(job.work, d.now) : null;
     const timing = work?.detail || (job.estimate
-      ? `<b>About ${esc(dur(job.estimate.finish - d.now))} left</b><span>${esc(when(job.estimate.finish))} CT, based on ${esc(job.estimate.samples)} successful runs</span>`
+      ? `<b>About ${esc(dur(job.estimate.finish - d.now))} left</b><span>${esc(at(job.estimate.finish))}, based on ${esc(job.estimate.samples)} successful runs</span>`
       : "<b>ETA unavailable</b><span>No reliable completion estimate</span>");
     const activity = [
       job.read_bytes == null ? null : `${gb(job.read_bytes)} read`,
@@ -201,7 +220,7 @@ function renderBackupProgress(d) {
     ].filter(Boolean);
     const rate = elapsed >= 60 && job.written_bytes > 0
       ? ` · ${gb(job.written_bytes / elapsed)}/s avg written` : "";
-    const updated = `Updated ${when(job.observed_at)} CT`;
+    const updated = `Updated ${at(job.observed_at)}`;
     return `<li class="backup-progress-row">
       <div><b>${esc(job.name)}</b><span>${esc(job.host)}</span></div>
       <div><b>${esc(work?.stage || phase[job.phase] || "In progress")}</b><span>${elapsed == null ? "Start time unavailable" : esc(dur(elapsed)) + " elapsed"}</span></div>
@@ -211,7 +230,7 @@ function renderBackupProgress(d) {
     </li>`;
   }).join("");
   const missing = unavailable.map(({ host, last_seen }) =>
-    `<p class="backup-progress-note warn">${esc(host)} status unavailable${last_seen ? ` (last seen ${esc(when(last_seen))} CT)` : ""}.</p>`).join("");
+    `<p class="backup-progress-note warn">${esc(host)} status unavailable${last_seen ? ` (last seen ${esc(at(last_seen))})` : ""}.</p>`).join("");
   const empty = unavailable.length ? "No active backups reported by available hosts." : "No backups are running.";
   // Keep the scroll container mounted while the reader follows a running job.
   $("active-backups").hidden = !rows;
@@ -235,28 +254,31 @@ function vmTransferLabel(p) {
   return "";
 }
 
+// The target of a connected system's row (engine/native.rs).
+const SYSTEM_STORE = "backup store";
+
 function renderAssets(d) {
   const status={ok:"On target", warn:"Warning", bad:"Overdue", off:"Excluded", pending:"Pending"};
   const table=$("assets");
   const key=b=>b.dataset.asset;
   irRefreshView(table,key,$("nav-home"),()=>{
     const rows=d.assets.map(a=>{
-      const kind=a.kind==="engine snapshot" ? "engine" : a.kind==="VM image" ? "vm" : "";
-      const obj=a.objective_s ? a.objective_s/DAY+" d" : "None";
+      const kind=a.kind==="engine snapshot" ? "engine" : a.kind==="VM image" ? "vm" : a.kind==="Linux server" ? "files" : "";
+      const obj=!a.objective_s ? "No limit" : a.objective_s%DAY ? a.objective_s/3600+" h" : a.objective_s/DAY+" d";
       const mark='<span class="dot d-'+esc(a.state)+'" aria-hidden="true"></span>';
-      const label=esc(a.state==="pending" && a.note || status[a.state] || "Unknown");
+      const label=esc((a.state==="pending" || a.state==="off" && a.target===SYSTEM_STORE) && a.note || status[a.state] || "Unknown");
       const points=kind && a.points>0
         ? `<button type="button" class="g asset-link" data-asset="${esc(JSON.stringify([kind,a.name]))}"
             aria-label="View ${esc(a.points)} recovery points for ${esc(a.name)}, ${esc(a.kind)}">${esc(a.points)}</button>`
         : esc(a.points);
       return `<tr>
-        <td><b>${esc(a.name)}</b><small>${esc(a.kind)}</small></td>
+        <td><b>${esc(a.name)}</b><small>${esc([a.kind,a.address].filter(Boolean).join(" · "))}</small></td>
         <td>${esc(when(a.last_good))}<small title="${esc(a.note)}">${mark}${label}</small></td>
         <td>${esc(obj)}</td><td>${points}</td>
         <td>${esc(a.target)}<small title="${esc(a.compression_note)}">${a.compression && a.compression!=="n/a"?"Compression "+esc(a.compression):""}</small></td>
       </tr>`;
     });
-    table.innerHTML='<thead><tr><th>Asset</th><th>Last good</th><th title="Recovery point objective">RPO</th><th>Points</th><th>Target</th></tr></thead><tbody>'+rows.join("")+"</tbody>";
+    table.innerHTML='<thead><tr><th>Asset</th><th>Last good</th><th title="Recovery point objective (RPO): how old the newest backup may get">Max age</th><th>Points</th><th>Target</th></tr></thead><tbody>'+(rows.join("") || '<tr><td colspan="5" class="calm">Nothing is backed up yet.</td></tr>')+"</tbody>";
   });
 }
 $("assets").addEventListener("click",event=>{
@@ -269,6 +291,15 @@ $("assets").addEventListener("click",event=>{
   $("rs-search").focus({preventScroll:true});
 });
 
+// A server shows a row for each thing it backs up, not for each thing it could.
+const isSetUp = (d,what,seen) => d.inventory.monitored?.[what]!==false || !!seen;
+
+// The store can be on a share, while this disk only holds what is being exported or restored.
+function holdsStore(d,mount) {
+  const network=d.destinations?.network, current=network?.targets?.find(t=>t.id===network.current);
+  return !!current && (current.path+"/").startsWith(mount+"/");
+}
+
 function renderTargets(d) {
   const inv = d.inventory, out = [];
   const icon = (c, p) => `<div class="ic"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="${c}" stroke-width="1.5">${p}</svg></div>`;
@@ -276,16 +307,18 @@ function renderTargets(d) {
   const diskI = '<rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/>';
   const gitI = '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="15" r="2"/><circle cx="14" cy="8" r="2"/><path d="M6 7v6M14 10c0 3-8 2-8 3"/>';
   const saved = inv.b2.ratio_raw_bytes - inv.b2.ratio_stored_bytes;
-  out.push(`<div class="tgt" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page">${icon("#9a7bff", cloud)}<div><b>Backblaze B2, vmcrypt</b><span title="Ratio over the points whose disk usage was read from vCenter on the day of the export: ${gb(inv.b2.ratio_raw_bytes)} used on disk exported as ${gb(inv.b2.ratio_stored_bytes)} of streamOptimized VMDK.">rclone crypt; VM images ${ratio(inv.b2.ratio)}${inv.b2.ratio ? ", " + gb(saved) + " saved" : ""}</span></div><div class="u">${gb(inv.b2.total_bytes)}<small>${inv.b2.points} recovery points</small></div></div>`);
+  if (isSetUp(d,"exports",inv.b2.total_bytes)) out.push(`<div class="tgt" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page">${icon("#9a7bff", cloud)}<div><b>Backblaze B2, vmcrypt</b><span title="Ratio over the points whose disk usage was read from vCenter on the day of the export: ${gb(inv.b2.ratio_raw_bytes)} used on disk exported as ${gb(inv.b2.ratio_stored_bytes)} of streamOptimized VMDK.">rclone crypt; VM images ${ratio(inv.b2.ratio)}${inv.b2.ratio ? ", " + gb(saved) + " saved" : ""}</span></div><div class="u">${gb(inv.b2.total_bytes)}<small>${inv.b2.points} recovery points</small></div></div>`);
   for (const fs of inv.disk.filesystems) {
     const used = fs.total - fs.avail, pct = fs.total ? Math.round((100 * used) / fs.total) : 0;
     const scratch = fs.mount === "/srv/airgap-scratch";
+    // Nothing is mounted there. It matters only where the backups belong.
+    if (fs.mount !== "/" && !scratch && !fs.total && !holdsStore(d,fs.mount)) continue;
     const label = fs.mount === "/" ? "system disk, /" : scratch ? "instant scratch disk, " + fs.mount : "backup disk, " + fs.mount;
-    const detail = fs.mount === "/" ? `git mirrors ${gb(inv.disk.mirrors_bytes)}, CA backups ${gb(inv.disk.ca_bytes)}` : scratch ? (fs.mounted === false ? "NOT MOUNTED: instant recovery cannot start" : "instant VMs' folders, swap and writes until kept") : `OVF export scratch and staged restores (${gb(inv.disk.restore_bytes)} staged)`;
+    const detail = fs.mount === "/" ? isSetUp(d,"mirrors",inv.disk.mirrors_bytes) || isSetUp(d,"ca",inv.disk.ca_bytes) ? `git mirrors ${gb(inv.disk.mirrors_bytes)}, CA backups ${gb(inv.disk.ca_bytes)}` : "Airgap itself runs from this disk" : scratch ? (fs.mounted === false ? "NOT MOUNTED: instant recovery cannot start" : "instant VMs' folders, swap and writes until kept") : (!fs.total ? "Not connected" : holdsStore(d,fs.mount) ? "Holds the backups and the files being restored" : "Working space for VM exports and the files being restored") + (inv.disk.restore_bytes ? ` · ${gb(inv.disk.restore_bytes)} restored` : "");
     out.push(`<div class="tgt">${icon("#3fd8ff", diskI)}<div><b>${esc(label)}</b><span>${esc(detail)}</span><div class="meter"><b style="width:${pct}%"></b></div></div><div class="u">${pct}%<small>${gb(used)} of ${gb(fs.total)}</small></div></div>`);
   }
-  out.push(`<div class="tgt">${icon("#2ef0c0", gitI)}<div><b>Git mirrors, /srv/git-mirrors</b><span title="Sum of uncompressed object sizes against pack and loose object sizes (git count-objects).">${gb(inv.mirrors.raw_bytes)} of objects in ${gb(inv.mirrors.pack_bytes)}, ${ratio(inv.mirrors.ratio)}</span></div><div class="u">${inv.mirrors.groups.reduce((n, g) => n + g.repos.length, 0)}<small>mirrors</small></div></div>`);
-  out.push(`<div class="tgt">${icon("#ffb547", gitI)}<div><b>Home Assistant configuration</b><span title="Working tree size against the .git size holding every version.">tree ${gb(inv.ha.tree_bytes || 0)} against .git ${gb(inv.ha.git_bytes || 0)}, ${ratio(inv.ha.ratio)}</span></div><div class="u">${inv.ha.count}<small>commits</small></div></div>`);
+  if (isSetUp(d,"mirrors",inv.mirrors.groups.length)) out.push(`<div class="tgt">${icon("#2ef0c0", gitI)}<div><b>Git mirrors, /srv/git-mirrors</b><span title="Sum of uncompressed object sizes against pack and loose object sizes (git count-objects).">${gb(inv.mirrors.raw_bytes)} of objects in ${gb(inv.mirrors.pack_bytes)}, ${ratio(inv.mirrors.ratio)}</span></div><div class="u">${inv.mirrors.groups.reduce((n, g) => n + g.repos.length, 0)}<small>mirrors</small></div></div>`);
+  if (isSetUp(d,"ha",inv.ha.count)) out.push(`<div class="tgt">${icon("#ffb547", gitI)}<div><b>Home Assistant configuration</b><span title="Working tree size against the .git size holding every version.">tree ${gb(inv.ha.tree_bytes || 0)} against .git ${gb(inv.ha.git_bytes || 0)}, ${ratio(inv.ha.ratio)}</span></div><div class="u">${inv.ha.count}<small>commits</small></div></div>`);
   const images=stagedImages(d);
   for (const s of inv.disk.stages) {
     const image=images.find(p=>p.stage===s.id);
@@ -304,9 +337,10 @@ function renderTimeline(d) {
   const stations = new Map();
   for (const p of workstationRecoveryPoints(d)) stations.set(p.host, [...(stations.get(p.host) || []), p]);
   for (const [host, points] of stations) rows.push([points[0].label, points.map((p) => ({ t: p.time, cls: "w", tip: `${host} ${p.run} workstation backup${p.reason ? ", " + p.reason.toLowerCase() : ""}`, tree: p.key, run: p.run }))]);
-  rows.push(["vCenter", inv.b2.vcenter.map((a) => ({ t: a.time, cls: "", tip: a.name + " " + gb(a.bytes), archive: a.name }))]);
-  rows.push(["HA config", inv.ha.commits.map((c) => ({ t: c.time, cls: "h", tip: c.rev.slice(0, 8) + " " + c.subject, rev: c.rev }))]);
-  rows.push(["Root CA", inv.ca.map((c) => ({ t: c.time, cls: "r", tip: c.file, ca: c.file }))]);
+  for (const points of Map.groupBy(systemPoints(d),p=>p.slot).values()) rows.push([points[0].name, points.map((p) => ({ t: p.time, cls: p.group==="computer" ? "w" : "e", tip: `${p.name} ${p.run} ${p.kind} backup`, system: p.snapshot }))]);
+  if (isSetUp(d,"vcenter",inv.b2.vcenter.length)) rows.push(["vCenter", inv.b2.vcenter.map((a) => ({ t: a.time, cls: "", tip: a.name + " " + gb(a.bytes), archive: a.name }))]);
+  if (isSetUp(d,"ha",inv.ha.commits.length)) rows.push(["HA config", inv.ha.commits.map((c) => ({ t: c.time, cls: "h", tip: c.rev.slice(0, 8) + " " + c.subject, rev: c.rev }))]);
+  if (isSetUp(d,"ca",inv.ca.length)) rows.push(["Root CA", inv.ca.map((c) => ({ t: c.time, cls: "r", tip: c.file, ca: c.file }))]);
   const html = rows.map(([name, pts]) => {
     const dots = pts.filter((p) => p.t >= t0).map((p) => `<button class="pt ${p.cls}" style="left:${((p.t - t0) / span) * 100}%" title="${esc(p.tip + "  " + when(p.t))}" data-pt='${esc(JSON.stringify(p))}'></button>`).join("");
     return `<div class="row"><label title="${esc(name)}">${esc(name)}</label><div class="track"></div>${dots}</div>`;
@@ -534,12 +568,13 @@ async function load() {
   D = r;
   D.sent = sent;
   staleCheck();
+  for (const el of document.querySelectorAll("[data-tz]")) el.textContent = zoneNames(D.now)[el.dataset.tz];
   const parts = [renderHeader, renderKpis, renderActivityChart, renderBackupProgress, renderPosture, renderAlerts, renderAssets, renderTargets, renderTimeline, renderOptions, renderSchedule, renderRuns, renderActions, renderEngine, renderBackends, renderTransports, renderProxies, renderBootchecks, renderReadiness, renderVcenter, renderBrowser, renderWorkspace, cleanroom.update];
   for (const f of parts) {
     try { f(D); } catch (e) { console.error(f.name, e); }
   }
-  const stamp = D.inventory.generated ? `Inventory ${when(D.inventory.generated)} CT` : "Waiting for first inventory";
-  $("foot").textContent = `${stamp} · Updated ${when(D.now)} CT · Refreshes every 30 seconds`;
+  const stamp = D.inventory.generated ? `Inventory ${at(D.inventory.generated)}` : "Waiting for first inventory";
+  $("foot").textContent = `${stamp} · Updated ${at(D.now)} · Refreshes every 30 seconds`;
 }
 
 // The server judged every figure once and said until when that holds; past it without a newer
@@ -574,10 +609,14 @@ function pickedVm() {
   try { return JSON.parse($("vm-pick").value); } catch { return null; }
 }
 
+function restoreFolder() {
+  return D.inventory.disk.restore || "/var/backups/vmimages/restore";
+}
+
 function vmActions(vm, point) {
   return {
     verify: () => act({ kind: "verify-vm", vm, point }, "Verify recovery point", `Check every file the .ovf of ${vm} ${point} names is in B2 with a size, and that each disk decrypts to a VMDK header.`),
-    stage: () => act({ kind: "stage-vm", vm, point }, "Stage recovery point", `Pull and decrypt ${vm} ${point} to the backup disk under /var/backups/vmimages/restore.`),
+    stage: () => act({ kind: "stage-vm", vm, point }, "Stage recovery point", `Pull and decrypt ${vm} ${point} to the backup storage under ${restoreFolder()}.`),
     deploy: () => act({ kind: "deploy-vm", vm, point }, "Deploy VM image to ESXi", `Import ${vm} ${point} as a new, powered-off VM beside the original. The original is not touched.`, `${vm}-restored-${point}`),
   };
 }
@@ -589,7 +628,7 @@ document.addEventListener("click", (ev) => {
   if (t.dataset.eng) return engineClick(t);
   if (t.dataset.run) act({ kind: "run", job: t.dataset.run }, "Run job now", `Start ${t.dataset.run}.service now.`);
   else if (t.dataset.log) toggleOpen("act:" + t.dataset.log);
-  else if (t.dataset.discard) act({ kind: "discard", stage: t.dataset.discard }, "Discard staged copy", `Delete /var/backups/vmimages/restore/${t.dataset.discard}.`);
+  else if (t.dataset.discard) act({ kind: "discard", stage: t.dataset.discard }, "Discard staged copy", `Delete ${restoreFolder()}/${t.dataset.discard}.`);
   else if (t.dataset.pt) {
     const p = JSON.parse(t.dataset.pt);
     if (p.vm) {
@@ -653,6 +692,8 @@ const mb = (x) => (x == null ? "-" : x >= 100 ? x.toFixed(0) : x.toFixed(1));
 const gbps = (x) => (x == null ? "-" : x >= 1 ? x.toFixed(2) : x.toFixed(3));
 const sz = (b) => (b < 1e3 ? b + " B" : gb(b));
 const enginePoints = (d) => ((d.engine && d.engine.points) || []).filter((p) => p.in_store);
+// Backups of servers and other connected systems, which are in the same store.
+const systemPoints = (d) => d.engine?.systems || [];
 const newestPointFirst = (a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity) || (b.run ?? "").localeCompare(a.run ?? "");
 
 function currentEnginePoint(snapshot) {
@@ -789,6 +830,10 @@ function enginePointRows(p, name = "", now=D?.now) {
       summary ? ` <span class="tag t">Verified roll-up</span><small class="workstation-lock-summary">${esc(summary)}</small>` : ""
     }</td></tr>`;
   }
+  if (p.system) {
+    const open=`<button class="g" data-pt="${esc(JSON.stringify({system:p.snapshot}))}">${p.files?"Restore":"Open in Inventory"}</button>`;
+    return `<tr class="ptmain" data-snap="${esc(p.snapshot)}"><td>${name}</td><td></td><td class="m" title="${esc(p.snapshot)}">${esc(iso(p.time))}</td><td colspan="6">${esc([p.kind,p.address,gb(p.bytes)].filter(Boolean).join(" · "))} ${open}</td></tr>`;
+  }
   if (p.media) {
     const mount=p.mounted?"unmount":"mount";
     const actions=[["verify","Verify"],[mount,p.mounted?"Unmount":"Mount read-only"],["restore","Stage file"]]
@@ -824,9 +869,10 @@ function paintEnginePoints(table,d) {
   const groups = new Map();
   const workstation = workstationRecoveryPoints(d).map(p =>
     ({...p,vm:p.host,snapshot:p.run,workstation:true}));
-  const points = [...enginePoints(d), ...workstation].sort(newestPointFirst);
+  const systems = systemPoints(d).map(p=>({...p,vm:p.name,system:true}));
+  const points = [...enginePoints(d), ...workstation, ...systems].sort(newestPointFirst);
   for (const point of points) {
-    const key = `${point.workstation ? "workstation" : "vm"}:${point.vm}`;
+    const key = `${point.workstation ? "workstation" : point.system ? "system" : "vm"}:${point.slot || point.vm}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(point);
   }
@@ -839,7 +885,7 @@ function paintEnginePoints(table,d) {
         const name = history.length
           ? `<button type="button" class="point-disclosure" data-point-system="${esc(key)}" aria-expanded="${expanded}" aria-controls="${id}" aria-label="Recovery point history for ${esc(vm)}">${esc(vm)}</button>`
           : esc(vm);
-        const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : "engine"}</span></span>`;
+        const label = `<span class="point-name${history.length ? "" : " single"}">${name}<span class="tag e">${latest.workstation ? "workstation" : latest.system ? "system" : "engine"}</span></span>`;
         const rows = history.length
           ? `<tbody id="${id}" class="point-history"${expanded ? "" : " hidden"}>${history.map(p => enginePointRows(p,"",d.now)).join("")}</tbody>`
           : "";

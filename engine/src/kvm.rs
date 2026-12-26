@@ -26,6 +26,7 @@ use crate::restore::Zeros;
 use crate::store::Repo;
 use crate::store::snapshot::Snapshot;
 use crate::util::{Res, gb, read_json_shaped, rfc3339, update_json, valid_stamp};
+use crate::workspace::Workspace;
 
 pub const STATE: &str = "kvm-restores.json";
 /// The virtio-win ISO a Windows conversion takes its drivers from (`VIRTIO_WIN`, virt-v2v(1)).
@@ -401,7 +402,7 @@ pub fn restore(
     }
     let mut zeros = Zeros::new();
     let need = written_bytes(snap, &hw, &mut zeros)?;
-    let free = crate::space::free_bytes(dest)?;
+    let free = crate::space::free_bytes(dest)?.saturating_sub(Workspace::rules_at(dest)?.1);
     let version = prepare(free, need, vm, &hw, p)?;
     let converting = version.is_some();
 

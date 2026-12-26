@@ -1,13 +1,16 @@
 //! The console operates the host's timers. A definition captures the identities
 //! selected in Inventory. A timer is never itself evidence that a backup ran.
 mod batch;
+mod copies;
 pub(crate) mod coverage;
 pub(crate) mod forest;
 mod image_evidence;
 mod media_evidence;
 pub(crate) mod membership;
+pub(crate) mod protect;
 mod receipts;
 mod runner;
+use crate::operation_lock::OperationLock;
 use crate::{
     paths::*,
     sources::{
@@ -19,6 +22,7 @@ use crate::{
     timers::{self, Schedule},
     validate::BackupOptions,
 };
+pub(crate) use copies::tell as owes_copies;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -93,6 +97,10 @@ pub(crate) struct Job {
     options: BackupOptions,
     #[serde(default)]
     coverage: coverage::Policy,
+    /// Ids from `destinations::ids`, where this job's copies go. Empty, as in every job saved
+    /// before there was a choice: the server's working store and the archives that copy all of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    destinations: Vec<String>,
 }
 pub(crate) type Jobs = BTreeMap<String, Job>;
 
@@ -110,6 +118,24 @@ pub(crate) fn validate_portable(jobs: &Jobs) -> Res<()> {
         check_window(job.window_minutes)?;
         job.options.validate()?;
         job.coverage.validate()?;
+        check_destinations(&job.destinations, None)?;
+    }
+    Ok(())
+}
+
+const MAX_DESTINATIONS: usize = 8;
+
+/// `known` is absent for a job from another server, whose destinations are not here.
+fn check_destinations(ids: &[String], known: Option<&BTreeSet<String>>) -> Res<()> {
+    let distinct: BTreeSet<_> = ids.iter().collect();
+    if ids.len() > MAX_DESTINATIONS || distinct.len() != ids.len() {
+        return Err("Choose up to 8 different destinations.".into());
+    }
+    if ids.iter().any(|id| !crate::validate::name_ok(id, 64)) {
+        return Err("Invalid destination.".into());
+    }
+    if known.is_some_and(|known| ids.iter().any(|id| !known.contains(id))) {
+        return Err("A chosen destination is no longer available or takes no copies of single jobs. Choose another one.".into());
     }
     Ok(())
 }
@@ -143,6 +169,9 @@ pub enum Task {
         enabled: bool,
         #[serde(default)]
         options: BackupOptions,
+        /// Absent, the job keeps the destinations it has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destinations: Option<Vec<String>>,
     },
     Remove {
         id: String,
@@ -190,13 +219,14 @@ pub enum Task {
     },
 }
 
-fn lock() -> Res<fs::File> {
+fn lock() -> Res<OperationLock> {
     let f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(format!("{STATE_DIR}/jobs.lock"))
         .map_err(|e| e.to_string())?;
+    let f = OperationLock::of(f);
     f.lock().map_err(|e| e.to_string())?;
     Ok(f)
 }
@@ -284,15 +314,243 @@ fn write(jobs: &Jobs) -> Res<()> {
         sys::gid_of(GROUP),
     )
 }
-pub fn can_remove_source(source: &str) -> Res<()> {
+fn uses(job: &Job, source: &str) -> bool {
+    job.members.iter().any(|m| m.source == source) || job.rules.iter().any(|r| r.source == source)
+}
+
+/// Whether a person may have the job `id` deleted together with the system it backs up: Back up
+/// made it for that system alone. A job that runs has to finish first.
+fn goes_along(id: &str, job: &Job, running: impl Fn(&str) -> bool) -> Res<bool> {
+    let mine = protect::made_for_one(id, job, &[])
+        || access::Snapshot::read().is_ok_and(|now| protect::made_for_one(id, job, &now.systems()));
+    if mine && running(id) {
+        return Err(format!(
+            "{} is running. Wait until it finishes, then try again.",
+            job.name
+        ));
+    }
+    Ok(mine)
+}
+
+/// `own` is the job the person agreed to delete with the system.
+pub fn can_remove_source(source: &str, own: Option<&str>) -> Res<()> {
     let _guard = lock()?;
-    for j in read()?.values() {
-        if j.members.iter().any(|m| m.source == source)
-            || j.rules.iter().any(|r| r.source == source)
-        {
+    unused_source(&read()?, source, own, |id| runner::status(id).0)
+}
+
+fn unused_source(
+    jobs: &Jobs,
+    source: &str,
+    own: Option<&str>,
+    running: impl Fn(&str) -> bool,
+) -> Res<()> {
+    for (id, j) in jobs {
+        if uses(j, source) {
+            if own == Some(id) && goes_along(id, j, &running)? {
+                continue;
+            }
             return Err(format!(
-                "Remove this source's systems and rules from {} before removing the source.",
+                "The job {} still backs this up. Open Jobs and remove that job, or take the system out of it, then try again. Backups already made are kept.",
                 j.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the job that `can_remove_source` let pass, and says so. A job
+/// that backs up anything but what is `leaving` stays, whatever the request named.
+pub fn drop_own(own: Option<&str>, leaving: impl Fn(&Member) -> bool) -> Res<String> {
+    let Some(id) = own else {
+        return Ok(String::new());
+    };
+    let _guard = lock()?;
+    let mut jobs = read()?;
+    if !may_drop(&jobs, id, leaving, |id| runner::status(id).0)? {
+        return Ok(String::new());
+    }
+    delete(&mut jobs, id).map(|job| gone_too(&job))
+}
+
+fn may_drop(
+    jobs: &Jobs,
+    id: &str,
+    leaving: impl Fn(&Member) -> bool,
+    running: impl Fn(&str) -> bool,
+) -> Res<bool> {
+    match jobs.get(id) {
+        Some(job) if job.members.iter().all(leaving) => goes_along(id, job, running),
+        _ => Ok(false),
+    }
+}
+
+/// Takes a job and its schedule away, or leaves both as they were.
+fn delete(jobs: &mut Jobs, id: &str) -> Res<Job> {
+    let original = jobs.clone();
+    let job = jobs.remove(id).ok_or("Missing job")?;
+    write(jobs)?;
+    if let Err(e) = timers::remove(id) {
+        write(&original)?;
+        return Err(e);
+    }
+    Ok(job)
+}
+
+/// Whether a job names the destination `id`. The web process asks this first: it can read the
+/// jobs and may not take their lock.
+pub fn destination_free(id: &str) -> Res<()> {
+    unused_destination(&read()?, id)
+}
+
+/// Takes one system off the list while no job can start to name it, and deletes the job that goes
+/// with it. Both happen or neither.
+pub(crate) fn without_system(
+    member: (&str, &str),
+    name: &str,
+    own: Option<&str>,
+    take_off: impl FnOnce() -> Res<()>,
+    put_back: impl FnOnce() -> Res<()>,
+) -> Res<String> {
+    let _guard = lock()?;
+    let mut jobs = read()?;
+    let dropped = droppable_system(&jobs, member, name, own)?;
+    let drop_job = || match dropped {
+        Some(id) => delete(&mut jobs, id).map(|job| gone_too(&job)),
+        None => Ok(String::new()),
+    };
+    list_first(take_off, drop_job, put_back)
+}
+
+/// Takes a whole server off the list while no job can start to use it.
+pub(crate) fn without_source(source: &str, take_off: impl FnOnce() -> Res<()>) -> Res<()> {
+    let _guard = lock()?;
+    unused_source(&read()?, source, None, |id| runner::status(id).0)?;
+    take_off()
+}
+
+/// A list that cannot be saved must not cost a job, so the job goes last.
+fn list_first(
+    take_off: impl FnOnce() -> Res<()>,
+    drop_job: impl FnOnce() -> Res<String>,
+    put_back: impl FnOnce() -> Res<()>,
+) -> Res<String> {
+    take_off()?;
+    drop_job().map_err(|why| match put_back() {
+        Ok(()) => why,
+        Err(e) => format!(
+            "{why} It is off the list already and could not be put back: {e} Show removed systems brings it back."
+        ),
+    })
+}
+
+fn gone_too(job: &Job) -> String {
+    format!(" The job “{}” is stopped and deleted too.", job.name)
+}
+
+/// Runs `remove` while no job can start to use the destination `id`, unless one already does.
+pub fn without_destination<T>(id: &str, remove: impl FnOnce() -> Res<T>) -> Res<T> {
+    let _guard = lock()?;
+    unused_destination(&read()?, id)?;
+    remove()
+}
+
+/// After the place that jobs know as `from` was lost and `to` took over, they name `to`, and
+/// nothing waits for a copy to it any more. Returns the backups that were not copied in time.
+/// Doing it again changes nothing.
+pub(crate) fn taken_over(from: &[String], to: &str) -> Res<Vec<String>> {
+    let _guard = lock()?;
+    let mut jobs = read()?;
+    let mut changed = false;
+    for from in from {
+        changed |= renamed(&mut jobs, from, to);
+    }
+    if changed {
+        write(&jobs)?;
+    }
+    let dir = std::path::Path::new(crate::copies::DIR);
+    let lost: BTreeSet<_> = (crate::copies::read_all(dir)?.into_iter())
+        .filter(|record| record.destination == to)
+        .flat_map(|record| record.pending)
+        .collect();
+    copies::release(dir, &jobs)?;
+    Ok(lost.into_iter().collect())
+}
+
+fn renamed(jobs: &mut Jobs, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    for job in jobs.values_mut() {
+        if let Some(at) = job.destinations.iter().position(|id| id == from) {
+            changed = true;
+            if job.destinations.iter().any(|id| id == to) {
+                job.destinations.remove(at);
+            } else {
+                job.destinations[at] = to.into();
+            }
+        }
+    }
+    changed
+}
+
+fn unused_destination(jobs: &Jobs, id: &str) -> Res<()> {
+    match jobs
+        .values()
+        .find(|j| j.destinations.iter().any(|d| d == id))
+    {
+        Some(job) => Err(format!(
+            "{} sends its copies there. Choose another destination for it first.",
+            job.name
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A job that names a system would keep trying to back it up after it left the list, and
+/// nobody would see it fail. `name` is what a person calls the system, and `own` the job they
+/// agreed to delete with it, which is returned when it may go.
+fn droppable_system<'a>(
+    saved: &Jobs,
+    (source, object): (&str, &str),
+    name: &str,
+    own: Option<&'a str>,
+) -> Res<Option<&'a str>> {
+    let mut all = definitions(saved, &sources::view());
+    let leaving = |m: &Member| m.source == source && m.object == object;
+    let own = match own {
+        Some(id) if may_drop(&all, id, leaving, |id| runner::status(id).0)? => Some(id),
+        _ => None,
+    };
+    if let Some(id) = own {
+        all.remove(id);
+    }
+    refuse_named(&all, source, object, name, cached_members)?;
+    Ok(own)
+}
+
+fn refuse_named(
+    jobs: &Jobs,
+    source: &str,
+    object: &str,
+    name: &str,
+    members: impl Fn(&Job) -> Res<Vec<Member>>,
+) -> Res<()> {
+    for job in jobs.values() {
+        // Rules about other sources cannot choose this system.
+        let members = if job.rules.iter().any(|r| r.source == source) {
+            members(job).map_err(|e| {
+                format!(
+                    "Airgap cannot tell whether the job “{}” backs up {name}. {e}",
+                    job.name
+                )
+            })?
+        } else {
+            job.members.clone()
+        };
+        if members.iter().any(|m| {
+            m.source == source && m.object == object || m.source == "unresolved" && m.name == name
+        }) {
+            return Err(format!(
+                "The job “{}” backs up {name}. Take {name} out of that job first, then remove it from this list.",
+                job.name
             ));
         }
     }
@@ -355,6 +613,7 @@ fn definitions(jobs: &Jobs, infra: &Value) -> Jobs {
                 options: BackupOptions::default(),
                 window_minutes: default_window(),
                 coverage: coverage::Policy::default(),
+                destinations: vec![],
             },
         );
     }
@@ -404,6 +663,7 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
     let mut timer = timers::view(id);
     let rev = revision(id, j, &timer);
     let (running, mut last) = runner::status(id);
+    copies::describe(id, j, &mut last);
     let mut retry = None;
     if let Ok(batch) = serde_json::from_value::<batch::Batch>(last.clone()) {
         last["until"] = json!(batch.effective_until(j.window_minutes));
@@ -432,10 +692,10 @@ fn describe(id: &str, j: &Job, snapshot: Option<&Res<access::Snapshot>>) -> Valu
             "Each system uses its assigned backup service. VMware members share a single engine run."
         }
     };
-    json!({"id":id,"name":j.name,"window_minutes":j.window_minutes,"members":j.members,"rules":j.rules,
+    json!({"id":id,"name":j.name,"only_this":protect::made_for_one(id, j, &[]),"window_minutes":j.window_minutes,"members":j.members,"rules":j.rules,
         "effective_members":effective.as_ref().and_then(|r|r.as_ref().ok()).map(|plan| &plan.members),
         "membership_error":effective.as_ref().and_then(|r|r.as_ref().err()),
-        "kind":kind(id),"options":j.options,"coverage":j.coverage,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
+        "kind":kind(id),"options":j.options,"coverage":j.coverage,"destinations":j.destinations,"revision":rev,"timer":timer,"description":description,"running":running,"last":last,"retry":retry})
 }
 
 pub fn view(infra: &Value) -> Value {
@@ -481,6 +741,18 @@ fn validate_members(members: &[Member], allow_empty: bool) -> Res<()> {
     }
     Ok(())
 }
+const MAX_JOBS: usize = 256;
+
+/// The one limit on new jobs. A job that exists can always be changed and run.
+fn admit(jobs: &Jobs, id: &str) -> Res<()> {
+    if jobs.contains_key(id) || jobs.len() < MAX_JOBS {
+        return Ok(());
+    }
+    Err(format!(
+        "This server already has {MAX_JOBS} jobs, and that is the limit."
+    ))
+}
+
 fn check_save(task: &Task, all: &Jobs) -> Res<()> {
     let Task::Save {
         id,
@@ -491,6 +763,7 @@ fn check_save(task: &Task, all: &Jobs) -> Res<()> {
         schedule,
         enabled,
         options,
+        destinations,
         ..
     } = task
     else {
@@ -518,11 +791,15 @@ fn check_save(task: &Task, all: &Jobs) -> Res<()> {
             || !rules.is_empty()
             || !membership_review.is_empty()
             || options != &BackupOptions::default()
+            || destinations.as_ref().is_some_and(|d| !d.is_empty())
             || all.get(id).is_none_or(|j| &j.name != name)
         {
             return Err("Only this service's schedule can be changed".into());
         }
         return Ok(());
+    }
+    if let Some(chosen) = destinations.as_ref().filter(|d| !d.is_empty()) {
+        check_destinations(chosen, Some(&crate::destinations::ids()?))?;
     }
     validate_members(members, !rules.is_empty())?;
     let previous = all.get(id);
@@ -547,6 +824,50 @@ fn check_save(task: &Task, all: &Jobs) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// Looks every minute for missed systems, copies to be made and a takeover to finish. The package
+/// brings it switched off.
+const FOLLOW: &str = "airgap-job-retry.timer";
+
+/// Save one job with its schedule, or leave both as they were.
+fn install(
+    jobs: &mut Jobs,
+    id: &str,
+    job: Job,
+    schedule: Option<&Schedule>,
+    enabled: bool,
+) -> Res<()> {
+    let original = jobs.clone();
+    let service = kind(id) == "service";
+    if !service {
+        timers::switch(FOLLOW, true).map_err(|e| {
+            format!("The job was not saved: the check that makes its copies and repeats what was missed could not be turned on. {e}")
+        })?;
+    }
+    let overlay = runner::install(id)?;
+    let result = (|| {
+        if !service {
+            jobs.insert(id.into(), job);
+            write(jobs)?;
+        }
+        if schedule.is_none() && timers::is_job_id(id) {
+            if original.contains_key(id) {
+                timers::remove(id)?;
+            }
+            Ok(())
+        } else {
+            timers::apply(id, schedule, enabled)
+        }
+    })();
+    let Err(e) = result else { return Ok(()) };
+    if !service {
+        write(&original)?;
+    }
+    if let Some(path) = overlay {
+        runner::uninstall(&path)?;
+    }
+    Err(e)
 }
 
 impl Task {
@@ -619,9 +940,10 @@ impl Task {
         }
         let all = definitions(&read()?, &sources::view());
         if id.is_empty() && matches!(self, Self::Save { .. }) {
-            if !rev.is_empty() || all.len() >= 256 {
-                return Err("New job has an invalid revision or the job limit was reached".into());
+            if !rev.is_empty() {
+                return Err("New job has an invalid revision".into());
             }
+            admit(&all, id)?;
         } else {
             let job = all.get(id).ok_or("Job is no longer available")?;
             let timer = timers::view(id);
@@ -737,12 +1059,7 @@ impl Task {
             }
             Self::Run { id, .. } => crate::maintenance::submit(id, id),
             Self::Remove { id, .. } => {
-                let job = jobs.remove(id).ok_or("Missing job")?;
-                write(&jobs)?;
-                if let Err(e) = timers::remove(id) {
-                    write(&original)?;
-                    return Err(e);
-                }
+                let job = delete(&mut jobs, id)?;
                 Ok(format!(
                     "Removed {}. All recovery points were kept.",
                     job.name
@@ -757,6 +1074,7 @@ impl Task {
                 schedule,
                 enabled,
                 options,
+                destinations,
                 ..
             } => {
                 let job_id = if id.is_empty() {
@@ -786,31 +1104,13 @@ impl Task {
                             }
                             policy
                         }),
+                    destinations: destinations.clone().unwrap_or_else(|| {
+                        original
+                            .get(&job_id)
+                            .map_or_else(Vec::new, |old| old.destinations.clone())
+                    }),
                 };
-                let overlay = runner::install(&job_id)?;
-                let result = (|| {
-                    if !service {
-                        jobs.insert(job_id.clone(), job);
-                        write(&jobs)?;
-                    }
-                    if schedule.is_none() && timers::is_job_id(&job_id) {
-                        if !id.is_empty() {
-                            timers::remove(&job_id)?;
-                        }
-                    } else {
-                        timers::apply(&job_id, schedule.as_ref(), *enabled)?;
-                    }
-                    Ok::<(), String>(())
-                })();
-                if let Err(e) = result {
-                    if !service {
-                        write(&original)?;
-                    }
-                    if let Some(path) = overlay {
-                        runner::uninstall(&path)?;
-                    }
-                    return Err(e);
-                }
+                install(&mut jobs, &job_id, job, schedule.as_ref(), *enabled)?;
                 Ok(format!(
                     "Saved {name}. {} Existing recovery points were kept.",
                     if *enabled {
@@ -831,10 +1131,22 @@ pub fn run(id: &str) -> ExitCode {
     exit(runner::run(id, false))
 }
 pub fn retry(instance: &str) -> ExitCode {
+    exit(runner::run(&instance_job(instance), true))
+}
+pub fn copy(instance: &str) -> ExitCode {
+    exit(copies::run(
+        Path::new(crate::copies::DIR),
+        &instance_job(instance),
+        crate::destinations::copy_points,
+    ))
+}
+/// The job a `airgap-catchup@` or `airgap-job-copy@` unit instance stands for.
+fn instance_job(instance: &str) -> String {
     if matches!(instance, ENGINE | IMAGE) {
-        return exit(runner::run(instance, true));
+        instance.into()
+    } else {
+        format!("airgap-job@{instance}")
     }
-    exit(runner::run(&format!("airgap-job@{instance}"), true))
 }
 pub fn dispatch() -> ExitCode {
     exit(runner::dispatch())

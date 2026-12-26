@@ -185,7 +185,7 @@ fn read_pooled(
 }
 
 /// A string inside double quotes in a curl config file.
-fn cfg_quote(s: &str) -> String {
+pub(crate) fn cfg_quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -250,7 +250,7 @@ pub fn xml_unescape(s: &str) -> String {
 }
 
 /// Runs curl with `config` on stdin and returns its `--include` output.
-fn curl(config: &str, file: Option<&File>) -> Result<Vec<u8>, String> {
+pub(crate) fn curl(config: &str, file: Option<&File>) -> Result<Vec<u8>, String> {
     let mut opened = file
         .map(File::try_clone)
         .transpose()
@@ -277,7 +277,7 @@ fn curl(config: &str, file: Option<&File>) -> Result<Vec<u8>, String> {
             });
         }
     }
-    let mut c = c.spawn().map_err(|e| format!("cannot start curl: {e}"))?;
+    let mut c = c.spawn().map_err(|e| crate::exec::not_started(&c, &e))?;
     {
         let mut si = c.stdin.take().ok_or("curl stdin")?;
         si.write_all(config.as_bytes())
@@ -324,7 +324,7 @@ fn watched_put(
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("cannot start curl: {e}"))?;
+        .map_err(|e| crate::exec::not_started(&command, &e))?;
     drop(config_in);
     let configured = config_out.write_all(config.as_bytes());
     drop(config_out);
@@ -812,15 +812,43 @@ pub fn parse_list(xml: &str) -> Res<Vec<(String, u64)>> {
     Ok(out)
 }
 
+pub(crate) fn basic(key_id: &str, secret: &str) -> String {
+    format!("Basic {}", base64(format!("{key_id}:{secret}").as_bytes()))
+}
+
+/// One call to B2's native API. The authorization goes in the curl config on stdin, like every
+/// other request here.
+pub(crate) fn native(url: &str, authorization: &str, body: Option<&str>) -> Res<Response> {
+    let mut cfg = format!(
+        "url = {}\nsilent\nshow-error\ninclude\nmax-filesize = 8388608\nconnect-timeout = 20\nmax-time = 60\nheader = {}\n",
+        cfg_quote(url),
+        cfg_quote(&format!("Authorization: {authorization}"))
+    );
+    if !cfg!(test) {
+        cfg.push_str("proto = \"=https\"\n");
+    }
+    if let Some(body) = body {
+        cfg.push_str(&format!(
+            "header = \"Content-Type: application/json\"\ndata-binary = {}\n",
+            cfg_quote(body)
+        ));
+    }
+    parse_response(&curl(&cfg, None)?)
+}
+
+pub(crate) const B2_API: &str = "https://api.backblazeb2.com";
+
 /// B2's native authorize call, for the S3 endpoint of the key's account. Basic auth goes in the
 /// curl config on stdin; the reply's token is not kept.
 pub fn b2_s3_endpoint(key_id: &str, secret: &str) -> Res<String> {
+    b2_s3_endpoint_at(B2_API, key_id, secret)
+}
+
+pub(crate) fn b2_s3_endpoint_at(api: &str, key_id: &str, secret: &str) -> Res<String> {
     let cfg = format!(
-        "url = \"https://api.backblazeb2.com/b2api/v3/b2_authorize_account\"\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nmax-time = 60\nheader = {}\n",
-        cfg_quote(&format!(
-            "Authorization: Basic {}",
-            base64(format!("{key_id}:{secret}").as_bytes())
-        ))
+        "url = {}\nsilent\nshow-error\ninclude\nconnect-timeout = 20\nmax-time = 60\nheader = {}\n",
+        cfg_quote(&format!("{api}/b2api/v3/b2_authorize_account")),
+        cfg_quote(&format!("Authorization: {}", basic(key_id, secret)))
     );
     let r = parse_response(&curl(&cfg, None)?)?;
     let v: serde_json::Value = serde_json::from_slice(&r.body)

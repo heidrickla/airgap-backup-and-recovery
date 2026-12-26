@@ -10,12 +10,14 @@ const W = {
   sel: {}, // kind -> selected point key
   haFiles: {}, // rev -> file list
   haFile: {}, // rev -> chosen file
+  chosen: false, // whether the person, and not the page, picked the kind
+  others: false, // the kinds this server has nothing of are shown too
 };
 
 const KINDS = [
   { id: "vm", ic: "OVF", name: "VM image", sub: "full export in B2, encrypted" },
-  { id: "engine", ic: "ENG", name: "Engine snapshot", sub: "changed-block snapshot in the engine store" },
-  { id: "files", ic: "FIL", name: "Single files", sub: "Engine snapshots and staged VM exports" },
+  { id: "engine", ic: "VM", name: "VM backup", sub: "the whole VM, saved by the engine" },
+  { id: "files", ic: "FIL", name: "Single files", sub: "from a server, a VM backup or a staged VM image" },
   { id:"media", ic:"IMG", name:"Disk and file snapshots", sub:"QEMU, LVM, ZFS, Ceph RBD and CephFS" },
   { id:"tree", ic:"PC", name:"Workstation files", sub:"committed offsite recovery points" },
   { id: "vcenter", ic: "VC", name: "vCenter appliance", sub: "VAMI archive in B2" },
@@ -43,7 +45,7 @@ function lendGuestFiles(on) {
   }
 }
 
-const VIEWS = ["inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points", "configuration", "reports"];
+const VIEWS = ["start", "inventory", "jobs", "storage", "operations", "protect", "restore", "backblaze", "points", "configuration", "reports", "cleanup"];
 
 function currentRoute() {
   const [name,panel] = location.hash.replace(/^#\/?/, "").split("/");
@@ -63,16 +65,18 @@ function setView(v, panel="summary") {
   $("dashboard").hidden = !home;
   $("board-bar").hidden = !home;
   $("ws").hidden = v !== "protect" && v !== "restore";
-  for (const view of ["backblaze","points","inventory","jobs","storage","operations","configuration","reports"]) {
+  for (const view of ["start","backblaze","points","inventory","jobs","storage","operations","configuration","reports","cleanup"]) {
     $(`v-${view}`).hidden = v !== view;
   }
-  const nav = $(`nav-${v}`);
+  if (v === "cleanup" && previous !== v) loadCleanup();
+  // The VMware options are a page behind "Back up", so that entry stays marked.
+  const nav = $(v === "protect" ? "nav-start" : `nav-${v}`);
   for (const link of $("main-nav").querySelectorAll("a")) {
     if (link===nav) link.setAttribute("aria-current","page");
     else link.removeAttribute("aria-current");
   }
   document.title = nav.textContent+" · Airgap";
-  $("workspace-title").textContent = v==="protect" ? "Back up" : "Restore";
+  $("workspace-title").textContent = v==="protect" ? "Back up VMware VMs" : "Restore";
   $("workspace-help").textContent = v==="protect" ? "Run a backup now or review the next scheduled run." : "Select a source, a recovery point and an action.";
   $("pane-protect").hidden = v !== "protect";
   $("pane-restore").hidden = v !== "restore";
@@ -138,6 +142,16 @@ document.addEventListener(
     if (p.vm) pick("vm", p.vm + "|" + p.point, p.vm);
     else if (p.snapshot && enginePoints(D).some(x=>x.media && x.snapshot===p.snapshot)) pick("media",p.snapshot);
     else if (p.snapshot) pick("engine", p.snapshot, (enginePoints(D).find((x) => x.snapshot === p.snapshot) || {}).vm);
+    else if (p.system) {
+      const point=systemPoints(D).find(x=>x.snapshot===p.system);
+      if (!point) return go("points");
+      if (!point.files) {
+        IV.scope="";
+        IV.selected=point.source+"|"+point.object;
+        return go("inventory");
+      }
+      pick("files",point.snapshot,point.name);
+    }
     else if (p.tree) pick("tree", p.tree);
     // A workstation point its report cannot restore right now has no Restore target to open.
     else if (p.run) return go("points");
@@ -152,6 +166,7 @@ document.addEventListener(
 
 function pick(kind, key, vm) {
   W.kind = kind;
+  W.chosen = true;
   W.sel[kind] = key;
   W.vm = vm || "";
   $("rs-search").value="";
@@ -171,7 +186,8 @@ const vmNames = (d) => [...new Set([...((d.engine && d.engine.vms) || []), ...d.
 
 function renderWorkspace(d) {
   renderFirstBackup(d);
-  if (W.view === "inventory") renderInventory(d);
+  if (W.view === "start") renderStart(d);
+  else if (W.view === "inventory") renderInventory(d);
   else if (W.view === "operations") renderOperations(d);
   else if (W.view === "jobs") renderJobs(d);
   else if (W.view === "storage") renderStorage(d);
@@ -182,21 +198,21 @@ function renderWorkspace(d) {
   else if (W.view === "configuration") {renderRepositoryTargets(d);renderUpdates(d);}
 }
 
-const CBT_HELP = "Changed block tracking (CBT) tracks disk changes for incremental backups. Quiescing asks the guest to flush writes before a snapshot.";
+const CBT_HELP = "A VM can keep a list of what changed on its disks, so later backups read only that. VMware calls it changed block tracking (CBT). A quiesced copy is one where the VM finished its writes first.";
 
 function cbtControl(d, name, cbt) {
   if (cbt == null) return "";
-  if (cbt) return '<span class="tag t" title="changed block tracking">CBT on</span>';
+  if (cbt) return '<span class="tag t" title="Changed block tracking (CBT) is on">Reads only changes</span>';
   const enabling = d.actions.some((a) => a.kind === "enable-cbt" && (a.state === "running" || a.state === "queued") && a.summary === `enable CBT on ${name}`);
-  if (enabling) return '<span class="tag a" title="changed block tracking is being turned on">CBT enabling</span>';
-  return `<button type="button" class="cbt" data-cbt="${esc(name)}" title="Enable changed block tracking for incremental backups">Enable CBT</button>`;
+  if (enabling) return '<span class="tag a" title="Changed block tracking (CBT) is being turned on">Turning on</span>';
+  return `<button type="button" class="cbt" data-cbt="${esc(name)}" title="Turn on changed block tracking (CBT)">Read only changes</button>`;
 }
 
 document.addEventListener("click", (ev) => {
   const t = ev.target.closest("button[data-cbt]");
   if (!t || t.disabled) return;
   const vm = t.dataset.cbt;
-  act({ kind: "enable-cbt", vm }, `Enable CBT on ${vm}`, `${CBT_HELP} The guest system may need to be powered on or restarted to complete this action.`, null, { ok: "Yes", no: "No" });
+  act({ kind: "enable-cbt", vm }, `Read only changes on ${vm}`, `${CBT_HELP} The guest system may need to be powered on or restarted to complete this action.`, null, { ok: "Yes", no: "No" });
 });
 
 // ---------- Protect ----------
@@ -213,15 +229,16 @@ function renderProtect(d) {
     const power = info.power ? `<span class="dot ${info.power === "poweredOn" ? "d-ok" : "d-off"}" title="${esc(info.power)}"></span>` : "";
     return `<div class="vmt"><h3>${power}<span>${esc(name)}</span>${cbtControl(d, name, info.cbt)}</h3>
       <div class="kv">
-        <span>Engine</span><b${old(ep && ep.time, 2)}>${ep ? `${esc(agoText(ep.time, now))} ${consistencyBadge(pointConsistency(ep), true)}` : "no snapshot"}</b>
-        <span>OVF image</span><b${old(ov && ov.time, 8)}>${ov ? esc(agoText(ov.time, now)) + ", " + esc(gb(ov.bytes)) : "none complete"}</b>
+        <span>VM backup</span><b${old(ep && ep.time, 2)}>${ep ? `${esc(agoText(ep.time, now))} ${consistencyBadge(pointConsistency(ep), true)}` : "none yet"}</b>
+        <span>Full image</span><b${old(ov && ov.time, 8)}>${ov ? esc(agoText(ov.time, now)) + ", " + esc(gb(ov.bytes)) : "none complete"}</b>
         <span>Host</span><b>${esc(info.host ? info.host.split("/").pop() + ", " + (info.datastore || "-") : "-")}</b>
       </div>
-      <div class="btns"><button data-wsb="engine" data-vm="${esc(name)}"${eng.has(name) ? "" : ` disabled title="${esc(name)} is not in the engine's VM list"`}>Engine backup now</button></div></div>`;
+      <div class="btns"><button data-wsb="engine" data-vm="${esc(name)}"${eng.has(name) ? "" : ` disabled title="${esc(name)} is not set up for VM backups"`}>Back up now</button></div></div>`;
   });
   const timers = (E.timers || []).map((x) => `${x.unit.replace("airgap-engine-", "").replace(".timer", "")} ${x.installed ? x.enabled + (x.next ? ", next " + when(x.next) : "") : "not installed"}`).join("; ");
   const st = E.store;
-  const jobs = d.units.map((u) => {
+  // systemd describes a unit that is not installed by its own file name.
+  const jobs = d.units.filter((u) => u.enabled !== "" || !/^$|\.service$/.test(u.description || "")).map((u) => {
     const jr = d.inventory.runs.find((r) => r.job === u.job) || { runs: [] };
     const last = jr.runs[jr.runs.length - 1];
     const ok = last && last.result === "success";
@@ -234,11 +251,11 @@ function renderProtect(d) {
   const recent = d.actions.filter((a) => (a.kind === "run" && isJob(a)) || a.kind === "engine-backup" || a.kind === "enable-cbt").slice(0, 8);
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
   $("pane-protect").innerHTML = `<div class="wsg">
-    <div class="card s12"><h2><i></i>Back up a VM now<span class="r">${esc(st ? `engine store ${gb(st.bytes || 0)}, keeps ${st.policy}` : "engine store not written yet")}</span></h2>
+    <div class="card s12"><h2><i></i>Back up a VM now<span class="r">${esc(st ? `${gb(st.bytes || 0)} stored, keeps ${st.policy}` : "nothing stored yet")}</span></h2>
       <p class="calm cbt-help">${CBT_HELP}</p>
       <div class="vmgrid">${tiles.join("")}</div>
-      <div class="calm" style="font-size:11px;margin-top:10px">An engine backup takes a VADP snapshot, reads the changed blocks only and removes the snapshot. It waits if another engine job holds the lock.${timers ? " Scheduled: " + esc(timers) + "." : ""}</div></div>
-    <div class="card s7"><h2><i></i>Backup jobs<span class="r">run any job now; it also runs on its timer</span></h2><div class="tw"><table class="jobs"><tr><th>Job</th><th>Last run</th><th>Result</th><th>Next</th><th>Action</th></tr>${jobs.join("")}</table></div></div>
+      <div class="calm" style="font-size:11px;margin-top:10px">A VM backup takes a snapshot, reads what changed and removes the snapshot. If another VM backup is running, it waits its turn.${timers ? " Scheduled: " + esc(timers) + "." : ""}</div></div>
+    <div class="card s7"><h2><i></i>Backup jobs<span class="r">run any job now; it also runs on its timer</span></h2><div class="tw"><table class="jobs"><tr><th>Job</th><th>Last run</th><th>Result</th><th>Next</th><th>Action</th></tr>${jobs.join("") || '<tr><td colspan="5" class="calm">No service jobs are installed.</td></tr>'}</table></div></div>
     <div class="card s5"><h2><i></i>Recent backup requests</h2><div class="tw"><table>${recent.length ? `<tr><th>Requested</th><th>What</th><th>State</th></tr>` + recent.map((a) => `<tr><td class="m">${esc(when(a.requested_at))}</td><td style="white-space:normal">${esc(a.summary)}<div class="calm" style="font-size:11px">${esc(a.message || "")}</div></td><td><span class="tag ${tagOf[a.state] || "g"}">${esc(a.state)}</span></td></tr>`).join("") : '<tr><td class="calm">No backup started from the console yet.</td></tr>'}</table></div></div>
   </div>`;
 }
@@ -275,7 +292,11 @@ function pointsOf(d, kind) {
         size: gb(p.logical_bytes || 0), tags: [consistencyBadge(consistency), bootcheck, mounted].join(" "), consistency, raw: p };
     });
     if (kind==="engine") return local;
-    return local.concat(stagedImages(d).map(s=>({
+    const servers=ivNativePoints(d).filter(p=>p.server).map(p=>({
+      key:p.key, vm:p.name, time:p.time, title:p.name, sub:[when(p.time),p.address,"All files"].filter(Boolean).join(" · "),
+      size:gb(p.bytes), tags:tag("t","Linux server"), raw:p
+    }));
+    return local.concat(servers,stagedImages(d).map(s=>({
       key:s.key, vm:s.vm, time:s.time, title:s.vm, sub:s.point+" · "+s.stage,
       size:gb(s.bytes), tags:tag("t","Staged VM export"), raw:s
     })));
@@ -375,7 +396,21 @@ function restoreFocus(control) {
   return null;
 }
 
+// A server that finds out by itself what it backs up shows the kinds it has something of. One
+// whose inventory is written by hand has said what it wants, so there everything stays.
+function restoreKindUsed(d,id) {
+  const set=d.inventory.monitored, sources=d.infrastructure?.sources || [];
+  if (!set || id==="files" || pointsOf(d,id).length) return true;
+  const engine=(d.engine?.vms || []).length>0 || sources.some(s=>s.primary);
+  return {vm:set.exports,engine,media:engine || sources.some(s=>s.objects?.some(o=>o.job_type==="media" || o.storage_slot)),
+    tree:sources.some(s=>s.report),vcenter:set.vcenter,repo:set.mirrors,ha:set.ha,ca:set.ca}[id];
+}
+
 function renderRestore(d) {
+  if (!W.chosen && d.inventory.monitored && !pointsOf(d,W.kind).length) {
+    W.kind=KINDS.find(k=>pointsOf(d,k.id).length)?.id || "files";
+    lendGuestFiles(W.kind==="files");
+  }
   irRefreshView($("pane-restore"),restoreFocus,$("rs-search"),()=>paintRestore(d));
 }
 
@@ -386,17 +421,25 @@ function paintRestore(d) {
   const oldIdentity=actions.dataset.identity;
   const byVm=["engine","files","vm"].includes(W.kind);
   const all=pointsOf(d,W.kind).sort(newestPointFirst);
+  const used=KINDS.filter(k=>k.id===W.kind || restoreKindUsed(d,k.id));
+  const plans=d.infrastructure?.replication?.plans?.length;
+  const quiet=!!d.inventory.monitored && !plans;
+  const shown=W.others ? KINDS : used;
+  $("rs-others").hidden=used.length===KINDS.length && !quiet;
+  $("rs-others").textContent=W.others ? "Show fewer kinds" : "Show other kinds";
+  $("rs-others").setAttribute("aria-expanded",String(W.others));
+  $("cleanroom").hidden=quiet && !W.others && !$("cleanroom").open;
   const count=k=>k==="ha"?d.inventory.ha.count:k===W.kind?all.length:pointsOf(d,k).length;
-  const counts=Object.fromEntries(KINDS.map(k=>[k.id,n0(count(k.id))]));
-  $("rs-kinds").innerHTML=KINDS.map(k=>`<button type="button" class="kind${W.kind===k.id?" on":""}" aria-pressed="${W.kind===k.id}" data-rk="${k.id}"><span class="ic" aria-hidden="true">${k.ic}</span><span>${esc(k.name)}<small>${esc(k.sub)}</small></span><span class="n">${counts[k.id]}</span></button>`).join("");
-  keepSelect("rs-compact", KINDS.map(k=>option(k.id,k.name+" ("+counts[k.id]+")")).join(""));
+  const counts=Object.fromEntries(shown.map(k=>[k.id,n0(count(k.id))]));
+  $("rs-kinds").innerHTML=shown.map(k=>`<button type="button" class="kind${W.kind===k.id?" on":""}" aria-pressed="${W.kind===k.id}" data-rk="${k.id}"><span class="ic" aria-hidden="true">${k.ic}</span><span>${esc(k.name)}<small>${esc(k.sub)}</small></span><span class="n">${counts[k.id]}</span></button>`).join("");
+  keepSelect("rs-compact", shown.map(k=>option(k.id,k.name+" ("+counts[k.id]+")")).join(""));
   $("rs-compact").value=W.kind;
   const machine=$("rs-machine");
   machine.hidden=!byVm;
   if (byVm) {
     const vms=[...new Set(all.map(p=>p.vm))].sort((a,b)=>a.localeCompare(b));
     if (W.vm && !vms.includes(W.vm)) W.vm="";
-    keepSelect("rs-machine",option("","All VMs")+vms.map(v=>option(v,v)).join(""));
+    keepSelect("rs-machine",option("",systemPoints(d).length?"All systems":"All VMs")+vms.map(v=>option(v,v)).join(""));
     machine.value=W.vm;
   }
   const search=$("rs-search");
@@ -440,6 +483,7 @@ function paintRestore(d) {
 function selectRestoreType(kind) {
   if (!D || W.kind===kind) return;
   W.kind=kind;
+  W.chosen=true;
   historyPending=null;
   W.vm="";
   $("rs-search").value="";
@@ -447,6 +491,11 @@ function selectRestoreType(kind) {
   renderRestore(D);
 }
 
+$("rs-others").onclick=()=>{
+  if (!D) return;
+  W.others=!W.others;
+  renderRestore(D);
+};
 $("rs-compact").onchange=e=>selectRestoreType(e.target.value);
 $("rs-machine").onchange=e=>{
   W.vm=e.target.value;
@@ -519,7 +568,7 @@ function actionsFor(d, kind, p) {
     const rollup = engineRollupActionLabel(r,d.now);
     const rollupBody = rollup ? `<div class="actx rollup-facts">${ivFacts(engineRollupFacts(r,d.now))}${btn("rollup",rollup,"g")}</div>` : "";
     const instBody = inst
-      ? actx("Instant recovery", instantDescription(inst), inst.run===r.run ? instantButtons(d,r.vm) : '<p class="calm">Open that run in Engine to manage its recovery.</p>')
+      ? actx("Instant recovery", instantDescription(inst), inst.run===r.run ? instantButtons(d,r.vm) : '<p class="calm">Open that run in VM backups to manage its recovery.</p>')
       : actx("Instant recovery", `Run ${r.vm} straight from this snapshot in about half a minute, isolated, while the backup stays read-only. Keep it afterwards to move it onto a host datastore while it runs.`, `<button data-inst="start" data-vm="${esc(r.vm)}" data-snap="${esc(r.snapshot)}"${busy ? " disabled" : ""}>Run from backup</button>`);
     body =
       actx("Verify", "Restore every file of the snapshot to a hash and compare it with the hash recorded when it was read. About a minute per 40 GB. Changes nothing.", btn("everify", "Verify snapshot", "g")) +
@@ -528,10 +577,11 @@ function actionsFor(d, kind, p) {
       rollupBody + instBody + snapshotTools(r) + ociRestoreCard(d, r) +
       actx("Restore to ESXi", `Write this snapshot to the host's datastore as a new VM named ${r.vm}-restored-<time>, powered off, its network card on airgap-isolated. Every disk is read back against the snapshot. The original is not touched. About a minute per 40 GB.`, btn("erestore", "Restore to ESXi", "d"));
   } else if (kind === "files") {
-    const note=r.stage
+    const note=r.server ? "Open its folders below, then download the files you need."
+      : r.stage
       ? "Choose a disk below. Each request opens the staged copy read-only and releases it automatically."
       : "Choose a disk below. Mounting can take 30 seconds. Unmount when finished so cleanup can run.";
-    body=actx("Guest file system",note,'<button data-ra="browse" class="g">Choose disk</button>');
+    body=actx(r.server?"Files of this server":"Guest file system",note,`<button data-ra="browse" class="g">${r.server?"Browse files":"Choose disk"}</button>`);
   } else if (kind === "vcenter") {
     body =
       actx("Verify", "Check the archive is in B2 and decrypts. Changes nothing.", btn("vverify", "Verify", "g")) +
@@ -554,7 +604,7 @@ function actionsFor(d, kind, p) {
   } else if (kind === "ca") {
     body = actx("Download", "Prepare the certificate manager backup for download; the link appears when it is ready.", btn("ca", "Download", ""));
   }
-  const type=kind==="files"?(r.stage?"vm":"engine"):kind;
+  const type=kind==="files"?(r.server?"native":r.stage?"vm":"engine"):kind;
   const key=kind==="files" && r.stage ? r.vm+"|"+r.point : p.key;
   const mine=d.actions.filter(a=>a.recovery_point?.kind===type && a.recovery_point.key===key).slice(0,4);
   const tagOf = { ok: "t", failed: "x", running: "a", queued: "g" };
@@ -622,8 +672,7 @@ function restoreAction(a) {
   }
   if (a === "browse") {
     renderBrowser(D,p.key);
-    $("gb-disk").focus({preventScroll:true});
-    gbCard.scrollIntoView({block:"center"});
+    showBrowser(r);
     return;
   }
   if (a === "vverify") return act({ kind: "verify-vcenter", archive: r.name }, "Verify vCenter archive", `Check ${r.name} is in B2 and decrypts.`);

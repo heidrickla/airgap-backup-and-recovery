@@ -84,6 +84,11 @@ pub(super) fn enabled() -> Result<bool> {
 pub(super) fn reload() -> Result<()> {
     run("systemctl", &["daemon-reload"])
 }
+/// The Console asks systemd over D-Bus to start its jobs. A minimal Debian gets D-Bus with the
+/// packages this setup installs, and would start it only at the next boot.
+pub(super) fn start_bus() -> Result<()> {
+    run("systemctl", &["start", "dbus.socket"])
+}
 pub(super) fn enable() -> Result<()> {
     run("systemctl", &["enable", UNIT])
 }
@@ -233,6 +238,17 @@ pub(super) fn required_packages() -> Vec<&'static str> {
     if !Path::new("/usr/bin/curl").is_file() {
         missing.push("curl");
     }
+    // Adding a server by its address needs both.
+    if !["ssh", "ssh-keyscan"]
+        .iter()
+        .all(|p| Path::new("/usr/bin").join(p).is_file())
+    {
+        missing.push(if Path::new("/usr/bin/pacman").is_file() {
+            "openssh"
+        } else {
+            "openssh-client"
+        });
+    }
     if !Path::new("/etc/ssl/certs/ca-certificates.crt").is_file() {
         missing.push("ca-certificates");
     }
@@ -252,16 +268,19 @@ pub(super) fn required_packages() -> Vec<&'static str> {
     missing
 }
 
+/// Whether a service finds this program, by the path systemd gives it.
+pub(super) fn installed(program: &str) -> bool {
+    ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"]
+        .iter()
+        .any(|dir| Path::new(dir).join(program).is_file())
+}
+
 pub(super) fn package_command() -> Result<Option<(&'static str, Vec<&'static str>)>> {
     let needed = required_packages();
     if needed.is_empty() {
         return Ok(None);
     }
-    let (program, mut args) = if Path::new("/usr/bin/pacman").is_file() {
-        ("pacman", vec!["-S", "--needed"])
-    } else if Path::new("/usr/bin/apt-get").is_file() {
-        ("apt-get", vec!["install", "--no-remove"])
-    } else {
+    let Some((program, mut args)) = installer() else {
         return Err(format!(
             "Install these packages for the Console, then run setup again: {}",
             needed.join(", ")
@@ -269,6 +288,17 @@ pub(super) fn package_command() -> Result<Option<(&'static str, Vec<&'static str
     };
     args.extend(needed);
     Ok(Some((program, args)))
+}
+
+/// This distribution's package manager and the arguments that add packages without removing any.
+pub(crate) fn installer() -> Option<(&'static str, Vec<&'static str>)> {
+    if Path::new("/usr/bin/pacman").is_file() {
+        Some(("pacman", vec!["-S", "--needed"]))
+    } else if Path::new("/usr/bin/apt-get").is_file() {
+        Some(("apt-get", vec!["install", "--no-remove"]))
+    } else {
+        None
+    }
 }
 
 pub(super) fn install(program: &str, args: &[&str]) -> Result<()> {

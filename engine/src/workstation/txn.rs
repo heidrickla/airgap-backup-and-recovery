@@ -112,6 +112,8 @@ pub struct Config {
     pub repository: String,
     pub bucket: String,
     pub prefix: String,
+    /// Empty for the one that Backblaze names for the key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
     #[serde(default)]
     pub app_key_file: PathBuf,
@@ -2540,6 +2542,20 @@ mod tests {
         collecting.include = vec!["/etc".into()];
         collecting.exclude = vec!["cache".into()];
         assert!(collecting.mapping() == cfg.roots[0]);
+    }
+
+    #[test]
+    fn the_configuration_the_console_writes_needs_no_endpoint() {
+        let t = TempDir::new("console-config");
+        let path = t.join("workstation.json");
+        fs::write(
+            &path,
+            r#"{"repository":"sys-0000000a","bucket":"b","prefix":"airgap-computers/sys-0000000a/","roots":[{"name":"tank+my files","dataset":"tank/my files","path":"/tank/my files"}],"retention_days":14}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.endpoint.is_empty());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("endpoint"));
     }
 
     #[test]

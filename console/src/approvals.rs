@@ -1,4 +1,5 @@
 //! Root-owned approval state for sensitive Console actions.
+use crate::operation_lock::OperationLock;
 use crate::{
     paths,
     repository::checksum,
@@ -17,6 +18,7 @@ use std::{
 type Res<T> = Result<T, String>;
 const POLICY: &str = "/etc/airgap-console/approvals.json";
 const DIRECTORY: &str = "/var/lib/airgap-console/approvals";
+const CONNECT_REFUSED: &str = "This site needs a second administrator to approve storage changes, and a password cannot wait for an approval. Add the system or destination in a terminal on the backup server: enter it in /etc/airgap/site.json and its login in /etc/backups/creds.env.";
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_PENDING: usize = 128;
 
@@ -62,12 +64,20 @@ impl Policy {
         fingerprint(self)
     }
 
+    fn allow_connect(&self, action: &Action) -> Res<()> {
+        match category(action) {
+            Some(category) if self.enforces(category) => Err(CONNECT_REFUSED.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn enforces(&self, category: Category) -> bool {
         category == Category::Cleanroom || self.require.contains(&category)
     }
 }
 
 fn category(action: &Action) -> Option<Category> {
+    use crate::cleanup_plan::Task as Clean;
     use crate::{destinations::Task as Storage, jobs::Task as Job, maintenance::Task as Maintain};
     Some(match action {
         Action::Destination {
@@ -78,6 +88,7 @@ fn category(action: &Action) -> Option<Category> {
                 | Storage::Remove { .. },
         }
         | Action::StorageAdd { .. }
+        | Action::Connect { .. }
         | Action::Maintenance {
             task: Maintain::StoreInit {} | Maintain::UpdateNow {} | Maintain::UpdateSchedule { .. },
             ..
@@ -91,7 +102,12 @@ fn category(action: &Action) -> Option<Category> {
             task: Job::Remove { .. } | Job::Toggle { .. } | Job::Save { .. },
         }
         | Action::ReportSchedule { .. }
+        | Action::Cleanup {
+            task: Clean::Remove { .. } | Clean::Rule { .. },
+        }
         | Action::InventoryRemove { .. }
+        | Action::InventoryHide { .. }
+        | Action::Protect(_)
         | Action::EngineRollup { .. }
         | Action::Workstation {
             task: crate::workstation_ops::Task::Rollup { .. },
@@ -317,7 +333,7 @@ impl Store {
             .map_err(|_| "Cannot list approvals.".into())
     }
 
-    fn lock(&self) -> Res<File> {
+    fn lock(&self) -> Res<OperationLock> {
         use std::os::unix::fs::DirBuilderExt;
         match fs::DirBuilder::new().mode(0o700).create(&self.path) {
             Ok(()) => chown(&self.path, Some(self.owner), self.group)
@@ -342,6 +358,7 @@ impl Store {
         {
             return Err("Invalid approval lock.".into());
         }
+        let file = OperationLock::of(file);
         file.lock().map_err(|_| "Cannot lock approval state.")?;
         Ok(file)
     }
@@ -477,11 +494,21 @@ impl Store {
     }
 }
 
+/// A login is typed while its action runs, and an approved request runs later under another id,
+/// so a site that wants a second administrator for storage changes cannot connect from the page.
+pub fn refuse_connect(action: &Action) -> Res<()> {
+    if matches!(action, Action::Connect { .. }) {
+        Policy::load()?.allow_connect(action)?;
+    }
+    Ok(())
+}
+
 pub fn required(action: &Action) -> Res<bool> {
     category(action).map_or(Ok(false), |c| Ok(Policy::load()?.enforces(c)))
 }
 
 pub fn queue(request: &Request, now: i64) -> Res<bool> {
+    refuse_connect(&request.action)?;
     let Some(category) = category(&request.action) else {
         return Ok(false);
     };

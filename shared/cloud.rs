@@ -58,7 +58,15 @@ impl Registry {
         Ok(r)
     }
 }
+/// The site file's connections and those enrolled in the Console. The site file wins on a clash.
 pub fn connections(config: &Value) -> Result<BTreeMap<String, Connection>, String> {
+    merged(config, crate::enrolled::Enrolled::load()?)
+}
+
+fn merged(
+    config: &Value,
+    enrolled: crate::enrolled::Enrolled,
+) -> Result<BTreeMap<String, Connection>, String> {
     let mut map: BTreeMap<String, Connection> = serde_json::from_value(
         config
             .get("cloud_connections")
@@ -69,5 +77,39 @@ pub fn connections(config: &Value) -> Result<BTreeMap<String, Connection>, Strin
     map.entry("b2".into()).or_insert_with(|| Connection::B2 {
         credential: "B2_AIRGAP".into(),
     });
+    for (id, cloud) in enrolled.clouds {
+        map.entry(id).or_insert(cloud.binding);
+    }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrolled::{Cloud, Enrolled};
+
+    #[test]
+    fn the_site_file_wins_over_an_enrolled_destination() {
+        let b2 = |credential: &str| Connection::B2 {
+            credential: credential.into(),
+        };
+        let mut enrolled = Enrolled::default();
+        let before = merged(&json!({}), enrolled.clone()).unwrap();
+        assert_eq!(before, BTreeMap::from([("b2".into(), b2("B2_AIRGAP"))]));
+        for id in ["dst-00000001", "dst-00000002"] {
+            enrolled.clouds.insert(
+                id.into(),
+                Cloud {
+                    name: id.into(),
+                    binding: b2("ENROLLED"),
+                },
+            );
+        }
+        let site =
+            json!({"cloud_connections": {"dst-00000001": {"provider":"b2","credential":"SITE"}}});
+        let after = merged(&site, enrolled).unwrap();
+        assert_eq!(after["dst-00000001"], b2("SITE"));
+        assert_eq!(after["dst-00000002"], b2("ENROLLED"));
+        assert_eq!(after.len(), 3);
+    }
 }

@@ -9,8 +9,18 @@ pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(tag: &str) -> Self {
+        Self::under(&std::env::temp_dir(), tag)
+    }
+
+    /// For a test that binds a Unix socket: its path may have 107 bytes, and the system temp dir
+    /// of a build can be longer than that by itself.
+    pub fn short(tag: &str) -> Self {
+        Self::under(Path::new("/tmp"), tag)
+    }
+
+    fn under(base: &Path, tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = base.join(format!(
             "airgap-console-test-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)

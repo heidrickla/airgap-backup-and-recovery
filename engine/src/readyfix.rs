@@ -19,7 +19,7 @@ use crate::govc::{Govc, spec_for};
 use crate::journal::{Journal, Removal, Resource, Row};
 use crate::paths::{CREDS_ENV, STATE_DIR, valid_vm_name};
 use crate::util::{
-    Res, log, read_env_file, read_json_shaped, rfc3339, stamp, unix_now, update_json,
+    Res, log, read_credentials, read_json_shaped, rfc3339, stamp, unix_now, update_json,
 };
 
 /// Fix snapshots are named outside `airgap-engine-*`, which a backup and `--sweep` remove on sight.
@@ -218,7 +218,7 @@ pub fn login_in(logins: &[GuestLogin], env: &BTreeMap<String, String>, vm: &str)
 
 /// Whether creds.env holds a guest login for `vm`. Only presence leaves this function.
 pub fn login_present(logins: &[GuestLogin], vm: &str) -> bool {
-    read_env_file(CREDS_ENV).is_ok_and(|e| login_in(logins, &e, vm).is_some())
+    read_credentials(CREDS_ENV).is_ok_and(|e| login_in(logins, &e, vm).is_some())
 }
 
 /// VMs whose live fix needs the VM's name typed in the console, passed on as `--confirm <vm>`:
@@ -1835,7 +1835,7 @@ fn live_locked(vm: &str, job: &str) -> Res<bool> {
         }
     }
     let logins = guest_logins()?;
-    let env = read_env_file(CREDS_ENV)?;
+    let env = read_credentials(CREDS_ENV)?;
     let login = login_in(&logins, &env, vm).ok_or_else(|| match login_keys(&logins, vm) {
         k if k.is_empty() => {
             format!("{vm} has no guest login configured; convert at restore instead")

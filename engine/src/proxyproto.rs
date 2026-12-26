@@ -634,7 +634,7 @@ pub fn serve(devs: &dyn Devices, bin: &Path, r: impl Read, w: impl Write) -> Res
     }
 }
 
-fn drop_cache(f: &File) {
+pub(crate) fn drop_cache(f: &File) {
     use std::os::fd::AsRawFd;
     // SAFETY: posix_fadvise on an open descriptor we own; it only advises the page cache.
     unsafe {

@@ -187,6 +187,7 @@ fn finish_move(
 
 impl Repo {
     pub(crate) fn open_active(master: &[u8; 32]) -> Res<Self> {
+        crate::reconnect::store()?;
         Self::open_pinned(crate::repository::pin_all()?, master)
     }
 
@@ -205,7 +206,7 @@ impl Repo {
             .first()
             .ok_or("the primary repository is unavailable")?;
         let mut repo = Self::open_manifests(&primary.root, master)?;
-        repo.space = active_space(&primary.logical);
+        repo.space = active_space(primary);
         repo.volumes = volumes;
         repo.check_pack_layout()?;
         repo.load_packs()?;
@@ -361,13 +362,14 @@ impl Repo {
 #[cfg(test)]
 mod tests;
 
-fn active_space(primary: &Path) -> Space {
-    let mut space = Space::new(primary);
-    if primary == Path::new(crate::repository::DEFAULT_ROOT) {
+fn active_space(primary: &Volume) -> Space {
+    let path = &primary.logical;
+    let mut space = Space::new(path);
+    if path == Path::new(crate::repository::DEFAULT_ROOT) {
         space.label = crate::space::STORE.label.into();
     } else {
-        space.label = format!("store disk {}", primary.display());
+        space.label = crate::reconnect::label(path);
     }
-    space.ingest_floor = crate::space::STORE.floor;
+    space.ingest_floor = primary.reserve_bytes;
     space
 }

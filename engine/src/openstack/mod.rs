@@ -51,6 +51,7 @@ pub(crate) fn run(op: &str, registration: &str, point: Option<&str>) -> Res<()> 
             .truncate(false)
             .open(format!("{STATE_DIR}/{slot}.lock"))
             .map_err(|_| "Cannot reserve this OpenStack volume.")?;
+        let lock = crate::operation_lock::OperationLock::of(lock);
         lock.try_lock()
             .map_err(|_| "A backup or restore for this registration is already running.")?;
         Some(lock)

@@ -57,7 +57,7 @@ export async function testJobRules({check,expect,evaluate,s,sleep,posted}, serve
       const labels=await js(()=>{
         const source=D.infrastructure.sources.find(s=>s.platform==="vcenter");
         const name=encodeURIComponent("/vmfs/volumes/old/Build runner/Build runner.vmx");
-        const object={id:"vm-141",name,state:"inaccessible",kind:"vm"};
+        const object={id:"vm-141",name,display_name:"Build runner",state:"inaccessible",kind:"vm"};
         source.objects.push(object);
         try {
           const system={source:source.id,object:object.id,label:source.label,name};

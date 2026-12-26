@@ -326,6 +326,27 @@ impl Repo {
         Ok(shared)
     }
 
+    /// Keeps the points here at least as long as `from` keeps the same ones.
+    pub(crate) fn take_holds(&self, from: &Repo) -> Res<()> {
+        let (here, _) = self.list_snapshot_entries()?;
+        let (there, holds) = from.list_snapshot_entries()?;
+        let (dir, source) = (self.snapshot_dir()?, from.snapshot_dir()?);
+        for name in holds
+            .iter()
+            .filter(|name| here.contains(name) && there.contains(name))
+        {
+            let Some(hold) = from.read_hold(&source, name, None)? else {
+                continue;
+            };
+            let known = self.read_hold(&dir, name, None)?;
+            if known.is_none_or(|known| known.until < hold.until) {
+                self.publish_hold(&dir, name, &hold)?;
+            }
+        }
+        dir.sync_all()
+            .map_err(|e| format!("sync rollup directory: {e}"))
+    }
+
     fn publish_hold(&self, dir: &File, name: &str, hold: &Hold) -> Res<()> {
         let plain = serde_json::to_vec(hold).map_err(|e| e.to_string())?;
         let sealed = self.keys.seal(&plain, self.rollup_aad(name).as_bytes());

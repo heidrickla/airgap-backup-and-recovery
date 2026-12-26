@@ -11,6 +11,11 @@ pub(super) const PRIMARY_RESERVE: u64 = 15_000_000_000;
 const MIN_RESERVE: u64 = 15 << 30;
 const LIMIT: usize = 16;
 
+/// A store beside other data leaves the larger of the usual reserve and a tenth of the disk.
+pub(crate) fn shared_reserve(total: u64) -> u64 {
+    PRIMARY_RESERVE.max(total / 10)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Extent {
@@ -142,7 +147,12 @@ fn config(primary: &Pinned) -> Result<(String, u64)> {
 }
 
 pub(crate) fn space(root: &Pinned) -> Result<(u64, u64)> {
-    let fd = descriptor(root)?.as_raw_fd();
+    space_of(descriptor(root)?)
+}
+
+/// Free and total bytes of the filesystem that holds an open file.
+pub(crate) fn space_of(file: &File) -> Result<(u64, u64)> {
+    let fd = file.as_raw_fd();
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the file remains open during the call. On success fstatvfs
     // initializes the provided structure, otherwise no field is read.
@@ -166,9 +176,11 @@ struct Report {
     revision: String,
 }
 
-fn label(target: &Target) -> String {
+pub(super) fn label(target: &Target) -> String {
     if target.id == LOCAL_ID {
         "Local backup disk".into()
+    } else if target.shared {
+        format!("This server's own disk at {}", target.mount.display())
     } else {
         format!(
             "{} at {}",
@@ -267,7 +279,9 @@ pub(super) fn view(entry: Option<&Selection>) -> Value {
         current,
         &title(current, "Working primary"),
         "primary",
-        PRIMARY_RESERVE,
+        primary
+            .as_ref()
+            .map_or(PRIMARY_RESERVE, |pin| pin.reserve_bytes),
         primary,
     );
     if let Some(entry) = entry {

@@ -4,7 +4,7 @@ use super::{
     Result,
     system::{self, Account},
 };
-use crate::{paths::*, site};
+use crate::{credentials, paths::*, site};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, Metadata, OpenOptions, Permissions},
@@ -91,10 +91,11 @@ pub(super) fn optional(path: &str) -> Result<Option<String>> {
     protected(path)?.map(|_| read(path)).transpose()
 }
 
-fn layout(account: Account) -> [(&'static str, u32, u32, u32); 9] {
+fn layout(account: Account) -> [(&'static str, u32, u32, u32); 10] {
     let Account { uid, gid } = account;
     [
         ("/etc/airgap", 0, gid, 0o750),
+        (credentials::DIRECTORY, 0, 0, 0o700),
         (CONFIG, 0, gid, 0o750),
         (STATE_DIR, 0, gid, 0o750),
         (REQUESTS, uid, gid, 0o750),
@@ -136,10 +137,19 @@ fn matches(m: &Metadata, uid: u32, gid: u32, mode: u32) -> bool {
     m.uid() == uid && m.gid() == gid && m.mode() & 0o7777 == mode
 }
 
+/// A server installed before the folder of saved logins existed is complete without it: the first
+/// saved login creates it.
+fn settled(path: &str, found: Option<&Metadata>, uid: u32, gid: u32, mode: u32) -> bool {
+    match found {
+        Some(m) => matches(m, uid, gid, mode),
+        None => path == credentials::DIRECTORY,
+    }
+}
+
 pub(super) fn missing(account: Account) -> Result<Vec<&'static str>> {
     let mut needs = Vec::new();
     for (path, uid, gid, mode) in layout(account) {
-        if !directory(path, uid)?.is_some_and(|m| matches(&m, uid, gid, mode)) {
+        if !settled(path, directory(path, uid)?.as_ref(), uid, gid, mode) {
             needs.push(path);
         }
     }
@@ -189,17 +199,23 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-pub(super) fn publish(
+/// Replaces or creates `path` so that a reader, or a power loss, sees the old file or the whole
+/// new one. It belongs to root and `gid`. Without `replace` an existing file is an error.
+pub(crate) fn publish(
     path: &Path,
     data: &[u8],
     gid: u32,
     mode: u32,
     replace: bool,
 ) -> std::io::Result<()> {
-    let dir = path.parent().expect("absolute setup path");
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.write_all(data)?;
+    // A test runs as its own user, who can give a file only to itself.
+    #[cfg(not(test))]
     chown(temp.path(), Some(0), Some(gid))?;
+    #[cfg(test)]
+    chown(temp.path(), None, Some(gid))?;
     temp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
     temp.as_file().sync_all()?;
@@ -377,5 +393,28 @@ impl Plan {
             .map_err(|e| format!("Cannot install {path}: {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_of_saved_logins_may_be_absent_but_not_open_to_others() {
+        let account = Account { uid: 990, gid: 990 };
+        let logins = credentials::DIRECTORY;
+        assert!(layout(account).contains(&(logins, 0, 0, 0o700)));
+        assert!(settled(logins, None, 0, 0, 0o700));
+        assert!(!settled(REQUESTS, None, 990, 990, 0o750));
+
+        let d = crate::testdir::TempDir::new("setup-logins");
+        let check = |mode| {
+            fs::set_permissions(&*d, Permissions::from_mode(mode)).unwrap();
+            let m = fs::metadata(&*d).unwrap();
+            settled(logins, Some(&m), m.uid(), m.gid(), 0o700)
+        };
+        assert!(check(0o700));
+        assert!(!check(0o750));
     }
 }

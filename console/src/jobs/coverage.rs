@@ -406,7 +406,9 @@ impl Target<'_> {
             )
         } else if key.is_none()
             || !(matches!(self.object["kind"].as_str(), Some("vm" | "container"))
-                || matches!(self.source["platform"].as_str(), Some("export" | "cloud")))
+                || matches!(self.source["platform"].as_str(), Some("export" | "cloud"))
+                // A server Airgap signs in to. One that only reports has no points here.
+                || (self.source["platform"] == "server" && self.object["job_type"] == "native"))
         {
             (
                 Status::Unknown,
@@ -1113,6 +1115,46 @@ mod tests {
     }
 
     #[test]
+    fn a_server_airgap_signs_in_to_is_judged_and_one_that_reports_is_not() {
+        let lineage = native_point::Lineage {
+            source: SOURCE.into(),
+            object: "server".into(),
+            platform: "server".into(),
+            instance: Some("machine-1".into()),
+            identity: "machine-1".into(),
+        };
+        let t = clock() - 100;
+        let sid = format!("{}_{}", crate::timefmt::stamp(t), lineage.slot().unwrap());
+        let mut inv = Inventory {
+            generated: clock() - 1,
+            ..Default::default()
+        };
+        inv.engine.listed = true;
+        inv.engine.snapshots = vec![sid.clone()];
+        let doc = json!({"vms":{},"native":[{"snapshot":sid,"time":crate::timefmt::iso(t),"bytes":100,
+            "workload":{"name":"web01","label":"web01","lineage":lineage,"consistency":"read-while-running",
+                "server":{"filesystems":[{"mount":"/","kind":"ext4","read":"live","changed":1,"vanished":0}],"changed":1,"vanished":0}}}],
+            "health":{"damaged_snapshots":[],"unreadable_snapshots":[]}});
+        let index = Evidence::from_index(&inv, &doc, &BTreeMap::new(), true, clock());
+        let source = json!({"id":SOURCE,"current":true,"platform":"server","instance":"machine-1"});
+        let judged = |object: Value| {
+            let target = Target {
+                source: &source,
+                object: &object,
+            };
+            let row = target.assessment(&index, Policy::default(), clock());
+            (row.status, row.retained_points)
+        };
+        let object = json!({"id":"server","identity":"machine-1","kind":"server"});
+        assert_eq!(judged(object.clone()).0, Status::Unknown);
+        let mut connected = object;
+        connected["job_type"] = json!("native");
+        assert_eq!(judged(connected.clone()), (Status::Current, 1));
+        connected["identity"] = json!("machine-2");
+        assert_eq!(judged(connected), (Status::Missing, 0));
+    }
+
+    #[test]
     fn kubernetes_projection_tracks_bundle_age_without_claiming_volume_recovery() {
         let t = clock();
         let format = "Kubernetes configuration and CSI snapshot references";
@@ -1359,6 +1401,7 @@ mod tests {
             options: Default::default(),
             window_minutes: 60,
             coverage: Policy::default(),
+            destinations: vec![],
         };
         assert!(
             auto_members(&infra, &evidence, &selected, t, |_| Some((job.coverage, 1))).is_empty()

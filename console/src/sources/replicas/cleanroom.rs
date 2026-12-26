@@ -301,6 +301,7 @@ pub(crate) fn fixture_pin(selection: &Selection) -> Pin {
             consistency: None,
             coordinated_storage: None,
             origin: None,
+            server: None,
         },
     };
     Pin {

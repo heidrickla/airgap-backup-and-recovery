@@ -11,6 +11,8 @@ The Rust `airgap-console` binary embeds the browser assets. The interface uses n
 | `airgap-console serve` | `airgap` | Serve HTTPS, authenticate operators, read state and write validated action requests. |
 | `airgap-console inventory` | root | Refresh the 15-minute inventory, collect report observations and due scheduled reports, and deliver alert changes. |
 | `airgap-console b2-metrics` | root | Collect the hourly B2 settings, version listings and usage in `b2-metrics.json` on its own timer. |
+| `airgap-console cleanup-due` | root | Remove approved old backups whose locks have ended and follow the standing rules, hourly from the first removal in Clean up. It leaves at once when nothing waits. |
+| `airgap-console cleanup-facts` | root | Print which systems the jobs cover now, as JSON. The engine asks before each step of a clean-up. |
 | `airgap-console act <id>` | root | Revalidate one request, apply the applicable approval policy, and record the result and log. |
 | `airgap-console run-job JOB`, `retry-job JOB`, `retry-jobs` | root | Run a configured job, retry the missing members of one job, or check for due retries across jobs. |
 | `airgap-console archive-job ID` | root | Copy eligible recovery points on the archive schedule. |
@@ -35,6 +37,14 @@ The monitoring endpoint `GET /api/status` uses a separately configured bearer. S
 
 Backup credentials are delivered to root units through `/etc/backups/creds.env`. The web process runs with its own sign-in and TLS configuration. Console child-process helpers strip delivered backup credential names and the reserved guest and forge families from the inherited environment. An integration supplies the specific credentials its command needs. If a root process cannot read the list of delivered names or parse its assignment lines, the helpers refuse the spawn or redaction. Keep provider accounts scoped to their enrolled workloads and recovery destinations. [Setup](SETUP.md#connect-the-console), [hardening](HARDENING.md).
 
+Systems and destinations connected in the Console are listed in `/var/lib/airgap-console/connections.json` (`root:airgap`, mode `0640`), which holds no secret. A login Airgap keeps for one is in `/etc/airgap/credentials.d/<id>`, a root-only file of `NAME=value` lines in a root-only directory. The site file and `creds.env` win over both. Setup and the first saved login create the directory, and `setup --check` reports wrong access to it.
+
+Removing a destination first adds its id to `removing` in that list, then takes `/run/airgap-engine/<id>.lock` alone, looks again whether a job or program needs it, and only then takes it down. Copies, archive tasks, program installation and a change to the copy take the same lock before they look at the mark, so either they come first and the removal is refused, or they see the mark and refuse. After a removal that failed the mark is taken off. One left by a power cut stays until the destination is removed again.
+
+When the first place is lost and a copy takes over, the action writes `/var/lib/airgap-console/takeover.json` before the engine changes the working store, and deletes it once the jobs name the new place. `airgap-job-retry` finishes or drops a note it finds, so a restart is enough. While that fails it starts no backup and no copy, and Alerts shows why.
+
+A login typed in the browser is not part of the request. The running action publishes what it needs in its result, listens for up to 3 minutes on `/run/airgap-console/secret/<action id>.sock`, and accepts one answer of at most 16 KiB from the web process. Each question has an id that its answer repeats and one deadline by which the whole answer has to be there. An answer that does not fit is refused and leaves the question open; the person can also stop it, which ends the action. Where the question shows a fingerprint, the answer has to repeat that too. `POST /api/actions/<id>/secret` passes the answer on for the administrator who started the action and requires Origin. Both services run with `LimitCORE=0`. Where the [approval policy](REPOSITORY-SETUP.md) covers `repository`, connecting from the browser is refused, because an approved request runs after the person has left the page.
+
 ## Backups in progress
 
 ![Backups in progress in the Airgap Console using synthetic data](images/backup-progress.png)
@@ -47,7 +57,7 @@ To include a remote writer, add an entry such as `"backup_progress_hosts": {"wor
 
 For a workstation writer that emits progress, the reporter reads the last numeric journal sample from the current systemd invocation. The dashboard shows logical source bytes and entries during processing, then the number of packs verified. Once three similar workstation runs have completed, the backup ETA adds the median of the later phases from prior successful runs to the current phase estimate. Phase and backup estimates expire when the writer has not reported for 45 seconds. Manifest preparation and final publication have separate states. Older writers keep elapsed time and disk activity without a measured percentage.
 
-Engine recovery points also shows each reporting workstation's recent offsite commits from the root-owned journals of its configured backup units. The latest commit stays visible when the writer is idle. Expand its history for earlier commits reported within 30 days. These rows record the writer's commit and give the run ID for workstation recovery. VM-only actions are available on the VM rows.
+VM recovery points also shows each reporting workstation's recent offsite commits from the root-owned journals of its configured backup units. The latest commit stays visible when the writer is idle. Expand its history for earlier commits reported within 30 days. These rows record the writer's commit and give the run ID for workstation recovery. VM-only actions are available on the VM rows.
 
 ## Site file
 
@@ -140,7 +150,7 @@ Run history, Engine runs and Action log rows expand in place and keep the disclo
 |---|---|---|
 | Run a job now | Starts the selected configured protection job or supported service. | Job and workload are revalidated. |
 | Verify a recovery point | for a VM image, completeness against B2 and a read of the disk's VMDK header through the crypt remote; for vCenter, the archive's `Salted__` header; for a mirror, `git fsck` | none |
-| Stage a point | pull and decrypt to `/var/backups/vmimages/restore/<id>/`, checked with `rclone check`, after a check that the backup disk has room | none |
+| Stage a point | pull and decrypt to `/var/backups/vmimages/restore/<id>/`, or the `restore` folder [beside the working store](ENGINE.md), checked with `rclone check`, after a check that the backup disk has room | none |
 | Browse a staged VM or download a file | verify the completed stage receipt and the self-contained VMDK referenced by its OVF, open it read-only in a private mount namespace and release the stage lock after the request | none |
 | Discard a staged copy | removes `/var/backups/vmimages/restore/<id>/` | none |
 | Deploy a VM image | the export goes to ESXi as a new, powered-off VM named `<vm>-restored-<stamp>`, never over the original | type the new VM's name |
@@ -186,7 +196,7 @@ The [backup engine](ENGINE.md) writes machine-readable state under `/var/lib/air
 
 | View | Source |
 |---|---|
-| Engine recovery points, in the timeline and the assets table beside the OVF points | the store listing, backups.json rows and runs.jsonl rows per snapshot: bytes read against the disk size, new and stored bytes, disk against stored (dedup and compression), new against stored (compression alone), ingest MB/s, hash backend, boot check, and capture-time power or guest consistency when recorded. See [VM snapshot consistency](INVENTORY.md#vm-snapshot-consistency) |
+| VM recovery points, in the timeline and the assets table beside the OVF points | the store listing, backups.json rows and runs.jsonl rows per snapshot: bytes read against the disk size, new and stored bytes, disk against stored (dedup and compression), new against stored (compression alone), ingest MB/s, hash backend, boot check, and capture-time power or guest consistency when recorded. See [VM snapshot consistency](INVENTORY.md#vm-snapshot-consistency) |
 | Engine runs | runs.jsonl: result per VM, stored bytes, ratio, store size, retention and GC (deferred while a snapshot is mounted) |
 | Hash backends and remote GPU workers | workers.json per backend: availability and why, hash, network and end-to-end GB/s, last run use and chunks, sample checks, last self-test; the end-to-end trend from bench-history.jsonl. No remote entry: "not deployed" |
 | Transports | transports.json: MB/s of the last read per transport, the default first |
@@ -223,7 +233,7 @@ Engine operations use the same root action worker and target checks. Live readin
 
 | Action | Effect | Checked against |
 |---|---|---|
-| Engine backup now | `airgap-engine backup --vms <vm>` (waits for the engine lock) | a VM the image job covers or one with engine snapshots |
+| Back up now, on VM backups | `airgap-engine backup --vms <vm>` (waits for the engine lock) | a VM the image job covers or one with engine snapshots |
 | Verify a snapshot | `airgap-engine check-restore <snapshot>` authenticates each restored chunk and compares every whole-file BLAKE3 hash recorded at capture. It reports missing whole-file evidence and exits unsuccessfully if it cannot make the comparison. | a snapshot in the store |
 | Mount and browse | `airgap-engine mount`, then `airgap-console-guest@<run>_<vm>_<disk>` (guestmount `--ro -i`) in its own unit, so it outlives the action; the directory is listed by `act` and returned in the result | a snapshot in the store, a disk it has, a plain absolute guest path |
 | Download one file | the file copied out to the downloads folder (two hours), at most 16 GiB and what `/` can spare | as browse; a regular file |

@@ -196,7 +196,7 @@ struct ProxmoxResource {
     uid: Option<String>,
 }
 
-fn parse_proxmox(output: &str) -> Result<super::collect::Scan, String> {
+pub(super) fn parse_proxmox(output: &str) -> Result<super::collect::Scan, String> {
     let inventory: ProxmoxInventory =
         serde_json::from_str(output).map_err(|_| "invalid Proxmox inventory document")?;
     let mut members = BTreeMap::new();

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::native_point::{Lineage, Point};
 use crate::operation_lock::OperationLock;
-use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{collections::BTreeSet, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 pub(crate) mod cleanroom;
 
@@ -160,6 +160,17 @@ impl Plan {
             Side::Origin => &self.origin,
             Side::Recovery => &self.recovery,
         }
+    }
+
+    fn slots(&self) -> BTreeSet<String> {
+        let copies = self.copies.iter().map(|c| &c.point.workload.lineage);
+        let drills = self.drills.iter().map(|d| &d.copy.point.workload.lineage);
+        let taken = self.pending.iter().filter_map(|p| p.point.as_ref());
+        let taken = taken.map(|p| &p.workload.lineage);
+        let made = copies.chain(drills).chain(taken);
+        let made = made.filter_map(|l| l.slot().ok());
+        let next = lineage(self.site(self.active.side), &self.active.guest);
+        made.chain(next.slot().ok()).collect()
     }
 
     fn replica(&self, operation: &str) -> Res<&Copy> {
@@ -446,6 +457,14 @@ fn read_plans() -> Res<BTreeMap<String, Plan>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(_) => Err("Cannot read saved replica plans".into()),
     }
+}
+
+/// What the store calls the backups each plan made or makes, by the plan's name.
+pub(crate) fn slots() -> Res<Vec<(String, BTreeSet<String>)>> {
+    Ok(read_plans()?
+        .into_values()
+        .map(|plan| (plan.label.clone(), plan.slots()))
+        .collect())
 }
 
 fn save_plans(plans: &BTreeMap<String, Plan>) -> Res<()> {

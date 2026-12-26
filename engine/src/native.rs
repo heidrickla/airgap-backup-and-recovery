@@ -1,8 +1,13 @@
-//! A native provider bundle is an opaque file in the encrypted primary repository.
+//! A native provider bundle is an opaque file in the encrypted primary repository. A server's
+//! bundle is the exception: it holds tar archives, and the engine keeps a list of their files.
+
+mod members;
+pub mod server;
+
 use crate::{
     backup,
     hash::Cpu,
-    native_point::{BUNDLE, Point, Workload},
+    native_point::{BUNDLE, INDEX, Point, Receipt, Workload},
     store::{
         self, IngestStats, Repo,
         snapshot::{Snapshot, split_name},
@@ -16,6 +21,9 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
+
+/// The most a [`Receipt`] may take.
+const RECEIPT_LIMIT: u64 = 1 << 20;
 
 fn regular(path: &Path) -> Res<File> {
     let file = OpenOptions::new()
@@ -48,11 +56,179 @@ pub fn capture(description: &Path, bundle: &Path) -> Res<Point> {
     let file = regular(bundle)?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     let _engine = util::engine_lock()?;
-    let _gc = util::gc_lock(true)?;
+    let gc = util::gc_lock(true)?;
     let mut repo = store::open_default()?;
     let point = ingest(&mut repo, workload, file, bytes, util::unix_now())?;
-    backup::write_state(&repo, None)?;
+    finished(&mut repo, gc)?;
     Ok(point)
+}
+
+/// Takes a server's bundle from standard input while the server is still sending it, so the
+/// backup server never needs room for a second copy. `ready` goes out once the store is open
+/// and free, and only then does the console start the server reading.
+pub fn capture_stream() -> Res<Point> {
+    let _engine = util::engine_lock()?;
+    let gc = util::gc_lock(true)?;
+    let mut repo = store::open_default()?;
+    println!("ready");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let point = ingest_stream(
+        &mut repo,
+        io::stdin().lock(),
+        Path::new(crate::paths::STATE_DIR),
+        util::unix_now(),
+    )?;
+    finished(&mut repo, gc)?;
+    Ok(point)
+}
+
+/// Retention, then the list of points. A site that takes only native backups has no other run
+/// that would ever clean up. The point is already safe, so a cleanup that cannot run is left to
+/// `gc.json`, which the console watches.
+fn finished(repo: &mut Repo, shared: crate::operation_lock::OperationLock) -> Res<()> {
+    drop(shared);
+    let last = util::read_json(&Path::new(crate::paths::STATE_DIR).join("gc.json"));
+    if cleanup_due(last.ok().flatten().as_ref(), util::unix_now())
+        && let Err(e) = backup::apply_retention(repo)
+    {
+        util::log(&format!("retention after a native backup: {e}"));
+    }
+    let _gc = util::gc_lock(true)?;
+    backup::write_state(repo, None)
+}
+
+/// Once a day is enough, and a VMware run that cleaned up today has done it already. Slightly
+/// under a day, so a daily job that ends a minute earlier than yesterday still counts.
+fn cleanup_due(last: Option<&serde_json::Value>, now: u64) -> bool {
+    last.and_then(|gc| gc["last_finished"].as_str())
+        .is_none_or(|finished| finished <= util::rfc3339(now.saturating_sub(20 * 3600)).as_str())
+}
+
+/// The bundle as the console sends it: pieces with their length in front, then an empty one.
+/// Input that ends without the empty piece was cut off, however whole it looks.
+struct Pieces<R> {
+    input: R,
+    left: u32,
+    ended: bool,
+}
+
+impl<R: Read> Read for Pieces<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cut = |_| io::Error::other("the server's data stopped before it was complete");
+        if self.ended || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut length = [0; 4];
+            self.input.read_exact(&mut length).map_err(cut)?;
+            self.left = u32::from_le_bytes(length);
+            if self.left == 0 {
+                self.ended = true;
+                return Ok(0);
+            }
+        }
+        let want = buf.len().min(self.left as usize);
+        let n = self.input.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(cut(io::Error::other("")));
+        }
+        self.left -= n as u32;
+        Ok(n)
+    }
+}
+
+fn ingest_stream(repo: &mut Repo, input: impl Read, scratch: &Path, now: u64) -> Res<Point> {
+    let mut pieces = Pieces {
+        input,
+        left: 0,
+        ended: false,
+    };
+    let mut stats = IngestStats::default();
+    let mut writer = repo.writer();
+    let mut indexed = server::Indexing::new(&mut pieces, scratch)?;
+    let bundle = match writer.ingest(BUNDLE, &mut indexed, &Cpu, &mut stats) {
+        Ok(entry) => entry,
+        Err(e) => {
+            writer.abandon();
+            return Err(e);
+        }
+    };
+    let indexed = indexed.finish();
+    let result = (|| {
+        let (bundle_hash, list, archives) = indexed?;
+        let mut body = Vec::new();
+        pieces
+            .input
+            .take(RECEIPT_LIMIT + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        if body.len() as u64 > RECEIPT_LIMIT {
+            return Err("The server's backup receipt is too large".into());
+        }
+        let receipt: Receipt =
+            serde_json::from_slice(&body).map_err(|_| "Invalid server backup receipt")?;
+        if !receipt.workload.valid_capture()
+            || receipt
+                .workload
+                .server
+                .as_ref()
+                .is_none_or(|s| s.filesystems.len() != archives)
+        {
+            return Err("The server's data does not match its backup receipt".into());
+        }
+        let mut list = HashInput {
+            input: list,
+            hash: blake3::Hasher::new(),
+        };
+        let index = writer.ingest(INDEX, &mut list, &Cpu, &mut stats)?;
+        Ok(Snapshot {
+            vm: receipt.workload.lineage.slot()?,
+            run: util::stamp(now),
+            time: util::rfc3339(now),
+            meta: json!({
+                "source_kind": "native",
+                "native_workload": receipt.workload,
+                "native_verified": true,
+                "server_layout": receipt.layout,
+                "blake3": {
+                    (BUNDLE): bundle_hash,
+                    (INDEX): list.hash.finalize().to_hex().to_string(),
+                },
+            }),
+            files: vec![bundle, index],
+        })
+    })();
+    match result {
+        Ok(snapshot) => {
+            commit(writer, &snapshot)?;
+            committed(repo, &snapshot)
+        }
+        Err(e) => {
+            writer.abandon();
+            Err(e)
+        }
+    }
+}
+
+/// Reads every byte back out of the store before the point exists.
+fn commit(writer: store::Writer<'_>, snapshot: &Snapshot) -> Res<()> {
+    if writer.repo.list_snapshots()?.contains(&snapshot.name()) {
+        writer.abandon();
+        return Err("A recovery point for this workload already exists at this second".into());
+    }
+    writer.commit_checked(snapshot, |repo, snapshot| {
+        snapshot.files.iter().try_for_each(|file| {
+            backup::restore_checked(repo, snapshot, file, &mut io::sink()).map(|_| ())
+        })
+    })
+}
+
+fn committed(repo: &Repo, snapshot: &Snapshot) -> Res<Point> {
+    let sealed = repo.load_snapshot(&snapshot.name())?;
+    if sealed != *snapshot {
+        return Err("Native manifest readback did not match".into());
+    }
+    point(&sealed).ok_or_else(|| "Native point readback did not match".into())
 }
 
 struct HashInput<R> {
@@ -68,7 +244,7 @@ impl<R: Read> Read for HashInput<R> {
     }
 }
 
-fn ingest(
+pub(crate) fn ingest(
     repo: &mut Repo,
     workload: Workload,
     input: impl Read,
@@ -90,9 +266,6 @@ fn ingest(
         meta: json!({"source_kind":"native","native_workload":workload,"native_verified":true}),
         files: vec![],
     };
-    if repo.list_snapshots()?.contains(&snapshot.name()) {
-        return Err("A recovery point for this workload already exists at this second".into());
-    }
     // Read at most the initial length plus one byte so a growing stage can never
     // reach the manifest. Compare the complete digest with authenticated readback.
     let mut input = HashInput {
@@ -108,14 +281,8 @@ fn ingest(
     }
     snapshot.files.push(entry);
     snapshot.meta["blake3"] = json!({(BUNDLE):input.hash.finalize().to_hex().to_string()});
-    writer.commit_checked(&snapshot, |repo, snapshot| {
-        backup::restore_checked(repo, snapshot, &snapshot.files[0], &mut io::sink()).map(|_| ())
-    })?;
-    let sealed = repo.load_snapshot(&snapshot.name())?;
-    if sealed != snapshot {
-        return Err("Native manifest readback did not match".into());
-    }
-    point(&sealed).ok_or_else(|| "Native point readback did not match".into())
+    commit(writer, &snapshot)?;
+    committed(repo, &snapshot)
 }
 
 pub fn point(snapshot: &Snapshot) -> Option<Point> {
@@ -124,8 +291,18 @@ pub fn point(snapshot: &Snapshot) -> Option<Point> {
     }
     let workload: Workload =
         serde_json::from_value(snapshot.meta["native_workload"].clone()).ok()?;
-    let [file] = snapshot.files.as_slice() else {
-        return None;
+    let file = match snapshot.files.as_slice() {
+        [file] if workload.server.is_none() => file,
+        [file, index]
+            if workload.server.is_some()
+                && index.name == INDEX
+                && snapshot.meta["blake3"][INDEX]
+                    .as_str()
+                    .is_some_and(|v| blake3::Hash::from_hex(v).is_ok()) =>
+        {
+            file
+        }
+        _ => return None,
     };
     if !workload.valid_capture()
         || workload.lineage.slot().ok()? != snapshot.vm
@@ -154,6 +331,9 @@ fn read(repo: &Repo, name: &str, out: &mut dyn Write) -> Res<Point> {
         .filter(|p| p.snapshot == name)
         .ok_or("Expected a verified native workload point")?;
     backup::restore_checked(repo, &snapshot, &snapshot.files[0], out)?;
+    for file in &snapshot.files[1..] {
+        backup::restore_checked(repo, &snapshot, file, &mut io::sink())?;
+    }
     Ok(point)
 }
 
@@ -216,6 +396,17 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn cleanup_runs_once_a_day_whoever_ran_it_last() {
+        let now = 1_800_000_000;
+        let at = |t| json!({"last_finished": util::rfc3339(t)});
+        assert!(cleanup_due(None, now));
+        assert!(cleanup_due(Some(&json!({"last_finished": null})), now));
+        assert!(cleanup_due(Some(&at(now - 23 * 3600)), now));
+        assert!(!cleanup_due(Some(&at(now - 3600)), now));
+        assert!(!cleanup_due(Some(&at(now)), now));
+    }
+
     fn workload(source: &str, identity: &str, name: &str) -> Workload {
         Workload {
             lineage: Lineage {
@@ -230,6 +421,7 @@ mod tests {
             consistency: None,
             coordinated_storage: None,
             origin: None,
+            server: None,
         }
     }
 

@@ -7,6 +7,7 @@ use crate::paths::*;
 use crate::ratio;
 use crate::sys::{self, cmd, output};
 use crate::timefmt::{self, now};
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -140,16 +141,32 @@ pub fn ensure_layout() -> Result<Option<u32>, String> {
     sys::ensure_dir(RESULTS, 0o750, 0, gid)?;
     sys::ensure_dir(DOWNLOADS, 0o750, 0, gid)?;
     sys::ensure_dir(WORK, 0o700, 0, None)?;
-    if !crate::site::auto_inventory()
-        || crate::repository::find(crate::repository::LOCAL_ID).is_ok()
+    // Staging makes the folder on storage that the Console connected, once it is the right one.
+    if Workspace::current().map_or(true, |place| place.is_standard())
+        && (!crate::site::auto_inventory()
+            || crate::repository::find(crate::repository::LOCAL_ID).is_ok())
     {
-        sys::ensure_dir(RESTORE, 0o700, 0, Some(0))?;
+        let restore = Workspace::standard().restore();
+        sys::ensure_dir(&restore.to_string_lossy(), 0o700, 0, Some(0))?;
     }
     Ok(gid)
 }
 
 fn detected(path: &str) -> bool {
     !matches!(fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
+/// Whether somebody set this server up for instant VMs: the site file has the address ESXi hosts
+/// reach their datastores at, or the disk is listed. One that did not come up at boot counts.
+fn instant_vms_set_up(fstab: &str) -> bool {
+    crate::site::string("backups_vm_address").is_ok() || in_fstab(fstab, ENGINE_SCRATCH)
+}
+
+fn in_fstab(table: &str, mount: &str) -> bool {
+    table
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| line.split_whitespace().nth(1) == Some(mount))
 }
 
 impl Monitored {
@@ -207,8 +224,14 @@ impl Monitored {
     }
 
     pub(crate) fn installed(last: &Inventory) -> Option<Self> {
-        crate::site::auto_inventory()
-            .then(|| Self::discover(last, detected, |name| std::env::var_os(name).is_some()))
+        crate::site::auto_inventory().then(|| {
+            let mut known = Self::discover(last, detected, |name| {
+                std::env::var_os(name).is_some() || matches!(sys::credential(name), Ok(Some(_)))
+            });
+            known.scratch |=
+                instant_vms_set_up(&fs::read_to_string("/etc/fstab").unwrap_or_default());
+            known
+        })
     }
 }
 
@@ -218,6 +241,16 @@ pub fn run() -> Result<Inventory, String> {
         generated: now(),
         ..Default::default()
     };
+    // The files of a share whose server is away would make every reader below wait for it.
+    let connected = crate::reconnect::store();
+    if let Err(e) = crate::reconnect::rest() {
+        inv.errors.push(e);
+    }
+    if connected.is_ok()
+        && let Err(e) = crate::staging::sweep()
+    {
+        inv.errors.push(e);
+    }
     let last: Inventory = match fs::read(INVENTORY) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| "Cannot read the prior inventory. Kept it for recovery.")?,
@@ -269,15 +302,17 @@ pub fn run() -> Result<Inventory, String> {
             None => (inv.ca, inv.ca_listed_at) = (last.ca, last.ca_listed_at),
         }
     }
-    inv.disk = disk(&mut inv.errors, sources);
+    inv.disk = disk(&mut inv.errors, sources, &connected);
     let (runs, vm_runs) = runs(&mut inv.errors, sources.is_none_or(|s| s.history));
     inv.runs = runs;
     inv.vm_runs = vm_runs;
     inv.run_logs = run_logs();
     inv.failed_tail = failed_tails(&inv.run_logs);
-    inv.engine = engine_inv(&mut inv.errors, sources.is_none_or(|s| s.store));
+    inv.engine = engine_inv(&mut inv.errors, sources.is_none_or(|s| s.store), &connected);
     inv.forge_write_token = std::env::var("FORGE_TOKEN_RW").is_ok_and(|v| !v.trim().is_empty());
-    prune();
+    let logins = crate::credentials::Store::system().load();
+    inv.errors.extend(logins.problems().iter().cloned());
+    prune(connected.is_ok());
 
     let body = serde_json::to_vec(&inv).map_err(|e| e.to_string())?;
     sys::write_atomic(INVENTORY, &body, 0o640, gid)?;
@@ -353,7 +388,7 @@ fn b2(state: &mut PointsState) -> Result<B2, String> {
     let env = sys::rclone_env()?;
     let mut b = B2 {
         listed: true,
-        bucket: std::env::var("B2_VMIMAGES_BUCKET").ok(),
+        bucket: sys::credential("B2_VMIMAGES_BUCKET").ok().flatten(),
         ..Default::default()
     };
     let top = lsjson(&env, &["vmcrypt:"])?;
@@ -744,7 +779,34 @@ fn ca_backups(errors: &mut Vec<String>) -> Option<Vec<CaBackup>> {
     Some(out)
 }
 
-fn disk(errors: &mut Vec<String>, sources: Option<Monitored>) -> Disk {
+/// Free space where the working store is, once it left the backup disk at the standard path.
+fn store_space(connected: &Result<(), String>) -> Option<StoreSpace> {
+    let entry = crate::repository::selection().ok().flatten()?;
+    if entry.id == crate::repository::LOCAL_ID {
+        return None;
+    }
+    let path = entry.location.join(&entry.generation);
+    let read = connected.clone().and_then(|()| {
+        let root = crate::repository::pin_active()?;
+        let (avail, total) = crate::repository::capacity::space(&root)?;
+        Ok((total, avail, root.reserve_bytes))
+    });
+    let (total, avail, reserve) = *read.as_ref().unwrap_or(&(0, 0, 0));
+    Some(StoreSpace {
+        label: crate::reconnect::label(&path),
+        path: path.display().to_string(),
+        total,
+        avail,
+        reserve,
+        error: read.err(),
+    })
+}
+
+fn disk(
+    errors: &mut Vec<String>,
+    sources: Option<Monitored>,
+    connected: &Result<(), String>,
+) -> Disk {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut filesystems = Vec::new();
     for m in ["/", BACKUP_DISK, ENGINE_SCRATCH] {
@@ -775,11 +837,20 @@ fn disk(errors: &mut Vec<String>, sources: Option<Monitored>) -> Disk {
         }
     }
     let mut stages = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(RESTORE) {
+    let restore = match Workspace::current() {
+        Ok(place) => place.restore(),
+        Err(e) => {
+            errors.push(e);
+            Workspace::standard().restore()
+        }
+    };
+    if connected.is_ok()
+        && let Ok(rd) = std::fs::read_dir(&restore)
+    {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
             if e.file_type().is_ok_and(|typ| typ.is_dir()) && crate::act::stage_finished(&id) {
-                let p = format!("{RESTORE}/{id}");
+                let p = format!("{}/{id}", restore.display());
                 stages.push(Stage {
                     archive: crate::destinations::recovery::receipt(&id).ok(),
                     vm_image: crate::staged_vm::inspect(&id),
@@ -791,7 +862,13 @@ fn disk(errors: &mut Vec<String>, sources: Option<Monitored>) -> Disk {
         }
     }
     Disk {
+        restore: if restore == Workspace::standard().restore() {
+            String::new()
+        } else {
+            restore.display().to_string()
+        },
         filesystems,
+        store: store_space(connected),
         mirrors_bytes: sys::du(MIRRORS, false).unwrap_or(0),
         ca_bytes: sys::du(CA_DIR, false).unwrap_or(0),
         restore_bytes: stages.iter().map(|s| s.bytes).sum(),
@@ -978,10 +1055,15 @@ fn snapshot_names(rd: std::fs::ReadDir) -> std::io::Result<Vec<String>> {
 
 /// The engine's snapshots as the store holds them (the file names are plain; the contents are
 /// sealed), with each snapshot's disks, the remote workers and the mounts from its state files.
-fn engine_inv(errors: &mut Vec<String>, store: bool) -> EngineInv {
+fn engine_inv(errors: &mut Vec<String>, store: bool, connected: &Result<(), String>) -> EngineInv {
     let mut e = EngineInv::default();
     if store {
-        match snapshot_dir().and_then(snapshot_names) {
+        match connected
+            .clone()
+            .map_err(std::io::Error::other)
+            .and_then(|()| snapshot_dir())
+            .and_then(snapshot_names)
+        {
             Ok(names) => {
                 e.listed = true;
                 e.snapshots = names;
@@ -1042,7 +1124,7 @@ fn b2_work_name(name: &str) -> bool {
         })
 }
 
-fn mount_below(mountinfo: &str, root: &Path) -> bool {
+pub(crate) fn mount_below(mountinfo: &str, root: &Path) -> bool {
     mountinfo.lines().any(|line| {
         line.split_ascii_whitespace()
             .nth(4)
@@ -1050,7 +1132,7 @@ fn mount_below(mountinfo: &str, root: &Path) -> bool {
     })
 }
 
-fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
+fn prune_b2_work(parent: &Path, closed: u32, mountinfo: &str, t: i64) {
     let open_dir = |path: &Path| {
         OpenOptions::new()
             .read(true)
@@ -1061,7 +1143,7 @@ fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
     let Ok(root_meta) = root.metadata() else {
         return;
     };
-    if root_meta.uid() != 0 || root_meta.mode() & 0o077 != 0 {
+    if root_meta.uid() != 0 || root_meta.mode() & closed != 0 {
         return;
     }
     let pinned = format!("/proc/self/fd/{}", root.as_raw_fd());
@@ -1077,7 +1159,7 @@ fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
         let old_work = |m: &fs::Metadata| {
             m.is_dir()
                 && m.uid() == 0
-                && m.mode() & 0o077 == 0
+                && m.mode() & closed == 0
                 && m.dev() == root_meta.dev()
                 && t.saturating_sub(m.ctime().max(m.mtime())) >= B2_WORK_EXPIRY
         };
@@ -1085,6 +1167,7 @@ fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
             continue;
         }
         let Ok(work) = open_dir(&path) else { continue };
+        let work = crate::operation_lock::OperationLock::of(work);
         if work.try_lock().is_err() {
             continue;
         }
@@ -1101,20 +1184,35 @@ fn prune_b2_work(parent: &Path, mountinfo: &str, t: i64) {
     }
 }
 
+/// Whether the staged copy an action made can still be there. While a share is away nobody can
+/// tell.
+fn stage_kept(restore: &Path, id: &str, away: bool) -> bool {
+    crate::validate::id_ok(id) && (away || restore.join(id).try_exists().unwrap_or(true))
+}
+
 /// Downloads live two hours; action results sixty days.
-fn prune() {
+fn prune(connected: bool) {
     let t = now();
     crate::application::cleanup();
+    let ready = connected && Workspace::ready().is_ok();
+    let place = Workspace::current();
+    let away = !ready && !place.as_ref().is_ok_and(Workspace::is_standard);
+    let place = place.unwrap_or_else(|_| Workspace::standard());
+    let restore = place.restore();
+    let downloads = place.downloads();
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
-        && crate::engine::is_mount_point(&mountinfo, BACKUP_DISK)
+        && ready
     {
-        prune_b2_work(Path::new(RESTORE), &mountinfo, t);
+        prune_b2_work(&restore, place.closed, &mountinfo, t);
     }
     for (dir, age) in [
-        (DOWNLOADS, 7200),
-        (ARCHIVE_DOWNLOADS, 7200),
-        (RESULTS, 60 * 86400),
+        (Path::new(DOWNLOADS), 7200),
+        (&downloads, 7200),
+        (Path::new(RESULTS), 60 * 86400),
     ] {
+        if dir == downloads && !connected {
+            continue;
+        }
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -1124,18 +1222,14 @@ fn prune() {
                 // Keep the proof of a completed stage until its owner discards it.
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if dir == RESULTS
-                    && name.strip_suffix(".json").is_some_and(|id| {
-                        crate::validate::id_ok(id)
-                            && std::path::Path::new(RESTORE)
-                                .join(id)
-                                .try_exists()
-                                .unwrap_or(true)
-                    })
+                if dir == Path::new(RESULTS)
+                    && name
+                        .strip_suffix(".json")
+                        .is_some_and(|id| stage_kept(&restore, id, away))
                 {
                     continue;
                 }
-                if dir == ARCHIVE_DOWNLOADS
+                if dir == downloads
                     && !name
                         .strip_suffix(".archive")
                         .is_some_and(crate::validate::id_ok)
@@ -1153,6 +1247,41 @@ fn prune() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_receipt_of_a_staged_copy_stays_while_its_share_is_away() {
+        let id = "20261225T122417-35d132";
+        let restore = Path::new("/nonexistent/restore");
+        assert!(stage_kept(restore, id, true));
+        assert!(!stage_kept(restore, id, false));
+        assert!(!stage_kept(restore, "notes", true));
+    }
+
+    #[test]
+    fn instant_vms_are_set_up_by_the_site_file_or_the_disk() {
+        let table = "UUID=1 / ext4 defaults 0 1\n# UUID=2 /srv/airgap-scratch ext4 nofail 0 2\n";
+        for (site, listed, wanted) in [
+            (r#"{"vms":[]}"#, table, false),
+            (r#"{"backups_vm_address":"192.0.2.10"}"#, table, true),
+            (
+                r#"{"vms":[]}"#,
+                "UUID=2 /srv/airgap-scratch ext4 nofail 0 2",
+                true,
+            ),
+        ] {
+            let _site = crate::site::TestSite::new(Some(site));
+            assert_eq!(instant_vms_set_up(listed), wanted, "{site} {listed}");
+        }
+        assert!(!in_fstab(table, ENGINE_SCRATCH));
+        assert!(in_fstab(
+            "UUID=2\t/srv/airgap-scratch  ext4 nofail 0 2",
+            ENGINE_SCRATCH
+        ));
+        assert!(!in_fstab(
+            "/srv/airgap-scratch /mnt none bind",
+            ENGINE_SCRATCH
+        ));
+    }
 
     #[test]
     fn discovery_does_not_forget_a_disconnected_source() {
@@ -1350,23 +1479,23 @@ mod tests {
         let azure = create(".airgap-azure-stage-5123456789abcdef0123456789abcdef");
         let named_link = root.join(".airgap-b2-work-v1-6123456789abcdef.partial");
         std::os::unix::fs::symlink(&old_style, &named_link).unwrap();
-        let lease = fs::File::open(&busy).unwrap();
+        let lease = crate::operation_lock::OperationLock::of(fs::File::open(&busy).unwrap());
         lease.lock_shared().unwrap();
         let mounts = format!(
             "31 29 8:1 / {}/packs rw - ext4 /dev/test rw",
             mounted.display()
         );
         let created = fs::metadata(&dead).unwrap().ctime();
-        prune_b2_work(&root, &mounts, created);
+        prune_b2_work(&root, 0o077, &mounts, created);
         assert!(dead.exists());
-        prune_b2_work(&root, &mounts, created + B2_WORK_EXPIRY + 10);
+        prune_b2_work(&root, 0o077, &mounts, created + B2_WORK_EXPIRY + 10);
         assert!(!dead.exists());
         for retained in [&busy, &mounted, &old_style, &parked, &azure, &unproven] {
             assert_eq!(fs::read(retained.join("config.json")).unwrap(), b"fixture");
         }
         assert!(fs::symlink_metadata(named_link).unwrap().is_symlink());
         drop(lease);
-        prune_b2_work(&root, &mounts, created + B2_WORK_EXPIRY + 10);
+        prune_b2_work(&root, 0o077, &mounts, created + B2_WORK_EXPIRY + 10);
         assert!(!busy.exists());
     }
 

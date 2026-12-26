@@ -2,6 +2,7 @@
 
 #[path = "capacity.rs"]
 pub(crate) mod capacity;
+use crate::reconnect;
 use capacity::Extent;
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ pub(crate) const SETUP_STAGE: &str = ".airgap-setup";
 pub(crate) const LOCAL_MOUNT: &str = "/var/backups/vmimages";
 pub(crate) const LOCAL_ID: &str = "local";
 pub(crate) const SELECTION_PATH: &str = "/var/lib/airgap-console/primary.json";
+/// Each disk or share the Console mounts itself has its own directory here.
+pub(crate) const DESTINATIONS: &str = "/srv/airgap-destinations";
+/// The directory of a store that shares its filesystem with other data.
+const WORKING: &str = "airgap-working";
 const DIRECTORY: i32 = 0o200000;
 const NOFOLLOW: i32 = 0o400000;
 const NONBLOCK: i32 = 0o4000;
@@ -43,6 +48,10 @@ pub(crate) struct Target {
     kind: String,
     mount_id: String,
     writable: bool,
+    /// The filesystem also holds other data, such as the operating system.
+    pub shared: bool,
+    /// The address and port of the server behind a share that the Console connected.
+    server: Option<(String, u16)>,
 }
 
 pub(crate) struct Pinned {
@@ -187,32 +196,63 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
-    let mut targets = Vec::new();
-    for line in text.lines() {
-        let Some((info, fs)) = line.split_once(" - ") else {
-            continue;
-        };
+struct Mounted<'a> {
+    id: &'a str,
+    device: &'a str,
+    target: PathBuf,
+    kind: &'a str,
+    source: &'a str,
+    writable: bool,
+}
+
+fn parse_mounts(text: &str) -> impl Iterator<Item = Mounted<'_>> {
+    text.lines().filter_map(|line| {
+        let (info, fs) = line.split_once(" - ")?;
         let fields: Vec<_> = info.split_whitespace().collect();
         let mut fs = fs.split_whitespace();
-        let (Some(kind), Some(source)) = (fs.next(), fs.next()) else {
-            continue;
-        };
+        let (kind, source) = (fs.next()?, fs.next()?);
         let options = fs.next().unwrap_or_default();
         if kind == "nfs" && options.split(',').any(|opt| opt == "vers=2") {
-            continue;
+            return None;
         }
-        let Some(target) = fields.get(4).and_then(|s| unescape(s)).map(PathBuf::from) else {
-            continue;
-        };
+        let target = PathBuf::from(unescape(fields.get(4)?)?);
         if !absolute(&target) || fields.len() < 6 {
-            continue;
+            return None;
         }
         // The Console service has a separate, read-only mount namespace.
         // Its view of the backing filesystem is advisory. The root writer
         // checks its own mount flags and runs a durable write probe.
         let writable = options.split(',').any(|o| o == "rw")
             && (fields[5].split(',').any(|o| o == "rw") || !is_root());
+        Some(Mounted {
+            id: fields[0],
+            device: fields[2],
+            target,
+            kind,
+            source,
+            writable,
+        })
+    })
+}
+
+/// The server in `//server/share` or `server:/export`.
+fn server_of(source: &str) -> Option<(String, u16)> {
+    let (address, port) = match source.strip_prefix("//") {
+        Some(share) => (share.split_once('/')?.0, reconnect::SMB_PORT),
+        None => (source.split_once(":/")?.0, reconnect::NFS_PORT),
+    };
+    Some((address.trim_matches(['[', ']']).into(), port))
+}
+
+fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for mounted in parse_mounts(text) {
+        let Mounted {
+            target,
+            kind,
+            source,
+            ..
+        } = mounted;
         let (id, base) = if target == Path::new(LOCAL_MOUNT)
             && !matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
         {
@@ -221,6 +261,12 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
             && target != Path::new(LOCAL_MOUNT)
         {
             let id = checksum(format!("{kind}\0{source}\0{}", target.display()).as_bytes());
+            (id, target.join("airgap-store"))
+        } else if target.parent() == Some(Path::new(DESTINATIONS)) && matches!(kind, "ext4" | "xfs")
+        {
+            // The kernel can name a disk differently after a restart. The directory is this
+            // disk's alone, and the store is checked by its own identity.
+            let id = checksum(format!("disk\0{}", target.display()).as_bytes());
             (id, target.join("airgap-store"))
         } else if purpose == Purpose::Setup
             && (target.starts_with("/mnt") || target.starts_with("/srv"))
@@ -234,21 +280,75 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
             continue;
         };
         targets.push(Target {
+            server: (target.parent() == Some(Path::new(DESTINATIONS)))
+                .then(|| server_of(source))
+                .flatten(),
             id,
             mount: target,
             base,
             kind: kind.into(),
-            mount_id: fields[0].into(),
-            writable,
+            mount_id: mounted.id.into(),
+            writable: mounted.writable,
+            shared: false,
         });
     }
     targets
 }
 
+/// Filesystems that can keep a working store beside other data, when no disk or share does.
+/// One filesystem mounted at several places is offered once, at its shortest path.
+fn parse_shared(text: &str) -> Vec<Target> {
+    const OTHER_USE: [&str; 12] = [
+        LOCAL_MOUNT,
+        DESTINATIONS,
+        "/srv/airgap-scratch",
+        "/boot",
+        "/dev",
+        "/media",
+        "/mnt",
+        "/run",
+        "/snap",
+        "/tmp",
+        "/var/lib",
+        "/var/tmp",
+    ];
+    let mut found: Vec<_> = parse_mounts(text)
+        .filter(|m| {
+            matches!(m.kind, "ext4" | "xfs" | "btrfs" | "zfs")
+                && !OTHER_USE.iter().any(|used| m.target.starts_with(used))
+        })
+        .collect();
+    found.sort_by_key(|m| m.target.as_os_str().len());
+    let mut devices = std::collections::HashSet::new();
+    found.retain(|m| devices.insert(m.device));
+    found
+        .into_iter()
+        .map(|m| Target {
+            id: checksum(
+                // Without the device, whose name can change at a restart.
+                format!("shared\0{}", m.target.display()).as_bytes(),
+            ),
+            base: if m.target == Path::new("/") {
+                Path::new("/var/lib").join(WORKING)
+            } else {
+                m.target.join(WORKING)
+            },
+            mount: m.target,
+            kind: m.kind.into(),
+            mount_id: m.id.into(),
+            writable: m.writable,
+            shared: true,
+            server: None,
+        })
+        .collect()
+}
+
+fn mount_table() -> Result<String> {
+    fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("read mount table: {e}"))
+}
+
 fn mounts(purpose: Purpose) -> Result<Vec<Target>> {
-    let content =
-        fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("read mount table: {e}"))?;
-    Ok(parse_targets(&content, purpose))
+    Ok(parse_targets(&mount_table()?, purpose))
 }
 
 pub(crate) fn mount_id(fd: i32) -> Result<String> {
@@ -286,14 +386,42 @@ impl Target {
     }
 
     pub fn pin_for_inspection(&self) -> Result<Pinned> {
+        // The files of a share whose server is off make every reader wait until it is back. The
+        // web service would not even show its sign-in page meanwhile.
+        if let Some((address, port)) = &self.server {
+            reconnect::awake(address, *port)?;
+        }
         let file = open_directory(&self.mount, &self.mount, Some(&self.mount_id))?;
-        Ok(Pinned {
+        let mut pinned = Pinned {
             file: Some(file),
             path: self.mount.clone(),
             mount_id: Some(self.mount_id.clone()),
             reserve_bytes: capacity::PRIMARY_RESERVE,
             enabled: true,
-        })
+        };
+        if self.shared {
+            pinned.reserve_bytes = capacity::shared_reserve(capacity::space(&pinned)?.1);
+        }
+        Ok(pinned)
+    }
+
+    pub fn local_disk(&self) -> bool {
+        !matches!(self.kind.as_str(), "nfs" | "nfs4" | "cifs" | "smb3")
+    }
+
+    /// The directories from the mount down to the one that holds the store's generations.
+    pub fn base_names(&self) -> Result<Vec<&str>> {
+        self.base
+            .strip_prefix(&self.mount)
+            .ok()
+            .and_then(|rest| rest.iter().map(|name| name.to_str()).collect())
+            .ok_or_else(|| "invalid primary target path".into())
+    }
+
+    fn open_base(&self, mount: Pinned) -> Result<Pinned> {
+        self.base_names()?
+            .into_iter()
+            .try_fold(mount, |dir, name| dir.directory(name))
     }
 }
 
@@ -302,7 +430,41 @@ pub(crate) fn find(id: &str) -> Result<Target> {
 }
 
 pub(crate) fn find_for(id: &str, purpose: Purpose) -> Result<Target> {
-    let found = mounts(purpose)?;
+    only(mounts(purpose)?, id)
+}
+
+/// The target of a store: a disk or share of its own, or a filesystem it shares.
+pub(crate) fn find_any(id: &str) -> Result<Target> {
+    let text = mount_table()?;
+    let mut found = parse_targets(&text, Purpose::Primary);
+    found.extend(parse_shared(&text));
+    only(found, id)
+}
+
+/// The filesystems a working store could share, with free and total bytes, roomiest first.
+#[allow(dead_code)] // Only the Console offers this choice.
+pub(crate) fn shared_targets() -> Result<Vec<(Target, u64, u64)>> {
+    let mut found: Vec<_> = parse_shared(&mount_table()?)
+        .into_iter()
+        .filter(|target| target.writable)
+        .filter_map(|target| {
+            let (free, total) = capacity::space(&target.pin_for_inspection().ok()?).ok()?;
+            Some((target, free, total))
+        })
+        .collect();
+    found.sort_by_key(|(_, free, _)| std::cmp::Reverse(*free));
+    Ok(found)
+}
+
+/// The store target mounted at `path`.
+pub(crate) fn find_at(path: &Path) -> Result<Target> {
+    mounts(Purpose::Primary)?
+        .into_iter()
+        .rfind(|target| target.mount == path)
+        .ok_or_else(|| format!("no backup storage is mounted at {}", path.display()))
+}
+
+fn only(found: Vec<Target>, id: &str) -> Result<Target> {
     let mut matching = found.into_iter().filter(|item| item.id == id);
     let target = matching
         .next()
@@ -320,6 +482,13 @@ pub(crate) fn pin_active() -> Result<Pinned> {
         .ok_or_else(|| "missing primary repository".into())
 }
 
+fn swapped(entry: &Selection, why: &str) -> String {
+    format!(
+        "The backups of this server are missing at {}, or another folder took their place. Nothing was read from it. Put the original folder back, then try again. ({why})",
+        entry.location.join(&entry.generation).display()
+    )
+}
+
 fn pin_primary(selection: Option<&Selection>) -> Result<Pinned> {
     let Some(entry) = selection else {
         return Ok(Pinned {
@@ -331,7 +500,7 @@ fn pin_primary(selection: Option<&Selection>) -> Result<Pinned> {
         });
     };
     validate_selection(entry)?;
-    let target = find(&entry.id)?;
+    let target = find_any(&entry.id)?;
     let mount = target.pin_mount()?;
     let root = if entry.generation.is_empty() {
         // Enrolling extra capacity must not rename the original local store.
@@ -340,17 +509,16 @@ fn pin_primary(selection: Option<&Selection>) -> Result<Pinned> {
         if target.base != entry.location {
             return Err("the selected primary target mount identity changed".into());
         }
-        let base = mount.directory(
-            target
-                .base
-                .file_name()
-                .and_then(|v| v.to_str())
-                .ok_or("invalid primary target path")?,
-        )?;
-        base.directory(&entry.generation)?
+        target
+            .open_base(mount)
+            .and_then(|base| base.directory(&entry.generation))
+            .map_err(|e| swapped(entry, &e))?
     };
-    if config_digest(&root.io_path())? != entry.config_digest {
-        return Err("the selected primary repository identity changed".into());
+    if config_digest(&root.io_path()).map_err(|e| swapped(entry, &e))? != entry.config_digest {
+        return Err(swapped(
+            entry,
+            "the selected primary repository identity changed",
+        ));
     }
     for name in ["packs", "snapshots", "tmp"] {
         root.directory(name)?;
@@ -374,6 +542,11 @@ pub(crate) fn pin_test(path: &Path) -> Result<Pinned> {
         reserve_bytes: capacity::PRIMARY_RESERVE,
         enabled: true,
     })
+}
+
+/// Whether the store is in a folder of a filesystem that also holds other data.
+pub(crate) fn beside_other_data(entry: &Selection) -> bool {
+    entry.location.ends_with(WORKING)
 }
 
 pub(crate) fn configured_path() -> Result<PathBuf> {
@@ -403,7 +576,12 @@ pub(crate) fn unused_store(path: &Path) -> Result<bool> {
 pub fn choices() -> Result<Value> {
     let selection = selection()?;
     let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
-    let candidates = mounts(Purpose::Primary)?;
+    let mut candidates = mounts(Purpose::Primary)?;
+    if !candidates.iter().any(|target| target.id == current)
+        && let Ok(target) = find_any(current)
+    {
+        candidates.push(target);
+    }
     let active = root();
     let mut targets = vec![];
     for target in &candidates {
@@ -411,9 +589,9 @@ pub fn choices() -> Result<Value> {
         let live = target.id == current;
         targets.push(json!({
             "id": target.id,
-            "label": if local { "Local backup disk".into() } else { format!("{} at {}", target.kind.to_uppercase(), target.mount.display()) },
+            "label": capacity::label(target),
             "path": if live { active.as_deref().unwrap_or(target.base.as_path()) } else { target.base.as_path() },
-            "kind": if local { "local" } else { target.kind.as_str() },
+            "kind": if local { "local" } else if target.local_disk() { "disk" } else { target.kind.as_str() },
             "available": if live { active.is_ok() } else { target.writable },
         }));
     }
@@ -423,7 +601,13 @@ pub fn choices() -> Result<Value> {
     if !targets.iter().any(|t| t["id"] == current)
         && let Some(s) = &selection
     {
-        targets.push(json!({"id": s.id, "label": "Selected network storage", "path": configured_path()?, "kind": "network", "available": false}));
+        let ours = s.location.starts_with(DESTINATIONS) || beside_other_data(s);
+        let label = if ours {
+            "Selected storage"
+        } else {
+            "Selected network storage"
+        };
+        targets.push(json!({"id": s.id, "label": label, "path": configured_path()?, "kind": "network", "available": false}));
     }
     let setup_targets: Vec<_> = mounts(Purpose::Setup)?
         .into_iter()
@@ -437,7 +621,7 @@ pub fn choices() -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"current": current, "targets": targets, "setup_targets": setup_targets, "error": active.err(),
+        json!({"current": current, "selected": selection.is_some(), "targets": targets, "setup_targets": setup_targets, "error": active.err(),
             "capacity": capacity::view(selection.as_ref())}),
     )
 }
@@ -471,5 +655,84 @@ mod tests {
         assert_eq!(setup.len(), 3);
         assert_eq!(setup[2].mount, Path::new("/mnt/usb"));
         assert_eq!(setup[2].base, Path::new("/mnt/usb/airgap-repository-setup"));
+    }
+
+    #[test]
+    fn a_disk_the_console_mounted_can_hold_the_store_and_other_disks_cannot() {
+        let ours = "60 12 8:16 / /srv/airgap-destinations/dst-0a1b2c3d rw - ext4 /dev/sdb rw";
+        let below = "61 60 8:17 / /srv/airgap-destinations/dst-0a1b2c3d/x rw - ext4 /dev/sdc rw";
+        let theirs = "62 12 8:18 / /srv/data rw - ext4 /dev/sdd rw";
+        let text = format!("{ours}\n{below}\n{theirs}");
+        let primary = parse_targets(&text, Purpose::Primary);
+        assert_eq!(primary.len(), 1);
+        assert_eq!(
+            primary[0].base,
+            Path::new("/srv/airgap-destinations/dst-0a1b2c3d/airgap-store")
+        );
+        let renamed = parse_targets(&text.replace("/dev/sdb", "/dev/sdf"), Purpose::Primary);
+        assert_eq!(renamed[0].id, primary[0].id);
+        // The same disk keeps its identity where capacity volumes are listed.
+        let setup = parse_targets(&text, Purpose::Setup);
+        assert!(setup.iter().any(|target| target.id == primary[0].id));
+    }
+
+    #[test]
+    fn a_share_whose_server_is_off_is_not_opened() {
+        let at = "/srv/airgap-destinations/dst-0a1b2c3d";
+        let text = format!(
+            "60 12 0:50 / {at} rw - nfs4 nas.example:/export rw\n\
+             61 12 0:51 / {at}b rw - cifs //10.0.0.5/Back\\040ups rw\n\
+             62 12 0:52 / {at}c rw - nfs4 [fd00::5]:/export rw\n\
+             63 12 0:53 / /mnt/nas rw - nfs4 other.example:/export rw\n\
+             64 12 8:16 / {at}d rw - ext4 /dev/sdb rw\n"
+        );
+        let mut found = parse_targets(&text, Purpose::Primary);
+        let servers: Vec<_> = found.iter().map(|t| t.server.clone()).collect();
+        let nfs = |address: &str| Some((address.to_string(), 2049));
+        let smb = Some(("10.0.0.5".to_string(), 445));
+        // A share that someone mounted by hand is read as before.
+        assert_eq!(
+            servers,
+            [nfs("nas.example"), smb, nfs("fd00::5"), None, None]
+        );
+
+        let mut target = found.remove(0);
+        target.server = Some(("127.0.0.1".into(), 1));
+        let error = target.pin_for_inspection().err().unwrap();
+        assert!(error.starts_with("127.0.0.1 does not answer."), "{error}");
+    }
+
+    #[test]
+    fn a_shared_filesystem_is_offered_once_and_never_as_a_dedicated_target() {
+        let text = "\
+22 1 8:2 / / rw - ext4 /dev/sda2 rw
+23 22 8:2 /home /home rw - ext4 /dev/sda2 rw
+24 22 8:3 / /data rw - xfs /dev/sda3 rw
+25 22 8:1 / /boot rw - ext4 /dev/sda1 rw
+26 22 8:32 / /var/backups/vmimages rw - ext4 /dev/sdc rw
+27 22 8:48 / /srv/airgap-destinations/dst-0a1b2c3d rw - ext4 /dev/sdd rw
+28 22 8:64 / /mnt/usb rw - ext4 /dev/sde rw
+29 22 0:50 / /nas rw - nfs4 nas:/export rw,vers=4.2
+30 22 0:51 / /tmp rw - tmpfs tmpfs rw";
+        let shared = parse_shared(text);
+        assert_eq!(
+            shared.iter().map(|t| t.mount.as_path()).collect::<Vec<_>>(),
+            [Path::new("/"), Path::new("/data")]
+        );
+        assert_eq!(shared[0].base, Path::new("/var/lib/airgap-working"));
+        assert_eq!(
+            shared[0].base_names().unwrap(),
+            ["var", "lib", "airgap-working"]
+        );
+        assert_eq!(shared[1].base, Path::new("/data/airgap-working"));
+        let renamed = parse_shared(&text.replace("/dev/sda", "/dev/sdb"));
+        assert_eq!(renamed[0].id, shared[0].id);
+        for purpose in [Purpose::Primary, Purpose::Setup] {
+            assert!(
+                parse_targets(text, purpose)
+                    .iter()
+                    .all(|target| shared.iter().all(|s| s.id != target.id))
+            );
+        }
     }
 }

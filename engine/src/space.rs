@@ -169,7 +169,14 @@ pub fn report() -> Value {
                 Ok(Some(selection)) => {
                     let path = selection.location.join(selection.generation);
                     let mut row = match crate::repository::pin_active() {
-                        Ok(root) => disk_report(&d, usage(&root.io_path())),
+                        Ok(root) => {
+                            let d = Disk {
+                                floor: root.reserve_bytes,
+                                warn: root.reserve_bytes + (d.warn - d.floor),
+                                ..d
+                            };
+                            disk_report(&d, usage(&root.io_path()))
+                        }
                         Err(error) => {
                             let mut row = unmounted_report(&d);
                             row["error"] = json!(error);
@@ -177,7 +184,7 @@ pub fn report() -> Value {
                         }
                     };
                     row["path"] = json!(path);
-                    row["label"] = json!(format!("store disk {}", path.display()));
+                    row["label"] = json!(crate::reconnect::label(&path));
                     row
                 }
                 Err(error) => disk_report(&d, Err(error)),

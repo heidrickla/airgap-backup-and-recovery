@@ -8,6 +8,7 @@ const RP_TYPES = [
   { id: "tree", name: "Workstations", color: "#ffb547" },
   { id: "vm", name: "VM images", color: "#9a7bff" },
   { id: "engine", name: "Engine", color: "#3fd8ff" },
+  { id: "system", name: "Servers and other systems", color: "#ff9d6b", quiet: true },
   { id: "vcenter", name: "vCenter", color: "#2ef0c0" },
   { id: "repo", name: "Repositories", color: "#5b8cff" },
   { id: "ha", name: "HA config", color: "#ff7ad9" },
@@ -109,7 +110,7 @@ function storageChart(d) {
   const key = lines.map((l) => {
     const [time, bytes] = l.pts.at(-1);
     const swatch = l.dash ? `repeating-linear-gradient(90deg,${l.color} 0 4px,transparent 4px 8px)` : l.color;
-    return `<li><i style="background:${swatch}"></i><span>${esc(l.name)}</span><strong>${esc(size(bytes))}</strong><small>${esc(when(time))} CT</small></li>`;
+    return `<li><i style="background:${swatch}"></i><span>${esc(l.name)}</span><strong>${esc(size(bytes))}</strong><small>${esc(at(time))}</small></li>`;
   }).join("");
   const svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Storage, ${day(t0) === day(t1) ? esc(day(t0)) : esc(day(t0)) + " to " + esc(day(t1))}">${grid}${ticks}${paths}</svg>`;
   return { svg: svg + `<ul class="ckey" aria-label="Latest storage readings">${key}</ul>`, note: `${series.size} bucket${series.size === 1 ? "" : "s"}, one whole-bucket sample a day for 90 days` };
@@ -140,7 +141,7 @@ function renderBackblaze(d) {
   const E = d.engine || {};
   const notRead = `not read: ${meta.why || "no reading yet"}`;
   $("b2-sub").innerHTML = read
-    ? `Updated ${esc(when(meta.at))} CT · Hourly from B2 ${current ? "" : tag("a","stale","expected every " + dur(meta.every))}${meta.why ? " "+esc(meta.why):""}`
+    ? `Updated ${esc(at(meta.at))} · Hourly from B2 ${current ? "" : tag("a","stale","expected every " + dur(meta.every))}${meta.why ? " "+esc(meta.why):""}`
     : esc(notRead);
   // Whole-bucket listings only: a key limited to a prefix never lists a bucket's total.
   const whole = meta.buckets.filter((b) => b.usage && b.usage.value != null);
@@ -157,7 +158,7 @@ function renderBackblaze(d) {
     : "No estimate available";
   $("b2-rates").innerHTML=est.usd_per_month!=null ?
     `<p>${esc(tb(est.bytes))} across ${esc(est.accounts)} account${est.accounts===1?"":"s"}. Each includes ${esc(gb(est.free_bytes))} free. The estimate applies $${esc(est.price_usd_per_tb_month)}/TB-month to the balance.</p>
-      <p><a class="dl" href="${esc(est.price_url)}" target="_blank" rel="noopener">Backblaze pricing</a> since ${esc(est.price_since)}, checked ${esc(est.price_read)}. Inputs from ${esc(when(est.inputs_at))} CT.</p>`:"";
+      <p><a class="dl" href="${esc(est.price_url)}" target="_blank" rel="noopener">Backblaze pricing</a> since ${esc(est.price_since)}, checked ${esc(est.price_read)}. Inputs from ${esc(at(est.inputs_at))}.</p>`:"";
   if (left.length) $("b2-rates").innerHTML+="<p>Excluded from the estimate · "+esc(left.join(", "))+"</p>";
   const okKeys = meta.keys.filter((k) => k.ok).length;
   $("b2-k-keys").innerHTML = !meta.keys.length ? "-" : `${okKeys}<small>of ${meta.keys.length}</small>`;
@@ -175,7 +176,7 @@ function renderBackblaze(d) {
       (last.uploaded_bytes!=null?" · "+gb(last.uploaded_bytes):"");
     const where=last.bucket+"/"+last.prefix;
     $("b2-k-off-l").title=where;
-    $("b2-production").textContent=where+", the production copy · "+when(last.started)+" CT";
+    $("b2-production").textContent=where+", the production copy · "+at(last.started);
   } else {
     $("b2-k-off").textContent = "-";
     $("b2-k-off-l").textContent="No production run recorded";
@@ -291,9 +292,12 @@ function recoveryPointCounts(d, workstations=workstationRecoveryPoints(d)) {
   const mirrors=inv.mirrors.groups.reduce((n,g)=>n+g.repos.length,0);
   const history=Math.max(0,inv.ha.count-inv.ha.commits.length);
   const versions=inv.ha.commits.length+history;
-  const other=complete+inv.b2.vcenter.length+mirrors+versions+inv.ca.length;
-  return {engine,workstations:workstations.length,complete,excluded,mirrors,versions,history,other,
-    total:engine+workstations.length+other};
+  // A connected system counts as what it is.
+  const systems=systemPoints(d), of=group=>systems.filter(p=>p.group===group).length;
+  const vms=engine+of("vm"), computers=workstations.length+of("computer");
+  const other=complete+inv.b2.vcenter.length+mirrors+versions+inv.ca.length+of("other");
+  return {engine,workstations:workstations.length,systems:systems.length,vms,computers,complete,excluded,mirrors,versions,history,other,
+    total:vms+computers+other};
 }
 
 const renderPoints = (() => {
@@ -318,6 +322,10 @@ const renderPoints = (() => {
     const target = bucketOf("B2_AIRGAP");
     for (const p of enginePoints(d))
       out.push({ type: "engine", time: p.time || 0, title: p.vm, sub: p.run, size: "shared", sizeTip: `Snapshots share deduplicated chunks; this run stored ${p.stored_bytes != null ? gb(p.stored_bytes) : "?"} new of ${p.logical_bytes != null ? gb(p.logical_bytes) : "?"}.`, loc: `${E.store?.path || "Engine store"}${target ? ` (B2 target ${target})` : ""}`, done: tag(p.ok === false ? "x" : inferred ? "a" : "t", p.ok === false ? "failed" : inferred ? "in store, inferred" : "in store", inferred ? "The store was not listed; membership comes from the engine's state files." : "") + (p.bootcheck ? " " + tag(p.bootcheck === "pass" ? "t" : p.bootcheck === "fail" ? "x" : "g", "boot " + p.bootcheck) : ""), pt: { snapshot: p.snapshot } });
+    for (const p of systemPoints(d))
+      out.push({ type:"system", time:p.time || 0, title:p.name, sub:[p.kind,p.address].filter(Boolean).join(" · "), size:gb(p.bytes),
+        sizeTip:"The size of the system. Its backups share what did not change.", loc:E.store?.path || "Engine store", done:tag("t","in store"),
+        pt:{system:p.snapshot}, open:p.files ? "Open in Restore" : "Open in Inventory" });
     for (const a of inv.b2.vcenter) out.push({ type: "vcenter", time: a.time, title: "vCenter " + (a.version || ""), sub: a.name, size: gb(a.bytes), loc: inB2("vcenter-dr/" + a.name), done: tag("t", "in B2"), pt: { archive: a.name } });
     for (const g of inv.mirrors.groups)
       for (const m of g.repos) out.push({ type: "repo", time: m.fetched || 0, title: m.name, sub: g.key, size: gb(m.stored_bytes), loc: "/srv/git-mirrors/" + m.path, done: tag("t", "mirror", "a bare mirror with every ref; git fsck checks it"), pt: { mirror: m.path } });
@@ -381,11 +389,11 @@ const renderPoints = (() => {
 
   function pointRow(p) {
     const action = p.pt
-      ? `<button type="button" data-pt="${esc(JSON.stringify(p.pt))}" aria-label="Open in Restore, ${esc(p.title)} ${esc(p.sub)}">Open in Restore</button>`
+      ? `<button type="button" data-pt="${esc(JSON.stringify(p.pt))}" aria-label="${p.open || "Open in Restore"}, ${esc(p.title)} ${esc(p.sub)}">${p.open || "Open in Restore"}</button>`
       : `<span class="rp-reason">${esc(p.reason)}</span>`;
     return `<tr class="rp-point">
       <th scope="row">${esc(p.title)}<small>${esc(p.sub)}</small></th>
-      <td data-label="Time (Central)">${p.date ? `${esc(p.date)}<time>${esc(p.clock)}</time>` : "Unknown"}</td>
+      <td data-label="Time (${esc(zoneLong())})">${p.date ? `${esc(p.date)}<time>${esc(p.clock)}</time>` : "Unknown"}</td>
       <td data-label="Size"${p.sizeTip ? ` title="${esc(p.sizeTip)}"` : ""}>${esc(p.size)}</td>
       <td data-label="Location">${esc(p.loc)}</td>
       <td data-label="Status">${p.done}</td>
@@ -423,7 +431,7 @@ const renderPoints = (() => {
     $("rp-chips").innerHTML = chip("all","All types",matches.reduce((a,g) => a + g.rows.length,0))
       + matches.map(g => chip(g.id,g.name,g.rows.length)).join("");
     $("rp-table").innerHTML = n
-      ? `<thead><tr>${["Point","Time (Central)","Size","Location","Status","Action"].map(h => `<th scope="col">${h}</th>`).join("")}</tr></thead>`
+      ? `<thead><tr>${["Point",`Time (${esc(zoneLong())})`,"Size","Location","Status","Action"].map(h => `<th scope="col">${h}</th>`).join("")}</tr></thead>`
         + visible.map(pointGroup).join("")
       : `<tbody><tr><td class="rp-empty">${total ? "No matching points. Try a different search or reset filters." : "No recovery points listed in this inventory."}</td></tr></tbody>`;
   }
@@ -497,13 +505,13 @@ const renderPoints = (() => {
     if (counts.history || counts.excluded) summary.push(n0(counts.total-counts.history)+" listed here");
     if (counts.history) summary.push(n0(counts.history)+" older Home Assistant "+(counts.history===1?"version":"versions"));
     if (counts.excluded) summary.push(n0(counts.excluded)+(counts.excluded===1?" VM image":" VM images")+" excluded until confirmed complete");
-    $("rp-sub").textContent = summary.join(" · ")+". Inventory "+when(d.inventory.generated)+" Central.";
+    $("rp-sub").textContent = summary.join(" · ")+". Inventory "+when(d.inventory.generated)+" "+zoneLong()+".";
     const opened = [...$("rp-types").querySelectorAll("details[open]")].map(node => node.closest("[data-rptype]").dataset.rptype);
     irRefreshView($("rp-capacity"), focusKey, $("rp-capacity").querySelector("summary"), () => {
       capacity(d,workstations);
       for (const id of opened) $("rp-types").querySelector(`[data-rptype="${CSS.escape(id)}"] details`)?.setAttribute("open","");
     });
-    groups = RP_TYPES.map(({id,name}) => {
+    groups = RP_TYPES.filter(x => !x.quiet || pts.some(p => p.type===x.id)).map(({id,name}) => {
       const measurement = d.recovery?.types.find(t => t.id === id);
       const label = measurement?.label || name;
       const badge = measurement?.count?.value == null && id === "engine"

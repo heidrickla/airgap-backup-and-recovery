@@ -25,6 +25,7 @@ import { testReplication } from "./replication.mjs";
 import { cleanroomFixture, testCleanroom } from "./cleanroom.mjs";
 import { recoveryExamples } from "./docs-recovery.mjs";
 import { withArchive, testArchive } from "./archive.mjs";
+import { cleanupFixture, testCleanup } from "./cleanup.mjs";
 import { testPoints } from "./points.mjs";
 import { testRestoreUx } from "./restore-ux.mjs";
 import { testRestoreHa } from "./restore-ha.mjs";
@@ -35,6 +36,8 @@ import { testDashboard, testWorkspaceAccess } from "./dashboard.mjs";
 import { configurePortable, testPortable, portableRequest } from "./portable.mjs";
 import { repositoryFixture, testRepositorySetup } from "./repo-setup.mjs";
 import { reportingFixture, testReports } from "./reports.mjs";
+import { startFixture, testStart } from "./start.mjs";
+import { testNewcomer } from "./newcomer.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -51,14 +54,16 @@ const posted = [];
 const repoFixture = repositoryFixture();
 const cleanrooms = cleanroomFixture();
 let guideRecovery;
+const cleanups = cleanupFixture(path.join(path.dirname(fixture), "cleanup.json"));
 const reportFixture = reportingFixture(process.env.AIRGAP_REPORTING_UI);
+const start = startFixture(process.env.AIRGAP_START_UI);
 const PROBE_ACTION = "20261117T020000-bbbbbb";
 const STAGE_ACTION = "20261117T020000-cccccc";
 const read = (f) => fs.readFileSync(path.join(assets, f), "utf8");
 const page = read("index.html");
 const scripts = ["app.js", "guest-files.js", "application-recovery.js", "directory-recovery.js", "cleanroom.js",
   "layout.js", "inventory.js", "inventory-backups.js", "service-links.js", "operations.js", "jobs.js", "job-rules.js", "storage.js", "menus.js",
-  "metrics.js", "archive.js", "dashboard.js", "repo-setup.js", "portable.js", "reports.js","workspace.js"];
+  "metrics.js", "archive.js", "cleanup.js", "dashboard.js", "repo-setup.js", "portable.js", "reports.js","start.js","workspace.js"];
 const optional = new Set(["directory-recovery.js", "cleanroom.js"]);
 const script = scripts.filter(name=>!optional.has(name) || fs.existsSync(path.join(assets,name))).map(read).join("\n");
 const CSP =
@@ -71,9 +76,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" });
     res.end(body);
   };
-  if (url.pathname === "/") return send(200, "text/html; charset=utf-8", page);
+  // The console writes its server's zone on the page. The file itself has America/Chicago.
+  if (url.pathname === "/") return send(200, "text/html; charset=utf-8", url.searchParams.has("zone")
+    ? page.replace('data-zone="America/Chicago"', `data-zone="${url.searchParams.get("zone")}"`) : page);
   if (url.pathname === "/jobs.css") return send(200,"text/css; charset=utf-8",read("jobs.css"));
-  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css")+"\n"+read("reports.css"));
+  if (url.pathname === "/storage.css") return send(200,"text/css; charset=utf-8",read("storage.css")+"\n"+read("menus.css")+"\n"+read("archive.css")+"\n"+read("cleanup.css")+"\n"+read("shell.css")+"\n"+read("points.css")+"\n"+read("inventory.css")+"\n"+read("operations.css")+"\n"+read("portable.css")+"\n"+read("application-recovery.css")+"\n"+read("reports.css")+"\n"+read("start.css"));
   if (url.pathname === "/app.js") return send(200, "text/javascript; charset=utf-8", script);
   if (url.pathname.startsWith("/api/portable/")) return portableRequest(req, res, url, send);
   if (url.pathname === "/api/approvals") {
@@ -85,7 +92,9 @@ const server = http.createServer((req, res) => {
     return send(200, "application/json", JSON.stringify(guideRecovery.directory));
   }
   if (url.pathname === "/api/overview") return send(200, "application/json", overview);
+  if (cleanups?.route(req,url,send)) return;
   if (reportFixture?.route(url,send)) return;
+  if (start?.route(req,res,url,send)) return;
   const applicationFixture = process.env.AIRGAP_APPLICATION_UI;
   if (applicationFixture && url.pathname === "/api/download/" + applicationFixtureDownload) {
     return send(200, "application/vnd.sqlite3", fs.readFileSync(applicationFixture.replace(/\.json$/, ".sqlite")));
@@ -105,12 +114,16 @@ const server = http.createServer((req, res) => {
     req.on("end",()=>{
       const { action } = JSON.parse(payload);
       posted.push(action);
+      const cleanupAction = cleanups?.action(action);
+      if (cleanupAction) return send(200,"application/json",JSON.stringify({id:cleanupAction,summary:"Cleanup fixture action"}));
       const cleanroomAction = cleanrooms.action(action);
       if (cleanroomAction) return send(200,"application/json",JSON.stringify({id:cleanroomAction,summary:"Cleanroom fixture action"}));
       const repositoryAction = repoFixture.action(action);
       if (repositoryAction) return send(200,"application/json",JSON.stringify({id:repositoryAction,summary:"Repository fixture action"}));
       const reportAction = reportFixture?.action(action);
       if (reportAction) return send(200,"application/json",JSON.stringify({id:reportAction,summary:"Reporting fixture action"}));
+      const startAction = start?.action(action);
+      if (startAction) return send(200,"application/json",JSON.stringify({id:startAction,summary:"Back up a system fixture action"}));
       const id = action.kind === "inventory-probe" ? PROBE_ACTION :
         action.kind === "archive-recovery" ? STAGE_ACTION : "20261117T020000-aaaaaa";
       const approval_required=action.kind==="destination" && action.task.op==="capacity";
@@ -366,6 +379,7 @@ async function main() {
   });
 
   await testDashboard({check,expect,evaluate,s,posted,sleep,centre,click});
+  await testStart({check,expect,evaluate,s,sleep,centre,click}, start);
   await evaluate('go("home","all")');
 
   await check("ready backups can be reinspected and stale cards hide live repair controls", async () => {
@@ -869,16 +883,16 @@ async function main() {
           help: body.querySelector(".cbt-help")?.textContent };
       })()`);
       expect(JSON.stringify(state.controls) === JSON.stringify([
-        ["SPAN", "CBT on"], ["BUTTON", "Enable CBT"], ["SPAN", "CBT enabling"]
+        ["SPAN", "Reads only changes"], ["BUTTON", "Read only changes"], ["SPAN", "Turning on"]
       ]), JSON.stringify(state));
-      expect(state.fits && state.label === "Crash-consistent" && state.help.includes("incremental backups") && state.help.includes("Quiescing"), JSON.stringify(state));
+      expect(state.fits && state.label === "Crash-consistent" && state.help.includes("(CBT)") && state.help.includes("quiesced"), JSON.stringify(state));
 
       await tap("#pane-protect .point-consistency");
       expect(await evaluate(`$("consistency-details").open && $("consistency-note").textContent === "Running without VMware Tools."`), "Tap did not show snapshot details");
       await tap("#consistency-details button");
       await tap("#pane-protect [data-cbt]");
       const confirm = await evaluate(`[$("dlg").open, $("dlg-t").textContent, $("dlg-ok").textContent, $("dlg-no").textContent]`);
-      expect(confirm.join() === "true,Enable CBT on B Example disabled VM,Yes,No" && posted.length === count, JSON.stringify(confirm));
+      expect(confirm.join() === "true,Read only changes on B Example disabled VM,Yes,No" && posted.length === count, JSON.stringify(confirm));
       await tap("#dlg-no");
       expect(!(await evaluate('$("dlg").open')) && posted.length === count, "Cancelling sent a CBT request");
       await tap("#pane-protect [data-cbt]");
@@ -988,10 +1002,13 @@ async function main() {
   await testApplicationRecovery(controls);
   overview=withArchive(overview);
   await testArchive(controls,serve);
+  if (!cleanups) throw new Error("the console wrote no cleanup.json beside the overview");
+  await testCleanup(controls,cleanups);
   await testWorkspaceAccess(controls);
   await testPortable(controls);
   await testRepositorySetup(controls,serve,repoFixture);
   await testReports(controls,reportFixture);
+  await testNewcomer(controls,serve,fixture);
 
   // With AIRGAP_UI_SHOTS=<dir>, capture dashboard cards and the detail pages.
   const shots = process.env.AIRGAP_UI_SHOTS;
@@ -1034,7 +1051,7 @@ async function main() {
     const sample=fs.readFileSync(fixture,"utf8");
     guideRecovery=recoveryExamples(JSON.parse(sample).now);
     await captureDocs(controls, {
-      reports:reportFixture,origin,
+      reports:reportFixture,start,cleanups,origin,
       fixture:sample, output:process.env.AIRGAP_UI_DOCS,
       serve:next=>{const previous=overview; overview=next; return ()=>{overview=previous;};}
     });
@@ -1045,10 +1062,10 @@ async function main() {
 
 let code = 0;
 const guard = setTimeout(() => {
-  console.error("the UI test took over 120 s");
+  console.error("the UI test took over 240 s");
   cleanup();
   process.exit(1);
-}, 120000);
+}, 240000);
 function killChrome() {
   if (!chrome) return;
   try {

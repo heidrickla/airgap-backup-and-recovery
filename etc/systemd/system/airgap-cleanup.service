@@ -1,0 +1,16 @@
+# Removes old backups an administrator approved in Clean up, once their B2 locks have ended.
+# Every file's lock, legal hold and use are read again first. Without a queue it does nothing.
+[Unit]
+Description=Airgap removal of approved old backups
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/airgap-engine/cleanup/queue.json
+
+[Service]
+Type=oneshot
+# A kept delete key must not reach a core file.
+LimitCORE=0
+ExecStart=/bin/bash -c 'set -a; . /etc/backups/creds.env; set +a; exec /usr/bin/airgap-console cleanup-due'
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

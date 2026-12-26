@@ -1,8 +1,10 @@
 //! Read only a completed cloud stage. The browser never supplies a repository or output path.
-use super::{ENGINE_BIN, GROUP, RESTORE, Res, invoke, profile_id, sys, validate};
+use super::{ENGINE_BIN, GROUP, Res, invoke, profile_id, sys, validate};
+use crate::operation_lock::OperationLock;
 use crate::{
     act::{self, ActResult},
-    paths::{ARCHIVE_DOWNLOADS, BACKUP_DISK, RESULTS},
+    paths::{BACKUP_DISK, RESULTS},
+    workspace::Workspace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,7 +76,7 @@ fn confirmed(id: &str, result: ActResult) -> Res<Archive> {
     let set = result
         .message
         .strip_prefix("Verified archive set ")
-        .and_then(|s| s.strip_suffix(&format!(" staged under {RESTORE}/{id}.")))
+        .and_then(|s| s.strip_suffix(&format!(" staged under {BACKUP_DISK}/restore/{id}.")))
         .filter(|s| validate::name_ok(s, 80))
         .ok_or(invalid)?;
     Ok(Archive {
@@ -121,15 +123,13 @@ fn directory(path: &Path) -> Res<File> {
     Ok(dir)
 }
 
-pub fn stage_lock(id: &str, discard: bool) -> Res<File> {
-    if !validate::id_ok(id)
-        || !fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|text| crate::engine::is_mount_point(&text, BACKUP_DISK))
-    {
+pub fn stage_lock(id: &str, discard: bool) -> Res<OperationLock> {
+    if !validate::id_ok(id) {
         return Err("Select an existing stage on the mounted backup disk.".into());
     }
-    let root = directory(Path::new(RESTORE))?;
-    let dir = directory(&Path::new(RESTORE).join(id))?;
+    let restore = Workspace::ready()?.restore();
+    let root = directory(&restore)?;
+    let dir = OperationLock::of(directory(&restore.join(id))?);
     let lock = if discard {
         dir.try_lock()
     } else {
@@ -146,19 +146,24 @@ pub fn stage_lock(id: &str, discard: bool) -> Res<File> {
 }
 
 /// Downloads on the backup volume must never compete for free space on the OS disk.
-fn download_dir() -> Res<File> {
-    let path = Path::new(ARCHIVE_DOWNLOADS);
+fn download_dir(place: &Workspace) -> Res<OperationLock> {
+    let path = &place.downloads();
     let gid = sys::gid_of(GROUP).ok_or("Missing console group.")?;
     match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => sys::ensure_dir(ARCHIVE_DOWNLOADS, 0o750, 0, Some(gid))?,
+        Ok(()) => sys::ensure_dir(
+            path.to_str().ok_or("Cannot prepare download directory.")?,
+            0o750,
+            0,
+            Some(gid),
+        )?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err("Cannot prepare download directory.".into()),
     }
-    let dir = directory(path)?;
+    let dir = OperationLock::of(directory(path)?);
     if !dir.metadata().is_ok_and(|m| {
         m.gid() == gid
             && m.mode() & 0o777 == 0o750
-            && fs::metadata(BACKUP_DISK).is_ok_and(|d| m.dev() == d.dev())
+            && fs::metadata(&place.base).is_ok_and(|d| m.dev() == d.dev())
     }) {
         return Err(
             "The download directory must be private to the console on the backup volume.".into(),
@@ -332,17 +337,20 @@ impl Task {
                         "This file does not match the selected member. Refresh the archive.".into(),
                     );
                 }
-                let _writing = download_dir()?;
-                if !sys::df(ARCHIVE_DOWNLOADS).is_some_and(|(_, free)| {
-                    free.checked_sub(*bytes).is_some_and(|n| n >= STORE_RESERVE)
-                }) {
-                    return Err(
-                        "The backup disk needs space for the complete file with 15 GB left free."
-                            .into(),
-                    );
+                let place = Workspace::ready()?;
+                let _writing = download_dir(&place)?;
+                let folder = place.downloads().to_string_lossy().into_owned();
+                let reserve = place.reserve()?.max(STORE_RESERVE);
+                if !sys::df(&folder)
+                    .is_some_and(|(_, free)| free.checked_sub(*bytes).is_some_and(|n| n >= reserve))
+                {
+                    return Err(format!(
+                        "The backup disk needs space for the complete file with {} GB left free.",
+                        reserve / 1_000_000_000
+                    ));
                 }
                 let leaf = format!("{id}.archive");
-                let dest = format!("{ARCHIVE_DOWNLOADS}/{leaf}");
+                let dest = format!("{folder}/{leaf}");
                 let v = invoke(
                     ENGINE_BIN,
                     &[
@@ -393,7 +401,9 @@ mod tests {
             kind: "destination".into(),
             state: "ok".into(),
             summary: format!("stage archive set {PROFILE}"),
-            message: format!("Verified archive set ae-123 staged under {RESTORE}/{ID}."),
+            message: format!(
+                "Verified archive set ae-123 staged under {BACKUP_DISK}/restore/{ID}."
+            ),
             finished: Some(12),
             ..Default::default()
         }
@@ -414,7 +424,9 @@ mod tests {
         assert!(confirmed(ID, typed).is_err());
         for bad in [
             ActResult {
-                message: format!("Verified archive set ae-123 staged under {RESTORE}/other."),
+                message: format!(
+                    "Verified archive set ae-123 staged under {BACKUP_DISK}/restore/other."
+                ),
                 ..result()
             },
             ActResult {

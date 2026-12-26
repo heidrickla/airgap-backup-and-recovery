@@ -69,6 +69,7 @@ const LOCAL_JOBS: &[(&str, &str)] = &[
         "Copy the certificate manager backup offsite",
     ),
     ("airgap-b2-metrics", "Refresh B2 metrics"),
+    ("airgap-cleanup", "Remove approved old backups"),
     ("airgap-inventory", "Refresh backup inventory"),
 ];
 

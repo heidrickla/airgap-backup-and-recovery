@@ -6,7 +6,7 @@ export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
     await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
     await evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))");
   };
-  await check("a new site can choose storage, inventory and jobs before adding any systems",async()=>{
+  await check("a new site is led to one page and can still prepare its disk under Storage",async()=>{
     const result=await js(()=>{
       go("home","summary");
       const inv={...D.inventory,monitored:{store:false,exports:false},b2:{vms:[],vcenter:[]},
@@ -18,7 +18,7 @@ export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
       try {
         renderFirstBackup(fresh);
         const links=[...panel.querySelectorAll("a")].map(a=>a.hash);
-        const visible=!panel.hidden && $("first-storage").textContent.includes("mounted disk");
+        const visible=!panel.hidden;
         renderStorage(fresh);
         const ready=!!$("storage-root").querySelector(disk);
         fresh.maintenance[0].disabled="Check the repository and its permissions.";
@@ -36,7 +36,7 @@ export async function testWorkspaceAccess({check,evaluate,expect,s,posted}) {
       }
     });
     expect(result.visible && result.ready && result.blocked && result.existing && result.finished &&
-      result.links.join(",")==="#/storage,#/inventory,#/jobs",JSON.stringify(result));
+      result.links.join(",")==="#/start",JSON.stringify(result));
   });
   await check("one running backup shows its entire estimate without a nested scroll on phones",async()=>{
     try {
@@ -223,8 +223,30 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
         return {n,subtitle,next,b2,empty:[$("k-next").textContent,$("k-b2").textContent]};
       } finally { renderKpis(D); }
     });
-    expect(result.n===2 && result.subtitle.includes("2 workstation") && result.next.includes("UTC next") &&
+    expect(result.n===2 && result.subtitle.includes("2 computer") && result.next.includes("UTC next") &&
       result.b2.includes("Partial or stale") && result.empty.every(x=>x==="—"),JSON.stringify(result));
+  });
+
+  await check("a new server lists only what it has, and a set-up server keeps every row",async()=>{
+    const result=await js(()=>{
+      const names=()=>[...$("targets").querySelectorAll(".tgt b:first-child")].map(b=>b.textContent).join("|")+
+        "|"+[...$("tl").querySelectorAll(".row label")].map(l=>l.textContent).join("|");
+      const draw=d=>{ renderTargets(d); renderTimeline(d); renderAssets(d); renderProtect(d); return names(); };
+      const words=["Backblaze","Git mirrors","Home Assistant","vCenter","HA config","Root CA"];
+      const d=structuredClone(D), inv=d.inventory, off=Object.fromEntries(
+        ["exports","vcenter","mirrors","ha","ca","history","store","local_disk","scratch"].map(k=>[k,false]));
+      try {
+        const full=draw(d);
+        // Copies that are still there keep their row after the thing itself is switched off.
+        const kept=draw({...d,inventory:{...inv,monitored:off,b2:{...inv.b2,total_bytes:1}}});
+        const unit={job:"airgap-vm-images",description:"airgap-vm-images.service",enabled:"",next:null};
+        const empty=draw({...d,assets:[],units:[unit],inventory:{...inv,monitored:off,b2:{...inv.b2,vms:[],vcenter:[],total_bytes:0},
+          mirrors:{...inv.mirrors,groups:[]},ha:{...inv.ha,count:0,commits:[]},ca:[],disk:{...inv.disk,mirrors_bytes:0,ca_bytes:0}}});
+        return {full:words.filter(w=>!full.includes(w)),kept:kept.includes("Backblaze"),empty:words.filter(w=>empty.includes(w)),
+          assets:$("assets").textContent.includes("Nothing is backed up yet"),jobs:$("pane-protect").textContent.includes("No service jobs are installed")};
+      } finally { draw(D); }
+    });
+    expect(JSON.stringify(result)===JSON.stringify({full:[],kept:true,empty:[],assets:true,jobs:true}),JSON.stringify(result));
   });
 
   await check("the engine chart keeps daily totals, failure labels, selected date and keyboard focus across a refresh",async()=>{
@@ -253,7 +275,7 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
     }
   });
 
-  await check("all eleven destinations remain reachable by mouse or keyboard from 320 to 1400 pixels",async()=>{
+  await check("all twelve destinations remain reachable by mouse or keyboard from 320 to 1400 pixels",async()=>{
     try {
       for(const width of [320,360,390,610,900,992,993,1088,1089,1130,1247,1248,1280,1375,1376,1400]){
         await s("Emulation.setDeviceMetricsOverride",{width,height:800,deviceScaleFactor:1,mobile:width<700});
@@ -272,7 +294,7 @@ export async function testDashboard({check, expect, evaluate, s, posted, sleep, 
           return {clipped,current:nav.querySelector('[aria-current="page"]')?.dataset.view,
             count:links.length,overflow:nav.scrollWidth>nav.clientWidth+1,focus:document.activeElement.id};
         });
-        expect(status.count===11 && !status.overflow && !status.clipped.length && status.current==="inventory" &&
+        expect(status.count===12 && !status.overflow && !status.clipped.length && status.current==="inventory" &&
           (!small || status.focus==="nav-inventory"),JSON.stringify({width,status}));
         if(width===390){
           await key("Escape");

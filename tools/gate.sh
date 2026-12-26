@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # One named gate on the working tree, on Linux, with the cargo target outside the repo
-# (AIRGAP_GATE_TARGET, default ~/airgap-gate-target): bash tools/gate.sh <gate>
+# (AIRGAP_GATE_TARGET, default a folder per checkout in ~/airgap-gate-target):
+# bash tools/gate.sh <gate>
 # Gates: fmt, clippy, clippy-gpu, engine-test, engine-test-gpu, console-test, node-check,
 # ui-test, directory, postgres-matrix, dependencies. ui-test needs Chromium or Google Chrome.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # A non-login shell lacks rustup's PATH and would pick up an older system cargo.
 export PATH="$HOME/.cargo/bin:$HOME/opt/node/bin:$PATH"
-target="${AIRGAP_GATE_TARGET:-$HOME/airgap-gate-target}"
+# Two checkouts that share a target can test each other's program.
+target="${AIRGAP_GATE_TARGET:-$HOME/airgap-gate-target/$(pwd -P | sha256sum | cut -c 1-12)}"
 echo "$(cargo --version); node $(node --version); $(python3 --version)"
 case "${1:-}" in
   fmt)
@@ -64,14 +66,14 @@ case "${1:-}" in
     node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' || export NODE_OPTIONS="${NODE_OPTIONS:-} --experimental-websocket"
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
+    (cd console && AIRGAP_UI_FIXTURE="$tmp/overview.json" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" AIRGAP_START_UI="$tmp/start.json" \
       CARGO_TARGET_DIR="$target/console" cargo test --offline ui_fixture)
-    for fixture in "$tmp/overview.json" "$tmp/application.json" "$tmp/reporting.json"; do
+    for fixture in "$tmp/overview.json" "$tmp/application.json" "$tmp/reporting.json" "$tmp/start.json"; do
       [ -s "$fixture" ] || { echo "ui-test: the console wrote no fixture for $fixture" >&2; exit 1; }
     done
     # Exercise the guide examples locally as well as in both CI workflows.
     AIRGAP_UI_DOCS="${AIRGAP_UI_DOCS:-$tmp/guide}" \
-      AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" \
+      AIRGAP_PORTABLE_UI_BIN="$target/console/debug/airgap-console" AIRGAP_APPLICATION_UI="$tmp/application.json" AIRGAP_REPORTING_UI="$tmp/reporting.json" AIRGAP_START_UI="$tmp/start.json" \
       node console/ui-test/run.mjs "$tmp/overview.json" ;;
   *)
     echo "usage: tools/gate.sh fmt|clippy|clippy-gpu|engine-test|engine-test-gpu|console-test|node-check|ui-test|directory|postgres-matrix|dependencies" >&2

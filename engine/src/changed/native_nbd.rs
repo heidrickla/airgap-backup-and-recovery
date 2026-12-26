@@ -8,7 +8,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{Read, Write},
     net::SocketAddr,
 };
@@ -37,8 +36,8 @@ pub(crate) struct VolumeCapture {
     repo: Repo,
     target: Snapshot,
     known: BTreeMap<String, String>,
-    _engine: File,
-    _gc: File,
+    _engine: crate::operation_lock::OperationLock,
+    _gc: crate::operation_lock::OperationLock,
 }
 
 pub(crate) struct Export<'a> {
