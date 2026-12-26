@@ -1,25 +1,31 @@
 # Airgap Backup & Recovery
 
-Airgap is a self-hosted backup console and Rust engine. Schedule encrypted backups, see which systems have usable recovery points and rehearse restores in isolation.
+Airgap backs up your servers, virtual machines and computers to storage you own. Choose a system, choose where its backups go and press Back up now. Airgap works out the best way, tells you why, runs the first backup and repeats it every night.
 
-![Airgap overview showing a backup at 78%, its estimated finish time, 14 days of activity and protection status](docs/images/console-overview.png)
+![Back up page with a system and a backup disk chosen, the plan Airgap made for them and the Back up now button](docs/images/start.png)
 
-To preview the console offline, open `dashboard/mockup.html` in a source checkout. Select a view to see a full-size screenshot and a short explanation. The preview uses sample data and makes no connection to a backup server.
+- Add a Linux server, vCenter, ESXi host or Proxmox server with its address and a login. A Linux server needs no backup program, only a limited login with a small script that Airgap adds.
+- Airgap sets up the destination for you: a disk, a network share or a Backblaze B2 bucket that nobody can delete from before its lock ends.
+- Backups are encrypted, and only changed data is stored again. Each one can be copied to a second place.
+- Get back one file, a whole VM or a whole server, and test a VM restore on an isolated network first.
+- Clean up lists old backups no job needs and says what deleting them frees.
+
+To look around first, open `dashboard/mockup.html` in a source checkout. It shows every view with sample data and connects to nothing.
 
 ## Try it on Linux
 
 ### Install a package
 
-[Airgap 0.2.0-17](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-17) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
+[Airgap 0.2.0-20](https://github.com/heidrickla/airgap-backup-and-recovery/releases/tag/v0.2.0-20) includes the console, backup engine, directory recovery tool and offline guides. The programs install in `/usr/bin`. On a new server, services and timers stay disabled until you configure them. [Upgrading an existing server?](docs/SETUP.md#move-an-existing-installation) Save your configuration and wait for jobs to finish first.
 
-On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb.sha256) in the same empty folder. Run these commands there.
+On Debian 13 or Ubuntu 24.04 for x86-64, save the [Debian package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery_0.2.0-20_amd64.deb) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery_0.2.0-20_amd64.deb.sha256) in the same empty folder. Run these commands there.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-17_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-20_amd64.deb
 sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
-On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery-0.2.0-17-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
+On Arch Linux for x86-64, download the [Arch package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery-0.2.0-20-x86_64.pkg.tar.zst) and its [SHA-256 checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery-0.2.0-20-x86_64.pkg.tar.zst.sha256). Follow the [pacman instructions](docs/ARCH.md).
 
 If the checksum fails, stop and download both files again from the same release.
 
@@ -31,7 +37,7 @@ After installing either package on a new backup server, open a terminal on it an
 sudo airgap-console setup
 ```
 
-Choose the address you will open in your browser. Airgap can create the HTTPS certificate and a local administrator, or use your existing certificate and OpenID Connect provider. It prepares the service account, folders and permissions, then tests the sign-in page. Open the address it prints and follow the dashboard from Storage to Inventory and Jobs. You can sign in before connecting any backup systems.
+Choose the address you will open in your browser. Airgap can create the HTTPS certificate and a local administrator, or use your existing certificate and OpenID Connect provider. It prepares the service account, folders and permissions, then tests the sign-in page. Open the address it prints, sign in and choose Back up.
 
 Already tried the old setup without an identity provider? [Switch to a local administrator](docs/SETUP.md#finish-a-setup-started-with-an-older-package).
 
@@ -56,17 +62,26 @@ AIRGAP_STATE_DIR="$demo" AIRGAP_WORKERS_CONF="$demo/workers.json" RAYON_NUM_THRE
 
 [Check the installed commands](docs/SETUP.md#check-the-installed-commands), [configure the Console](docs/SETUP.md#connect-the-console) or [upgrade an existing server](docs/SETUP.md#move-an-existing-installation).
 
-## From inventory to recovery
+## Your first backup
+
+1. Open Back up and choose Add a system. Type its address and a login. Airgap shows the certificate or host key to accept, makes its own limited access and does not keep an administrator login.
+2. Choose where the backups go, or add a disk, a network share or Backblaze B2 there.
+3. Read the plan and press Back up now.
+4. When it has finished, choose Try getting a file back. For a VM that can only be restored as a whole, the button is See what you can get back.
+
+[Back up a system](docs/INVENTORY.md#back-up-a-system) explains each step. [Linux servers](docs/LINUX-SERVER.md) and [hypervisors](docs/INVENTORY.md#connect-a-hypervisor-by-login) list exactly what Airgap may do on them.
+
+## See and recover everything
 
 [Check which systems are backed up](docs/INVENTORY.md#check-which-systems-are-backed-up) in one list. See how each system is protected, when its latest point was captured and where only application or configuration data is available.
 
-Select a VM, server or container, check backup access and add it to a job. If one member goes offline, the others can finish. Within the backup window Airgap retries only missed systems that still belong to the job. Screenshots use sample data.
+A job can hold many systems. If one is offline, the others finish, and Airgap tries the missed ones again within the backup window. Screenshots use sample data.
 
 ![Inventory showing backup methods, capture times, service-only coverage and recovery options for a VMware guest](docs/images/inventory.png)
 
 - [Manage jobs](docs/INVENTORY.md#schedule-and-run-a-backup-job) across vCenter, standalone ESXi, Proxmox, Hyper-V, Docker and workstations. [Membership rules](docs/MEMBERSHIP.md) can enroll new VMs.
 - [Keep incremental backups](docs/SYNTHETIC-FULLS.md) with verified synthetic fulls. Before retiring older points, Airgap checks the replacement data and [holds cleanup](docs/SYNTHETIC-FULLS.md#when-cleanup-can-proceed) if it cannot verify a block. You can also start an [independent workstation backup](docs/WORKSTATION-INDEPENDENT-BACKUP.md).
-- [Choose storage](docs/INVENTORY.md#primary-storage-and-archive-copies) and schedule archive copies separately. Review [B2 objects and retention locks](docs/INVENTORY.md#review-old-backups-in-b2) before cleanup.
+- [Choose storage](docs/INVENTORY.md#primary-storage-and-archive-copies) and schedule archive copies separately. [Clean up old backups](docs/INVENTORY.md#clean-up-old-backups) here and in Backblaze B2 once their locks end.
 - [Preserve VMware tenant identity](docs/TENANT-BACKUPS.md), [capture changed volumes](docs/OPENSTACK.md) and [review the workload catalog](docs/WORKLOAD-CATALOG.md).
 - [Manage AWS, Azure and Google Cloud](docs/CLOUD.md). Protect RDS, DynamoDB, Redshift, EFS and supported FSx file systems. Track Azure SQL, Cosmos DB, Cloud SQL and Spanner recovery points. Each guide shows which restores run in Airgap and which finish in the provider console.
 - Schedule [PostgreSQL logical backups](docs/POSTGRESQL.md), protect [oVirt appliances](docs/OVIRT.md) or [recover selected database records](docs/APPLICATION-RECOVERY.md) to a separate file.

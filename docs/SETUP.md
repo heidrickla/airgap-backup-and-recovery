@@ -9,10 +9,10 @@ To start, use a Linux server with systemd, administrator access and a web browse
 
 ## Debian and Ubuntu
 
-For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-17/airgap-backup-and-recovery_0.2.0-17_amd64.deb.sha256) in an empty directory. Open a terminal in that directory.
+For a new Debian 13 or Ubuntu 24.04 x86-64 server, save the [package](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery_0.2.0-20_amd64.deb) and [checksum](https://github.com/heidrickla/airgap-backup-and-recovery/releases/download/v0.2.0-20/airgap-backup-and-recovery_0.2.0-20_amd64.deb.sha256) in an empty directory. Open a terminal in that directory.
 
 ```sh
-pkg=airgap-backup-and-recovery_0.2.0-17_amd64.deb
+pkg=airgap-backup-and-recovery_0.2.0-20_amd64.deb
 sha256sum --strict --check "$pkg.sha256" && sudo apt install "./$pkg"
 ```
 
@@ -144,8 +144,8 @@ Review custom service arguments before upgrading. The engine rejects unrecognize
 |---|---|
 | Build from source only | Linux, Git, Rust and Cargo 1.100.1, and a C toolchain such as GCC with binutils and system headers |
 | Backup server | Linux with systemd. Install only the services and drivers your sources use. Choose dedicated storage before your first backup. |
-| Console | A reachable IP address or DNS name. Setup checks for polkit (job permissions), curl 7.88 or later with certificate reporting, system certificates, iproute2 and util-linux. |
-| VMware only | vCenter, `govc`, `curl`, snapshot and disk access, an account with the required permissions and an isolated port group with no uplinks for test boots. Per-host proxies use an Ubuntu cloud-init template. |
+| Console | A reachable IP address or DNS name. Setup checks for polkit (job permissions), curl 7.88 or later with certificate reporting, the SSH client, system certificates, iproute2 and util-linux. |
+| VMware only | vCenter, [`govc`](INVENTORY.md#govc), `curl`, snapshot and disk access, an account with the required permissions and an isolated port group with no uplinks for test boots. Per-host proxies use an Ubuntu cloud-init template. |
 | Guest recovery | FUSE for read-only mounts, libguestfs for guest files and readiness checks, `virt-v2v-in-place` for marked KVM conversions |
 | Storage | [Driver and snapshot requirements](INVENTORY.md#native-storage-sources) for each Ceph, LVM or ZFS source. Mount NFS or SMB on the backup server before selecting a share. |
 | Offsite | A provisioned cloud connection for each destination. The VM export path uses `rclone`. Workstation backups require a B2 bucket with Object Lock. |

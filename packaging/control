@@ -4,7 +4,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: heidrickla <heidrickla@users.noreply.github.com>
 Homepage: https://github.com/heidrickla/airgap-backup-and-recovery
-Suggests: systemd, polkitd, ca-certificates, curl, sqlite3 (>= 3.37)
+Suggests: systemd, polkitd, ca-certificates, curl, openssh-client, sqlite3 (>= 3.37)
 Description: Encrypted backups and recovery with a web console
  Airgap schedules backups, stores duplicate chunks once and restores files
  and virtual machines. It includes the engine, the console, the directory

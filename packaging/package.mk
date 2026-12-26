@@ -12,7 +12,7 @@ remap := --remap-path-prefix=$(CURDIR)=/src/airgap --remap-path-prefix=$(shell r
 bin := $(CARGO_TARGET_DIR)/$(target)/release
 version := $(shell cargo metadata --no-deps --locked --format-version 1 --manifest-path engine/Cargo.toml | jq -er '.packages[0].version')
 # Bump the revision when publishing another build of the same Cargo version.
-revision := 19
+revision := 20
 deb_name := $(package)_$(version)-$(revision)_amd64.deb
 export LC_ALL := C
 
