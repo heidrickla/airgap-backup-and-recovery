@@ -136,7 +136,7 @@ fn probe(mount: &Pinned) -> Res<u64> {
 }
 
 fn active_source() -> Res<Pinned> {
-    repository::find(LOCAL_ID)?
+    repository::find_for(LOCAL_ID, repository::Purpose::ExistingPrimary)?
         .pin_mount()?
         .directory("airgap-store")
 }
@@ -237,7 +237,16 @@ fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
     let config_digest = repository::config_digest(&source.io_path())?;
     let source_config = verified_config(Repo::open_pinned(verify, &key)?)?;
 
-    let target = repository::find(id)?;
+    // Consolidation writes a new generation of the selected store. Moving to
+    // a different disk must pass today's enrollment checks, including on retry.
+    let destination_target = || {
+        if id == active_id(selection) {
+            repository::find_any(id, repository::Purpose::ExistingPrimary)
+        } else {
+            repository::find(id)
+        }
+    };
+    let target = destination_target()?;
     let mount = target.pin_mount()?;
     probe(&mount)?;
     let base_name = target
@@ -272,7 +281,7 @@ fn migrate(selection: Option<&Selection>, id: &str) -> Res<Value> {
         &key,
         crate::space::free_bytes,
     )?;
-    let live_base = repository::find(id)?.pin_mount()?.directory(base_name)?;
+    let live_base = destination_target()?.pin_mount()?.directory(base_name)?;
     same_roots(
         std::slice::from_ref(&base),
         std::slice::from_ref(&live_base),

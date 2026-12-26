@@ -21,7 +21,7 @@ pub const STATE_DIR: &str = "/var/lib/airgap-engine";
 /// The backups VM's scratch file system, its own thin disk (`/dev/sdc`, ext4, label
 /// `airgap-scratch`): each instant VM lives in `<SCRATCH_DIR>/<vm>`, exported read-write to one
 /// host, so its writes never reach the backup disk or a production datastore.
-pub const SCRATCH_DIR: &str = "/srv/airgap-scratch";
+pub const SCRATCH_DIR: &str = crate::repository::SCRATCH_DIR;
 pub const MNT_DIR: &str = "/run/airgap-engine/mnt";
 pub const GUEST_DIR: &str = "/run/airgap-engine/guest";
 pub const STORE_KEY: &str = "/etc/airgap-engine/store.key";

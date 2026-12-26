@@ -112,7 +112,7 @@ fn unique(root: Pinned, devices: &mut HashSet<u64>) -> Result<Pinned> {
 }
 
 fn member(e: &Extent, digest: &str, devices: &mut HashSet<u64>) -> Result<Pinned> {
-    let mount = find_for(&e.id, Purpose::Setup)?.pin_mount()?;
+    let mount = find_for(&e.id, Purpose::Enrolled)?.pin_mount()?;
     unique(bind(&mount, e, digest)?, devices)
 }
 
@@ -259,12 +259,15 @@ pub(super) fn view(entry: Option<&Selection>) -> Value {
             .iter()
             .find(|t| t.id == id)
             .map(label)
+            .or_else(|| find_for(id, Purpose::Enrolled).ok().as_ref().map(label))
             .unwrap_or_else(|| fallback.to_owned())
     };
     let primary = (|| {
         let pin = match entry {
             Some(_) => pin_primary(entry)?,
-            None => find(LOCAL_ID)?.pin_mount()?.directory("airgap-store")?,
+            None => find_for(LOCAL_ID, Purpose::ExistingPrimary)?
+                .pin_mount()?
+                .directory("airgap-store")?,
         };
         let pin = unique(pin, &mut devices)?;
         let (digest, size) = config(&pin)?;

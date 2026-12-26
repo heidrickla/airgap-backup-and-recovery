@@ -20,7 +20,11 @@ pub(crate) fn exists() -> Res<bool> {
 
 /// Creates the first store on a mounted destination. `needs` is the estimate for one backup.
 pub(crate) fn create(host: &dyn Host, path: &str, needs: u64) -> Res<Value> {
-    initialize(host, &repository::find_at(Path::new(path))?, needs)
+    initialize(
+        host,
+        &repository::find_at(Path::new(path), repository::Purpose::Primary)?,
+        needs,
+    )
 }
 
 /// Where a working copy on this server's own disks would go, for the plan to state.

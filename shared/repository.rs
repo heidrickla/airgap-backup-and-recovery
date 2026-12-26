@@ -17,6 +17,7 @@ pub(crate) const DEFAULT_ROOT: &str = "/var/backups/vmimages/airgap-store";
 pub(crate) const DEFAULT_PACK_BYTES: u64 = 256 << 20;
 pub(crate) const SETUP_STAGE: &str = ".airgap-setup";
 pub(crate) const LOCAL_MOUNT: &str = "/var/backups/vmimages";
+pub(crate) const SCRATCH_DIR: &str = "/srv/airgap-scratch";
 pub(crate) const LOCAL_ID: &str = "local";
 pub(crate) const SELECTION_PATH: &str = "/var/lib/airgap-console/primary.json";
 /// Each disk or share the Console mounts itself has its own directory here.
@@ -189,6 +190,9 @@ fn unescape(s: &str) -> Option<String> {
 pub(crate) enum Purpose {
     Primary,
     Setup,
+    /// Resolve a saved identity, never authorize a new destination.
+    ExistingPrimary,
+    Enrolled,
 }
 
 fn is_root() -> bool {
@@ -235,6 +239,60 @@ fn parse_mounts(text: &str) -> impl Iterator<Item = Mounted<'_>> {
     })
 }
 
+/// The configured filesystem is still reserved when its normal mount is down.
+pub(crate) fn scratch_uuid(fstab: &str) -> Option<&str> {
+    fstab.lines().find_map(|line| {
+        let mut fields = line.split('#').next()?.split_whitespace();
+        let source = fields.next()?;
+        if Path::new(fields.next()?) != Path::new(SCRATCH_DIR) {
+            return None;
+        }
+        source
+            .strip_prefix("UUID=")
+            .or_else(|| source.strip_prefix(reconnect::BY_UUID))
+            .filter(|id| !id.is_empty())
+    })
+}
+
+/// Instant recovery needs its own writable space. Check the whole mount table
+/// before offering storage, since a bind alias can precede the scratch mount.
+/// Keep existing repositories readable even if they predate this reservation.
+fn repository_mounts(text: &str, purpose: Purpose) -> impl Iterator<Item = Mounted<'_>> {
+    let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    eligible_mounts(text, purpose, scratch_uuid(&fstab), |device| {
+        fs::read_to_string(reconnect::known_path(device)).ok()
+    })
+}
+
+fn eligible_mounts<'a, F: Fn(&str) -> Option<String>>(
+    text: &'a str,
+    purpose: Purpose,
+    uuid: Option<&str>,
+    known: F,
+) -> impl Iterator<Item = Mounted<'a>> + use<'a, F> {
+    let mounts: Vec<_> = parse_mounts(text).collect();
+    let existing = matches!(purpose, Purpose::ExistingPrimary | Purpose::Enrolled);
+    let mut reserved: std::collections::HashSet<_> = mounts
+        .iter()
+        .filter(|m| m.target == Path::new(SCRATCH_DIR))
+        .map(|m| m.device)
+        .collect();
+    if !existing && let Some(uuid) = uuid {
+        let id = format!("E:ID_FS_UUID={uuid}");
+        for m in &mounts {
+            if m.source.starts_with("/dev/")
+                && !reserved.contains(m.device)
+                && known(m.device).is_some_and(|text| text.lines().any(|line| line == id))
+            {
+                reserved.insert(m.device);
+            }
+        }
+    }
+    mounts.into_iter().filter(move |m| {
+        existing || !(m.target.starts_with(SCRATCH_DIR) || reserved.contains(m.device))
+    })
+}
+
 /// The server in `//server/share` or `server:/export`.
 fn server_of(source: &str) -> Option<(String, u16)> {
     let (address, port) = match source.strip_prefix("//") {
@@ -246,7 +304,7 @@ fn server_of(source: &str) -> Option<(String, u16)> {
 
 fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
     let mut targets = Vec::new();
-    for mounted in parse_mounts(text) {
+    for mounted in repository_mounts(text, purpose) {
         let Mounted {
             target,
             kind,
@@ -268,7 +326,7 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
             // disk's alone, and the store is checked by its own identity.
             let id = checksum(format!("disk\0{}", target.display()).as_bytes());
             (id, target.join("airgap-store"))
-        } else if purpose == Purpose::Setup
+        } else if matches!(purpose, Purpose::Setup | Purpose::Enrolled)
             && (target.starts_with("/mnt") || target.starts_with("/srv"))
             && target != Path::new("/mnt")
             && target != Path::new("/srv")
@@ -297,11 +355,11 @@ fn parse_targets(text: &str, purpose: Purpose) -> Vec<Target> {
 
 /// Filesystems that can keep a working store beside other data, when no disk or share does.
 /// One filesystem mounted at several places is offered once, at its shortest path.
-fn parse_shared(text: &str) -> Vec<Target> {
+fn parse_shared(text: &str, purpose: Purpose) -> Vec<Target> {
     const OTHER_USE: [&str; 12] = [
         LOCAL_MOUNT,
         DESTINATIONS,
-        "/srv/airgap-scratch",
+        SCRATCH_DIR,
         "/boot",
         "/dev",
         "/media",
@@ -312,7 +370,7 @@ fn parse_shared(text: &str) -> Vec<Target> {
         "/var/lib",
         "/var/tmp",
     ];
-    let mut found: Vec<_> = parse_mounts(text)
+    let mut found: Vec<_> = repository_mounts(text, purpose)
         .filter(|m| {
             matches!(m.kind, "ext4" | "xfs" | "btrfs" | "zfs")
                 && !OTHER_USE.iter().any(|used| m.target.starts_with(used))
@@ -434,17 +492,17 @@ pub(crate) fn find_for(id: &str, purpose: Purpose) -> Result<Target> {
 }
 
 /// The target of a store: a disk or share of its own, or a filesystem it shares.
-pub(crate) fn find_any(id: &str) -> Result<Target> {
+pub(crate) fn find_any(id: &str, purpose: Purpose) -> Result<Target> {
     let text = mount_table()?;
-    let mut found = parse_targets(&text, Purpose::Primary);
-    found.extend(parse_shared(&text));
+    let mut found = parse_targets(&text, purpose);
+    found.extend(parse_shared(&text, purpose));
     only(found, id)
 }
 
 /// The filesystems a working store could share, with free and total bytes, roomiest first.
 #[allow(dead_code)] // Only the Console offers this choice.
 pub(crate) fn shared_targets() -> Result<Vec<(Target, u64, u64)>> {
-    let mut found: Vec<_> = parse_shared(&mount_table()?)
+    let mut found: Vec<_> = parse_shared(&mount_table()?, Purpose::Primary)
         .into_iter()
         .filter(|target| target.writable)
         .filter_map(|target| {
@@ -457,8 +515,8 @@ pub(crate) fn shared_targets() -> Result<Vec<(Target, u64, u64)>> {
 }
 
 /// The store target mounted at `path`.
-pub(crate) fn find_at(path: &Path) -> Result<Target> {
-    mounts(Purpose::Primary)?
+pub(crate) fn find_at(path: &Path, purpose: Purpose) -> Result<Target> {
+    mounts(purpose)?
         .into_iter()
         .rfind(|target| target.mount == path)
         .ok_or_else(|| format!("no backup storage is mounted at {}", path.display()))
@@ -500,7 +558,7 @@ fn pin_primary(selection: Option<&Selection>) -> Result<Pinned> {
         });
     };
     validate_selection(entry)?;
-    let target = find_any(&entry.id)?;
+    let target = find_any(&entry.id, Purpose::ExistingPrimary)?;
     let mount = target.pin_mount()?;
     let root = if entry.generation.is_empty() {
         // Enrolling extra capacity must not rename the original local store.
@@ -578,7 +636,7 @@ pub fn choices() -> Result<Value> {
     let current = selection.as_ref().map_or(LOCAL_ID, |s| s.id.as_str());
     let mut candidates = mounts(Purpose::Primary)?;
     if !candidates.iter().any(|target| target.id == current)
-        && let Ok(target) = find_any(current)
+        && let Ok(target) = find_any(current, Purpose::ExistingPrimary)
     {
         candidates.push(target);
     }
@@ -629,6 +687,72 @@ pub fn choices() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_storage_is_never_offered_for_new_backups() {
+        let text = "\
+10 1 8:16 / /var/backups/vmimages rw - ext4 /dev/sdb rw
+11 1 8:32 /work /mnt/other rw - ext4 /dev/sdc rw
+12 1 8:32 / /srv/airgap-scratch ro - ext4 /dev/sdc rw
+13 12 0:50 / /srv/airgap-scratch/vm rw - nfs4 nas:/vm rw
+14 1 8:32 / /data rw - ext4 /dev/sdc rw
+15 1 8:48 / /srv/airgap-scratch-extra rw - xfs /dev/sdd rw
+16 1 0:52 / /mnt/nas rw - nfs4 nas:/backups rw";
+        let paths = |targets: Vec<Target>| targets.into_iter().map(|t| t.mount).collect::<Vec<_>>();
+        let local = Path::new(LOCAL_MOUNT);
+        let extra = Path::new("/srv/airgap-scratch-extra");
+        let nas = Path::new("/mnt/nas");
+        assert_eq!(
+            paths(parse_targets(text, Purpose::Setup)),
+            [local, extra, nas]
+        );
+        assert_eq!(paths(parse_targets(text, Purpose::Primary)), [local, nas]);
+        assert_eq!(paths(parse_shared(text, Purpose::Primary)), [extra]);
+        let old = parse_targets(text, Purpose::Enrolled);
+        let scratch = old
+            .iter()
+            .find(|t| t.mount == Path::new(SCRATCH_DIR))
+            .unwrap();
+        let id = scratch.id.clone();
+        assert!(only(parse_targets(text, Purpose::Setup), &id).is_err());
+        assert_eq!(only(old, &id).unwrap().mount, Path::new(SCRATCH_DIR));
+    }
+
+    #[test]
+    fn a_saved_primary_remains_resolvable_but_not_a_new_target() {
+        let text = "10 1 8:16 / /srv/airgap-scratch rw - ext4 /dev/sdb rw\n11 1 8:16 / /srv/airgap-destinations/old rw - ext4 /dev/sdb rw";
+        let id = checksum(b"disk\0/srv/airgap-destinations/old");
+        assert!(only(parse_targets(text, Purpose::Primary), &id).is_err());
+        let found = parse_targets(text, Purpose::ExistingPrimary);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            only(found, &id).unwrap().mount,
+            Path::new("/srv/airgap-destinations/old")
+        );
+    }
+
+    #[test]
+    fn the_configured_recovery_disk_is_reserved_even_when_mounted_only_elsewhere() {
+        let text = "10 1 8:16 / /mnt/other rw - ext4 /dev/sdb rw\n11 1 8:32 / /mnt/extra rw - ext4 /dev/sdc rw";
+        let uuid = scratch_uuid(
+            "# UUID=old /srv/airgap-scratch ext4 defaults\nUUID=disk /srv/airgap-scratch/ ext4 nofail",
+        );
+        assert_eq!(uuid, Some("disk"));
+        let known = |device: &str| {
+            Some(match device {
+                "8:16" => "E:ID_FS_UUID=disk\n".to_string(),
+                _ => "E:ID_FS_UUID=disk2\n".to_string(),
+            })
+        };
+        let found: Vec<_> = eligible_mounts(text, Purpose::Setup, uuid, known)
+            .map(|m| m.target)
+            .collect();
+        assert_eq!(found, [Path::new("/mnt/extra")]);
+        assert_eq!(
+            eligible_mounts(text, Purpose::Enrolled, uuid, known).count(),
+            2
+        );
+    }
 
     #[test]
     fn discovered_mounts_have_stable_ids_without_exposing_source() {
@@ -714,7 +838,7 @@ mod tests {
 28 22 8:64 / /mnt/usb rw - ext4 /dev/sde rw
 29 22 0:50 / /nas rw - nfs4 nas:/export rw,vers=4.2
 30 22 0:51 / /tmp rw - tmpfs tmpfs rw";
-        let shared = parse_shared(text);
+        let shared = parse_shared(text, Purpose::Primary);
         assert_eq!(
             shared.iter().map(|t| t.mount.as_path()).collect::<Vec<_>>(),
             [Path::new("/"), Path::new("/data")]
@@ -725,7 +849,7 @@ mod tests {
             ["var", "lib", "airgap-working"]
         );
         assert_eq!(shared[1].base, Path::new("/data/airgap-working"));
-        let renamed = parse_shared(&text.replace("/dev/sda", "/dev/sdb"));
+        let renamed = parse_shared(&text.replace("/dev/sda", "/dev/sdb"), Purpose::Primary);
         assert_eq!(renamed[0].id, shared[0].id);
         for purpose in [Purpose::Primary, Purpose::Setup] {
             assert!(

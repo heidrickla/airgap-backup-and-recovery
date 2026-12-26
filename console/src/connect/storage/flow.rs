@@ -162,7 +162,9 @@ pub(crate) fn remove(ctx: &mut Context, task: &Remove, from: &registry::Mount) -
     let host = Server;
     let lock = mount::exclusive(&host)?;
     // Jobs name the working store by the storage it is on.
-    let storage = repository::find_at(&from.path).ok().map(|target| target.id);
+    let storage = repository::find_at(&from.path, repository::Purpose::ExistingPrimary)
+        .ok()
+        .map(|target| target.id);
     let unused = || {
         removable(
             &registry::read()?.revision,

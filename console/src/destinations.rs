@@ -496,7 +496,11 @@ pub(crate) fn names(id: &str) -> Res<Vec<String>> {
     let mut names = vec![id.to_string()];
     names.extend(archive_of(id).filter(|archive| archive != id));
     if let Some(saved) = crate::connect::registry::read()?.mounts.get(id) {
-        names.extend(repository::find_at(&saved.path).ok().map(|t| t.id));
+        names.extend(
+            repository::find_at(&saved.path, repository::Purpose::ExistingPrimary)
+                .ok()
+                .map(|t| t.id),
+        );
     }
     Ok(names)
 }

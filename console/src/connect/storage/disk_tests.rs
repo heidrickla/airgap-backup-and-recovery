@@ -4,6 +4,23 @@ use serde_json::json;
 
 const ID: &str = "dst-0a1b2c3d";
 
+#[test]
+fn a_detached_recovery_filesystem_cannot_be_added_or_formatted() {
+    let fake = server();
+    fake.format("/dev/sdb", "ext4", "recovery");
+    assert!(only(&fake).can_use);
+    fs::create_dir_all(fake.root.join("etc")).unwrap();
+    fs::write(
+        fake.root.join("etc/fstab"),
+        "UUID=recovery /srv/airgap-scratch ext4 nofail\n",
+    )
+    .unwrap();
+    let disk = only(&fake);
+    assert_eq!(disk.state, State::InUse);
+    assert!(!disk.can_use && !disk.can_format);
+    assert!(disk.reason.contains("instant VM recovery"));
+}
+
 fn request<'a>(identity: &'a str, format: bool, registered: &'a [String]) -> UseDisk<'a> {
     UseDisk {
         id: ID,

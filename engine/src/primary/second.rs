@@ -58,7 +58,7 @@ pub(super) fn place(id: &str) -> Res<(Mount, Target)> {
         .remove(id)
         .ok_or("This disk or share is no longer connected in the Console.")?;
     reconnect::place(id, &saved)?;
-    let target = repository::find_at(&saved.path)?;
+    let target = repository::find_at(&saved.path, repository::Purpose::ExistingPrimary)?;
     Ok((saved, target))
 }
 
@@ -79,12 +79,12 @@ fn others(
 }
 
 fn inspect(path: &Path) -> Res<Pinned> {
-    repository::find_at(path)?.pin_for_inspection()
+    repository::find_at(path, repository::Purpose::ExistingPrimary)?.pin_for_inspection()
 }
 
 /// Refuses a disk or share that was just connected at `path` if it is storage in use already.
 pub(super) fn check_new(name: &str, path: &str) -> Res<Value> {
-    let mount = repository::find_at(Path::new(path))?.pin_mount()?;
+    let mount = repository::find_at(Path::new(path), repository::Purpose::Primary)?.pin_mount()?;
     // The working store may be the lost one, and this place the one to go on with.
     let working: Vec<_> = repository::pin_all()
         .unwrap_or_default()

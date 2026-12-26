@@ -71,5 +71,5 @@ pub fn snapshot_dir() -> std::io::Result<std::fs::ReadDir> {
 }
 pub const ENGINE_MNT: &str = "/run/airgap-engine/mnt";
 /// The instant VMs' scratch disk (`/dev/sdc`, mounted with nofail).
-pub const ENGINE_SCRATCH: &str = "/srv/airgap-scratch";
+pub const ENGINE_SCRATCH: &str = crate::repository::SCRATCH_DIR;
 pub const ENGINE_GUEST: &str = "/run/airgap-engine/guest";

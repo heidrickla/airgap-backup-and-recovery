@@ -254,7 +254,8 @@ fn publish(
         0,
     )?;
     let managed = Workspace::current().is_ok_and(|w| dest.parent() == Some(&w.downloads()));
-    let (out, temp) = open_output(&parent, managed)?;
+    let (out, temp) = temporary_output(&parent, managed)
+        .map_err(|e| format!("Cannot prepare recovery output: {e}"))?;
     let result: Res<_> = (|| {
         let mut writer = BufWriter::with_capacity(8 << 20, &out);
         let checked = crate::backup::restore_checked(repo, snapshot, file, &mut writer)?;
@@ -286,9 +287,12 @@ fn publish(
     result
 }
 
-fn open_output(parent: &Path, managed: bool) -> Res<(File, Option<PathBuf>)> {
-    if managed {
+/// A private file for a restore or a streamed backup index. Some filesystems
+/// (including older overlay mounts) require creating a unique name first.
+fn temporary_output(parent: &Path, try_unnamed: bool) -> io::Result<(File, Option<PathBuf>)> {
+    if try_unnamed {
         match OpenOptions::new()
+            .read(true)
             .write(true)
             .custom_flags(libc::O_TMPFILE)
             .mode(0o600)
@@ -300,7 +304,7 @@ fn open_output(parent: &Path, managed: bool) -> Res<(File, Option<PathBuf>)> {
                     error.raw_os_error(),
                     Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::ENOSYS)
                 ) => {}
-            Err(error) => return Err(format!("Cannot prepare recovery output: {error}")),
+            Err(error) => return Err(error),
         }
     }
     let temp = parent.join(format!(
@@ -308,12 +312,30 @@ fn open_output(parent: &Path, managed: bool) -> Res<(File, Option<PathBuf>)> {
         to_hex(&random::<16>())
     ));
     let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temp)
-        .map_err(|e| format!("Cannot prepare recovery output: {e}"))?;
+        .open(&temp)?;
     Ok((file, Some(temp)))
+}
+
+/// Keep the same directory open through creation and unlink. No index bytes
+/// may be written until the file is nameless, even on the fallback path.
+pub(crate) fn index_file(parent: &Path) -> io::Result<File> {
+    let dir = File::open(parent)?;
+    let (file, name) = temporary_output(&fd_path(&dir), true)?;
+    unlink_index(file, name)
+}
+
+fn unlink_index(file: File, name: Option<PathBuf>) -> io::Result<File> {
+    if let Some(name) = name {
+        fs::remove_file(name)?;
+        if file.metadata()?.nlink() != 0 {
+            return Err(io::Error::other("working file still has a name"));
+        }
+    }
+    Ok(file)
 }
 
 fn link_anonymous(file: &File, parent: &File, leaf: &OsStr) -> io::Result<()> {
@@ -385,10 +407,33 @@ mod tests {
     }
 
     #[test]
+    fn index_fallback_is_private_and_unlinked_before_use() {
+        use std::io::{Read, Seek};
+        let root = crate::testdir::TempDir::new("index-fallback");
+        let dir = File::open(&root).unwrap();
+        let (file, named) = temporary_output(&fd_path(&dir), false).unwrap();
+        assert!(named.as_ref().unwrap().is_file());
+        assert_eq!(file.metadata().unwrap().mode() & 0o077, 0);
+        let mut output = unlink_index(file, named).unwrap();
+        assert_eq!(output.metadata().unwrap().nlink(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        output.write_all(b"index").unwrap();
+        output.rewind().unwrap();
+        let mut data = Vec::new();
+        output.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"index");
+
+        let (file, named) = temporary_output(&fd_path(&dir), false).unwrap();
+        fs::hard_link(named.as_ref().unwrap(), root.join("extra")).unwrap();
+        assert!(unlink_index(file, named).is_err());
+        assert_eq!(fs::metadata(root.join("extra")).unwrap().len(), 0);
+    }
+
+    #[test]
     fn anonymous_output_publishes_verified_bytes_without_replacement() {
         let root = crate::testdir::TempDir::new("anonymous-recovery");
         let directory = File::open(&root.0).unwrap();
-        let (mut output, named) = open_output(&root.0, true).unwrap();
+        let (mut output, named) = temporary_output(&root.0, true).unwrap();
         if let Some(path) = named {
             // The legacy path is available on filesystems that lack O_TMPFILE.
             assert!(path.is_file());

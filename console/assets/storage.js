@@ -92,6 +92,18 @@ function storageCapacityForecast(d, usable) {
   ];
 }
 
+function storageRecoverySpace(d) {
+  const disk = d.inventory?.disk?.filesystems?.find(fs => fs.mount === INSTANT_RECOVERY_MOUNT);
+  if (!disk) return "";
+  return `<div id="st-recovery-space">
+    <h3>Instant VM recovery space</h3>
+    <p class="st-note">${esc(disk.mount)} is reserved for temporary VM files and writes during recovery. Choose a different disk to add backup capacity.</p>
+    ${disk.mounted === false
+      ? '<p class="ir-warn">Not mounted. Check the recovery disk before starting a VM.</p>'
+      : storageFacts([["Free",capacitySize(disk.avail)],["Volume size",capacitySize(disk.total)]])}
+  </div>`;
+}
+
 function storageCapacityPanel(view,d,open) {
   if (!Object.hasOwn(view.network || {},"capacity")) return "";
   const {report,volumes,members,ready} = storageCapacityState(view.network);
@@ -129,9 +141,10 @@ function storageCapacityPanel(view,d,open) {
       ${members.length ? `<ul class="st-network-list st-capacity-list">${members.map(row).join("")}</ul>` : ""}
       ${candidates.length ? `<h3 class="st-capacity-candidates">Additional capacity options</h3>
         <ul class="st-network-list st-capacity-list">${candidates.map(row).join("")}</ul>` : ""}
-      ${ready && !candidates.length ? '<p class="st-note">There are no additional mounted volumes.</p>' : ""}
+      ${ready && !candidates.length ? '<p class="st-note">No other mounted volumes are eligible for backup storage.</p>' : ""}
       ${members.length > 1 ? `<div class="infra-tools st-capacity-actions">${storageButton("capacity-consolidate","Consolidate to working primary",
         view.network.current,{disabled:!ready})}</div>` : ""}
+      ${storageRecoverySpace(d)}
     </details>
   </section>`;
 }

@@ -329,7 +329,7 @@ pub(crate) fn create(id: &str, reviewed: &str, needs: u64) -> Res<Value> {
         ));
     }
     quiescent()?;
-    let target = repository::find_any(id)?;
+    let target = repository::find_any(id, repository::Purpose::Primary)?;
     let mount = target.pin_mount()?;
     if mount.mount_id.as_deref() != Some(reviewed) {
         return Err("The storage was reconnected after it was checked. Try again.".into());
@@ -352,7 +352,7 @@ pub(crate) fn create(id: &str, reviewed: &str, needs: u64) -> Res<Value> {
     let (store, others) = build(mount, &names, &generation, key, restores)?;
     let path = store.path.clone();
     let live = || {
-        let mount = repository::find_any(id)?.pin_mount()?;
+        let mount = repository::find_any(id, repository::Purpose::Primary)?.pin_mount()?;
         let base = names
             .iter()
             .try_fold(mount, |dir, name| dir.directory(name))?;

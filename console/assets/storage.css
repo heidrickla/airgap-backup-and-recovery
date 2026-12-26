@@ -43,6 +43,7 @@
 .st-capacity-list { margin-top: 10px; }
 .st-capacity-list li > div { min-width: 0; overflow-wrap: anywhere; }
 .st-capacity-candidates, .st-capacity-actions { margin-top: 14px; }
+#st-recovery-space { margin-top: 14px; padding-top: 11px; border-top: 1px solid var(--edge); overflow-wrap: anywhere; }
 .st-help .st-facts { max-width: 680px; }
 .st-form { display: grid; gap: 11px; }
 @media (max-width: 815px) {

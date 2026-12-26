@@ -290,6 +290,7 @@ fn free_at(host: &dyn Host, path: &str) -> Option<u64> {
 
 struct Survey<'a> {
     host: &'a dyn Host,
+    scratch_uuid: Option<String>,
     mounts: Vec<Entry>,
     swaps: Vec<String>,
     links: HashMap<String, Vec<String>>,
@@ -308,7 +309,10 @@ fn system_path(path: &str) -> bool {
 }
 
 fn airgap_path(path: &str) -> bool {
-    path == BACKUP_DISK || path.starts_with(DESTINATIONS) || path.starts_with("/srv/airgap-scratch")
+    let path = std::path::Path::new(path);
+    path == std::path::Path::new(BACKUP_DISK)
+        || path.starts_with(DESTINATIONS)
+        || path.starts_with(crate::repository::SCRATCH_DIR)
 }
 
 impl Survey<'_> {
@@ -386,6 +390,16 @@ impl Survey<'_> {
         }) {
             return whole(State::InUse, "This server runs from this disk.");
         }
+        if self
+            .scratch_uuid
+            .as_ref()
+            .is_some_and(|id| parts.iter().any(|part| part.uuid == *id))
+        {
+            return whole(
+                State::InUse,
+                "This disk is reserved for instant VM recovery.",
+            );
+        }
         if parts
             .iter()
             .any(|part| self.mounted(part).any(|m| airgap_path(&m.target)))
@@ -438,6 +452,14 @@ impl Survey<'_> {
                 );
             }
         };
+        if self.scratch_uuid.is_some() && found.uuid == self.scratch_uuid {
+            return self.row(
+                disk,
+                block,
+                State::InUse,
+                "This disk is reserved for instant VM recovery.".into(),
+            );
+        }
         if found.signatures.is_empty() && found.filesystem.is_none() {
             return self.examine_unsigned(disk, block);
         }
@@ -585,6 +607,11 @@ pub(crate) fn list(host: &dyn Host) -> Res<Vec<Disk>> {
         .ok_or("Cannot read this server's disk list.")?;
     let survey = Survey {
         host,
+        scratch_uuid: host
+            .read("/etc/fstab")?
+            .as_deref()
+            .and_then(crate::repository::scratch_uuid)
+            .map(str::to_owned),
         mounts: mount::table(host)?,
         swaps: host
             .read("/proc/swaps")?

@@ -441,7 +441,7 @@ fn holds_store(host: &dyn Host, path: &str) -> Res<bool> {
     }
     // An extra volume is known by its identity, which only a mounted target has.
     let at = |id: &str| {
-        repository::find_for(id, repository::Purpose::Setup)
+        repository::find_for(id, repository::Purpose::Enrolled)
             .map(|target| target.mount == Path::new(path))
     };
     for extent in &entry.extents {

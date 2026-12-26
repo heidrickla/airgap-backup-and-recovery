@@ -35,10 +35,11 @@ export async function testCapacity({evaluate,check,expect,s,sleep,posted,pageErr
       Object.entries(expected.task).every(([key,value]) => actual.task[key] === value),JSON.stringify(actual));
   };
   let reset=()=>{};
-  const change = async ({capacity=baseline,history=true,cloud=false}={}) => {
+  const change = async ({capacity=baseline,history=true,cloud=false,filesystems}={}) => {
     reset();
     reset=serve(d=>{
       d.destinations.network.capacity=capacity;
+      if (filesystems) d.inventory.disk.filesystems=filesystems;
       if (cloud) d.destinations.primary="b2-archive";
       const run=(name,age,ok,bytes) => ({
         run:name,started:d.now-age*86400,seconds:60,ok,stored_bytes:bytes,vms:[],deleted:[],gc:""
@@ -149,6 +150,31 @@ export async function testCapacity({evaluate,check,expect,s,sleep,posted,pageErr
       await sleep(120);
       expect(posted.length===index &&
         await evaluate('$("toast").textContent.includes("Repository capacity changed")'),"stale topology reached the request API");
+    });
+
+    await check("instant VM recovery space is visible on phones without offering it for backups",async()=>{
+      await s("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+      try {
+        const capacity={...baseline,volumes:[baseline.volumes[0]],usable_bytes:40*gib};
+        const mount="/srv/airgap-scratch";
+        await change({capacity,filesystems:[{mount,mounted:true,avail:248302714880,total:269427478528}]});
+        const result=await evaluate(`(()=>{
+          $("st-capacity-volumes").open=true;
+          const panel=$("st-capacity"), recovery=$("st-recovery-space");
+          return {text:recovery?.innerText,fit:document.documentElement.scrollWidth<=innerWidth,
+            usable:panel.querySelector("dd").textContent,buttons:panel.querySelectorAll("[data-st-op]").length,
+            candidates:!!panel.querySelector(".st-capacity-candidates")};
+        })()`);
+        expect(result.text?.includes("248.3 GB") && result.text.includes("269.4 GB") && result.text.includes(mount)
+          && result.fit && result.usable==="42.9 GB" && !result.buttons && !result.candidates,JSON.stringify(result));
+        await change({capacity,filesystems:[{mount,mounted:false,avail:0,total:0}]});
+        expect(await evaluate('$("st-recovery-space").textContent.includes("Not mounted") && !$("st-recovery-space").querySelector("dd")'),
+          "missing recovery mount showed a capacity measurement");
+        await change({capacity,filesystems:[]});
+        expect(await evaluate('!$("st-recovery-space")'),"unconfigured recovery space appeared");
+      } finally {
+        await s("Emulation.clearDeviceMetricsOverride");
+      }
     });
 
     await check("missing pooled volumes and short history stay explicit on phones",async()=>{

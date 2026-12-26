@@ -293,6 +293,7 @@ $("assets").addEventListener("click",event=>{
 
 // A server shows a row for each thing it backs up, not for each thing it could.
 const isSetUp = (d,what,seen) => d.inventory.monitored?.[what]!==false || !!seen;
+const INSTANT_RECOVERY_MOUNT = "/srv/airgap-scratch";
 
 // The store can be on a share, while this disk only holds what is being exported or restored.
 function holdsStore(d,mount) {
@@ -310,7 +311,7 @@ function renderTargets(d) {
   if (isSetUp(d,"exports",inv.b2.total_bytes)) out.push(`<div class="tgt" data-goto="backblaze" tabindex="0" role="link" title="Open the Backblaze page">${icon("#9a7bff", cloud)}<div><b>Backblaze B2, vmcrypt</b><span title="Ratio over the points whose disk usage was read from vCenter on the day of the export: ${gb(inv.b2.ratio_raw_bytes)} used on disk exported as ${gb(inv.b2.ratio_stored_bytes)} of streamOptimized VMDK.">rclone crypt; VM images ${ratio(inv.b2.ratio)}${inv.b2.ratio ? ", " + gb(saved) + " saved" : ""}</span></div><div class="u">${gb(inv.b2.total_bytes)}<small>${inv.b2.points} recovery points</small></div></div>`);
   for (const fs of inv.disk.filesystems) {
     const used = fs.total - fs.avail, pct = fs.total ? Math.round((100 * used) / fs.total) : 0;
-    const scratch = fs.mount === "/srv/airgap-scratch";
+    const scratch = fs.mount === INSTANT_RECOVERY_MOUNT;
     // Nothing is mounted there. It matters only where the backups belong.
     if (fs.mount !== "/" && !scratch && !fs.total && !holdsStore(d,fs.mount)) continue;
     const label = fs.mount === "/" ? "system disk, /" : scratch ? "instant scratch disk, " + fs.mount : "backup disk, " + fs.mount;

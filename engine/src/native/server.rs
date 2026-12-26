@@ -50,14 +50,7 @@ impl<R: Read> Indexing<R> {
     pub(super) fn new(input: R, scratch: &Path) -> Res<Self> {
         // On a new backup server this backup can be the first thing the engine ever writes.
         let file = std::fs::create_dir_all(scratch)
-            .and_then(|()| {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_TMPFILE)
-                    .open(scratch)
-            })
+            .and_then(|()| crate::recovery::index_file(scratch))
             .map_err(|e| format!("make a working file in {}: {e}", scratch.display()))?;
         let mut list = zstd::Encoder::new(BufWriter::new(file), 3).map_err(io_text)?;
         list.write_all(MAGIC).map_err(io_text)?;

@@ -4,6 +4,8 @@ The working repository keeps one verified set of recovery points. Extra volumes 
 
 ## Add capacity
 
+Airgap reserves `/srv/airgap-scratch` for temporary files and writes from instantly recovered VMs. Storage shows the disk separately under Capacity volumes. Airgap excludes this mount, mounts beneath it and other paths to the same filesystem from new repository choices. A UUID in `/etc/fstab` identifies the disk even if the recovery mount is offline. Any volume already enrolled stays in its repository and still counts toward capacity if writable. Leave the disk permissions intact. Use another filesystem to add backup capacity.
+
 1. Mount a supported local filesystem or network target on the backup server. Prepare or register the target with the server's repository setup procedure. Storage lists candidates that the engine can use as writable devices separate from the volumes already enrolled.
 2. Open Storage, then Working repository capacity and Capacity volumes. Choose Add capacity for the candidate. Set a reserve in whole GiB. The default is 15 GiB and the permitted range is 15 to 65,536 GiB. Leave room for at least one configured pack after the reserve. The working primary keeps its existing 15 GB reserve.
 3. Review the effect and type the displayed volume label. If the repository category requires a second approver, another authorized operator approves the request from Configuration. Reopen a review if the working topology has changed since you opened it.
