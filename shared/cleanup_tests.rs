@@ -9,6 +9,7 @@ fn version(id: &str, bytes: u64) -> Version {
         uploaded: NOW - 30 * DAY,
         hide: false,
         lock: Lock::Free,
+        compliance_until_ms: None,
         hold: Some(false),
     }
 }

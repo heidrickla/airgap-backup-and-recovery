@@ -246,10 +246,9 @@ fn an_open_share_is_used_through_a_folder_that_only_root_can_change() {
                 .contains("nas.example:/export/backups/airgap")
         );
         let made = fake.root.join(format!("run/airgap-mount/{ID}/airgap"));
-        assert_eq!(
-            fs::metadata(made).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        // The host may remove read and search bits. Only the owner may write.
+        let mode = fs::metadata(made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o722, 0o700);
         // A setup that stops now registers what is mounted, not the top folder.
         let kept = fs::read_to_string(
             fake.root

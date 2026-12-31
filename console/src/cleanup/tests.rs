@@ -212,6 +212,7 @@ fn record() -> Record {
             bytes: 7,
             uploaded: 0,
             hide: false,
+            compliance_until_ms: None,
             lock: Lock::Until(NOW + DAY),
             hold: Some(false),
         }],
@@ -305,6 +306,7 @@ fn the_list_leads_with_systems_no_job_covers() {
             bytes,
             uploaded: 0,
             hide: false,
+            compliance_until_ms: None,
             lock,
             hold: Some(false),
         }],
@@ -396,6 +398,7 @@ fn ui_fixture() {
                     bytes,
                     uploaded: 0,
                     hide: false,
+                    compliance_until_ms: None,
                     lock: if unlock > 0 {
                         Lock::Until(self.now + unlock * DAY)
                     } else {

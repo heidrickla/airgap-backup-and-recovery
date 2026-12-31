@@ -31,6 +31,10 @@ pub struct Version {
     pub uploaded: i64,
     pub hide: bool,
     pub lock: Lock,
+    /// Exact provider proof for workstations. The delete deadline rounds up and
+    /// also covers governance locks, which cannot prove compliance retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compliance_until_ms: Option<u64>,
     /// `None` when the key that made the list may not read holds. The delete itself then needs
     /// a key that can, and an answer of no.
     pub hold: Option<bool>,

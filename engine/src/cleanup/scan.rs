@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::b2::{Api, Bucket};
 use crate::cleanup_plan::{
-    Evidence, File, Kind, Local, Managed, Native, Pack, Repo as Shared, Unit, Version,
+    Evidence, File, Kind, Local, Managed, Native, Pack, Queue, Repo as Shared, Stage, Unit, Version,
 };
 use crate::hash::Id;
 use crate::native_point::Workload;
@@ -88,19 +88,59 @@ fn uploaded<'a>(files: impl IntoIterator<Item = &'a File>) -> i64 {
     versions.map(|v| v.uploaded).max().unwrap_or(0)
 }
 
+/// A cache hit needs the size from this listing as well as the stored checksum.
+/// Do not allocate from a damaged cache entry's size or follow a link.
+fn read_cached(path: &Path, size: u64) -> Option<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let expected = size.checked_add(SUM as u64)?;
+    if !metadata.is_file() || metadata.len() != expected {
+        return None;
+    }
+    let mut sum = [0; SUM];
+    let mut input = file.take(expected.checked_add(1)?);
+    input.read_exact(&mut sum).ok()?;
+    let mut bytes = Vec::new();
+    input.read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size && sha256_hex(&bytes).as_bytes() == sum).then_some(bytes)
+}
+
 /// Bytes read once from an exact version and kept beside the state, readable by root only. The
 /// copy only saves time: one that is missing, unreadable or damaged is read from B2 again, so what
 /// this returns always has to be used and never looked up afterwards.
-fn cached(dir: &Path, version: &str, read: impl FnOnce() -> Res<Vec<u8>>) -> Res<Vec<u8>> {
+fn cached(
+    dir: &Path,
+    version: &str,
+    size: u64,
+    read: impl FnOnce() -> Res<Vec<u8>>,
+) -> Res<Vec<u8>> {
+    cache_with_space(dir, version, size, read, crate::space::free_bytes)
+}
+
+fn cache_with_space(
+    dir: &Path,
+    version: &str,
+    size: u64,
+    read: impl FnOnce() -> Res<Vec<u8>>,
+    free: impl FnOnce(&Path) -> Res<u64>,
+) -> Res<Vec<u8>> {
     let path = dir.join(sha256_hex(version.as_bytes()));
-    if let Ok(mut kept) = fs::read(&path)
-        && let Some((sum, bytes)) = kept.split_at_checked(SUM)
-        && sha256_hex(bytes).as_bytes() == sum
-    {
-        kept.drain(..SUM);
-        return Ok(kept);
+    if let Some(bytes) = read_cached(&path, size) {
+        return Ok(bytes);
     }
     let bytes = read()?;
+    // The cache is optional. Serialize the space check and write across readers
+    // so concurrent index downloads cannot each spend the same free space.
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _slot = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let needed = crate::space::ROOT.warn + SUM as u64 + bytes.len() as u64;
+    if !matches!(free(dir), Ok(room) if room >= needed) {
+        return Ok(bytes);
+    }
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
     let kept = fs::OpenOptions::new()
@@ -177,7 +217,9 @@ fn copied_index(
     s: &Source,
 ) -> Res<Vec<pack::PackEntry>> {
     let tail = v.bytes.min(TAIL);
-    let bytes = cached(cache, &v.id, || s.api.read(&v.id, v.bytes - tail, tail))?;
+    let bytes = cached(cache, &v.id, tail, || {
+        s.api.read(&v.id, v.bytes - tail, tail)
+    })?;
     let mut copy = Tail {
         size: v.bytes,
         at: 0,
@@ -401,7 +443,7 @@ fn engine_store(
             READS,
             |(name, v)| {
                 read(
-                    &repo.open_snapshot(name, &cached(cache, &v.id, || whole(s, v))?)?,
+                    &repo.open_snapshot(name, &cached(cache, &v.id, v.bytes, || whole(s, v))?)?,
                     false,
                 )
             },
@@ -548,14 +590,76 @@ fn add_loose(shared: &mut Shared) {
     });
 }
 
+/// Missing lock information is never evidence that a dependency is protected.
+fn locked_until(v: &Version) -> Res<u64> {
+    v.compliance_until_ms
+        .ok_or_else(|| "a required compliance lock is missing".into())
+}
+
+fn referenced<'a>(
+    file: Option<&'a File>,
+    id: &str,
+    size: u64,
+    sha: &str,
+    until: u64,
+) -> Res<&'a Version> {
+    if size == 0 || !hex(sha, 64) {
+        return Err("an object reference is incomplete".into());
+    }
+    let v = file
+        .into_iter()
+        .flat_map(|f| &f.versions)
+        .find(|v| !v.hide && v.id == id && v.bytes == size)
+        .ok_or("a required object version is missing or has the wrong size")?;
+    if locked_until(v)? < until {
+        return Err("a required object expires too early".into());
+    }
+    Ok(v)
+}
+
+/// Without a completion record the writer may still be using shared packs.
+/// Only the exact versions left by an approved, interrupted removal are safe.
+fn retiring(queue: &Queue, root: &str, run: &str, rest: &[File]) -> bool {
+    let id = unit_id(root, run);
+    queue.records.iter().any(|r| {
+        rest.iter().all(|f| {
+            r.steps.iter().any(|s| {
+                s.stage == Stage::Rest
+                    && s.of.as_ref() == Some(&id)
+                    && s.file.bucket == f.bucket
+                    && s.file.key == f.key
+                    && f.versions
+                        .iter()
+                        .all(|v| s.file.versions.iter().any(|old| old.id == v.id))
+            })
+        })
+    })
+}
+
+fn small_record(source: &Source, cache: &Path, v: &Version) -> Res<Vec<u8>> {
+    if v.bytes > MAX_RECORD {
+        return Err("a record is too large".into());
+    }
+    cached(cache, &v.id, v.bytes, || whole(source, v))
+}
+
 /// One workstation's repository. Its run records name the exact packs they need in the clear,
 /// so nothing here needs the workstation's own key.
-fn workstation(root: &str, files: Vec<File>, source: &Source, cache: &Path) -> Res<Shared> {
+fn workstation(
+    root: &str,
+    files: Vec<File>,
+    source: &Source,
+    cache: &Path,
+    queue: &Queue,
+) -> Res<Shared> {
     let mut runs = BTreeMap::<String, Vec<File>>::new();
+    let mut descriptor = None;
     let mut packs = Vec::new();
     for f in files {
         let rel = &f.key[root.len()..];
-        if let Some(leaf) = rel.strip_prefix("packs/") {
+        if rel == "repository.json" {
+            descriptor = Some(f);
+        } else if let Some(leaf) = rel.strip_prefix("packs/") {
             packs.push(Pack {
                 name: leaf.trim_end_matches(".pack").into(),
                 remote: Some(f),
@@ -583,46 +687,81 @@ fn workstation(root: &str, files: Vec<File>, source: &Source, cache: &Path) -> R
         let (lead, rest): (Vec<_>, Vec<_>) = files
             .into_iter()
             .partition(|f| f.key.ends_with("/success.json"));
-        // Without its record a run may still be under way, and only its own machine knows.
-        let Some(record) = lead.first() else { continue };
-        let mut need = BTreeSet::new();
-        let mut missing = false;
-        for v in record.versions.iter().filter(|v| !v.hide) {
-            let named = (|| -> Res<Vec<String>> {
-                if v.bytes > MAX_RECORD {
-                    return Err("it is too large to be one".into());
+        let Some(record) = lead.first() else {
+            if retiring(queue, root, &run, &rest) {
+                continue;
+            }
+            blocked.get_or_insert_with(|| format!(
+                "Workstation {host} has an unfinished backup ({run}). Check its writer and checkpoint before cleanup."
+            ));
+            continue;
+        };
+        let check = || -> Res<BTreeSet<u32>> {
+            let (v, prior) = record
+                .versions
+                .split_last()
+                .ok_or("the completion record is empty")?;
+            if v.hide {
+                return Err("the completion record is hidden".into());
+            }
+            let bytes = small_record(source, cache, v)?;
+            let mut until = locked_until(v)?;
+            for other in prior.iter().filter(|v| !v.hide) {
+                if small_record(source, cache, other)? != bytes {
+                    return Err("the completion records disagree".into());
                 }
-                let bytes = cached(cache, &v.id, || whole(source, v))?;
-                let record: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| "it is not readable")?;
-                if record["run"] != run.as_str() {
-                    return Err("it names another run".into());
-                }
-                record["packs"]
-                    .as_array()
-                    .ok_or("it lists no data")?
-                    .iter()
-                    .map(|p| Ok(p["name"].as_str().ok_or("it lists no data")?.to_owned()))
-                    .collect()
-            })();
-            match named {
-                Ok(names) => {
-                    for name in names {
-                        match number.get(name.as_str()) {
-                            Some(i) => {
-                                need.insert(*i);
-                            }
-                            None => missing = true,
-                        }
-                    }
-                }
-                Err(e) => {
-                    blocked.get_or_insert(format!(
-                        "The record of a backup of {host} could not be read ({e}), so Airgap cannot tell which data it needs."
-                    ));
+                until = until.max(locked_until(other)?);
+            }
+            let point = crate::workstation::parse_record(&bytes, &run)
+                .map_err(|_| "the completion record or retention proof is invalid")?;
+            let planned = parse_rfc3339(&point.deadline)
+                .and_then(|t| t.checked_mul(1000))
+                .ok_or("invalid terminal deadline")?;
+            if until < planned {
+                return Err("the completion record expires too early".into());
+            }
+            let d = &point.descriptor;
+            let desc = referenced(descriptor.as_ref(), &d.version, d.size, &d.sha256, until)?;
+            let data = small_record(source, cache, desc)?;
+            if sha256_hex(&data) != d.sha256 {
+                return Err("the repository descriptor does not match".into());
+            }
+            crate::workstation::descriptor_check(&data, &point.repository)
+                .map_err(|_| "the repository descriptor is invalid")?;
+            let m = &point.manifest;
+            let manifest = rest.iter().find(|f| f.key.ends_with("/tree.manifest"));
+            referenced(manifest, &m.version, m.size, &m.sha256, until)?;
+            let pack_until = until
+                .checked_add(crate::workstation::PACK_GRACE_SECS * 1000)
+                .ok_or("invalid pack deadline")?;
+            let mut need = BTreeSet::new();
+            for p in point.packs {
+                let i = *number
+                    .get(p.name.as_str())
+                    .ok_or("a required pack is missing")?;
+                referenced(
+                    packs[i as usize].remote.as_ref(),
+                    &p.version,
+                    p.size,
+                    &p.sha256,
+                    pack_until,
+                )?;
+                if !need.insert(i) {
+                    return Err("a pack appears twice in the recovery map".into());
                 }
             }
-        }
+            Ok(need)
+        };
+        let (need, problem) = match check() {
+            Ok(need) => (need, None),
+            Err(why) => {
+                let reason = format!(
+                    "Cannot verify {host} backup {run} because {why}. Check the workstation before cleanup."
+                );
+                blocked.get_or_insert_with(|| reason.clone());
+                (BTreeSet::new(), Some(reason))
+            }
+        };
         units.push(Unit {
             id: unit_id(root, &run),
             kind: Kind::Workstation,
@@ -633,10 +772,9 @@ fn workstation(root: &str, files: Vec<File>, source: &Source, cache: &Path) -> R
             native: None,
             time: run_time(&run).unwrap_or(0),
             uploaded: uploaded(lead.iter().chain(&rest)),
-            good: !missing && newest(record).is_some(),
-            unread: false,
-            problem: missing
-                .then(|| "Some of its data is missing, so it cannot be restored in full.".into()),
+            good: problem.is_none(),
+            unread: problem.is_some(),
+            problem,
             lead,
             rest,
             packs: need.into_iter().collect(),
@@ -732,6 +870,13 @@ fn home(key: &str) -> Home {
     })
 }
 
+pub(super) fn workstation_root(key: &str) -> Option<String> {
+    match home(key) {
+        Home::Workstation(root) => Some(root),
+        _ => None,
+    }
+}
+
 fn prefix(root: &[&str]) -> String {
     root.iter().map(|p| format!("{p}/")).collect()
 }
@@ -771,7 +916,7 @@ fn export_complete(
     if v.bytes > MAX_RECORD {
         return Ok(None);
     }
-    let sealed = cached(cache, &v.id, || whole(source, v))?;
+    let sealed = cached(cache, &v.id, v.bytes, || whole(source, v))?;
     Ok(decrypt(&sealed)
         .map(|text| crate::ovf::export_complete(&shown, &String::from_utf8_lossy(&text)))
         .inspect_err(|e| log(&format!("cleanup: a VM export's description: {e}")))
@@ -887,7 +1032,13 @@ fn images(
 }
 
 /// Everything there is, read once and at one moment.
-pub fn scan(repo: &Repo, in_use: InUse<'_>, places: &Places<'_>, now: i64) -> Res<Evidence> {
+pub fn scan(
+    repo: &Repo,
+    in_use: InUse<'_>,
+    places: &Places<'_>,
+    now: i64,
+    queue: &Queue,
+) -> Res<Evidence> {
     if let Err(e) = fs::create_dir_all(places.cache) {
         log(&format!("cleanup: nothing is cached: {e}"));
     }
@@ -896,14 +1047,14 @@ pub fn scan(repo: &Repo, in_use: InUse<'_>, places: &Places<'_>, now: i64) -> Re
     let mut tests = BTreeMap::<String, Vec<File>>::new();
     let mut machines = BTreeMap::<String, Vec<File>>::new();
     let mut listed = BTreeMap::new();
-    let mut list = |s: &Source| -> Res<Vec<File>> {
+    let list = |s: &Source, listed: &mut BTreeMap<_, _>| -> Res<Vec<File>> {
         let files = s.api.list(&s.bucket)?;
-        let all = files.iter().map(|f| (f.key.clone(), f.clone())).collect();
+        let all: BTreeMap<_, _> = files.iter().map(|f| (f.key.clone(), f.clone())).collect();
         listed.insert(s.bucket.name.clone(), all);
         Ok(files)
     };
     if let Some(s) = places.archive {
-        for f in list(s)? {
+        for f in list(s, &mut listed)? {
             match home(&f.key) {
                 Home::Store => store.push(f),
                 Home::Test(root) => tests.entry(root).or_default().push(f),
@@ -921,15 +1072,26 @@ pub fn scan(repo: &Repo, in_use: InUse<'_>, places: &Places<'_>, now: i64) -> Re
     )?];
     if let Some(s) = places.archive {
         for (root, files) in machines {
-            // A folder with neither runs nor packs of ours is not one of our repositories.
-            repos.push(workstation(&root, files, s, places.cache)?);
+            let mut desk = workstation(&root, files, s, places.cache, queue)?;
+            let prefix = format!("{root}runs/");
+            if listed[&s.bucket.name]
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .any(|(name, _)| !matches!(home(name), Home::Workstation(r) if r == root))
+            {
+                desk.blocked = Some(
+                    "The workstation has an unknown run record. Check the writer before cleanup."
+                        .into(),
+                );
+            }
+            repos.push(desk);
         }
         for (root, files) in tests {
             repos.push(test_repository(&root, files, &s.bucket.name));
         }
     }
     if let Some(s) = places.image {
-        let files = list(s)?;
+        let files = list(s, &mut listed)?;
         repos.push(images(s, files, places, &mut managed)?);
     }
     // What was cached for versions that are gone is of no use to anyone.
@@ -958,6 +1120,48 @@ fn unit_id(repo: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_regular_cache_entries_can_replace_a_download() {
+        let dir = crate::testdir::TempDir::new("cache-entry");
+        let path = dir.join("cached");
+        let mut data = sha256_hex(b"body").into_bytes();
+        data.extend(b"body");
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(read_cached(&path, 4).unwrap(), b"body");
+        // Size mismatches must be rejected before reading a payload. Backdate access
+        // so even a relatime mount records a read. A noatime mount still checks rejection.
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
+            .unwrap();
+        let before = file.metadata().unwrap().accessed().unwrap();
+        for size in [3, 5, u64::MAX] {
+            assert_eq!(read_cached(&path, size), None);
+        }
+        assert_eq!(file.metadata().unwrap().accessed().unwrap(), before);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read_cached(&link, 4), None);
+        data[SUM] ^= 1;
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(read_cached(&path, 4), None);
+    }
+
+    #[test]
+    fn cache_respects_the_root_reserve_even_for_a_large_inventory() {
+        let limit = crate::space::ROOT.warn + SUM as u64 + 4;
+        for (free, writes) in [
+            (Err("unknown".to_string()), false),
+            (Ok(limit - 1), false),
+            (Ok(limit), true),
+        ] {
+            let dir = crate::testdir::TempDir::new("capacity");
+            let body =
+                cache_with_space(&dir, "test", 4, || Ok(b"data".to_vec()), |_| free).unwrap();
+            assert_eq!(body, b"data");
+            assert_eq!(dir.join(sha256_hex(b"test")).is_file(), writes);
+        }
+    }
 
     #[test]
     fn every_object_has_one_home_and_strangers_are_left_alone() {

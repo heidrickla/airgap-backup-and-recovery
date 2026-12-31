@@ -375,6 +375,27 @@ pub fn build(
     })
 }
 
+/// Cleanup has no workstation key. It still needs the same record and retention
+/// checks as a restore before it can count a recovery point as complete.
+pub(crate) fn parse_record(data: &[u8], run: &str) -> Res<Record> {
+    let r: Record = serde_json::from_slice(data).map_err(|e| format!("terminal record: {e}"))?;
+    if r.schema != 1 || r.repository.is_empty() || r.run != run {
+        return Err("terminal identity mismatch".into());
+    }
+    let pack_deadline = crate::offsite::parse_rfc3339(&super::txn::pack_deadline(&r.deadline)?)
+        .ok_or("invalid pack deadline")?;
+    if r.packs.len() != r.retained.len()
+        || r.packs.iter().zip(&r.retained).any(|(pack, proof)| {
+            pack.version != proof.version
+                || crate::offsite::parse_rfc3339(&proof.until)
+                    .is_none_or(|until| until < pack_deadline)
+        })
+    {
+        return Err("terminal pack retention proof is incomplete".into());
+    }
+    Ok(r)
+}
+
 pub fn read(publisher: &Publisher, repo: &str, run: &str) -> Res<(Record, String)> {
     read_with_lock(publisher, repo, run).map(|(record, version, _)| (record, version))
 }
@@ -393,20 +414,9 @@ pub(super) fn read_with_lock(
             return Err("conflicting terminal versions".into());
         }
     }
-    let r: Record = serde_json::from_slice(&data).map_err(|e| format!("terminal record: {e}"))?;
-    if r.schema != 1 || r.repository != repo || r.run != run {
+    let r = parse_record(&data, run)?;
+    if r.repository != repo {
         return Err("terminal identity mismatch".into());
-    }
-    let pack_deadline = crate::offsite::parse_rfc3339(&super::txn::pack_deadline(&r.deadline)?)
-        .ok_or("invalid pack deadline")?;
-    if r.packs.len() != r.retained.len()
-        || r.packs.iter().zip(&r.retained).any(|(pack, proof)| {
-            pack.version != proof.version
-                || crate::offsite::parse_rfc3339(&proof.until)
-                    .is_none_or(|until| until < pack_deadline)
-        })
-    {
-        return Err("terminal pack retention proof is incomplete".into());
     }
     // Ambiguous retries can produce identical versions. Prefer the longest
     // verified retention even when a newer identical version is listed first.

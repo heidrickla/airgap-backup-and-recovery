@@ -147,11 +147,19 @@ fn crypt(hidden: &str, over: &Path, args: &[&str]) -> Res<Vec<u8>> {
 
 /// Names the image job's files, from the passphrase alone.
 fn decode(hidden: &str, names: &[String]) -> Res<BTreeMap<String, String>> {
+    decode_batches(names, |args| crypt(hidden, Path::new("/nonexistent"), args))
+}
+
+fn decode_batches(
+    names: &[String],
+    mut run: impl FnMut(&[&str]) -> Res<Vec<u8>>,
+) -> Res<BTreeMap<String, String>> {
+    // rclone cryptdecode accepts at most ten names, even on a local crypt remote.
     let mut plain = BTreeMap::new();
-    for part in names.chunks(200) {
-        let mut args = vec!["cryptdecode", "vmcrypt:"];
+    for part in names.chunks(10) {
+        let mut args = vec!["cryptdecode", "--", "vmcrypt:"];
         args.extend(part.iter().map(String::as_str));
-        let out = crypt(hidden, Path::new("/nonexistent"), &args)?;
+        let out = run(&args)?;
         plain.extend(decoded(&String::from_utf8_lossy(&out)));
     }
     Ok(plain)

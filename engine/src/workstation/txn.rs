@@ -466,15 +466,23 @@ struct Descriptor {
     key_check: String,
 }
 
-pub(super) fn check_descriptor(data: &[u8], keys: &Keys, repo: &str) -> Res<()> {
+const KEY_CHECK: &[u8] = b"airgap-store key check";
+
+/// Cleanup can check the descriptor's shape and identity without the store key.
+/// The workstation also authenticates the sealed value before using the store.
+pub(crate) fn descriptor_check(data: &[u8], repo: &str) -> Res<Vec<u8>> {
+    use crate::store::crypto::{NONCE, TAG};
     let d: Descriptor = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    if d.schema != 1
-        || d.repository != repo
-        || keys.open(
-            &from_hex(&d.key_check).ok_or("bad repository key check")?,
-            repo.as_bytes(),
-        )? != b"airgap-store key check"
-    {
+    if d.schema != 1 || d.repository != repo {
+        return Err("wrong workstation store key or repository".into());
+    }
+    from_hex(&d.key_check)
+        .filter(|b| b.len() == NONCE + TAG + KEY_CHECK.len())
+        .ok_or_else(|| "bad repository key check".into())
+}
+
+pub(super) fn check_descriptor(data: &[u8], keys: &Keys, repo: &str) -> Res<()> {
+    if keys.open(&descriptor_check(data, repo)?, repo.as_bytes())? != KEY_CHECK {
         return Err("wrong workstation store key or repository".into());
     }
     Ok(())
@@ -501,7 +509,7 @@ fn descriptor(
     let d = Descriptor {
         schema: 1,
         repository: repo.to_string(),
-        key_check: to_hex(&keys.seal(b"airgap-store key check", repo.as_bytes())),
+        key_check: to_hex(&keys.seal(KEY_CHECK, repo.as_bytes())),
     };
     let bytes = serde_json::to_vec(&d).map_err(|e| e.to_string())?;
     let v = upload_bytes(publisher, stage, cp, "descriptor", rel, &bytes, until)?;
@@ -965,10 +973,12 @@ fn recover_queued(
     Ok(())
 }
 
+pub(crate) const PACK_GRACE_SECS: u64 = 7 * 86_400;
+
 pub(super) fn pack_deadline(point: &str) -> Res<String> {
     let time = crate::offsite::parse_rfc3339(point).ok_or("invalid point deadline")?;
     Ok(rfc3339(
-        time.checked_add(7 * 86_400)
+        time.checked_add(PACK_GRACE_SECS)
             .ok_or("pack deadline overflow")?,
     ))
 }
@@ -2154,6 +2164,35 @@ mod tests {
     use std::io::{Read, Seek};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn descriptor_shape_and_repository_are_checked_before_authentication() {
+        let keys = Keys::new(&[7; 32]);
+        let data = |schema, repo: &str, key_check: String| {
+            serde_json::to_vec(&Descriptor {
+                schema,
+                repository: repo.into(),
+                key_check,
+            })
+            .unwrap()
+        };
+        let valid = to_hex(&keys.seal(KEY_CHECK, b"desk"));
+        let good = data(1, "desk", valid.clone());
+        check_descriptor(&good, &keys, "desk").unwrap();
+        assert!(descriptor_check(&data(0, "desk", valid.clone()), "desk").is_err());
+        assert!(descriptor_check(&good, "other").is_err());
+        for n in [valid.len() - 2, valid.len() + 2] {
+            let wrong = data(1, "desk", "0".repeat(n));
+            assert!(descriptor_check(&wrong, "desk").is_err());
+        }
+        let other = data(
+            1,
+            "desk",
+            to_hex(&keys.seal(b"airgap-store key checX", b"desk")),
+        );
+        descriptor_check(&other, "desk").unwrap();
+        assert!(check_descriptor(&other, &keys, "desk").is_err());
+    }
 
     fn at(path: &Path, sec: i64, ns: i64, link: bool) {
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();

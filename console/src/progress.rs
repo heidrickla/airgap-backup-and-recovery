@@ -11,7 +11,7 @@ use crate::workstation_progress::{JOURNAL_PREFIX, Phase as WorkPhase, Progress};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -1070,26 +1070,49 @@ pub(crate) fn accept(id: &str, report: &[u8]) -> Result<(), String> {
     if !crate::credentials::id_ok(id) {
         return Err("Invalid system id".into());
     }
-    let group = crate::sys::gid_of(crate::paths::GROUP);
+    let group = crate::sys::gid_of(crate::paths::GROUP).ok_or("Missing console group.")?;
     accept_in(Path::new(crate::paths::BACKUP_PROGRESS), id, report, group)
 }
 
 /// The Console's web process reads the report through `group`.
-fn accept_in(all: &Path, id: &str, report: &[u8], group: Option<u32>) -> Result<(), String> {
+fn accept_in(all: &Path, id: &str, report: &[u8], group: u32) -> Result<(), String> {
     let folder = all.join(id);
-    for new in [all, &folder] {
-        if new.exists() {
-            continue;
-        }
-        fs::DirBuilder::new()
-            .mode(0o750)
-            .create(new)
-            .and_then(|()| std::os::unix::fs::chown(new, None, group))
-            .map_err(|e| format!("Cannot make {}: {e}", new.display()))?;
+    for path in [all, &folder] {
+        prepare_folder(path, group)
+            .map_err(|e| format!("Cannot prepare {}: {e}", path.display()))?;
     }
-    let file = folder.join("status.json");
-    receive(report, &file).map_err(|e| e.to_string())?;
-    std::os::unix::fs::chown(&file, None, group).map_err(|e| e.to_string())
+    receive(report, &folder.join("status.json"), Some(group)).map_err(|e| e.to_string())
+}
+
+/// Set the group and mode on the same, newly created directory. Refuse a
+/// link or file substituted before open, without changing its permissions.
+fn share_new_folder(path: &Path, group: u32) -> io::Result<()> {
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    fchown(&folder, None, Some(group))?;
+    folder.set_permissions(fs::Permissions::from_mode(0o750))
+}
+
+/// Leave site-managed folders alone. A new one stays private until the group is set.
+fn prepare_folder(path: &Path, group: u32) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => share_new_folder(path, group),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(path)?;
+            let search = if meta.gid() == group { 0o010 } else { 0o001 };
+            if !meta.is_dir() || meta.mode() & (0o022 | search) != search {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Use a directory the console can traverse and only its owner can change",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Drops the report of a computer that no longer has the program.
@@ -1101,24 +1124,32 @@ pub(crate) fn forget(id: &str) {
     }
 }
 
-fn receive(input: impl Read, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn receive(
+    input: impl Read,
+    path: &Path,
+    group: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let report = read_report(input)?;
     if !fresh(now(), report.observed_at) {
         return Err("backup status report is out of date".into());
     }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o640)
-        .open(&temp)?;
-    let written = serde_json::to_writer(&mut file, &report)
-        .map_err(io::Error::other)
-        .and_then(|()| fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(temp);
+    let parent = path.parent().ok_or("Missing report directory")?;
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(if group.is_some() {
+            0o600
+        } else {
+            0o640
+        }))
+        .tempfile_in(parent)?;
+    serde_json::to_writer(&mut file, &report)?;
+    // The standalone receiver inherits its site's group and creation mask.
+    if let Some(group) = group {
+        fchown(file.as_file(), None, Some(group))?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o640))?;
     }
-    Ok(written?)
+    file.persist(path)?;
+    Ok(())
 }
 
 pub fn command(args: &[String]) -> ExitCode {
@@ -1129,7 +1160,7 @@ pub fn command(args: &[String]) -> ExitCode {
                 Ok(())
             })
         }
-        [verb, path] if verb == "receive" => receive(io::stdin().lock(), Path::new(path)),
+        [verb, path] if verb == "receive" => receive(io::stdin().lock(), Path::new(path), None),
         _ => Err(
             "usage: airgap-console backup-progress observe|observe-rollup UNIT... | receive FILE"
                 .into(),
@@ -1638,27 +1669,131 @@ mod tests {
         assert!(read_report(overflow.to_string().as_bytes()).is_err());
     }
 
+    // Run in a child because the creation mask belongs to the whole process.
+    #[test]
+    fn a_private_mask_still_lets_the_console_read_a_computers_report() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "progress::tests::the_first_report_of_a_computer_makes_its_own_folder",
+            "--test-threads=1",
+        ]);
+        // SAFETY: umask is async-signal-safe and changes only this child.
+        unsafe {
+            child.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        let result = child.output().unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+    }
+
     #[test]
     fn the_first_report_of_a_computer_makes_its_own_folder() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, symlink};
         let dir = tempfile::tempdir().unwrap();
+        let group = fs::metadata(dir.path()).unwrap().gid();
         let all = dir.path().join("progress");
         let report = serde_json::json!({"observed_at": now(), "job": null}).to_string();
-        accept_in(&all, "sys-0000000a", report.as_bytes(), None).unwrap();
+        let save = |data: &[u8]| accept_in(&all, "sys-0000000a", data, group);
+        save(report.as_bytes()).unwrap();
         let folder = all.join("sys-0000000a");
-        for (path, mode) in [
-            (&all, 0o750),
-            (&folder, 0o750),
-            (&folder.join("status.json"), 0o640),
-        ] {
-            let found = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(found, mode, "{}", path.display());
+        let file = folder.join("status.json");
+        for (path, mode) in [(&all, 0o750), (&folder, 0o750), (&file, 0o640)] {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(meta.gid(), group);
+            assert_eq!(meta.mode() & 0o777, mode, "{}", path.display());
         }
         assert!(report_for(all.to_str().unwrap(), "sys-0000000a").is_some());
-        // The next one replaces it, and nonsense from the computer does not.
-        accept_in(&all, "sys-0000000a", report.as_bytes(), None).unwrap();
-        accept_in(&all, "sys-0000000a", b"{", None).unwrap_err();
+        // A site may own the parent and allow traversal only.
+        fs::set_permissions(&all, fs::Permissions::from_mode(0o711)).unwrap();
+        let old = fs::File::open(&file).unwrap();
+        save(report.as_bytes()).unwrap();
+        let next = fs::metadata(&file).unwrap();
+        assert_ne!(old.metadata().unwrap().ino(), next.ino());
+        assert_eq!(next.gid(), group);
+        assert_eq!(next.mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&all).unwrap().mode() & 0o777, 0o711);
+        save(b"{").unwrap_err();
+        assert_eq!(fs::metadata(&file).unwrap().ino(), next.ino());
         assert!(report_for(all.to_str().unwrap(), "sys-0000000a").is_some());
+
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, all.join("sys-0000000b")).unwrap();
+        assert!(accept_in(&all, "sys-0000000b", report.as_bytes(), group).is_err());
+        assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = save(report.as_bytes()).unwrap_err();
+        assert!(err.contains(&*folder.to_string_lossy()), "{err}");
+        assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&file).unwrap().ino(), next.ino());
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o770)).unwrap();
+        save(report.as_bytes()).unwrap_err();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o750)).unwrap();
+        save(report.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaced_before_open_is_not_shared() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let site = tempfile::tempdir().unwrap();
+        let path = site.path().join("new");
+        let target = site.path().join("private");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let group = fs::metadata(&target).unwrap().gid();
+        symlink(&target, &path).unwrap();
+        assert!(share_new_folder(&path, group).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o700);
+        let file = site.path().join("regular");
+        fs::write(&file, b"").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(share_new_folder(&file, group).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn managed_folder_reports_the_creation_error() {
+        // Root may create directories despite the missing write bit.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::MetadataExt;
+            let site = tempfile::tempdir().unwrap();
+            let group = fs::metadata(site.path()).unwrap().gid();
+            fs::set_permissions(site.path(), fs::Permissions::from_mode(0o550)).unwrap();
+            let error = prepare_folder(&site.path().join("new"), group).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn managed_reports_require_a_system_id_and_group_access() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(accept("bad-id", b"{}").unwrap_err(), "Invalid system id");
+        let site = tempfile::tempdir().unwrap();
+        let dir = site.path();
+        let other_group = fs::metadata(dir).unwrap().gid() ^ 1;
+        for (mode, allowed) in [
+            (0o711, true),
+            (0o750, false),
+            (0o771, false),
+            (0o713, false),
+        ] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                prepare_folder(dir, other_group).is_ok(),
+                allowed,
+                "{mode:o}"
+            );
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, mode);
+        }
     }
 
     #[test]

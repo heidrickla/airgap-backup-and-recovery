@@ -83,6 +83,9 @@ struct World {
     reader_lost: bool,
     /// B2 hides every hold, whatever the keys claim they may read.
     mute: bool,
+    test_lock: Option<(String, &'static str, i64)>,
+    test_size: Option<(String, usize)>,
+    downloads: Vec<(String, usize, usize)>,
 }
 
 impl World {
@@ -151,14 +154,18 @@ impl Cloud {
             only: only.map(str::to_owned),
         });
         drop(w);
-        Api::connect(
+        let mut api = Api::connect(
             &format!("{}/b2api/v4/b2_authorize_account", self.url),
             Key {
                 id: Zeroizing::new(id),
                 secret: Zeroizing::new("made-for-this-test".into()),
             },
         )
-        .unwrap()
+        .unwrap();
+        // The simulated server and Date headers stand still between requests.
+        // Do not let a busy test runner advance just the client's estimate.
+        api.tick = Some(std::time::Instant::now());
+        api
     }
     fn source(&self, can: &[&str]) -> Source {
         let api = self.login(can, None);
@@ -290,9 +297,11 @@ fn respond(
         let next = all.get(from + 3);
         let rows: Vec<Value> = page.iter().map(|o| {
             let seen = |ok: bool, v: Value| json!({"isClientAuthorizedToRead": ok, "value": if ok { v } else { Value::Null }});
-            json!({"fileName": o.key, "fileId": o.id, "contentLength": o.body.len(),
+            let (mode, ms) = w.test_lock.as_ref().filter(|(name, _, _)| name == &o.key)
+                .map_or(("compliance", 0), |(_, mode, ms)| (*mode, *ms));
+            json!({"fileName": o.key, "fileId": o.id, "contentLength": w.test_size.as_ref().filter(|(key,_)| key == &o.key).map_or(o.body.len(),|(_,n)| *n),
                 "action": if o.hide { "hide" } else { "upload" }, "uploadTimestamp": o.at * 1000,
-                "fileRetention": seen(retentions, json!({"mode": o.until.map(|_| "compliance"), "retainUntilTimestamp": o.until.map(|t| t * 1000)})),
+                "fileRetention": seen(retentions, json!({"mode": o.until.map(|_| mode), "retainUntilTimestamp": o.until.map(|t| t * 1000 + ms)})),
                 "legalHold": seen(holds, if o.hold { json!("on") } else { Value::Null })})
         }).collect();
         return (200, json!({"files": rows, "nextFileName": next.map(|o| &o.key), "nextFileId": next.map(|o| &o.id)}).to_string().into_bytes());
@@ -303,7 +312,9 @@ fn respond(
             return fail(400, "bad_request");
         }
         let (a, b) = range.unwrap();
+        w.downloads.push((id.to_string(), a, b));
         return match w.buckets.values().flatten().find(|o| o.id == id) {
+            Some(o) if reads && (a >= o.body.len() || a > b) => fail(416, "range_not_satisfiable"),
             Some(o) if reads => (206, o.body[a..=b.min(o.body.len() - 1)].to_vec()),
             _ => fail(404, "not_found"),
         };
@@ -1115,6 +1126,496 @@ fn an_old_version_never_comes_back_as_the_current_one() {
     );
 }
 
+const DESK_DEADLINE: i64 = 1_577_836_800; // 2020-01-01 UTC
+const DATA_DEADLINE: i64 = DESK_DEADLINE + 7 * DAY;
+
+/// Use the writer's public references. No workstation key is available during cleanup.
+fn desk_run(w: &mut World, name: &str, packs: &[&str]) {
+    let hash = crate::offsite::sigv4::sha256_hex;
+    let dir = format!("hosts/desk/runs/{name}");
+    let descriptor = "hosts/desk/repository.json";
+    if !w.keys("archive").contains(descriptor) {
+        let keys = crate::store::crypto::Keys::new(&[5; 32]);
+        let check = crate::store::crypto::to_hex(&keys.seal(b"airgap-store key check", b"desk"));
+        let d = json!({"schema":1,"repository":"desk","key_check":check});
+        w.put(
+            "archive",
+            descriptor,
+            &serde_json::to_vec(&d).unwrap(),
+            Some(DESK_DEADLINE),
+        );
+    }
+    let manifest = format!("{dir}/tree.manifest");
+    w.put("archive", &manifest, b"tree", Some(DESK_DEADLINE));
+    let object = |o: &Obj| json!({"version": o.id, "size": o.body.len(), "sha256": hash(&o.body)});
+    let refs: Vec<_> = packs
+        .iter()
+        .map(|c| {
+            let name = c.repeat(32);
+            let pack = w.of("archive", &format!("hosts/desk/packs/{name}.pack"));
+            pack.until = Some(DATA_DEADLINE);
+            let mut p = object(pack);
+            p["name"] = json!(name);
+            p
+        })
+        .collect();
+    let until: Vec<_> = refs
+        .iter()
+        .map(|p| {
+            json!({
+                "version": p["version"], "until": "2020-01-08T00:00:00Z"
+            })
+        })
+        .collect();
+    let record = json!({
+        "schema": 1, "repository":"desk", "run": name,
+        "deadline":"2020-01-01T00:00:00Z",
+        "descriptor": object(w.of("archive", descriptor)),
+        "manifest": object(w.of("archive", &manifest)),
+        "packs": refs, "retained": until
+    });
+    w.put(
+        "archive",
+        &format!("{dir}/success.json"),
+        &serde_json::to_vec(&record).unwrap(),
+        Some(DESK_DEADLINE),
+    );
+}
+
+#[test]
+fn workstation_checks_exact_versions_before_offering_or_removing_any_point() {
+    let hash = crate::offsite::sigv4::sha256_hex;
+    for fault in [
+        "record schema",
+        "empty repository",
+        "proof version",
+        "early proof",
+        "empty object",
+        "wrong descriptor",
+        "pack version",
+        "missing pack",
+        "short pack",
+        "short manifest",
+        "short descriptor",
+        "short terminal",
+        "rollup",
+        "bad digest",
+        "repeat",
+        "pack size",
+        "hidden pack",
+        "manifest version",
+        "descriptor version",
+        "wrong run",
+        "missing proof",
+        "conflict",
+        "pending",
+        "unrecognized",
+    ] {
+        let (rig, _) = two_runs("versions");
+        let s = rig.cloud.source(READS);
+        let keys = [rig.cloud.login(EVERY, None)];
+        let newer = format!("{}-00000002", rig.run(2));
+        let success = format!("hosts/desk/runs/{newer}/success.json");
+        let manifest = format!("hosts/desk/runs/{newer}/tree.manifest");
+        let pack = format!("hosts/desk/packs/{}.pack", "b".repeat(32));
+        {
+            let mut w = rig.cloud.world();
+            let objs = w.buckets.get_mut("archive").unwrap();
+            objs.retain(|o| o.key != success && o.key != manifest);
+            w.put("archive", &pack, b"body", None);
+            desk_run(&mut w, &newer, &["b"]);
+        }
+        rig.with(&s, |site| {
+            let e = site.look().unwrap();
+            let repo = &e.repos[1];
+            assert_eq!(repo.blocked, None, "{fault}");
+            let ids = BTreeSet::from([repo.units[0].id.clone()]);
+            let p = plan(&e, &facts(), rig.start, &ids).unwrap();
+            let mut r = record("test", "sam", None, rig.start, p);
+            {
+                let mut w = rig.cloud.world();
+                let body = w.of("archive", &success).body.clone();
+                match fault {
+                    "short pack" => w.of("archive", &pack).until = Some(DATA_DEADLINE - 1),
+                    "short manifest" => w.of("archive", &manifest).until = Some(DESK_DEADLINE - 1),
+                    "short descriptor" => {
+                        w.of("archive", "hosts/desk/repository.json").until = None
+                    }
+                    "short terminal" => w.of("archive", &success).until = Some(DESK_DEADLINE - 1),
+                    "rollup" => {
+                        w.put("archive", &success, &body, Some(DESK_DEADLINE + 1));
+                    }
+                    "pack version" => w.of("archive", &pack).id.push('x'),
+                    "missing pack" => w
+                        .buckets
+                        .get_mut("archive")
+                        .unwrap()
+                        .retain(|o| o.key != pack),
+                    "pack size" => w.of("archive", &pack).body.push(0),
+                    "hidden pack" => w.of("archive", &pack).hide = true,
+                    "manifest version" => w.of("archive", &manifest).id.push('x'),
+                    "descriptor version" => {
+                        w.of("archive", "hosts/desk/repository.json").id.push('x')
+                    }
+                    "record schema" | "empty repository" | "proof version" | "early proof"
+                    | "empty object" | "wrong descriptor" | "wrong run" | "missing proof"
+                    | "conflict" | "bad digest" | "repeat" => {
+                        let mut changed: Value = serde_json::from_slice(&body).unwrap();
+                        match fault {
+                            "record schema" => changed["schema"] = json!(2),
+                            "empty repository" => changed["repository"] = json!(""),
+                            "proof version" => changed["retained"][0]["version"] = json!("other"),
+                            "early proof" => {
+                                changed["retained"][0]["until"] = json!("2020-01-07T23:59:59Z")
+                            }
+                            "empty object" => {
+                                w.of("archive", &pack).body.clear();
+                                changed["packs"][0]["size"] = json!(0);
+                                changed["packs"][0]["sha256"] = json!(hash(&[]));
+                            }
+                            "wrong descriptor" => {
+                                changed["descriptor"]["sha256"] = json!(hash(b"other"))
+                            }
+                            "wrong run" => changed["run"] = json!("other"),
+                            "missing proof" => changed["retained"] = json!([]),
+                            "bad digest" => changed["packs"][0]["sha256"] = json!("x".repeat(64)),
+                            "repeat" => {
+                                changed["packs"] =
+                                    json!([changed["packs"][0], changed["packs"][0]]);
+                                changed["retained"] =
+                                    json!([changed["retained"][0], changed["retained"][0]]);
+                            }
+                            _ => changed["deadline"] = json!("2019-12-31T23:59:00Z"),
+                        }
+                        if fault != "conflict" {
+                            w.buckets
+                                .get_mut("archive")
+                                .unwrap()
+                                .retain(|o| o.key != success);
+                        }
+                        w.put(
+                            "archive",
+                            &success,
+                            &serde_json::to_vec(&changed).unwrap(),
+                            Some(DESK_DEADLINE),
+                        );
+                    }
+                    "pending" => {
+                        let open = format!("{}-abcdef01", rig.run(0));
+                        w.put(
+                            "archive",
+                            &format!("hosts/desk/runs/{open}/start.json"),
+                            b"{}",
+                            None,
+                        );
+                    }
+                    "unrecognized" => {
+                        w.put(
+                            "archive",
+                            "hosts/desk/runs/unknown/success.json",
+                            &body,
+                            None,
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let changed = site.look().unwrap();
+            assert!(changed.repos[1].blocked.is_some(), "{fault}");
+            assert!(
+                plan(&changed, &facts(), rig.start, &ids).is_err(),
+                "{fault}"
+            );
+            advance(site, &mut r, changed, &keys).unwrap();
+            assert!(r.note.is_some(), "{fault}");
+            assert!(rig.cloud.world().deletes.is_empty(), "{fault}");
+        });
+    }
+}
+
+#[test]
+fn workstation_missing_dependency_stops_the_first_batch() {
+    let (rig, _) = two_runs("dependency-lost");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let before = site.look().unwrap();
+        let ids = BTreeSet::from([before.repos[1].units[0].id.clone()]);
+        let p = plan(&before, &facts(), rig.start, &ids).unwrap();
+        let mut r = record("test", "sam", None, rig.start, p);
+        rig.cloud
+            .world()
+            .buckets
+            .get_mut("archive")
+            .unwrap()
+            .retain(|o| o.key != "hosts/desk/repository.json");
+        advance(site, &mut r, before, &keys).unwrap();
+        assert!(rig.cloud.world().deletes.is_empty());
+        assert!(r.note.is_some());
+    });
+}
+
+#[test]
+fn workstation_batch_requires_an_unselected_complete_point_in_this_repository() {
+    let (rig, _) = two_runs("batch-survivor");
+    let s = rig.cloud.source(READS);
+    rig.with(&s, |site| {
+        let original = site.look().unwrap();
+        let ids = BTreeSet::from([original.repos[1].units[0].id.clone()]);
+        let p = plan(&original, &facts(), rig.start, &ids).unwrap();
+        let r = record("test", "sam", None, rig.start, p);
+        let lead = r.steps.iter().find(|s| s.stage == Stage::Lead).unwrap();
+        let check =
+            |e: &Evidence| super::run::check_writers(site, &r, e, std::slice::from_ref(lead));
+        check(&original).unwrap();
+
+        // At the final batch boundary neither the point being removed nor an
+        // unrelated or incomplete entry may stand in for the last backup.
+        for fault in [
+            "only selected",
+            "incomplete",
+            "loose",
+            "wrong bucket",
+            "wrong root",
+        ] {
+            let mut e = original.clone();
+            let repo = &mut e.repos[1];
+            match fault {
+                "only selected" => repo.units.truncate(1),
+                "incomplete" => repo.units[1].good = false,
+                "loose" => repo.units[1].kind = Kind::Loose,
+                "wrong bucket" => repo.bucket = Some("elsewhere".into()),
+                "wrong root" => repo.id = "hosts/other/".into(),
+                _ => unreachable!(),
+            }
+            let why = check(&e).expect_err(fault);
+            let reason = if fault.starts_with("wrong") {
+                "recovery map is missing"
+            } else {
+                "No complete workstation backup"
+            };
+            assert!(why.contains(reason), "{fault}: {why}");
+        }
+        assert!(rig.cloud.world().deletes.is_empty());
+    });
+}
+
+#[test]
+fn workstation_retry_needs_a_survivor_even_after_the_lead_is_gone() {
+    let (rig, manifest) = two_runs("survivor");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let e = site.look().unwrap();
+        let units = &e.repos[1].units;
+        let ids = BTreeSet::from([units[0].id.clone()]);
+        let replacement = format!("hosts/desk/runs/{}/", units[1].name);
+        rig.cloud.world().fail_after = Some(1);
+        let r = approve(site, &ids, &keys).unwrap();
+        assert_eq!(r.done.removed.len(), 1);
+        let mut w = rig.cloud.world();
+        w.fail_after = None;
+        w.buckets
+            .get_mut("archive")
+            .unwrap()
+            .retain(|o| !o.key.starts_with(&replacement));
+        drop(w);
+        due(site, &asked("retry"), &keys).unwrap();
+        assert!(rig.cloud.world().keys("archive").contains(&manifest));
+        assert!(site.queue().unwrap().records[0].note.is_some());
+    });
+}
+
+#[test]
+fn workstation_renews_dependency_check_before_removing_the_manifest() {
+    let (rig, manifest) = two_runs("lost-after");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let e = site.look().unwrap();
+        let ids = BTreeSet::from([e.repos[1].units[0].id.clone()]);
+        rig.cloud.world().surprise = Some(Box::new(|w| {
+            w.buckets
+                .get_mut("archive")
+                .unwrap()
+                .retain(|o| o.key != "hosts/desk/repository.json");
+        }));
+        let r = approve(site, &ids, &keys).unwrap();
+        assert_eq!(r.done.removed.len(), 1);
+        assert!(r.note.is_some());
+        assert!(rig.cloud.world().keys("archive").contains(&manifest));
+    });
+}
+
+#[test]
+fn workstation_record_limit_applies_before_reusing_a_cached_record() {
+    let (rig, manifest) = two_runs("listed-size");
+    let success = manifest.replace("tree.manifest", "success.json");
+    let s = rig.cloud.source(READS);
+    rig.with(&s, |site| {
+        let copy = rig.cloud.world().of("archive", &success).clone();
+        let hash = crate::offsite::sigv4::sha256_hex;
+        let id = copy.id;
+        // Seed a valid cache entry even when this host is below the cache's free-space floor.
+        let path = site.places.cache.join(hash(id.as_bytes()));
+        let mut kept = hash(&copy.body).into_bytes();
+        kept.extend(copy.body);
+        std::fs::write(path, kept).unwrap();
+        let reason = || site.look().unwrap().repos[1].blocked.clone();
+        rig.cloud.world().withheld = Some(id);
+        assert_eq!(reason(), None);
+        // The advertised size changes while the version id stays the same.
+        // Neither a cached value nor an attempted download should count as proof.
+        rig.cloud.world().test_size = Some((success.clone(), 32 << 20));
+        let at_limit = reason().unwrap();
+        assert!(at_limit.contains("400"), "{at_limit}");
+        rig.cloud.world().test_size = Some((success, (32 << 20) + 1));
+        let above = reason().unwrap();
+        assert!(above.contains("too large"), "{above}");
+    });
+}
+
+#[test]
+fn workstation_retention_requires_compliance_for_the_entire_interval() {
+    let (rig, manifest) = two_runs("lock-proof");
+    let s = rig.cloud.source(READS);
+    rig.with(&s, |site| {
+        let healthy = || site.look().unwrap().repos[1].blocked.is_none();
+        assert!(healthy());
+        for (mode, delta, expected) in [
+            ("compliance", -1, false),
+            ("governance", 0, false),
+            ("other", 0, false),
+            ("compliance", 1, true),
+        ] {
+            rig.cloud.world().test_lock = Some((manifest.clone(), mode, delta));
+            assert_eq!(healthy(), expected, "{mode} {delta}");
+        }
+    });
+}
+
+#[test]
+fn workstation_republished_completion_keeps_its_manifest() {
+    let (rig, manifest) = two_runs("reappeared");
+    let success = manifest.replace("tree.manifest", "success.json");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let e = site.look().unwrap();
+        let ids = BTreeSet::from([e.repos[1].units[0].id.clone()]);
+        let data = rig.cloud.world().of("archive", &success).body.clone();
+        rig.cloud.world().fail_after = Some(1);
+        let r = approve(site, &ids, &keys).unwrap();
+        assert_eq!(r.done.removed.len(), 1);
+        let mut w = rig.cloud.world();
+        w.fail_after = None;
+        w.put("archive", &success, &data, Some(DESK_DEADLINE));
+        drop(w);
+        due(site, &asked("retry"), &keys).unwrap();
+        assert_eq!(rig.cloud.world().deletes.len(), 1);
+        assert!(rig.cloud.world().keys("archive").contains(&manifest));
+        assert!(site.look().unwrap().repos[1].units.iter().all(|u| u.good));
+    });
+}
+
+#[test]
+fn workstation_rejects_substituted_remnants() {
+    let (rig, manifest) = two_runs("other-version");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let e = site.look().unwrap();
+        let ids = BTreeSet::from([e.repos[1].units[0].id.clone()]);
+        rig.cloud.world().fail_after = Some(1);
+        let r = approve(site, &ids, &keys).unwrap();
+        assert_eq!(r.done.removed.len(), 1);
+        assert!(site.look().unwrap().repos[1].blocked.is_none());
+        let original = site.queue().unwrap();
+        for field in ["stage", "owner", "bucket", "key", "version"] {
+            let mut changed = original.clone();
+            let s = changed.records[0]
+                .steps
+                .iter_mut()
+                .find(|s| s.file.key == manifest)
+                .unwrap();
+            match field {
+                "stage" => s.stage = Stage::Lead,
+                "owner" => s.of = None,
+                "bucket" => s.file.bucket.push('x'),
+                "key" => s.file.key.push('x'),
+                "version" => s.file.versions[0].id.push('x'),
+                _ => unreachable!(),
+            }
+            site.save(&changed).unwrap();
+            assert!(site.look().unwrap().repos[1].blocked.is_some(), "{field}");
+        }
+        site.save(&original).unwrap();
+        assert!(site.look().unwrap().repos[1].blocked.is_none());
+        let mut w = rig.cloud.world();
+        w.fail_after = None;
+        w.put("archive", &manifest, b"other writer", Some(DESK_DEADLINE));
+        drop(w);
+        assert!(site.look().unwrap().repos[1].blocked.is_some());
+        due(site, &asked("retry"), &keys).unwrap();
+        assert_eq!(rig.cloud.world().deletes.len(), 1);
+    });
+}
+
+#[test]
+fn workstation_two_interrupted_removals_resume_only_the_approved_remainders() {
+    let (rig, _) = two_runs("partial");
+    let third = format!("{}-00000003", rig.run(0));
+    desk_run(&mut rig.cloud.world(), &third, &[]);
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let e = site.look().unwrap();
+        let ids = e.repos[1].units[..2].iter().map(|u| u.id.clone()).collect();
+        rig.cloud.world().fail_after = Some(1);
+        let r = approve(site, &ids, &keys).unwrap();
+        assert_eq!(r.done.removed.len(), 1);
+        let mut w = rig.cloud.world();
+        w.fail_after = None;
+        let pending = format!("hosts/desk/runs/{}-aabbccdd/start.json", rig.run(0));
+        w.put("archive", &pending, b"{}", None);
+        drop(w);
+        due(site, &asked("wait"), &keys).unwrap();
+        assert_eq!(rig.cloud.world().deletes.len(), 1);
+        rig.cloud
+            .world()
+            .buckets
+            .get_mut("archive")
+            .unwrap()
+            .retain(|o| o.key != pending);
+        due(site, &asked("resume"), &keys).unwrap();
+        assert!(site.queue().unwrap().records.is_empty());
+        assert_eq!(rig.cloud.world().deletes.len(), 4);
+        let after = site.look().unwrap();
+        assert_eq!(after.repos[1].units.len(), 1);
+        assert_eq!(after.repos[1].units[0].name, third);
+    });
+}
+
+#[test]
+fn workstation_rechecks_run_inventory_before_removal() {
+    let (rig, _) = two_runs("new-writer");
+    let s = rig.cloud.source(READS);
+    let keys = [rig.cloud.login(EVERY, None)];
+    rig.with(&s, |site| {
+        let old = site.look().unwrap();
+        let ids = BTreeSet::from([old.repos[1].units[0].id.clone()]);
+        let p = plan(&old, &facts(), rig.start, &ids).unwrap();
+        let mut r = record("test", "sam", None, rig.start, p);
+        let open = format!("hosts/desk/runs/{}-abcdef01/start.json", rig.run(0));
+        let mut w = rig.cloud.world();
+        w.put("archive", &open, b"{}", None);
+        drop(w);
+        advance(site, &mut r, old, &keys).unwrap();
+        assert!(rig.cloud.world().deletes.is_empty());
+        assert!(r.note.is_some());
+    });
+}
+
 #[test]
 fn workstation_runs_and_tests_and_strangers_are_told_apart() {
     let rig = Rig::new("others");
@@ -1134,23 +1635,8 @@ fn workstation_runs_and_tests_and_strangers_are_told_apart() {
                 None,
             );
         }
-        w.put("archive", &format!("{root}/repository.json"), b"{}", None);
-        for (name, packs) in [(&old, ["a", "b"]), (&new, ["b", "b"])] {
-            let refs: Vec<_> = packs.iter().map(|c| json!({"name": pack(c)})).collect();
-            let record = json!({"run": name, "packs": refs}).to_string();
-            w.put(
-                "archive",
-                &format!("{root}/runs/{name}/success.json"),
-                record.as_bytes(),
-                None,
-            );
-            w.put(
-                "archive",
-                &format!("{root}/runs/{name}/tree.manifest"),
-                b"tree",
-                None,
-            );
-        }
+        desk_run(&mut w, &old, &["a", "b"]);
+        desk_run(&mut w, &new, &["b"]);
         w.put(
             "archive",
             &format!("{root}/runs/{open}/start.json"),
@@ -1193,6 +1679,16 @@ fn workstation_runs_and_tests_and_strangers_are_told_apart() {
         );
         assert!(plan(&e, &f, rig.start, &BTreeSet::from([desk[1].id.clone()])).is_err());
         let ids = BTreeSet::from([desk[0].id.clone()]);
+        assert!(
+            plan(&e, &f, rig.start, &ids).is_err(),
+            "the open run can still reuse old data"
+        );
+        assert!(rig.cloud.world().deletes.is_empty());
+        desk_run(&mut rig.cloud.world(), &open, &["b"]);
+        let finished = site.look().unwrap();
+        assert_eq!(finished.repos[1].blocked, None);
+        let last = finished.repos[1].units.last().unwrap();
+        assert!(plan(&finished, &f, rig.start, &BTreeSet::from([last.id.clone()])).is_err());
         approve(site, &ids, &keys).unwrap();
     });
     let left = rig.cloud.world().keys("archive");
@@ -1242,7 +1738,14 @@ fn image_exports_are_named_and_removed_descriptor_first() {
         decrypt: &|_| Ok(ovf(&["disk-0.vmdk"])),
         cache: &cache,
     };
-    let e = scan(&reopen(&rig.dir), (&[], &[]), &places, rig.start).unwrap();
+    let e = scan(
+        &reopen(&rig.dir),
+        (&[], &[]),
+        &places,
+        rig.start,
+        &Queue::default(),
+    )
+    .unwrap();
     let labels: Vec<_> = e.managed.iter().map(|m| m.label.as_str()).collect();
     assert_eq!(labels, ["Files Airgap cannot name", "vcenter-dr"]);
     let p = plan(&e, &Facts::default(), rig.start, &pick(&e, "old")).unwrap();
@@ -1338,6 +1841,51 @@ fn a_cache_that_keeps_nothing_changes_no_answer() {
     });
     assert_eq!(p.old_in_b2(), 0);
     p.web_is_whole();
+}
+
+#[test]
+fn offsite_only_pack_reads_the_index_at_its_real_offset() {
+    use crate::store::tests::KEY;
+
+    let rig = Rig::new("pack-range");
+    Store::init(&rig.dir.0, &KEY, 16 * 1024, 4 << 20).unwrap();
+    let mut repo = reopen(&rig.dir);
+    let disk = pseudo_random(17, 2 << 20);
+    let name = backup(&mut repo, "web", &rig.run(12), &[("disk", &disk)]).name();
+    rig.mirror(None);
+    repo.collect_after(
+        Pins::default(),
+        Points::Named(std::slice::from_ref(&name)),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let source = rig.cloud.source(READS);
+    rig.with(&source, |site| {
+        let e = site.look().unwrap();
+        let store = &e.repos[0];
+        assert_eq!(store.blocked, None);
+        let unit = store.units.iter().find(|u| u.name == name).unwrap();
+        assert!(unit.good);
+        let [i] = unit.packs.as_slice() else {
+            panic!("expected one remote pack")
+        };
+        let pack = &store.packs[*i as usize];
+        assert_eq!(pack.local, None);
+        let v = pack.remote.as_ref().unwrap().versions.last().unwrap();
+        assert!(v.bytes > 1 << 20);
+        let downloads = &rig.cloud.world().downloads;
+        let ranges = downloads
+            .iter()
+            .filter(|(id, _, _)| id == &v.id)
+            .map(|(_, from, to)| (*from, *to))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ranges,
+            vec![(v.bytes as usize - (1 << 20), v.bytes as usize - 1)]
+        );
+    });
+    let (_dir, copy) = rig.restore_from_b2();
+    restores(&copy, &name, &disk);
 }
 
 #[test]
@@ -1533,6 +2081,45 @@ fn an_approved_removal_waits_in_b2_until_someone_brings_a_key() {
 }
 
 #[test]
+fn rclone_batches_ten_names_and_never_returns_a_partial_scan() {
+    let mut names = vec!["--reverse".to_owned()];
+    names.extend((0..156).map(|i| format!("name-{i}")));
+    let mut count = 0;
+    let decoded = super::decode_batches(&names, |args| {
+        assert_eq!(&args[..3], ["cryptdecode", "--", "vmcrypt:"]);
+        let part = &args[3..];
+        assert!((1..=10).contains(&part.len()));
+        assert_eq!(part, &names[count..count + part.len()]);
+        count += part.len();
+        Ok(part
+            .iter()
+            .map(|key| format!("{key}\t{key}.ovf\n"))
+            .collect::<String>()
+            .into_bytes())
+    })
+    .unwrap();
+    assert_eq!(count, names.len());
+    assert_eq!(decoded.len(), names.len());
+    assert_eq!(decoded["name-155"], "name-155.ovf");
+    let mut calls = 0;
+    let failure = super::decode_batches(&names, |_| {
+        calls += 1;
+        if calls == 1 {
+            Ok(b"name-0\tfirst.ovf\n".to_vec())
+        } else {
+            Err("second batch failed".into())
+        }
+    });
+    assert_eq!(failure.unwrap_err(), "second batch failed");
+    assert_eq!(calls, 2);
+    assert!(
+        super::decode_batches(&[], |_| panic!("no names"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn rclone_names_are_read_and_failures_dropped() {
     let text = "abc \t old/20261201-010203/old.ovf\ndef \t Failed to decrypt\n";
     let names = super::decoded(text);
@@ -1567,7 +2154,13 @@ fn exports(tag: &str, files: &[(&str, i64, &str)], decrypt: Decrypt<'_>) -> Res<
         decrypt,
         cache: &cache,
     };
-    let e = scan(&reopen(&rig.dir), (&[], &[]), &places, rig.start)?;
+    let e = scan(
+        &reopen(&rig.dir),
+        (&[], &[]),
+        &places,
+        rig.start,
+        &Queue::default(),
+    )?;
     Ok((rig, e))
 }
 
@@ -1698,15 +2291,7 @@ fn two_runs(tag: &str) -> (Rig, String) {
     {
         let mut w = rig.cloud.world();
         for name in [&old, &new] {
-            let record = json!({"run": name, "packs": []}).to_string();
-            let dir = format!("hosts/desk/runs/{name}");
-            w.put(
-                "archive",
-                &format!("{dir}/success.json"),
-                record.as_bytes(),
-                None,
-            );
-            w.put("archive", &format!("{dir}/tree.manifest"), b"tree", None);
+            desk_run(&mut w, name, &[]);
         }
     }
     (rig, format!("hosts/desk/runs/{old}/tree.manifest"))
@@ -1774,6 +2359,27 @@ fn a_receipt_does_not_call_a_file_gone_that_b2_still_lists() {
 }
 
 #[test]
+fn the_remote_clock_advances_only_by_elapsed_whole_seconds_since_the_last_reply() {
+    let start = 1_800_000_000;
+    let cloud = Cloud::new(start);
+    let mut api = cloud.login(READS, None);
+    let tick = api.tick.unwrap();
+    assert_eq!(api.time(), None);
+    api.bucket("archive").unwrap();
+    assert_eq!(api.time(), Some(start));
+    api.tick = Some(tick + std::time::Duration::from_millis(999));
+    assert_eq!(api.time(), Some(start));
+    api.tick = Some(tick + std::time::Duration::from_millis(1170));
+    assert_eq!(api.time(), Some(start + 1));
+    cloud.world().now += 42;
+    api.bucket("archive").unwrap();
+    assert_eq!(api.time(), Some(start + 42));
+    cloud.world().drift = None;
+    api.bucket("archive").unwrap();
+    assert_eq!(api.time(), None);
+}
+
+#[test]
 fn nothing_goes_while_the_two_clocks_disagree() {
     for (drift, says) in [
         (Some(-3 * DAY), "3 days ahead of"),
@@ -1805,7 +2411,13 @@ fn nothing_goes_while_the_two_clocks_disagree() {
             let said = due(site, &asked("timer"), &keys).unwrap().join(" ");
             assert!(said.contains(says), "{said}");
             let q = site.queue().unwrap();
-            assert!(q.rules_note.unwrap().contains(says) && q.rules_checked.is_none());
+            assert!(
+                q.rules_note.as_deref().is_some_and(|s| s.contains(says))
+                    && q.rules_checked.is_none(),
+                "expected {says}, got note={:?} checked={:?}",
+                q.rules_note,
+                q.rules_checked
+            );
             site.save(&Queue::default()).unwrap();
             let why = approve(site, &ids, &keys).unwrap_err();
             assert!(
@@ -1881,8 +2493,20 @@ fn rclone_reads_back_an_export_it_encrypted() {
         .to_str()
         .unwrap()
         .to_owned();
-    let names = super::decode(&hidden, std::slice::from_ref(&key)).unwrap();
-    assert_eq!(names[&key], "old/20261201-010203/vm.ovf");
+    // crypt encrypts one path component at a time. Reuse the directory name to
+    // exercise two full batches and a partial one with distinct, valid paths.
+    let parent = format!("{}/", key.split_once('/').unwrap().0);
+    let keys = (0..21)
+        .map(|i| format!("{}{key}", parent.repeat(i)))
+        .collect::<Vec<_>>();
+    let names = super::decode(&hidden, &keys).unwrap();
+    assert_eq!(names.len(), keys.len());
+    for (i, name) in keys.iter().enumerate() {
+        assert_eq!(
+            names[name],
+            format!("{}20261201-010203/vm.ovf", "old/".repeat(i + 1))
+        );
+    }
     let sealed = std::fs::read(&at).unwrap();
     let opened = t.0.join("opened");
     assert_eq!(

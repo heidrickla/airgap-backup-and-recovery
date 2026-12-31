@@ -77,6 +77,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::util::Res;
+pub(crate) use commit_point::parse_record;
+pub(crate) use txn::{PACK_GRACE_SECS, descriptor_check};
 
 const CONFIG: &str = "/etc/airgap-engine/workstation.json";
 

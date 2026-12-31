@@ -1,6 +1,9 @@
 use super::super::{Outcome, fake, tests::act_with};
 use super::*;
 use crate::testdir::TempDir;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, KeyUsagePurpose,
+};
 use serde_json::json;
 
 const PROGRAM: &[u8] = b"#!/bin/sh\necho govc\n";
@@ -51,13 +54,30 @@ struct Site {
     source: Source,
 }
 
+fn test_issuer() -> CertifiedIssuer<'static, KeyPair> {
+    let mut ca = CertificateParams::default();
+    ca.distinguished_name
+        .push(DnType::CommonName, "govc test CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap()
+}
+
 fn site(archive: &[u8], answer: Vec<u8>) -> Site {
     let base = TempDir::new("govc");
-    let own = fake::identity();
+    // curl with upki needs an issuer for its revocation check. Trust only this site's CA.
+    let issuer = test_issuer();
     let trust = base.join("trust.pem");
-    fs::write(&trust, own.cert.pem()).unwrap();
-    let key = own.signing_key.serialize_der();
-    let server = fake::Server::sending(own.cert.der().to_vec(), key, move |_| answer.clone());
+    fs::write(&trust, issuer.pem()).unwrap();
+
+    let mut leaf = CertificateParams::new(vec!["localhost.localdomain".into()]).unwrap();
+    // A redirect trusts two issuers with the same name.
+    leaf.use_authority_key_identifier_extension = true;
+    let key = KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&key, &issuer).unwrap();
+    let server = fake::Server::sending(cert.der().to_vec(), key.serialize_der(), move |_| {
+        answer.clone()
+    });
     let port = server.address.rsplit(':').next().unwrap();
     let source = Source {
         address: format!("https://localhost.localdomain:{port}/govc.tar.gz"),
@@ -185,6 +205,16 @@ fn one_that_appears_during_the_download_is_not_replaced() {
     crate::testdir::stub(&site.source.place, "own");
     site.source.install().unwrap();
     assert_eq!(fs::read(&site.source.place).unwrap(), b"own");
+}
+
+#[test]
+fn an_untrusted_server_cannot_supply_govc() {
+    let archive = release();
+    let site = serving(&archive);
+    fs::write(site.base.join("trust.pem"), test_issuer().pem()).unwrap();
+    let why = site.refused();
+    assert!(why.contains("(60)"), "{why}");
+    assert!(site.server.asked().is_empty());
 }
 
 #[test]

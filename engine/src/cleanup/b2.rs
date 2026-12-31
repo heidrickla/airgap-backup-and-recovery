@@ -40,6 +40,8 @@ pub struct Api {
     session: RwLock<Session>,
     /// The time B2 put on its last answer, and when that came.
     told: Mutex<Option<(i64, Instant)>>,
+    #[cfg(test)]
+    pub(super) tick: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +204,8 @@ impl Api {
             key,
             session,
             told: Mutex::default(),
+            #[cfg(test)]
+            tick: None,
         })
     }
 
@@ -209,10 +213,18 @@ impl Api {
         f(&self.session.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    fn tick(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(tick) = self.tick {
+            return tick;
+        }
+        Instant::now()
+    }
+
     /// What time it is by B2's own clock, once it has answered anything.
     pub fn time(&self) -> Option<i64> {
         let told = *self.told.lock().unwrap_or_else(|e| e.into_inner());
-        told.map(|(at, since)| at + since.elapsed().as_secs() as i64)
+        told.map(|(at, since)| at + self.tick().duration_since(since).as_secs() as i64)
     }
 
     fn call(&self, name: &str, go: impl Fn(&Session) -> Res<Response>) -> Res<Response> {
@@ -222,7 +234,7 @@ impl Api {
             .and_then(|d| httpdate::parse_http_date(d).ok());
         let date = date.and_then(|d| d.duration_since(UNIX_EPOCH).ok());
         *self.told.lock().unwrap_or_else(|e| e.into_inner()) =
-            date.map(|d| (d.as_secs() as i64, Instant::now()));
+            date.map(|d| (d.as_secs() as i64, self.tick()));
         // A token lasts a day; a long removal can outlive it.
         if r.status == 401 && matches!(code(&r).as_str(), "expired_auth_token" | "bad_auth_token") {
             let fresh = log_in(&self.authorize, &self.key)?;
@@ -292,16 +304,16 @@ impl Api {
         })
     }
 
-    /// Every version in the bucket, or only of the object `key`. A listing that does not reach
+    /// List every version in a bucket or below a prefix. A listing that does not reach
     /// its explicit end is an error, never a shorter list.
-    fn versions(&self, bucket: &Bucket, key: Option<&str>) -> Res<Vec<File>> {
+    pub(super) fn versions(&self, bucket: &Bucket, prefix: Option<&str>) -> Res<Vec<File>> {
         let what = "list the bucket";
         let mut files: Vec<File> = Vec::new();
         let mut start: Option<(String, String)> = None;
         loop {
             let mut ask = json!({"bucketId": bucket.id, "maxFileCount": PAGE});
-            if let Some(key) = key {
-                ask["prefix"] = json!(key);
+            if let Some(prefix) = prefix {
+                ask["prefix"] = json!(prefix);
             }
             if let Some((name, id)) = &start {
                 ask["startFileName"] = json!(name);
@@ -337,7 +349,12 @@ impl Api {
             }
             start = Some(next);
         }
-        files.retain(|f| key.is_none_or(|k| f.key == k));
+        if files
+            .iter()
+            .any(|f| prefix.is_some_and(|p| !f.key.starts_with(p)))
+        {
+            return Err("B2 listed files outside the requested folder.".into());
+        }
         for f in &mut files {
             // B2 lists the newest first.
             f.versions.reverse();
@@ -351,7 +368,10 @@ impl Api {
     }
 
     pub fn look(&self, bucket: &Bucket, key: &str) -> Res<Option<File>> {
-        Ok(self.versions(bucket, Some(key))?.pop())
+        Ok(self
+            .versions(bucket, Some(key))?
+            .into_iter()
+            .find(|f| f.key == key))
     }
 
     /// Deletes one exact version. Never asks to bypass a governance lock.
@@ -423,6 +443,12 @@ fn version(row: &Value, locks: Option<bool>) -> Res<Option<Version>> {
             .ok_or("B2 listed a version without a date.")?,
         hide,
         lock,
+        compliance_until_ms: match lock {
+            Lock::Until(_) if row["fileRetention"]["value"]["mode"] == "compliance" => {
+                row["fileRetention"]["value"]["retainUntilTimestamp"].as_u64()
+            }
+            _ => None,
+        },
         hold,
     }))
 }
@@ -434,8 +460,10 @@ fn lock(v: &Value) -> Lock {
     }
     let value = &v["value"];
     match (value.get("mode"), value.get("retainUntilTimestamp")) {
-        (Some(Value::Null), _) => Lock::Free,
-        (Some(Value::String(_)), Some(until)) => {
+        (Some(Value::Null), Some(Value::Null)) => Lock::Free,
+        (Some(Value::String(mode)), Some(until))
+            if matches!(mode.as_str(), "governance" | "compliance") =>
+        {
             seconds(until, true).map_or(Lock::Unknown, Lock::Until)
         }
         _ => Lock::Unknown,
@@ -521,6 +549,10 @@ mod tests {
             Value::Null,
             read(json!({})),
             read(json!({"mode": "compliance"})),
+            read(json!({"mode": null})),
+            read(json!({"mode": "future", "retainUntilTimestamp": 5_000})),
+            read(json!({"mode": null, "retainUntilTimestamp": 5_000})),
+            read(json!({"mode": "governance", "retainUntilTimestamp": -1})),
         ] {
             assert_eq!(lock(&v), Lock::Unknown, "{v}");
         }

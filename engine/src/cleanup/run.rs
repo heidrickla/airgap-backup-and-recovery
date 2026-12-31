@@ -78,7 +78,13 @@ impl Site<'_> {
     pub fn look(&self) -> Res<Evidence> {
         let repo = (self.open)()?;
         let (mounted, uncopied) = ((self.mounted)()?, (self.uncopied)()?);
-        let e = scan(&repo, (&mounted, &uncopied), &self.places, (self.now)())?;
+        let e = scan(
+            &repo,
+            (&mounted, &uncopied),
+            &self.places,
+            (self.now)(),
+            &self.queue()?,
+        )?;
         let v = serde_json::to_value(&e).map_err(|e| e.to_string())?;
         write_json_atomic(&self.state.join("evidence.json"), &v)?;
         Ok(e)
@@ -448,6 +454,75 @@ fn delete(sources: [Option<&Source>; 2], key: &Api, s: &Step, now: i64) -> Outco
     Outcome::Gone(out)
 }
 
+/// The writer does not share this server's GC lock. Check the run records,
+/// including start.json, and every dependency before each removal batch.
+/// Only the versions already removed by this request may have disappeared.
+pub(super) fn check_writers(site: &Site<'_>, r: &Record, e: &Evidence, batch: &[Step]) -> Res<()> {
+    let Some(source) = site.places.archive else {
+        return Ok(());
+    };
+    let bucket = &source.bucket;
+    let roots: BTreeSet<_> = batch
+        .iter()
+        .filter(|s| s.file.bucket == bucket.name)
+        .filter_map(|s| super::scan::workstation_root(&s.file.key))
+        .collect();
+    for root in roots {
+        let repo = e
+            .repos
+            .iter()
+            .find(|p| p.id == root && p.bucket.as_ref() == Some(&bucket.name))
+            .ok_or("The workstation recovery map is missing. Check again.")?;
+        if let Some(why) = &repo.blocked {
+            return Err(why.clone());
+        }
+        if !repo.units.iter().any(|u| {
+            u.good && u.kind == Kind::Workstation && !r.choices.iter().any(|c| c.id == u.id)
+        }) {
+            return Err("No complete workstation backup would remain. Make a new backup before removing these files.".into());
+        }
+        let before = e
+            .listed
+            .get(&bucket.name)
+            .ok_or("The workstation inventory is missing. Check again.")?;
+        let mut expected = BTreeMap::new();
+        for (key, file) in before
+            .range(root.clone()..)
+            .take_while(|(k, _)| k.starts_with(&root))
+        {
+            for v in &file.versions {
+                expected.insert((key.as_str(), v.id.as_str()), v);
+            }
+        }
+        for gone in &r.done.removed {
+            if gone.bucket == bucket.name {
+                expected.remove(&(gone.key.as_str(), gone.version.as_str()));
+            }
+        }
+        let fresh = source
+            .api
+            .versions(bucket, (!root.is_empty()).then_some(root.as_str()))?;
+        // An earlier attempt may have deleted the approved completion version.
+        // A retry must not remove metadata from a newly published point.
+        for step in batch.iter().filter(|s| s.stage == Stage::Rest) {
+            let (run, _) = step.file.key.rsplit_once('/').ok_or("Missing run folder")?;
+            let key = format!("{run}/success.json");
+            if fresh.iter().any(|f| f.key == key) {
+                return Err("A workstation completion record reappeared. Keep its recovery files and check again.".into());
+            }
+        }
+        let unchanged = fresh.iter().all(|f| {
+            f.versions
+                .iter()
+                .all(|v| expected.remove(&(f.key.as_str(), v.id.as_str())) == Some(v))
+        });
+        if !unchanged || !expected.is_empty() {
+            return Err("The workstation backup list changed. Wait for active backups to finish and check again.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the due steps `pick` accepts, one system after another and its oldest backup first.
 /// `Ok(Err(..))` says why it stopped before the end.
 fn delete_all(
@@ -476,6 +551,9 @@ fn delete_all(
             if let Err(why) = still_allowed(site, r, e) {
                 site.put(r)?;
                 return Ok(Err(why));
+            }
+            if let Err(why) = check_writers(site, r, e, batch) {
+                return Ok(Err(waits(&why)));
             }
             delete_batch(site, r, keys, batch, now)?;
         }
